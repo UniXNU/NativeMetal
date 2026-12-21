@@ -4,7 +4,7 @@ Self-contained C++20 compiler frontend and Adreno 740 (`chip_id=0x43050a01`) IR3
 
 ## Hard Architectural Guarantees
 
-- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency**: links only against Mesa's pinned compiler static archives (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
+- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency**: links only against Mesa's pinned compiler static archives (`6faf5977d56fb4d7b859a6047590e30b2573f811`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
 - **Zero `libLLVM` dependency**: macOS VM ships only `x86_64` `libLLVM` (no `arm64e` slice). `bitcode_reader.cpp` implements a self-contained C++20 LLVM Bitstream/Bitcode reader tailored to Apple AIR 2.4–2.9 (`MODULE_CODE_VERSION=2`, `STRTAB_BLOCK=23`, 100% typed pointers `TYPE_CODE_POINTER=8`, FP16 `half`, full metadata graphs).
 - **Native FP16 Preservation (Milestone 0B)**: preserves IEEE FP16 (`half` → 16-bit NIR SSA, `air.fma.*f16`/`llvm.fmuladd.*f16` → 16-bit `nir_fmad`) so Mesa's A740 `ir3` backend emits hardware `mad.f16` on merged `hr*` half registers with zero FP32 promotion (`mad.f16=16, mad.f32=0` verified via `ir3-disasm -c 43050a01`).
 - **Contract 7 Honesty**: never silently drops unsupported `air.*` intrinsics, unsupported stages/arguments (e.g. Apple TBDR imageblocks `arg 0 (block)`), missing required function constants, or unresolved external/visible linked functions. Every failure returns a structured `NmAirStatus` code plus explicit `error_detail_utf8`.
@@ -73,15 +73,15 @@ MTLB / FAT32 (.metallib)
 
 ## Critical Mesa ABI Note (`HAVE_FUNC_ATTRIBUTE_PACKED`)
 
-Mesa `85fda3b36405` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
+Mesa `6faf5977d56f` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
 
 ## Build & Verification
 
 ### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01` + Atomic Cache Tests)
 ```bash
 python3 cpp/air-to-nir/tools/run_air_tests.py \
-  --mesa-src /tmp/mesa-host-85fda3b36405/src \
-  --mesa-build /tmp/mesa-host-85fda3b36405/build \
+  --mesa-src /tmp/mesa-host-6faf5977d56f/src \
+  --mesa-build /tmp/mesa-host-6faf5977d56f/build \
   --boundary-metallib <path/to/boundary.metallib> \
   --suite-metallib <path/to/tier1_suite.metallib> \
   --stage2-metallib <path/to/stage2_probe.metallib> \

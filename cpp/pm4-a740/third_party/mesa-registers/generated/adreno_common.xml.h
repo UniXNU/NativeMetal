@@ -222,6 +222,24 @@ enum adreno_pipe {
 	PIPE_DDE_BV = 7,
 };
 
+enum adreno_2d_ifmt {
+	R2D_INT32 = 7,
+	R2D_INT16 = 6,
+	R2D_INT8 = 5,
+	R2D_FLOAT32 = 4,
+	R2D_FLOAT16 = 3,
+	R2D_SNORM8 = 2,
+	R2D_UNORM8_SRGB = 1,
+	R2D_UNORM8 = 0,
+	R2D_NONE = 255,
+};
+
+enum adreno_2d_output_ifmt_type {
+	OUTPUT_IFMT_2D_FLOAT = 0,
+	OUTPUT_IFMT_2D_SINT = 1,
+	OUTPUT_IFMT_2D_UINT = 2,
+};
+
 #define REG_AXXX_CP_RB_BASE					0x000001c0
 
 

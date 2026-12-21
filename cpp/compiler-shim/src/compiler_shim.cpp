@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
 
 namespace {
 
-constexpr const char *kCompilerRev = "mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kCompilerRev = "mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
 void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
@@ -183,7 +183,7 @@ static bool lower_push_constant_intr(nir_builder *b, nir_intrinsic_instr *intr, 
 }
 
 // Full Mesa SPIR-V/AIR -> NIR lowering pipeline required before ir3_shader_from_nir
-// (derived from Mesa 85fda3b36405 freedreno/vulkan/tu_shader.cc:73-345 & :3300-3445).
+// (derived from Mesa 6faf5977d56f freedreno/vulkan/tu_shader.cc).
 void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *nir) {
     // 1. Lower local constant initializers & inline functions before SSA conversion.
     NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);

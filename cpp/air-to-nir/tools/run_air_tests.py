@@ -17,8 +17,8 @@ IR3_DISASM = os.path.join(GOLDEN_DIR, "tools", "ir3-disasm")
 def find_mesa_host(mesa_src, mesa_build):
     if mesa_src and mesa_build and os.path.isfile(os.path.join(mesa_build, "src/compiler/nir/libnir.a")):
         return mesa_src, mesa_build
-    cand_src = "/tmp/mesa-host-85fda3b36405/src"
-    cand_bld = "/tmp/mesa-host-85fda3b36405/build"
+    cand_src = "/tmp/mesa-host-6faf5977d56f/src"
+    cand_bld = "/tmp/mesa-host-6faf5977d56f/build"
     if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
         return cand_src, cand_bld
     return None, None

@@ -295,7 +295,7 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     const auto r2m0 = CP_REG_TO_MEM_0(
         .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
         .cnt = 2,
-        ._64b = true,
+        .is_64b = true,
     );
     const uint32_t pkt[3] = {
         static_cast<uint32_t>(r2m0.value),
@@ -406,7 +406,7 @@ NmEmitStatus emit_prof_ctr_snapshot(IbWriter &writer, uint32_t slot) {
         };
         for (const auto &b : gblocks) {
             const uint64_t va = base + static_cast<uint64_t>(b.off) * 4ULL;
-            const auto r2m = CP_REG_TO_MEM_0(.reg = b.reg, .cnt = b.dwords, ._64b = true);
+            const auto r2m = CP_REG_TO_MEM_0(.reg = b.reg, .cnt = b.dwords, .is_64b = true);
             const uint32_t pkt[3] = {
                 static_cast<uint32_t>(r2m.value),
                 static_cast<uint32_t>(va & 0xFFFFFFFFu),
@@ -425,7 +425,7 @@ NmEmitStatus emit_prof_ctr_snapshot(IbWriter &writer, uint32_t slot) {
     };
     for (const auto &b : blocks) {
         const uint64_t va = base + static_cast<uint64_t>(b.off) * 4ULL;
-        const auto r2m = CP_REG_TO_MEM_0(.reg = b.reg, .cnt = b.dwords, ._64b = true);
+        const auto r2m = CP_REG_TO_MEM_0(.reg = b.reg, .cnt = b.dwords, .is_64b = true);
         const uint32_t pkt[3] = {
             static_cast<uint32_t>(r2m.value),
             static_cast<uint32_t>(va & 0xFFFFFFFFu),
@@ -456,7 +456,7 @@ NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
     const auto r2m0 = CP_REG_TO_MEM_0(
         .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
         .cnt = 2,
-        ._64b = true,
+        .is_64b = true,
     );
     const uint32_t pkt[3] = {
         static_cast<uint32_t>(r2m0.value),
@@ -610,7 +610,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
 }
 
 enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
-                                  enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
+                                  enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
     swap_out = WZYX;
     ifmt_out = R2D_UNORM8;
     srgb_out = false;
@@ -872,7 +872,7 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_o
 // and are always linear, like Turnip's 4:2:2 images (tu_image.cc tiling_possible), so their 2 bytes per pixel are
 // copied as R8G8; every other format copies with its own format.
 enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
-                                       enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
+                                       enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
     if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422) {
         swap_out = WZYX;
         ifmt_out = R2D_UNORM8;
@@ -944,7 +944,7 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
     }
 }
 
-enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+enum adreno_2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
         case NM_FMT_STENCIL8:
@@ -1020,9 +1020,9 @@ struct B2tA2dPlan {
     uint32_t start_offset_texels = 0u;
     uint64_t src_va_aligned = 0ULL;
     enum a6xx_format copy_hw_fmt = FMT6_NONE;
-    enum a6xx_2d_ifmt raw_ifmt = R2D_UNORM8;
+    enum adreno_2d_ifmt raw_ifmt = R2D_UNORM8;
     enum a6xx_format sp_fmt = FMT6_NONE;
-    enum a6xx_sp_a2d_output_ifmt_type sp_ifmt_type = OUTPUT_IFMT_2D_FLOAT;
+    enum adreno_2d_output_ifmt_type sp_ifmt_type = OUTPUT_IFMT_2D_FLOAT;
     bool sp_half_precision = false;
     enum a3xx_color_swap fmt_swap = WZYX;
 };
@@ -1034,7 +1034,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
                       const NmBufferTextureCopyPayload &cp,
                       enum a6xx_format hw_fmt,
                       enum a3xx_color_swap fmt_swap,
-                      enum a6xx_2d_ifmt fmt_ifmt,
+                      enum adreno_2d_ifmt fmt_ifmt,
                       uint32_t bpp,
                       bool disable_unaligned_a2d,
                       uint64_t unaligned_min_bytes,
@@ -1048,7 +1048,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
         ((cp.buf_bytes_per_row & 0x3Fu) == 0u) &&
         ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
 
-    const enum a6xx_2d_ifmt default_raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+    const enum adreno_2d_ifmt default_raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
     const enum a6xx_format default_copy_fmt = map_a2d_raw_copy_fmt(hw_fmt);
 
     if (!b2t) {
@@ -3539,7 +3539,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             cp.copy_height = (cp.copy_height + bc_bh - 1u) / bc_bh;
         }
         enum a3xx_color_swap sw{};
-        enum a6xx_2d_ifmt ifmt{};
+        enum adreno_2d_ifmt ifmt{};
         bool srgb = false;
         const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, sw, ifmt, srgb);
         const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
@@ -7068,8 +7068,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         const uint32_t pw = (px + 1u == vsc_plan.pipe_count_x) ? last_w : vsc_plan.pipe_w;
                                         const uint32_t slot = local_y * pw + local_x;
                                         const uint32_t reg_test =
-                                            A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
-                                            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                                            A6XX_CP_REG_TEST_0_OC_MEM_OFFSET(pipe) |
+                                            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_OC_MEM) |
                                             A6XX_CP_REG_TEST_0_BIT(slot) |
                                             A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
                                         st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
@@ -9334,7 +9334,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
                 enum a3xx_color_swap swap{};
-                enum a6xx_2d_ifmt ifmt{};
+                enum adreno_2d_ifmt ifmt{};
                 bool srgb = false;
                 const enum a6xx_format hw_fmt = map_pixel_format(fmt, swap, ifmt, srgb);
                 if (hw_fmt == FMT6_NONE) {
@@ -9531,7 +9531,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cp.copy_height = (cp.copy_height + bc_bh - 1u) / bc_bh;
                 }
                 enum a3xx_color_swap fmt_swap{};
-                enum a6xx_2d_ifmt fmt_ifmt{};
+                enum adreno_2d_ifmt fmt_ifmt{};
                 bool fmt_srgb = false;
                 const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
@@ -9797,7 +9797,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     invalidate_lrz_dst_va(cmd, tex_pixel_va, 0ULL);
                 }
                 // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
-                const enum a6xx_2d_ifmt raw_ifmt = b2t_plan.raw_ifmt;
+                const enum adreno_2d_ifmt raw_ifmt = b2t_plan.raw_ifmt;
                 const enum a6xx_format copy_hw_fmt = b2t_plan.copy_hw_fmt;
                 const enum a3xx_color_swap plan_swap = b2t_plan.fmt_swap;
                 const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : plan_swap;
@@ -10019,7 +10019,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t dst_w = (rot_mode == 1u || rot_mode == 3u) ? height : width;
                 const uint32_t dst_h = (rot_mode == 1u || rot_mode == 3u) ? width : height;
                 enum a3xx_color_swap src_swap{}, dst_swap{};
-                enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
+                enum adreno_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
                 const auto raw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
                 const auto raw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
@@ -10298,7 +10298,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 const enum a6xx_tile_mode mip_tile = (mip_is_tiled63 || mip_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
                 enum a3xx_color_swap sw{};
-                enum a6xx_2d_ifmt ifmt{};
+                enum adreno_2d_ifmt ifmt{};
                 bool srgb = false;
                 const enum a6xx_format hw_dst_fmt = map_pixel_format(mp.pixel_format, sw, ifmt, srgb);
                 if (hw_dst_fmt == FMT6_NONE) {
@@ -10553,7 +10553,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const auto r2m0 = CP_REG_TO_MEM_0(
                     .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
                     .cnt = 2,
-                    ._64b = true,
+                    .is_64b = true,
                 );
                 const uint32_t pkt[3] = {
                     static_cast<uint32_t>(r2m0.value),

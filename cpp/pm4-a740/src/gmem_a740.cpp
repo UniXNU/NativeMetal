@@ -1047,7 +1047,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
     return emit_event_write7(writer, CCU_RESOLVE);
 }
 
-enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
+enum adreno_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
     if (srgb) return R2D_UNORM8_SRGB;
     switch (fmt) {
         case NM_FMT_R8_SNORM:
@@ -1095,7 +1095,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
     }
 }
 
-enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
+enum adreno_2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
         case NM_FMT_R16_UINT:
@@ -2572,7 +2572,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
 
     // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
-    // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
+    // (SOURCE_OC_MEM) can skip empty tiles safely across Level-1 preemption.
     if (writer.is_a7xx_gen3()) {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
@@ -2626,7 +2626,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
             static_cast<uint32_t>(vsc_state_va & 0xFFFFFFFFu),
             static_cast<uint32_t>((vsc_state_va >> 32u) & 0xFFFFFFFFu),
         };
-        st = writer.emit_pkt7(CP_MEM_TO_SCRATCH_MEM, mem2scratch, 4);
+        st = writer.emit_pkt7(CP_MEM_TO_OC_MEM, mem2scratch, 4);
         if (st != NM_EMIT_OK) return st;
 
         if (concurrent_bin && flush_lrz) {
@@ -2926,8 +2926,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         partial_cond_skip->slot = slot;
 
         const uint32_t reg_test =
-            A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
-            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+            A6XX_CP_REG_TEST_0_OC_MEM_OFFSET(pipe) |
+            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_OC_MEM) |
             A6XX_CP_REG_TEST_0_BIT(slot) |
             A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
         st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
@@ -3381,8 +3381,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         }
         if (has_cond_store) {
             const uint32_t reg_test =
-                A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(partial_cond_skip->pipe) |
-                A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                A6XX_CP_REG_TEST_0_OC_MEM_OFFSET(partial_cond_skip->pipe) |
+                A6XX_CP_REG_TEST_0_SOURCE(SOURCE_OC_MEM) |
                 A6XX_CP_REG_TEST_0_BIT(partial_cond_skip->slot) |
                 A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
             st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);

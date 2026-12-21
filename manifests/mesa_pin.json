@@ -1,23 +1,23 @@
 {
   "schema": "nativemetal-mesa-pin/v1",
   "mesa_repository": "https://gitlab.freedesktop.org/mesa/mesa",
-  "mesa_commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
-  "mesa_tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
-  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
+  "mesa_commit": "6faf5977d56fb4d7b859a6047590e30b2573f811",
+  "mesa_tree": "72196410df9235add6c8a3e16ee8ebd1ffc26397",
+  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from pinned Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811",
   "all_headers_bit_exact_reproduced": true,
   "generated_headers": {
     "a6xx.xml.h": {
       "xml_source": "adreno/a6xx.xml",
       "mode": "c-defines",
-      "bytes": 623896,
-      "sha256": "f04be8cde06631c9d5e2fba1d9ef3ba720df0a7cef47cb41019452d2ff931785",
+      "bytes": 627929,
+      "sha256": "e461e7b6704843a2afc673b48b029549a37114061a376f216c657b170149513c",
       "reproduced_bit_exact": true
     },
     "a6xx-pack.xml.h": {
       "xml_source": "adreno/a6xx.xml",
       "mode": "c-pack-structs",
-      "bytes": 1867570,
-      "sha256": "557dfdd19f7f93a45befda9cabcbe1e2bd175814f7e4eee84e00e315b1b0f2a7",
+      "bytes": 1877174,
+      "sha256": "ade7ac80859690ed6fe09c7949ef288ebc75659b34b4abf43e14050a752e2647",
       "reproduced_bit_exact": true
     },
     "a6xx_descriptors.xml.h": {
@@ -30,8 +30,8 @@
     "a6xx_enums.xml.h": {
       "xml_source": "adreno/a6xx_enums.xml",
       "mode": "c-defines",
-      "bytes": 8411,
-      "sha256": "a2195a443d392c2f1967cfce5c5b9c3b57dc644b2855e8476a4f3c1c9fa0619c",
+      "bytes": 8387,
+      "sha256": "480573aae33d04d00d43fbc9fdd4d1c10974ab582c22e29a6046eda59431b4da",
       "reproduced_bit_exact": true
     },
     "a7xx_enums.xml.h": {
@@ -79,15 +79,15 @@
     "adreno_common.xml.h": {
       "xml_source": "adreno/adreno_common.xml",
       "mode": "c-defines",
-      "bytes": 17759,
-      "sha256": "d141cd0b689a86ba266ee3801d37f224e6b742964864ac7782d9730c3e05db01",
+      "bytes": 18058,
+      "sha256": "e0ab8e0134d12e62a8780dca14a955872be3fdaed1c7890981581228db681830",
       "reproduced_bit_exact": true
     },
     "adreno_control_regs.xml.h": {
       "xml_source": "adreno/adreno_control_regs.xml",
       "mode": "c-defines",
-      "bytes": 37478,
-      "sha256": "d6b7ecbd309cabfa8e5b7b9e12b70ffcb4ecbb4597140768ff5a4d1e673ed106",
+      "bytes": 38160,
+      "sha256": "77b3848721905b4a1279817a22e6280e66bbffcb19cf6ae984fa0ba90bc0ec65",
       "reproduced_bit_exact": true
     },
     "adreno_pipe_regs.xml.h": {
@@ -100,34 +100,34 @@
     "adreno_pm4.xml.h": {
       "xml_source": "adreno/adreno_pm4.xml",
       "mode": "c-defines",
-      "bytes": 113241,
-      "sha256": "8253409f517a2eb03edd5c889b9a654705e69c1d4b17b74d9b0b4edce5804e85",
+      "bytes": 113203,
+      "sha256": "7f038ee2109f18560406f4f52c557d083c8b0c383ff6b9d077e31b0e5f0c34a3",
       "reproduced_bit_exact": true
     },
     "adreno-pm4-pack.xml.h": {
       "xml_source": "adreno/adreno_pm4.xml",
       "mode": "c-pack-structs",
-      "bytes": 212604,
-      "sha256": "208791a63788a1466e4065af9c72f0ef36cb8ea7f96addf13935c7e633fd608c",
+      "bytes": 212597,
+      "sha256": "bee597cbdd1a1cad91f5ba401904a56d838917253247d7aabc0ddb501ea2cc2d",
       "reproduced_bit_exact": true
     }
   },
   "source_files": {
     "xml/adreno/a6xx.xml": {
-      "bytes": 281090,
-      "sha256": "142f225bc4ae56a910c910f1d233cc7890587c74fbdec8c390466ffbdf5e0faa"
+      "bytes": 282511,
+      "sha256": "b24f28a603466b57fbfa9d1fbd93120489831f36be132016c73be7a66f997f4c"
     },
     "xml/adreno/a6xx_descriptors.xml": {
       "bytes": 8874,
       "sha256": "6eb6ecd53653a3beb1d09c5855e5550bedc318b410eac870b5a99d8a3c61ce7d"
     },
     "xml/adreno/a6xx_enums.xml": {
-      "bytes": 17237,
-      "sha256": "08d56c3ee45ebaa151a8adc7adf7c372ecf89ca72fabc09da1d64645c31f06d4"
+      "bytes": 17095,
+      "sha256": "a74d05a36e508263a3195aaca1c96ed6dd4e779472812ed2709026ecf39202cd"
     },
     "xml/adreno/a6xx_gmu.xml": {
-      "bytes": 14766,
-      "sha256": "9c97dfd68dcc47d8bc959baff0d4ae313ba2802ad2a37a9d4d54fc910dd5cf6a"
+      "bytes": 14906,
+      "sha256": "f13f07aa3c975c1d671c1a7f5ba62ddaaf525aedb7a0e481186cbfffe461f88b"
     },
     "xml/adreno/a6xx_perfcntrs.xml": {
       "bytes": 31055,
@@ -154,20 +154,20 @@
       "sha256": "a0e5e561185977d8d0ce95309a5a836345cdbf003e9a31400212d2bb192e04f0"
     },
     "xml/adreno/adreno_common.xml": {
-      "bytes": 17188,
-      "sha256": "f898e4eee3de5f92d25597f003e5550a24fe50552d25555d6916dcd1b922d6f6"
+      "bytes": 17977,
+      "sha256": "90441aae6cfeb4a904cb3ceadad04b5b75bb5b1f84bb6de36896d60142a4df6d"
     },
     "xml/adreno/adreno_control_regs.xml": {
-      "bytes": 21969,
-      "sha256": "0b1d0257e81e66c4f1aa7569d2c392289afafd405387104d688aac5b15ec6744"
+      "bytes": 22364,
+      "sha256": "3a823344c642464525d01e37afaa7b1ccd405b20365a59bb012724a562ef62e9"
     },
     "xml/adreno/adreno_pipe_regs.xml": {
       "bytes": 5490,
       "sha256": "fe117be7f9751eb45accea14753c4340a12d0ba1b122f1c46585a04d997e6628"
     },
     "xml/adreno/adreno_pm4.xml": {
-      "bytes": 94755,
-      "sha256": "f8137e5d31a3cfce27cba0a8bc269e460067dca9ccb95e620404b7fc752913fb"
+      "bytes": 95967,
+      "sha256": "b149f76e1cd3f31dfa3ad6996932484e721266615b34497a3b324bdc4910a1a8"
     },
     "xml/adreno/ocmem.xml": {
       "bytes": 1783,
@@ -182,8 +182,8 @@
       "sha256": "16e6fda4963d01a6d2fa6c938a26082d6f0afd0988db7f953c9e4dea38739f2f"
     },
     "xml/gen_header.py": {
-      "bytes": 42047,
-      "sha256": "81763fc03ea0ebf254ab7427af2113dc0c7c0d80dceab61232b6e371463d1f90"
+      "bytes": 42055,
+      "sha256": "c408fefdac46af2cef0e8e7ac4900338b950eef4100527dec4321de7f26955ed"
     },
     "xml/rules-fd.xsd": {
       "bytes": 12463,
@@ -191,7 +191,7 @@
     },
     "generated/freedreno_pm4.h": {
       "bytes": 3739,
-      "sha256": "70b5e5f6f1ee45c3bed27d08ad1a798cb2f8662a76b32e47c0907e08aea26258"
+      "sha256": "ac682801b7309f9ef0c7ab8a1a52719f236e171a5a85716c2f4552a326148779"
     }
   }
 }

@@ -141,7 +141,7 @@ bool is_pure_int_format(uint16_t fmt) {
     return is_pure_uint_format(fmt) || is_pure_sint_format(fmt);
 }
 
-enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+enum adreno_2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
     if (is_pure_uint_format(fmt)) return OUTPUT_IFMT_2D_UINT;
     if (is_pure_sint_format(fmt)) return OUTPUT_IFMT_2D_SINT;
     return OUTPUT_IFMT_2D_FLOAT;
@@ -164,7 +164,7 @@ enum a6xx_format a2d_sp_fmt(enum a6xx_format hw_fmt) {
 
 // Pack canonical IEEE-754 f32 bit patterns (or raw u32/i32 lanes for pure integer formats)
 // into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:421-445.
-void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_2d_ifmt clear_ifmt,
+void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum adreno_2d_ifmt clear_ifmt,
                           bool is_srgb, uint32_t out_dw[4]) {
     if (fmt == NM_FMT_A8_UNORM) {
         // Mesa tu_clear_blit.cc:415-430: PIPE_FORMAT_A8_UNORM swizzle is {0, 0, 0, X},
@@ -211,7 +211,7 @@ void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_
 }
 
 enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
-                                  enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
+                                  enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
     swap_out = WZYX;
     ifmt_out = R2D_UNORM8;
     srgb_out = false;
@@ -799,7 +799,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         enum a3xx_color_swap sw{};
-        enum a6xx_2d_ifmt ifmt{};
+        enum adreno_2d_ifmt ifmt{};
         bool srgb = false;
         if (map_color_format(att.pixel_format, sw, ifmt, srgb) == FMT6_NONE) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -1108,7 +1108,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         emitted_clear = true;
         emitted_color_clear = true;
         enum a3xx_color_swap sw{};
-        enum a6xx_2d_ifmt ifmt{};
+        enum adreno_2d_ifmt ifmt{};
         bool srgb = false;
         const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
         const bool rgb9e5_as_u32 = (att.pixel_format == NM_FMT_RGB9E5_FLOAT);
@@ -1421,7 +1421,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             A7XX, .x = pl.render_width - 1, .y = pl.render_height - 1);
         const auto &att0 = pl.colors[0];
         enum a3xx_color_swap sw0{};
-        enum a6xx_2d_ifmt ifmt0{};
+        enum adreno_2d_ifmt ifmt0{};
         bool srgb0 = false;
         const auto hw_fmt0 = map_color_format(att0.pixel_format, sw0, ifmt0, srgb0);
         const bool ubwc0 = color_is_ubwc[0];
@@ -1671,7 +1671,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             if (!color_uses_generic_clear[i]) continue;
             const auto &att = pl.colors[i];
             enum a3xx_color_swap sw{};
-            enum a6xx_2d_ifmt ifmt{};
+            enum adreno_2d_ifmt ifmt{};
             bool srgb = false;
             const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
             const bool ubwc = color_is_ubwc[i];
@@ -1981,7 +1981,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             active_mrt_mask |= static_cast<uint8_t>(1u << i);
             const auto &att = pl.colors[i];
             enum a3xx_color_swap sw{};
-            enum a6xx_2d_ifmt ifmt{};
+            enum adreno_2d_ifmt ifmt{};
             bool srgb = false;
             const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
             if (i == 0) mrt0_hw_fmt = hw_fmt;
@@ -2106,7 +2106,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     }
 
     enum a3xx_color_swap sw{};
-    enum a6xx_2d_ifmt ifmt{};
+    enum adreno_2d_ifmt ifmt{};
     bool srgb = false;
     const auto hw_fmt = map_color_format(src_msaa.pixel_format, sw, ifmt, srgb);
     if (hw_fmt == FMT6_NONE) {
@@ -2446,7 +2446,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         mrt_hw_fmt[i] = FMT6_NONE;
         if (i < eff_mrt_count && mrts[i].pixel_format != NM_FMT_NONE) {
             enum a3xx_color_swap sw{};
-            enum a6xx_2d_ifmt ifmt{};
+            enum adreno_2d_ifmt ifmt{};
             bool srgb = false;
             const auto fmt = map_color_format(mrts[i].pixel_format, sw, ifmt, srgb);
             if (fmt == FMT6_NONE) {

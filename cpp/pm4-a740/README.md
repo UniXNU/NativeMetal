@@ -1,6 +1,6 @@
 # `cpp/pm4-a740`: Adreno 740 PM4 Emitter
 
-Directly `#include`s pinned upstream Mesa generated headers (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
+Directly `#include`s pinned upstream Mesa generated headers (`6faf5977d56fb4d7b859a6047590e30b2573f811`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
 
 Enforces Contract 2 & Contract 3:
 - Read-only consumption of immutable `NmCommandBatch` blobs (zero raw pointers, zero resource ownership).

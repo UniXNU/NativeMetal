@@ -27,7 +27,7 @@ def find_mesa_host(mesa_src, mesa_build):
     cands = [
         (os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", ".cache", "mesa-work")),
          os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", "build", "mesa-tu"))),
-        ("/tmp/mesa-host-85fda3b36405/src", "/tmp/mesa-host-85fda3b36405/build"),
+        ("/tmp/mesa-host-6faf5977d56f/src", "/tmp/mesa-host-6faf5977d56f/build"),
     ]
     for cand_src, cand_bld in cands:
         if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):

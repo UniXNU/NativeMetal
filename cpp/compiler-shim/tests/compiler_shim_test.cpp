@@ -40,7 +40,7 @@ void test_context_and_negative_gates() {
 
     assert(nm_compiler_create(NM_ADRENO740_CHIP_ID, &ctx) == NM_COMPILER_OK);
     assert(ctx != nullptr);
-    assert(std::strstr(nm_compiler_revision(), "85fda3b36405") != nullptr);
+    assert(std::strstr(nm_compiler_revision(), "6faf5977d56f") != nullptr);
 
     // 1. Contract 7: Missing linked function MUST error explicitly (never stubbed!)
     const uint32_t valid_spirv_hdr[5] = {NM_SPIRV_MAGIC, 0x00010500u, 0, 1, 0};

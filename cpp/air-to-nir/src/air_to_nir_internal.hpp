@@ -4,7 +4,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 
 #ifdef NM_AIR_HAS_MESA
-/* Match Mesa 85fda3b36405 release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
+/* Match Mesa 6faf5977d56f release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
 #endif

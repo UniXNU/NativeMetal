@@ -177,6 +177,16 @@ enum a6xx_depth_format {
 	DEPTH6_32 = 4,
 };
 
+enum a6xx_cluster {
+	CLUSTER_NONE = 0,
+	CLUSTER_FE = 1,
+	CLUSTER_SP_VS = 2,
+	CLUSTER_PC_VS = 3,
+	CLUSTER_GRAS = 4,
+	CLUSTER_SP_PS = 5,
+	CLUSTER_PS = 6,
+};
+
 enum a6xx_shader_id {
 	A6XX_TP0_TMO_DATA = 9,
 	A6XX_TP0_SMO_DATA = 10,
@@ -283,18 +293,6 @@ enum a6xx_debugbus_id {
 	A6XX_DBGBUS_SPTP_3 = 91,
 	A6XX_DBGBUS_SPTP_4 = 92,
 	A6XX_DBGBUS_SPTP_5 = 93,
-};
-
-enum a6xx_2d_ifmt {
-	R2D_INT32 = 7,
-	R2D_INT16 = 6,
-	R2D_INT8 = 5,
-	R2D_FLOAT32 = 4,
-	R2D_FLOAT16 = 3,
-	R2D_SNORM8 = 2,
-	R2D_UNORM8_SRGB = 1,
-	R2D_UNORM8 = 0,
-	R2D_NONE = 255,
 };
 
 enum a6xx_tex_type {

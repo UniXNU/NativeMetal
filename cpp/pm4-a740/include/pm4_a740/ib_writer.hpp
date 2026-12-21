@@ -450,7 +450,7 @@ public:
                 case CP_SET_BIN_DATA5_OFFSET:
                 case CP_SET_PSEUDO_REG:
                 case CP_WAIT_REG_MEM:
-                case CP_MEM_TO_SCRATCH_MEM:
+                case CP_MEM_TO_OC_MEM:
                 case CP_BV_BR_COUNT_OPS:
                 case CP_MODIFY_TIMESTAMP:
                 case CP_WAIT_TIMESTAMP:

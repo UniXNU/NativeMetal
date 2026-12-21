@@ -12,8 +12,8 @@ import sys
 from pathlib import Path
 
 MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa"
-MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
-MESA_TREE = "b72ff1eb2138026ed6aba524770899faabf7d7c8"
+MESA_COMMIT = "6faf5977d56fb4d7b859a6047590e30b2573f811"
+MESA_TREE = "72196410df9235add6c8a3e16ee8ebd1ffc26397"
 
 GEN_SPECS = [
     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
@@ -118,7 +118,7 @@ def main() -> int:
         "mesa_repository": MESA_REPO,
         "mesa_commit": MESA_COMMIT,
         "mesa_tree": MESA_TREE,
-        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
+        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from pinned Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811",
         "all_headers_bit_exact_reproduced": len(mismatches) == 0,
         "generated_headers": repro_results,
         "source_files": extra_files,
