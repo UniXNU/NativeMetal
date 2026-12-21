@@ -12,6 +12,8 @@
  *   --bench-0a [--out PATH]      Milestone 0A: 3-way GMEM vs m2v feedback-loop vs diagnostic TU_DEBUG
  *   --bench-0a-case <case>       Single isolated 0A case worker (invoked by --bench-0a)
  *   --bench-0b [--out PATH]      Milestone 0B: FP32 vs m2v-promoted FP16 vs native v4f16 vs ILP8 FP16
+ *   --bench-ab <draws|fill> W H COUNT [--linear] [--iters N] [--gap-us N]
+ *                                The nm-harness --rpc-bench scenes through Turnip (NativeMetal A/B)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -25,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -1165,7 +1168,486 @@ static int cmd_bench_0b(const char *out_path) {
     return all_0b_ok ? 0 : 1;
 }
 
+/* ---------------- NativeMetal vs Turnip A/B: the nm-harness --rpc-bench scenes ---------------- */
+/*
+ * The scenes of rust/harness-host/src/bench.rs, recorded through Vulkan: one render pass on a
+ * BGRA8 W x H image cleared to (0, 0, 64/255, 1), then COUNT draws of a fullscreen triangle. Each
+ * draw binds its own pipeline (red, green, yellow in turn) and sets a viewport + scissor and 16 B
+ * of VS push constants. "draws" walks 64x64 cells row by row, "fill" covers the whole image.
+ * Turnip picks GMEM or sysmem itself; TU_DEBUG=gmem / TU_DEBUG=sysmem forces one.
+ *
+ * Per timed submit: GPU time between a TOP_OF_PIPE timestamp before the pass and a BOTTOM_OF_PIPE
+ * one after it (Turnip: CP_REG_TO_MEM of the always-on counter, the second one after a WFI), CPU
+ * time to record the command buffer, and vkQueueSubmit + vkWaitForFences wall time.
+ */
+#define AB_CELL 64u
+#define AB_WARMUP_ITERS 3
+#define AB_MAX_ITERS 1000
+
+static const uint8_t AB_BGRA_CLEAR[4] = { 64, 0, 0, 255 };
+static const uint8_t AB_BGRA_DRAW[3][4] = { { 0, 0, 255, 255 }, { 0, 255, 0, 255 }, { 0, 255, 255, 255 } };
+
+static double ab_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+static uint32_t ab_cells(bool fill, uint32_t w, uint32_t h) {
+    if (fill) return 1;
+    uint32_t cols = w / AB_CELL ? w / AB_CELL : 1;
+    uint32_t rows = h / AB_CELL ? h / AB_CELL : 1;
+    return cols * rows;
+}
+
+static VkRect2D ab_rect(bool fill, uint32_t w, uint32_t h, uint32_t i) {
+    VkRect2D r = { { 0, 0 }, { w, h } };
+    if (fill) return r;
+    uint32_t cols = w / AB_CELL ? w / AB_CELL : 1;
+    uint32_t cell = i % ab_cells(fill, w, h);
+    r.offset.x = (int32_t)((cell % cols) * AB_CELL);
+    r.offset.y = (int32_t)((cell / cols) * AB_CELL);
+    r.extent.width = AB_CELL;
+    r.extent.height = AB_CELL;
+    return r;
+}
+
+/* The image the scene must leave behind, tightly packed BGRA8 rows (bench.rs expected_image). */
+static uint8_t *ab_expected_image(bool fill, uint32_t w, uint32_t h, uint32_t count) {
+    size_t n = (size_t)w * h;
+    uint8_t *img = malloc(n * 4);
+    if (!img) return NULL;
+    for (size_t p = 0; p < n; p++) memcpy(img + p * 4, AB_BGRA_CLEAR, 4);
+    uint32_t cells = ab_cells(fill, w, h);
+    for (uint32_t i = count > cells ? count - cells : 0; i < count; i++) {
+        VkRect2D r = ab_rect(fill, w, h, i);
+        uint32_t x0 = (uint32_t)r.offset.x, y0 = (uint32_t)r.offset.y;
+        for (uint32_t y = y0; y < y0 + r.extent.height && y < h; y++) {
+            for (uint32_t x = x0; x < x0 + r.extent.width && x < w; x++) {
+                memcpy(img + ((size_t)y * w + x) * 4, AB_BGRA_DRAW[i % 3], 4);
+            }
+        }
+    }
+    return img;
+}
+
+static double ab_median(double *v, int n) {
+    if (n <= 0) return 0.0;
+    qsort(v, (size_t)n, sizeof(double), cmp_double);
+    return v[n / 2];
+}
+
+static void ab_usage(void) {
+    fprintf(stderr, "Usage: turnip-runner --bench-ab <draws|fill> W H COUNT [--linear] [--iters N] [--gap-us N]\n"
+                    "  --gap-us N  idle N us before each iteration (drm/msm autosuspends the GPU after 66 ms)\n");
+}
+
+static int cmd_bench_ab(int argc, char **argv) {
+    if (argc < 5) {
+        ab_usage();
+        return 2;
+    }
+    bool fill = strcmp(argv[1], "fill") == 0;
+    if (!fill && strcmp(argv[1], "draws") != 0) {
+        ab_usage();
+        return 2;
+    }
+    uint32_t w = (uint32_t)strtoul(argv[2], NULL, 10);
+    uint32_t h = (uint32_t)strtoul(argv[3], NULL, 10);
+    uint32_t count = (uint32_t)strtoul(argv[4], NULL, 10);
+    bool linear = false;
+    int iters = 15;
+    long gap_us = 0;
+    for (int a = 5; a < argc; a++) {
+        if (strcmp(argv[a], "--linear") == 0) {
+            linear = true;
+        } else if (strcmp(argv[a], "--iters") == 0 && a + 1 < argc) {
+            iters = atoi(argv[++a]);
+        } else if (strcmp(argv[a], "--gap-us") == 0 && a + 1 < argc) {
+            gap_us = atol(argv[++a]);
+        } else {
+            ab_usage();
+            return 2;
+        }
+    }
+    if (!w || !h || !count || w > 8192 || h > 8192 || iters < 1 || iters > AB_MAX_ITERS ||
+        gap_us < 0 || gap_us > 10000000) {
+        ab_usage();
+        return 2;
+    }
+
+    VkCtx c;
+    if (!vk_init(&c, false, false)) {
+        printf("{\"ok\":false,\"detail\":\"vk_init failed\"}\n");
+        return 1;
+    }
+    const char *detail = NULL;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkPipeline pipes[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkBuffer rb_buf = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    static double gpu_us[AB_MAX_ITERS], rec_us[AB_MAX_ITERS], sw_us[AB_MAX_ITERS];
+    int n = 0;
+    uint64_t fb_hash = 0;
+    bool fb_ok = false;
+    const size_t fb_bytes = (size_t)w * h * 4;
+    const float imm[4] = { 3.0f, -1.0f, 0.0f, 0.0f };
+    VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 64.0f / 255.0f, 1.0f } } };
+
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .extent = { w, h, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(c.dev, &ici, NULL, &img) != VK_SUCCESS) {
+        detail = "vkCreateImage";
+        goto done;
+    }
+    VkMemoryRequirements mr = { 0 };
+    vkGetImageMemoryRequirements(c.dev, img, &mr);
+    uint32_t mt = find_mem_type(&c.mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) mt = find_mem_type(&c.mem_props, mr.memoryTypeBits, 0);
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = mt,
+    };
+    if (vkAllocateMemory(c.dev, &mai, NULL, &img_mem) != VK_SUCCESS ||
+        vkBindImageMemory(c.dev, img, img_mem, 0) != VK_SUCCESS) {
+        detail = "image memory";
+        goto done;
+    }
+    VkImageViewCreateInfo ivci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    if (vkCreateImageView(c.dev, &ivci, NULL, &view) != VK_SUCCESS) {
+        detail = "vkCreateImageView";
+        goto done;
+    }
+
+    VkAttachmentDescription att = {
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    };
+    VkAttachmentReference ref = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub = {
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &ref,
+    };
+    VkSubpassDependency dep_out = {
+        .srcSubpass = 0,
+        .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+    };
+    VkRenderPassCreateInfo rpci = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = 1,
+        .pAttachments = &att,
+        .subpassCount = 1,
+        .pSubpasses = &sub,
+        .dependencyCount = 1,
+        .pDependencies = &dep_out,
+    };
+    if (vkCreateRenderPass(c.dev, &rpci, NULL, &rp) != VK_SUCCESS) {
+        detail = "vkCreateRenderPass";
+        goto done;
+    }
+    VkFramebufferCreateInfo fbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp,
+        .attachmentCount = 1,
+        .pAttachments = &view,
+        .width = w,
+        .height = h,
+        .layers = 1,
+    };
+    if (vkCreateFramebuffer(c.dev, &fbci, NULL, &fb) != VK_SUCCESS) {
+        detail = "vkCreateFramebuffer";
+        goto done;
+    }
+
+    VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .offset = 0, .size = sizeof(imm) };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pcr,
+    };
+    if (vkCreatePipelineLayout(c.dev, &plci, NULL, &pl) != VK_SUCCESS) {
+        detail = "vkCreatePipelineLayout";
+        goto done;
+    }
+    vs = make_shader(c.dev, spv_ab_tri_vert, spv_ab_tri_vert_size);
+    fs = make_shader(c.dev, spv_ab_solid_frag, spv_ab_solid_frag_size);
+    if (!vs || !fs) {
+        detail = "vkCreateShaderModule";
+        goto done;
+    }
+    for (int32_t k = 0; k < 3; k++) {
+        VkSpecializationMapEntry me = { .constantID = 0, .offset = 0, .size = sizeof(int32_t) };
+        VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &me, .dataSize = sizeof(k), .pData = &k };
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main", .pSpecializationInfo = &spec },
+        };
+        VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        VkPipelineInputAssemblyStateCreateInfo ia = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        };
+        VkPipelineViewportStateCreateInfo vps = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1,
+            .scissorCount = 1,
+        };
+        VkPipelineRasterizationStateCreateInfo rs = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+        };
+        VkPipelineMultisampleStateCreateInfo ms = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .blendEnable = VK_FALSE, .colorWriteMask = 0xF };
+        VkPipelineColorBlendStateCreateInfo cb = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1,
+            .pAttachments = &cba,
+        };
+        const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkPipelineDynamicStateCreateInfo dyn = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2,
+            .pDynamicStates = dyn_states,
+        };
+        VkGraphicsPipelineCreateInfo gpci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 2,
+            .pStages = stages,
+            .pVertexInputState = &vi,
+            .pInputAssemblyState = &ia,
+            .pViewportState = &vps,
+            .pRasterizationState = &rs,
+            .pMultisampleState = &ms,
+            .pColorBlendState = &cb,
+            .pDynamicState = &dyn,
+            .layout = pl,
+            .renderPass = rp,
+            .subpass = 0,
+        };
+        if (vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipes[k]) != VK_SUCCESS) {
+            detail = "vkCreateGraphicsPipelines";
+            goto done;
+        }
+    }
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = fb_bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(c.dev, &bci, NULL, &rb_buf) != VK_SUCCESS) {
+        detail = "vkCreateBuffer";
+        goto done;
+    }
+    VkMemoryRequirements bmr = { 0 };
+    vkGetBufferMemoryRequirements(c.dev, rb_buf, &bmr);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t bmt = find_mem_type(&c.mem_props, bmr.memoryTypeBits, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (bmt == UINT32_MAX) bmt = find_mem_type(&c.mem_props, bmr.memoryTypeBits, host);
+    VkMemoryAllocateInfo bmai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = bmr.size,
+        .memoryTypeIndex = bmt,
+    };
+    if (bmt == UINT32_MAX || vkAllocateMemory(c.dev, &bmai, NULL, &rb_mem) != VK_SUCCESS ||
+        vkBindBufferMemory(c.dev, rb_buf, rb_mem, 0) != VK_SUCCESS) {
+        detail = "readback memory";
+        goto done;
+    }
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c.cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkAllocateCommandBuffers(c.dev, &cbai, &cmd) != VK_SUCCESS ||
+        vkCreateFence(c.dev, &fci, NULL, &fence) != VK_SUCCESS) {
+        detail = "command buffer / fence";
+        goto done;
+    }
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VkRenderPassBeginInfo rpbi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp,
+        .framebuffer = fb,
+        .renderArea = { { 0, 0 }, { w, h } },
+        .clearValueCount = 1,
+        .pClearValues = &clear,
+    };
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+
+    for (int it = 0; it < AB_WARMUP_ITERS + iters; it++) {
+        if (gap_us) {
+            struct timespec gap = { gap_us / 1000000, (gap_us % 1000000) * 1000 };
+            nanosleep(&gap, NULL);
+        }
+        vkResetCommandBuffer(cmd, 0);
+        double t0 = ab_now_us();
+        vkBeginCommandBuffer(cmd, &cbbi);
+        vkCmdResetQueryPool(cmd, c.query_pool, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.query_pool, 0);
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        for (uint32_t i = 0; i < count; i++) {
+            VkRect2D r = ab_rect(fill, w, h, i);
+            VkViewport vp = { (float)r.offset.x, (float)r.offset.y, (float)r.extent.width,
+                              (float)r.extent.height, 0.0f, 1.0f };
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[i % 3]);
+            vkCmdSetViewport(cmd, 0, 1, &vp);
+            vkCmdSetScissor(cmd, 0, 1, &r);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(imm), imm);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+        vkCmdEndRenderPass(cmd);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c.query_pool, 1);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            detail = "vkEndCommandBuffer";
+            goto done;
+        }
+        double t1 = ab_now_us();
+        if (vkQueueSubmit(c.queue, 1, &si, fence) != VK_SUCCESS ||
+            vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            detail = "vkQueueSubmit / vkWaitForFences";
+            goto done;
+        }
+        double t2 = ab_now_us();
+        vkResetFences(c.dev, 1, &fence);
+        uint64_t ts[2] = { 0, 0 };
+        if (vkGetQueryPoolResults(c.dev, c.query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS ||
+            ts[1] <= ts[0]) {
+            detail = "timestamps";
+            goto done;
+        }
+        if (it >= AB_WARMUP_ITERS) {
+            gpu_us[n] = (double)(ts[1] - ts[0]) * (double)c.timestamp_period_ns / 1e3;
+            rec_us[n] = t1 - t0;
+            sw_us[n] = t2 - t1;
+            n++;
+        }
+    }
+
+    /* Read the image back in a submit of its own, outside the timed ones. */
+    vkResetCommandBuffer(cmd, 0);
+    vkBeginCommandBuffer(cmd, &cbbi);
+    VkBufferImageCopy region = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { w, h, 1 },
+    };
+    vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &region);
+    VkMemoryBarrier to_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
+                         0, NULL, 0, NULL);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS || vkQueueSubmit(c.queue, 1, &si, fence) != VK_SUCCESS ||
+        vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        detail = "readback submit";
+        goto done;
+    }
+    void *mapped = NULL;
+    if (vkMapMemory(c.dev, rb_mem, 0, fb_bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
+        detail = "vkMapMemory";
+        goto done;
+    }
+    fb_hash = fnv1a_64((const uint8_t *)mapped, fb_bytes);
+    uint8_t *want = ab_expected_image(fill, w, h, count);
+    fb_ok = want && memcmp(want, mapped, fb_bytes) == 0;
+    free(want);
+    vkUnmapMemory(c.dev, rb_mem);
+    if (!fb_ok) detail = "image differs from the CPU reference";
+
+done:;
+    const char *tu_debug = getenv("TU_DEBUG");
+    bool ok = !detail && n == iters && fb_ok;
+    double gpu_min = n ? gpu_us[0] : 0.0, gpu_max = 0.0;
+    for (int i = 0; i < n; i++) {
+        if (gpu_us[i] < gpu_min) gpu_min = gpu_us[i];
+        if (gpu_us[i] > gpu_max) gpu_max = gpu_us[i];
+    }
+    printf("{\"ok\":%s,\"kind\":\"%s\",\"width\":%u,\"height\":%u,\"count\":%u,\"tiling\":\"%s\","
+           "\"tu_debug\":\"%s\",\"iters\":%d,\"gap_us\":%ld,\"gpu_us_median\":%.1f,\"gpu_us_min\":%.1f,\"gpu_us_max\":%.1f,"
+           "\"record_us_median\":%.1f,\"submit_wait_us_median\":%.0f,\"fb_fnv1a\":\"0x%016llx\","
+           "\"fb_matches_reference\":%s,\"timestamp_period_ns\":%.4f,\"device\":\"%s\",\"driver\":\"%s\","
+           "\"detail\":\"%s\"}\n",
+           ok ? "true" : "false", fill ? "fill" : "draws", w, h, count, linear ? "linear" : "optimal",
+           tu_debug ? tu_debug : "", n, gap_us, ab_median(gpu_us, n), gpu_min, gpu_max, ab_median(rec_us, n),
+           ab_median(sw_us, n), (unsigned long long)fb_hash, fb_ok ? "true" : "false",
+           (double)c.timestamp_period_ns, c.device_name, c.driver_info, detail ? detail : "");
+
+    if (c.dev) vkDeviceWaitIdle(c.dev);
+    if (fence) vkDestroyFence(c.dev, fence, NULL);
+    if (cmd) vkFreeCommandBuffers(c.dev, c.cmd_pool, 1, &cmd);
+    if (rb_buf) vkDestroyBuffer(c.dev, rb_buf, NULL);
+    if (rb_mem) vkFreeMemory(c.dev, rb_mem, NULL);
+    for (int k = 0; k < 3; k++) {
+        if (pipes[k]) vkDestroyPipeline(c.dev, pipes[k], NULL);
+    }
+    if (vs) vkDestroyShaderModule(c.dev, vs, NULL);
+    if (fs) vkDestroyShaderModule(c.dev, fs, NULL);
+    if (pl) vkDestroyPipelineLayout(c.dev, pl, NULL);
+    if (fb) vkDestroyFramebuffer(c.dev, fb, NULL);
+    if (rp) vkDestroyRenderPass(c.dev, rp, NULL);
+    if (view) vkDestroyImageView(c.dev, view, NULL);
+    if (img) vkDestroyImage(c.dev, img, NULL);
+    if (img_mem) vkFreeMemory(c.dev, img_mem, NULL);
+    vk_destroy(&c);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 6 && strcmp(argv[1], "--bench-ab") == 0) {
+        return cmd_bench_ab(argc - 1, argv + 1);
+    }
     if (argc >= 2 && strcmp(argv[1], "--self-check") == 0) {
         return cmd_self_check();
     }
@@ -1183,6 +1665,7 @@ int main(int argc, char **argv) {
         const char *out_path = (argc >= 4 && strcmp(argv[2], "--out") == 0) ? argv[3] : NULL;
         return cmd_bench_0b(out_path);
     }
-    fprintf(stderr, "Usage: %s [--self-check | --probe | --bench-0a [--out FILE] | --bench-0b [--out FILE]]\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--self-check | --probe | --bench-0a [--out FILE] | --bench-0b [--out FILE] |\n"
+                    "        --bench-ab <draws|fill> W H COUNT [--linear] [--iters N] [--gap-us N]]\n", argv[0]);
     return 2;
 }
