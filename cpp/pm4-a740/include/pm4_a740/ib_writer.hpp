@@ -307,6 +307,8 @@ public:
     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
     // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
     [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
+    // The IB1 words emitted so far (`word_count()` of them), to read back what a helper just wrote.
+    [[nodiscard]] const uint32_t *word_data() const { return batch_.words.data(); }
     void patch_word(uint32_t word_index, uint32_t value) {
         if (word_index < batch_.words.size()) {
             batch_.words[word_index] = value;

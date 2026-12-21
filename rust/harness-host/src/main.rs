@@ -5,7 +5,9 @@ use std::env;
 use std::path::Path;
 use std::time::Duration;
 
-use harness_host::bench::{parse_scene, run_rpc_bench, BenchOptions};
+use harness_host::bench::{
+    default_scenes, parse_scene, run_cpu_bench, run_rpc_bench, BenchOptions,
+};
 use harness_host::{
     audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem,
     run_rpc_bisect_sysmem, run_rpc_smoke_3d, run_rpc_smoke_frame2,
@@ -28,7 +30,9 @@ fn usage() {
          \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
          \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)\n\
          \x20 --rpc-bench <host:port> [--freq HZ] [--iters N] [--scene KIND:W:H:COUNT:MODE[:sds]]...\n\
-         \x20                                 GPU-time benchmark scenes (A/B with turnip-runner --bench-ab)"
+         \x20                                 GPU-time benchmark scenes (A/B with turnip-runner --bench-ab)\n\
+         \x20 --cpu-bench <chip_id> [--iters N] [--scene KIND:W:H:COUNT:MODE[:sds]]...\n\
+         \x20                                 The bench scenes' CPU stages (record/prepare/serialize/emit), offline"
     );
 }
 
@@ -55,6 +59,44 @@ fn rpc_bench(args: &[String]) {
     let rep = run_rpc_bench(&args[0], Duration::from_secs(30), &opts);
     println!("{}", rep.to_json());
     if !rep.all_passed {
+        std::process::exit(1);
+    }
+}
+
+fn cpu_bench(args: &[String]) {
+    let chip = &args[0];
+    let chip_id = match chip.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => chip.parse().ok(),
+    };
+    let Some(chip_id) = chip_id else {
+        usage();
+        std::process::exit(2);
+    };
+    let mut iters = 30usize;
+    let mut scenes = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let val = it.next();
+        let parsed = match (a.as_str(), val) {
+            ("--iters", Some(v)) => v.parse().map(|n| iters = n).is_ok() && iters > 0,
+            ("--scene", Some(v)) => parse_scene(v).map(|s| scenes.push(s)).is_some(),
+            _ => false,
+        };
+        if !parsed {
+            usage();
+            std::process::exit(2);
+        }
+    }
+    if scenes.is_empty() {
+        scenes = default_scenes();
+    }
+    let mut ok = true;
+    for o in run_cpu_bench(chip_id, iters, &scenes) {
+        ok &= o.ok && o.ib_fnv1a == o.ib_fnv1a_reference;
+        println!("{}", o.to_json());
+    }
+    if !ok {
         std::process::exit(1);
     }
 }
@@ -173,6 +215,7 @@ fn main() {
             }
         }
         "--rpc-bench" => rpc_bench(&args[2..]),
+        "--cpu-bench" => cpu_bench(&args[2..]),
         _ => {
             usage();
             std::process::exit(2);

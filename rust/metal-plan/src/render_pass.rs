@@ -58,7 +58,7 @@ impl RenderPassDescriptor {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderPipelineState {
     pub vs_shader: NmResourceToken,
     pub vs_offset: u64,
@@ -150,7 +150,7 @@ impl RenderPipelineState {
 }
 
 /// Phase 3 Layer 7: Per-MRT render pipeline attachment & blend state (MRT 0..7).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderPipelineMrtState {
     pub pixel_format: u16,
     pub color_write_mask: u8,
@@ -184,7 +184,7 @@ impl Default for RenderPipelineMrtState {
 }
 
 /// Phase 3 Layer 7: Multi-MRT (1..8) extension state for `RenderPipelineState`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderPipelineMrtExt {
     pub mrt_count: u32,
     pub fs_depth_regid: u32,

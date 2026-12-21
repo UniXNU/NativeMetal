@@ -213,6 +213,79 @@ struct PlannedRenderPipeline {
     sds_bo: Option<NmResourceToken>,
 }
 
+impl PlannedRenderPipeline {
+    /// Whether `self` binds exactly what `other` does. `ext2_bos` are compared by the tokens they
+    /// hold (`self_bos`, `other_bos`), not by where those sit in the arena.
+    fn same_bind(&self, self_bos: &[NmResourceToken], other: &Self, other_bos: &[NmResourceToken]) -> bool {
+        // No `..`: a new field must be added here, or two different binds could share an entry.
+        let Self {
+            pso,
+            mrt_ext,
+            linkage_ext,
+            ext2,
+            binning_ext,
+            ext2_bos: _,
+            fill_mode,
+            sds_va,
+            sds_dwords,
+            bin_sds_dwords,
+            sds_bo,
+        } = self;
+        *sds_va == other.sds_va
+            && *pso == other.pso
+            && *sds_dwords == other.sds_dwords
+            && *bin_sds_dwords == other.bin_sds_dwords
+            && *fill_mode == other.fill_mode
+            && *sds_bo == other.sds_bo
+            && *mrt_ext == other.mrt_ext
+            && *linkage_ext == other.linkage_ext
+            && *ext2 == other.ext2
+            && *binning_ext == other.binning_ext
+            && self_bos == other_bos
+    }
+}
+
+/// How many recently recorded render pipelines a bind is matched against.
+const RECENT_RENDER_PIPELINES: usize = 8;
+
+/// `PlanArenas::render_pipelines` indices of the last few pipelines recorded, newest last in ring
+/// order. A pass that keeps switching between a few pipelines then stores each of them once,
+/// instead of a ~0.8 KB copy per bind that the next `reset_for_reuse` may have to free again.
+#[derive(Debug, Default, Clone, Copy)]
+struct RecentRenderPipelines {
+    idx: [u32; RECENT_RENDER_PIPELINES],
+    len: usize,
+    next: usize,
+}
+
+impl RecentRenderPipelines {
+    fn note(&mut self, pipeline: u32) {
+        self.idx[self.next] = pipeline;
+        self.next = (self.next + 1) % RECENT_RENDER_PIPELINES;
+        self.len = (self.len + 1).min(RECENT_RENDER_PIPELINES);
+    }
+
+    /// Index of a recorded pipeline that binds exactly what `cand` (with `cand_bos`) does. Entries
+    /// are re-read from the arenas, so ones a rollback truncated never match stale contents.
+    fn find(
+        &self,
+        pipelines: &[PlannedRenderPipeline],
+        tokens: &[NmResourceToken],
+        cand: &PlannedRenderPipeline,
+        cand_bos: &[NmResourceToken],
+    ) -> Option<u32> {
+        self.idx[..self.len].iter().copied().find(|&i| {
+            let Some(rp) = pipelines.get(i as usize) else {
+                return false;
+            };
+            let (s, n) = (rp.ext2_bos.start as usize, rp.ext2_bos.len());
+            tokens
+                .get(s..s + n)
+                .is_some_and(|bos| rp.same_bind(bos, cand, cand_bos))
+        })
+    }
+}
+
 /// Compute-pipeline bind payload, kept out of line for the same reason.
 #[derive(Debug, Clone, Copy)]
 struct PlannedComputePipeline {
@@ -246,6 +319,7 @@ struct PlanArenas {
     /// Scratch for GMEM pass fusion, which rebuilds the op list into it.
     spare_ops: Vec<PlannedOp>,
     spare_pass_ids: Vec<u32>,
+    recent_render_pipelines: RecentRenderPipelines,
 }
 
 /// Arena lengths captured at the start of `run_transactional`, restored on rollback.
@@ -315,6 +389,7 @@ impl PlanArenas {
         }
         clear_and_cap(&mut self.pass_descs);
         clear_and_cap(&mut self.render_pipelines);
+        self.recent_render_pipelines = RecentRenderPipelines::default();
         clear_and_cap(&mut self.compute_pipelines);
         clear_and_cap(&mut self.viewports);
         clear_and_cap(&mut self.vb_bindings);
@@ -1823,21 +1898,33 @@ impl CommandPlan {
                 self.explicit_leases.add(tok, ACCESS_READ);
             }
         }
-        let ext2_bos = push_range(&mut self.arenas.tokens, ext2_bos);
-        let pipeline = self.arenas.render_pipelines.len() as u32;
-        self.arenas.render_pipelines.push(PlannedRenderPipeline {
+        let mut rp = PlannedRenderPipeline {
             pso,
             mrt_ext,
             linkage_ext,
             ext2,
             binning_ext,
-            ext2_bos,
+            ext2_bos: ArenaRange::default(),
             fill_mode,
             sds_va,
             sds_dwords,
             bin_sds_dwords,
             sds_bo,
-        });
+        };
+        let arenas = &mut self.arenas;
+        let recent = arenas
+            .recent_render_pipelines
+            .find(&arenas.render_pipelines, &arenas.tokens, &rp, ext2_bos);
+        let pipeline = match recent {
+            Some(pipeline) => pipeline,
+            None => {
+                rp.ext2_bos = push_range(&mut arenas.tokens, ext2_bos);
+                let pipeline = arenas.render_pipelines.len() as u32;
+                arenas.render_pipelines.push(rp);
+                arenas.recent_render_pipelines.note(pipeline);
+                pipeline
+            }
+        };
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
         Ok(())
     }

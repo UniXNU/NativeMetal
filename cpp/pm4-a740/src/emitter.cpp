@@ -2111,6 +2111,83 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
             static_cast<unsigned long long>(ds.total_inst));
     };
 
+    // A non-binning bind of a pipeline with prebuilt state (SDS) writes only the pipeline's dynamic
+    // registers (`emit_render_pipeline_state_dynamic`): one CP_CONTEXT_REG_BUNCH, then single
+    // register PKT4s. They are a function of the bind payload alone (and of the chip, fixed for the
+    // batch), yet computing them means deriving most of the program state. A pass that keeps
+    // switching between a few pipelines would redo that for every bind, so the register writes of
+    // the last few payloads are kept and replayed through the same IbWriter calls: the IB words and
+    // every writer side effect are those of the original calls.
+    constexpr uint32_t kSdsDynamicMaxBunch = 16u;
+    constexpr uint32_t kSdsDynamicMaxRegs = 16u;
+    struct SdsDynamicRegs {
+        uint32_t payload_off = 0u;
+        uint32_t payload_len = 0u; // 0: empty slot
+        uint32_t bunch_count = 0u;
+        uint32_t reg_count = 0u;
+        std::pair<uint32_t, uint32_t> bunch[kSdsDynamicMaxBunch];
+        std::pair<uint32_t, uint32_t> regs[kSdsDynamicMaxRegs];
+    };
+    constexpr uint32_t kSdsDynamicSlots = 4u;
+    SdsDynamicRegs sds_dynamic_regs[kSdsDynamicSlots]{};
+    uint32_t sds_dynamic_next = 0u;
+    auto emit_sds_pipeline_dynamic = [&](IbWriter &w, const NmCommandRecord &c, const uint8_t *pipe_ptr,
+                                         const NmRenderPipelinePayload &pl,
+                                         const NmRenderPipelineMrtExtPayload *mrt,
+                                         const NmRenderPipelineLinkageExtPayload *link,
+                                         const NmRenderPipelineExt2Payload *ext2) -> NmEmitStatus {
+        const uint8_t *payloads = batch_bytes + hdr.payload_offset;
+        for (const SdsDynamicRegs &e : sds_dynamic_regs) {
+            if (e.payload_len != c.payload_bytes ||
+                (e.payload_off != c.payload_offset &&
+                 std::memcmp(payloads + e.payload_off, pipe_ptr, c.payload_bytes) != 0)) {
+                continue;
+            }
+            NmEmitStatus s = w.emit_context_reg_bunch(e.bunch, e.bunch_count);
+            for (uint32_t i = 0; s == NM_EMIT_OK && i < e.reg_count; ++i) {
+                fd_reg_pair r{};
+                r.reg = e.regs[i].first;
+                r.value = e.regs[i].second;
+                s = w.emit_reg32(r);
+            }
+            return s;
+        }
+        const uint32_t start = w.word_count();
+        const uint32_t segments = w.segment_count();
+        const NmEmitStatus s = emit_render_pipeline_state_dynamic(w, pl, mrt, link, ext2, false);
+        if (s != NM_EMIT_OK || c.payload_bytes == 0u || w.segment_count() != segments) return s;
+        // Read the writes back: CP_CONTEXT_REG_BUNCH(reg, value pairs), then PKT4(reg, 1 value)s.
+        // Anything else is left uncached.
+        SdsDynamicRegs e{};
+        const uint32_t *words = w.word_data() + start;
+        const uint32_t n = w.word_count() - start;
+        if (n == 0u) return s;
+        const uint32_t bunch_dw = words[0] & 0x3FFFu;
+        if (bunch_dw == 0u || (bunch_dw & 1u) != 0u || bunch_dw / 2u > kSdsDynamicMaxBunch ||
+            1u + bunch_dw > n ||
+            words[0] != pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
+                                     static_cast<uint16_t>(bunch_dw))) {
+            return s;
+        }
+        e.bunch_count = bunch_dw / 2u;
+        for (uint32_t i = 0; i < e.bunch_count; ++i) {
+            e.bunch[i] = {words[1u + 2u * i], words[2u + 2u * i]};
+        }
+        for (uint32_t p = 1u + bunch_dw; p < n; p += 2u) {
+            const uint32_t reg = (words[p] >> 8u) & 0x7FFFFu;
+            if (p + 1u >= n || e.reg_count == kSdsDynamicMaxRegs || reg == 0u || reg > 0xFFFFu ||
+                words[p] != pm4_pkt4_hdr(static_cast<uint16_t>(reg), 1u)) {
+                return s;
+            }
+            e.regs[e.reg_count++] = {reg, words[p + 1u]};
+        }
+        e.payload_off = c.payload_offset;
+        e.payload_len = c.payload_bytes;
+        sds_dynamic_regs[sds_dynamic_next] = e;
+        sds_dynamic_next = (sds_dynamic_next + 1u) % kSdsDynamicSlots;
+        return s;
+    };
+
     // Shared render-pass inner command emitter used for both direct Sysmem emission
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
@@ -2428,8 +2505,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         if (rs != NM_EMIT_OK) return rs;
                         if (prof_is_armed()) pstate.dstat.sds_emitted++;
                     }
-                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
-                                                            false);
+                    rs = emit_sds_pipeline_dynamic(dst_writer, c, cur_pipe_ptr, rp_pl, mrt_ext_ptr, link_ext_ptr,
+                                                   ext2_ptr);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.last_sds_va = eff_sds_va;
                     pstate.last_sds_dwords = eff_sds_dwords;

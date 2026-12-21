@@ -285,21 +285,53 @@ pub fn build_bench_batch(
     chip_id: u32,
     sds: Option<&SdsTable>,
 ) -> Result<Vec<u8>, String> {
+    let reg = bench_registry(scene, as_gen, shader_tok, shader_va, rt_tok, rt_va, sds)?;
+    let mut cache = CacheOwnershipTracker::default();
+    let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, bench_batch_flags(scene));
+    record_bench_scene(&mut plan, scene, shader_tok, rt_tok, chip_id, sds)?;
+    let frozen = plan
+        .freeze_to_batch(&reg, &mut cache, 0)
+        .map_err(|e| format!("freeze_to_batch: {e:?}"))?;
+    Ok(frozen.batch_bytes)
+}
+
+fn bench_batch_flags(scene: &BenchScene) -> u32 {
+    if scene.mode == RenderMode::Gmem { batch_flags::ALLOW_GMEM_BINNING } else { 0 }
+}
+
+/// The resources a `scene` batch references: the shader BO, the render target and, for an `sds`
+/// scene, the SDS BO.
+fn bench_registry(
+    scene: &BenchScene,
+    as_gen: u64,
+    shader_tok: NmResourceToken,
+    shader_va: u64,
+    rt_tok: NmResourceToken,
+    rt_va: u64,
+    sds: Option<&SdsTable>,
+) -> Result<ResourceRegistry, String> {
     let gmem = scene.mode == RenderMode::Gmem;
     let mut reg = register_smoke_resources(
         as_gen, shader_tok, shader_va, rt_tok, rt_va, scene.width, scene.height, gmem,
     )?;
-    let sds = match (scene.sds, sds) {
-        (false, _) => None,
-        (true, Some(t)) => {
-            register_sds_bo(&mut reg, as_gen, t)?;
-            Some(t)
-        }
+    match (scene.sds, sds) {
+        (false, _) => {}
+        (true, Some(t)) => register_sds_bo(&mut reg, as_gen, t)?,
         (true, None) => return Err("an sds scene needs the compiled SDS table".into()),
-    };
-    let mut cache = CacheOwnershipTracker::default();
-    let flags = if gmem { batch_flags::ALLOW_GMEM_BINNING } else { 0 };
-    let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, flags);
+    }
+    Ok(reg)
+}
+
+/// Records `scene`'s render pass into `plan` through the calls the macOS runtime makes for it.
+fn record_bench_scene(
+    plan: &mut CommandPlan,
+    scene: &BenchScene,
+    shader_tok: NmResourceToken,
+    rt_tok: NmResourceToken,
+    chip_id: u32,
+    sds: Option<&SdsTable>,
+) -> Result<(), String> {
+    let sds = if scene.sds { sds } else { None };
     let clear = [
         0.0f32.to_bits(),
         0.0f32.to_bits(),
@@ -360,17 +392,186 @@ pub fn build_bench_batch(
             0,
         )
         .map_err(|e| format!("set_viewport_and_scissor: {e:?}"))?;
-        plan.set_graphics_constants(0, 1, imm.clone())
+        plan.set_graphics_constants_slice(0, 1, &imm)
             .map_err(|e| format!("set_graphics_constants: {e:?}"))?;
         plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
             .map_err(|e| format!("draw_primitives: {e:?}"))?;
     }
     plan.end_render_pass()
-        .map_err(|e| format!("end_render_pass: {e:?}"))?;
-    let frozen = plan
-        .freeze_to_batch(&reg, &mut cache, 0)
-        .map_err(|e| format!("freeze_to_batch: {e:?}"))?;
-    Ok(frozen.batch_bytes)
+        .map_err(|e| format!("end_render_pass: {e:?}"))
+}
+
+/// One scene's CPU timings from [`run_cpu_bench`]: per timed iteration, in µs.
+#[derive(Debug, Clone)]
+pub struct CpuBenchOutcome {
+    pub scene: BenchScene,
+    pub ok: bool,
+    pub detail: String,
+    /// `reset_for_reuse` + recording the pass.
+    pub record_us: Vec<f64>,
+    /// `prepare_inprocess_in_place_with_scratch` (validation, resources, hazards, cache state).
+    pub prepare_us: Vec<f64>,
+    /// `serialize_inprocess_into` (the wire batch).
+    pub serialize_us: Vec<f64>,
+    /// `nm_pm4_a740_emit_batch_inprocess_borrowed`.
+    pub emit_us: Vec<f64>,
+    /// `--rpc-bench`'s path for comparison: `build_bench_batch` (a new plan, `freeze_to_batch`) and
+    /// `emit_batch_to_ibs_limited` (`nm_pm4_a740_emit_batch`, copying the IBs out).
+    pub freeze_path_plan_us: Vec<f64>,
+    pub freeze_path_emit_us: Vec<f64>,
+    pub commands: usize,
+    pub batch_bytes: usize,
+    pub ib_words: usize,
+    /// FNV-1a 64 of the last iteration's IB words, and of the IBs `build_bench_batch` +
+    /// `nm_pm4_a740_emit_batch` give for the same scene (`--rpc-bench`'s path): equal when the
+    /// runtime path does the same work.
+    pub ib_fnv1a: u64,
+    pub ib_fnv1a_reference: u64,
+}
+
+impl CpuBenchOutcome {
+    pub fn to_json(&self) -> String {
+        let m = |v: &[f64]| median(v);
+        format!(
+            "{{\"name\":\"{}\",\"ok\":{},\"iters\":{},\"commands\":{},\"batch_bytes\":{},\"ib_words\":{},\
+             \"record_us\":{:.1},\"prepare_us\":{:.1},\"serialize_us\":{:.1},\"emit_us\":{:.1},\
+             \"total_us\":{:.1},\"freeze_path_plan_us\":{:.1},\"freeze_path_emit_us\":{:.1},\
+             \"ib_fnv1a\":\"0x{:016x}\",\"ib_fnv1a_reference\":\"0x{:016x}\",\"detail\":\"{}\"}}",
+            self.scene.name(),
+            self.ok,
+            self.record_us.len(),
+            self.commands,
+            self.batch_bytes,
+            self.ib_words,
+            m(&self.record_us),
+            m(&self.prepare_us),
+            m(&self.serialize_us),
+            m(&self.emit_us),
+            m(&self.record_us) + m(&self.prepare_us) + m(&self.serialize_us) + m(&self.emit_us),
+            m(&self.freeze_path_plan_us),
+            m(&self.freeze_path_emit_us),
+            self.ib_fnv1a,
+            self.ib_fnv1a_reference,
+            json_escape(&self.detail)
+        )
+    }
+}
+
+/// `nm-harness --cpu-bench`: the CPU side of the `--rpc-bench` scenes, offline (no runner, fixed
+/// fake GPU addresses), the way the macOS runtime commits a command buffer: the plan is reused
+/// (`reset_for_reuse`), frozen with `prepare_inprocess_in_place_with_scratch` and
+/// `serialize_inprocess_into` on reused scratch and buffers, and emitted with
+/// `nm_pm4_a740_emit_batch_inprocess_borrowed`. Each stage is timed separately.
+pub fn run_cpu_bench(chip_id: u32, iters: usize, scenes: &[BenchScene]) -> Vec<CpuBenchOutcome> {
+    use metal_plan::{PrepareScratch, PreparedVecs};
+    use native_metal_schema::ResourceKind;
+    use crate::smoke_3d::{emit_inprocess_borrowed_timed, RUNTIME_EMIT_FLAGS as EMIT_FLAGS};
+
+    let tok = |id, kind: ResourceKind| NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 };
+    let (shader_tok, rt_tok, sds_tok) =
+        (tok(1, ResourceKind::Buffer), tok(2, ResourceKind::Texture2D), tok(3, ResourceKind::Buffer));
+    let (shader_va, rt_va, sds_va, as_gen) = (0x1_0010_0000u64, 0x1_0400_0000u64, 0x1_0020_0000u64, 1u64);
+    let sds = compile_sds_image(shader_tok, shader_va, chip_id)
+        .map(|(img, groups)| SdsTable { tok: sds_tok, va: sds_va, size_bytes: img.len() as u64, groups });
+
+    let mut out = Vec::new();
+    for (n, scene) in scenes.iter().enumerate() {
+        let mut o = CpuBenchOutcome {
+            scene: *scene,
+            ok: false,
+            detail: String::new(),
+            record_us: Vec::new(),
+            prepare_us: Vec::new(),
+            serialize_us: Vec::new(),
+            emit_us: Vec::new(),
+            freeze_path_plan_us: Vec::new(),
+            freeze_path_emit_us: Vec::new(),
+            commands: 0,
+            batch_bytes: 0,
+            ib_words: 0,
+            ib_fnv1a: 0,
+            ib_fnv1a_reference: 0,
+        };
+        let run = (|| -> Result<(), String> {
+            let sds = match (&sds, scene.sds) {
+                (Ok(t), true) => Some(t),
+                (Err(e), true) => return Err(e.clone()),
+                (_, false) => None,
+            };
+            let batch_id = n as u64 + 1;
+            let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+            for it in 0..WARMUP_ITERS + iters.min(PLAN_REPEATS) {
+                let t0 = Instant::now();
+                let reference = build_bench_batch(
+                    scene, batch_id, as_gen, shader_tok, shader_va, rt_tok, rt_va, chip_id, sds,
+                )?;
+                let plan = us(t0);
+                let t1 = Instant::now();
+                emit_batch_to_ibs_limited(&reference, as_gen, None, chip_id, EmitLimits::DESKTOP)?;
+                let emit = us(t1);
+                if it >= WARMUP_ITERS {
+                    o.freeze_path_plan_us.push(plan);
+                    o.freeze_path_emit_us.push(emit);
+                }
+                // The freeze_to_batch batch through the runtime's emit: the reference IBs.
+                o.ib_fnv1a_reference =
+                    emit_inprocess_borrowed_timed(&reference, as_gen, chip_id, EmitLimits::DESKTOP, EMIT_FLAGS)?.2;
+            }
+
+            let reg = bench_registry(scene, as_gen, shader_tok, shader_va, rt_tok, rt_va, sds)?;
+            let flags = bench_batch_flags(scene);
+            let mut cache = CacheOwnershipTracker::default();
+            let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, flags);
+            let mut scratch = PrepareScratch::default();
+            let mut vecs = PreparedVecs::default();
+            let mut wire = Vec::new();
+            for it in 0..WARMUP_ITERS + iters {
+                let t0 = Instant::now();
+                plan.reset_for_reuse(batch_id, BackendKind::LinuxMsm, 0, flags);
+                record_bench_scene(&mut plan, scene, shader_tok, rt_tok, chip_id, sds)?;
+                let record = us(t0);
+                let t1 = Instant::now();
+                let prepared = plan
+                    .prepare_inprocess_in_place_with_scratch(&reg, &mut cache, 0, &mut scratch, vecs)
+                    .map_err(|e| format!("prepare_inprocess: {e:?}"))?;
+                let prepare = us(t1);
+                let t2 = Instant::now();
+                let (mut frozen, recycled) = prepared
+                    .serialize_inprocess_into(std::mem::take(&mut wire))
+                    .map_err(|e| format!("serialize_inprocess: {e:?}"))?;
+                let serialize = us(t2);
+                vecs = recycled;
+                let (emit, words, h) = emit_inprocess_borrowed_timed(
+                    &frozen.batch_bytes,
+                    as_gen,
+                    chip_id,
+                    EmitLimits::DESKTOP,
+                    EMIT_FLAGS,
+                )?;
+                if h != o.ib_fnv1a_reference {
+                    return Err(format!("iteration {it}: IBs differ from the freeze_to_batch path"));
+                }
+                o.commands = frozen.command_count;
+                o.batch_bytes = frozen.batch_bytes.len();
+                o.ib_words = words;
+                o.ib_fnv1a = h;
+                wire = std::mem::take(&mut frozen.batch_bytes);
+                if it >= WARMUP_ITERS {
+                    o.record_us.push(record);
+                    o.prepare_us.push(prepare);
+                    o.serialize_us.push(serialize);
+                    o.emit_us.push(emit.as_secs_f64() * 1e6);
+                }
+            }
+            Ok(())
+        })();
+        match run {
+            Ok(()) => o.ok = true,
+            Err(e) => o.detail = e,
+        }
+        out.push(o);
+    }
+    out
 }
 
 #[derive(Debug, Clone)]

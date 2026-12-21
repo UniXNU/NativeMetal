@@ -167,6 +167,14 @@ unsafe extern "C" {
         config: *const NmPm4EmitConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
+    fn nm_pm4_a740_emit_batch_inprocess_borrowed(
+        batch_bytes: *const u8,
+        batch_len: usize,
+        expected_as_generation: u64,
+        config: *const NmPm4EmitConfig,
+        out_result: *mut NmPm4SegmentedResult,
+    ) -> i32;
+    fn nm_pm4_a740_release_borrowed();
     fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
     fn nm_pm4_a740_write_rd_for_chip(
         result: *const NmPm4SegmentedResult,
@@ -253,16 +261,87 @@ pub fn emit_batch_to_ibs(
     emit_batch_to_ibs_limited(batch_bytes, as_gen, rd_out_path, chip_id, EmitLimits::SMOKE)
 }
 
-/// [`emit_batch_to_ibs`] with explicit per-IB caps.
-pub fn emit_batch_to_ibs_limited(
+/// `NmPm4EmitConfig::flags` the macOS runtime's commit passes (`nm_v2_batch_commit`): no output
+/// reloc tables, and GMEM draw bodies outlined into IB2 (on unless `NM_V2_DISABLE_GMEM_IB2=1`).
+pub(crate) const RUNTIME_EMIT_FLAGS: u32 = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+
+/// The emit the macOS runtime's commit does: `nm_pm4_a740_emit_batch_inprocess_borrowed`, which
+/// skips the CRC32 re-check of a batch serialised in the same process and hands back the IBs in the
+/// emitter's thread-local buffers instead of copying them out. Returns the duration of that call
+/// alone, the IB1 + IB2 dword count and the FNV-1a 64 of the segments' words in order followed by
+/// the IB2 words.
+pub(crate) fn emit_inprocess_borrowed_timed(
     batch_bytes: &[u8],
     as_gen: u64,
-    rd_out_path: Option<&std::path::Path>,
     chip_id: u32,
     limits: EmitLimits,
-) -> Result<EmittedSmokeIbs, String> {
-    let chip_id = emit_chip(chip_id);
-    let cfg = NmPm4EmitConfig {
+    flags: u32,
+) -> Result<(std::time::Duration, usize, u64), String> {
+    let mut cfg = emit_config(emit_chip(chip_id), limits);
+    cfg.flags = flags;
+    let mut res = empty_result();
+    let t = std::time::Instant::now();
+    let rc = unsafe {
+        nm_pm4_a740_emit_batch_inprocess_borrowed(
+            batch_bytes.as_ptr(),
+            batch_bytes.len(),
+            as_gen,
+            &cfg,
+            &mut res,
+        )
+    };
+    let dur = t.elapsed();
+    let out = if rc != 0 {
+        Err(format!("nm_pm4_a740_emit_batch_inprocess_borrowed failed with status {rc}"))
+    } else {
+        let words: &[u32] = if res.word_count == 0 || res.words.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(res.words, res.word_count as usize) }
+        };
+        let segs: &[NmIbSegmentDesc] = if res.segment_count == 0 || res.segments.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(res.segments, res.segment_count as usize) }
+        };
+        let ib2: &[u32] = if res.ib2_word_count == 0 || res.ib2_words.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(res.ib2_words, res.ib2_word_count as usize) }
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut hash = |ws: &[u32]| {
+            for b in ws.iter().flat_map(|w| w.to_le_bytes()) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut ok = true;
+        for seg in segs {
+            let (start, n) = (seg.word_offset as usize, seg.word_count as usize);
+            let Some(ws) = words.get(start..start + n) else {
+                ok = false;
+                break;
+            };
+            hash(ws);
+        }
+        hash(ib2);
+        if ok {
+            Ok((dur, words.len() + ib2.len(), h))
+        } else {
+            Err("segment word range out of bounds".into())
+        }
+    };
+    if rc == 0 {
+        unsafe { nm_pm4_a740_release_borrowed() };
+    }
+    out
+}
+
+fn emit_config(chip_id: u32, limits: EmitLimits) -> NmPm4EmitConfig {
+    NmPm4EmitConfig {
         max_dwords_per_ib: limits.max_dwords_per_ib,
         max_bo_refs_per_ib: limits.max_bo_refs_per_ib,
         max_relocs_per_ib: limits.max_relocs_per_ib,
@@ -276,8 +355,11 @@ pub fn emit_batch_to_ibs_limited(
         vsc_bo_va: 0,
         vsc_bo_bytes: 0,
         reserved_vsc: 0,
-    };
-    let mut res = NmPm4SegmentedResult {
+    }
+}
+
+fn empty_result() -> NmPm4SegmentedResult {
+    NmPm4SegmentedResult {
         words: std::ptr::null_mut(),
         word_count: 0,
         _pad0: 0,
@@ -299,7 +381,20 @@ pub fn emit_batch_to_ibs_limited(
         ib2_patches: std::ptr::null_mut(),
         ib2_patch_count: 0,
         _pad6: 0,
-    };
+    }
+}
+
+/// [`emit_batch_to_ibs`] with explicit per-IB caps.
+pub fn emit_batch_to_ibs_limited(
+    batch_bytes: &[u8],
+    as_gen: u64,
+    rd_out_path: Option<&std::path::Path>,
+    chip_id: u32,
+    limits: EmitLimits,
+) -> Result<EmittedSmokeIbs, String> {
+    let chip_id = emit_chip(chip_id);
+    let cfg = emit_config(chip_id, limits);
+    let mut res = empty_result();
     let rc = unsafe {
         nm_pm4_a740_emit_batch(
             batch_bytes.as_ptr(),
