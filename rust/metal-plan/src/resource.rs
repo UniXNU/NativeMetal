@@ -208,6 +208,10 @@ pub struct ManagedResource {
     pub aliasable: bool,
     /// Explicit per-mip / per-slice UBWC 4.0 addresses for multi-mip (`TILE_ALL`) textures & views.
     pub explicit_ubwc: Option<ExplicitUbwcMeta>,
+    /// Logical byte size requested by the latest `redescribe_live_for_reuse()` call (0 = full BO).
+    /// Allows size-bucketed `NO_CPU_MAP` UBWC 4.0 BOs (larger physical BOs reused for smaller
+    /// transient resize targets) to keep exact single-slice `ubwc_flag_init_target` geometry.
+    pub logical_size_bytes: u64,
     /// True for newly sub-allocated `MTLHeap` UBWC_4 textures whose flag plane has not yet been
     /// initialized on the GPU (or safely on an idle CPU heap).
     pub needs_ubwc_flag_init: bool,
@@ -324,10 +328,11 @@ pub struct ResourceLeaseSet {
     tx_active: bool,
     tx_entry_start: usize,
     tx_undo: Vec<(u32, u32)>,
-    /// Direct-mapped 64-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
-    /// vertex/constant/texture buffer bindings across draws (handles up to 64 active buffers in O(1)).
+    /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
+    /// vertex/constant/texture buffer bindings across draws (fits in 4 KiB L1D and handles
+    /// WindowServer's 400+ active leases with minimal collisions).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 64],
+    recent: [((u64, u32), u32); 256],
     /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
     has_any_write: bool,
     /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
@@ -350,7 +355,7 @@ impl Default for ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::new(),
-            recent: [((0, 0), 0); 64],
+            recent: [((0, 0), 0); 256],
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -368,7 +373,7 @@ impl ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 64],
+            recent: [((0, 0), 0); 256],
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -444,7 +449,7 @@ impl ResourceLeaseSet {
 
     #[inline(always)]
     fn recent_slot(key: (u64, u32)) -> usize {
-        ((key.0 ^ (key.0 >> 6)) as usize) & 63
+        ((key.0 ^ (key.0 >> 8)) as usize) & 255
     }
 
     #[inline(always)]
@@ -579,7 +584,7 @@ impl ResourceLeaseSet {
         if other_may_imp {
             self.may_contain_imported = true;
         }
-        self.recent = [((0, 0), 0); 64];
+        self.recent = [((0, 0), 0); 256];
         other.clear();
     }
 
@@ -641,7 +646,7 @@ impl ResourceLeaseSet {
         self.tx_active = false;
         self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 64];
+        self.recent = [((0, 0), 0); 256];
         self.has_any_write = false;
         self.write_bloom = [0u64; 8];
         self.may_contain_imported = false;
@@ -661,7 +666,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 64];
+        self.recent = [((0, 0), 0); 256];
         while self.entries.len() > self.tx_entry_start {
             if let Some((tok, _)) = self.entries.pop() {
                 self.index.remove(&(tok.id, tok.generation));
@@ -936,6 +941,7 @@ impl ResourceRegistry {
                 alias_domain,
                 aliasable: false,
                 explicit_ubwc: None,
+                logical_size_bytes: 0,
                 needs_ubwc_flag_init: false,
             },
         );
@@ -1019,19 +1025,26 @@ impl ResourceRegistry {
                 }
             }
             let (samples, u) = matched?;
+            let eff_size = if res.logical_size_bytes > 0
+                && res.logical_size_bytes <= desc.gpu_addr.size_bytes
+            {
+                res.logical_size_bytes
+            } else {
+                desc.gpu_addr.size_bytes
+            };
             let nlayers = if samples == 1
                 && u.total_bo_bytes > 0
-                && desc.gpu_addr.size_bytes > u.total_bo_bytes
-                && desc.gpu_addr.size_bytes % u.total_bo_bytes == 0
+                && eff_size > u.total_bo_bytes
+                && eff_size % u.total_bo_bytes == 0
             {
-                (desc.gpu_addr.size_bytes / u.total_bo_bytes).min(2048)
+                (eff_size / u.total_bo_bytes).min(2048)
             } else {
                 1u64
             };
             let flag_bytes = u64::from(u.flag_layer_size).saturating_mul(nlayers);
             if desc.gpu_addr.va == 0
                 || flag_bytes == 0
-                || flag_bytes > desc.gpu_addr.size_bytes
+                || flag_bytes > eff_size
             {
                 return None;
             }
@@ -1042,7 +1055,7 @@ impl ResourceRegistry {
                     || x == native_metal_schema::PixelFormat::Stencil8 as u16
                     || x == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
             );
-            let is_single_slice = samples == 1 && desc.gpu_addr.size_bytes == u.total_bo_bytes;
+            let is_single_slice = samples == 1 && eff_size == u.total_bo_bytes;
             let can_clear = is_single_slice
                 && !is_depth
                 && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
@@ -1138,13 +1151,18 @@ impl ResourceRegistry {
         entry.descriptor.width = width;
         entry.descriptor.height = height;
         entry.descriptor.stride_bytes = stride_bytes;
+        entry.logical_size_bytes = min_size_bytes;
+        entry.explicit_ubwc = None;
         if layout == ImageLayout::Ubwc4 {
             entry.descriptor.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
             entry.descriptor.visibility.capability_flags &= !visibility_flags::SCANOUT_COMPATIBLE;
         } else {
             entry.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
         }
-        Ok((entry.descriptor.gpu_addr.va, entry.descriptor.gpu_addr.size_bytes))
+        let va = entry.descriptor.gpu_addr.va;
+        let phys_size = entry.descriptor.gpu_addr.size_bytes;
+        self.set_needs_ubwc_flag_init(token.id, false);
+        Ok((va, phys_size))
     }
 
     pub fn create_heap_subresource(
