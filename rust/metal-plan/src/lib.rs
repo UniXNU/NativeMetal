@@ -6310,4 +6310,108 @@ mod tests {
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
     }
+
+    #[test]
+    fn adreno830_profile_layout_scanout_and_contract7_gmem_gate() {
+        use native_metal_schema::{
+            ADRENO740_GMEM_USABLE_BYTES, ADRENO750_CHIP_ID, ADRENO750_GMEM_USABLE_BYTES,
+            ADRENO830_CHIP_ID, ADRENO830_GMEM_USABLE_BYTES, ADRENO830_SCANOUT_HEIGHT,
+            ADRENO830_SCANOUT_STRIDE_BYTES, ADRENO830_SCANOUT_TOTAL_BYTES,
+            ADRENO830_SCANOUT_WIDTH,
+        };
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO740_CHIP_ID), ADRENO740_GMEM_USABLE_BYTES);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO750_CHIP_ID), ADRENO750_GMEM_USABLE_BYTES);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO830_CHIP_ID), ADRENO830_GMEM_USABLE_BYTES);
+
+        // Contract 7: GMEM planning on A830 explicitly falls back to SYSMEM until Phase 4.
+        let mut att = make_buffer_desc(
+            9001,
+            ADRENO740_VA_START,
+            1024 * 1024 * 4,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        att.layout = ImageLayout::Linear as u16;
+        att.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        att.width = 512;
+        att.height = 512;
+        att.stride_bytes = 512 * 4;
+        att.visibility.capability_flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+
+        assert!(matches!(
+            decide_render_mode_for_pass_mrt_for_chip(
+                ADRENO740_CHIP_ID,
+                &[(&att, true)],
+                &[],
+                512,
+                512,
+                1,
+                true,
+                false,
+            ),
+            RenderModeDecision::Gmem { .. }
+        ));
+        assert_eq!(
+            decide_render_mode_for_pass_mrt_for_chip(
+                ADRENO830_CHIP_ID,
+                &[(&att, true)],
+                &[],
+                512,
+                512,
+                1,
+                true,
+                false,
+            ),
+            RenderModeDecision::Sysmem {
+                reason: "gmem_plan_not_implemented_for_chip",
+            }
+        );
+
+        // Scanout constraints for A830 (OPD2413 Sm8750Dpu: 3392x2400 linear BGRA8, 64B aligned, no UBWC direct).
+        let mut a830_fb = make_buffer_desc(
+            9002,
+            ADRENO740_VA_START,
+            u64::from(ADRENO830_SCANOUT_TOTAL_BYTES),
+            1,
+            CoherencyMode::HostImportExplicitMaint,
+        );
+        a830_fb.layout = ImageLayout::ScanoutLinear as u16;
+        a830_fb.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        a830_fb.width = ADRENO830_SCANOUT_WIDTH;
+        a830_fb.height = ADRENO830_SCANOUT_HEIGHT;
+        a830_fb.stride_bytes = ADRENO830_SCANOUT_STRIDE_BYTES;
+        a830_fb.visibility.capability_flags = visibility_flags::SCANOUT_COMPATIBLE;
+        assert!(validate_scanout_target_for_chip(ADRENO830_CHIP_ID, &a830_fb).is_ok());
+
+        let mut a830_ubwc_fb = a830_fb;
+        a830_ubwc_fb.layout = ImageLayout::Ubwc4 as u16;
+        a830_ubwc_fb.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        assert!(validate_scanout_target_for_chip(ADRENO830_CHIP_ID, &a830_ubwc_fb).is_err());
+
+        // PipelineCacheKey isolates A740 vs A750 vs A830 digests deterministically.
+        let mut key = PipelineCacheKeyInput {
+            chip_id: ADRENO740_CHIP_ID,
+            compiler_rev: "mesa-85fda3b36405".into(),
+            shader_abi: 1,
+            shader_content_hash: [0x11; 32],
+            function_constants_hash: [0x22; 32],
+            attachment_formats: vec![PixelFormat::Bgra8Unorm as u16],
+            sample_count: 1,
+            linked_function_hashes: vec![],
+            missing_linked_functions: vec![],
+            resource_layout_hash: [0x33; 32],
+            specialization_hash: [0x44; 32],
+            driver_feature_bits: 0,
+        };
+        let d740 = key.compute_digest().unwrap();
+        key.chip_id = ADRENO750_CHIP_ID;
+        let d750 = key.compute_digest().unwrap();
+        key.chip_id = ADRENO830_CHIP_ID;
+        let d830 = key.compute_digest().unwrap();
+        assert_ne!(d740, d750);
+        assert_ne!(d740, d830);
+        assert_ne!(d750, d830);
+        key.chip_id = 0xDEAD_BEEF;
+        assert_eq!(key.compute_digest(), Err(PipelineKeyError::WrongChipId(0xDEAD_BEEF)));
+    }
 }

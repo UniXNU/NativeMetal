@@ -9821,16 +9821,21 @@ fn single_draw_load_store_prefers_sysmem(
     draw_count: u32,
     has_fb_fetch_barrier: bool,
 ) -> bool {
-    use native_metal_schema::{attachment_flags, ImageLayout, PixelFormat, ADRENO750_CHIP_ID};
+    use native_metal_schema::{
+        attachment_flags, gpu_feature_flags, gpu_profile_for_chip_or_default, ImageLayout,
+        PixelFormat,
+    };
     if samples != 1 {
         return false;
     }
-    // Mesa Turnip tu_autotune (BANDWIDTH): on Adreno 750 (3 MiB Color CCU), a 1-draw
-    // multi-tile color-only pass (no DS, no MSAA, no resolve, no FB-fetch, MRT 1..=4,
+    let large_sysmem_ccu =
+        gpu_profile_for_chip_or_default(chip_id).has_feature(gpu_feature_flags::LARGE_SYSMEM_CCU);
+    // Mesa Turnip tu_autotune (BANDWIDTH): on chips with a 3 MiB Color CCU (e.g. Adreno 750), a
+    // 1-draw multi-tile color-only pass (no DS, no MSAA, no resolve, no FB-fetch, MRT 1..=4,
     // StoreAction::Store, LoadAction::DontCare/Load) writes each pixel at most once.
     // Direct SYSMEM avoids N tile loops, the full-screen GMEM->DRAM resolve pass, and
     // CCU SYSMEM<->GMEM mode-switch flushes between post-processing & compute passes.
-    if chip_id == ADRENO750_CHIP_ID
+    if large_sysmem_ccu
         && draw_count == 1
         && tiles > 1
         && !has_fb_fetch_barrier
@@ -9911,7 +9916,7 @@ fn single_draw_load_store_prefers_sysmem(
     let pass_pixels = (rp.render_width as u64).saturating_mul(rp.render_height as u64);
     if rp.depth_stencil_attachment.is_none() {
         if !has_fb_fetch_barrier {
-            if chip_id == ADRENO750_CHIP_ID
+            if large_sysmem_ccu
                 && (pass_pixels <= 262_144 || (tiles == 1 && pass_pixels <= 393_216))
                 && draw_count >= 1
                 && draw_count <= 8
@@ -9926,7 +9931,7 @@ fn single_draw_load_store_prefers_sysmem(
             {
                 return true;
             }
-        } else if chip_id == ADRENO750_CHIP_ID
+        } else if large_sysmem_ccu
             && tiles == 1
             && pass_pixels <= 393_216
             && draw_count >= 1
@@ -9935,8 +9940,8 @@ fn single_draw_load_store_prefers_sysmem(
             return true;
         }
     }
-    // Multi-tile Linear Load+Store single-RT passes on Adreno 750 (e.g. WindowServer's 3000x2120
-    // scanout composite with 1..96 quads, with or without [[color(0)]] framebuffer
+    // Multi-tile Linear Load+Store single-RT passes on large-CCU chips (e.g. Adreno 750 WindowServer
+    // 3000x2120 scanout composite with 1..96 quads, with or without [[color(0)]] framebuffer
     // fetch) pay full-screen uncompressed GMEM load + store DDR traffic plus VSC
     // binning (~1.5-1.8 ms + 51 MiB/pass) with no UBWC compression. Direct SYSMEM
     // writes through UCHE/L2 without touching unmodified pixels, and pm4-a740
@@ -9944,11 +9949,11 @@ fn single_draw_load_store_prefers_sysmem(
     // + raster-order coherence + emit_a740_fb_fetch_barrier).
     // On Adreno 740 (1.5 MiB SYSMEM Color CCU), pass #00's full-screen wallpaper/blur/scrim
     // layers stay in GMEM via pm4-a740's `is_first_heavy_large_rt` path.
-    // Keep large (>=2M px) Adreno 750 linear single-RT FB-fetch passes (2..=32 draws, <=12 tiles)
+    // Keep large (>=2M px) large-CCU linear single-RT FB-fetch passes (2..=32 draws, <=12 tiles)
     // in RenderMode::Gmem so pm4-a740 can inspect the exact scissor-clipped draw area: small UI
     // overlays demote back to SYSMEM there, while large frosted-glass composites (>=1.5M px) stay
     // in on-chip 3 MiB GMEM instead of overflowing 3 MiB CCU + 8 MiB LLCC on every FB-fetch barrier.
-    let is_linear_heavy_fb_candidate = chip_id == ADRENO750_CHIP_ID
+    let is_linear_heavy_fb_candidate = large_sysmem_ccu
         && c0_layout == ImageLayout::Linear as u16
         && rp.depth_stencil_attachment.is_none()
         && has_fb_fetch_barrier
@@ -9960,7 +9965,7 @@ fn single_draw_load_store_prefers_sysmem(
     let is_linear_multi_tile_ui = c0_layout == ImageLayout::Linear as u16
         && tiles > 1
         && draw_count >= 1
-        && if chip_id == ADRENO750_CHIP_ID {
+        && if large_sysmem_ccu {
             draw_count <= 96 && !is_linear_heavy_fb_candidate
         } else {
             draw_count <= 16 && !has_fb_fetch_barrier

@@ -8,17 +8,31 @@
 pub mod ioctl;
 pub mod sysfs;
 
+#[cfg(target_os = "linux")]
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(target_os = "linux"))]
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::fs::{File, OpenOptions};
+#[cfg(not(target_os = "linux"))]
+use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{fence, Ordering};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
+#[cfg(target_os = "linux")]
 use native_metal_schema::{
-    visibility_flags, BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind,
-    ADRENO740_CHIP_ID, ADRENO740_PAGE_BYTES,
+    gpu_profile_for_chip, visibility_flags, BackendKind, CoherencyMode, ImageLayout, NmFenceToken,
+    NmGpuAddress, NmGpuProfile, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_PAGE_BYTES,
+};
+#[cfg(not(target_os = "linux"))]
+use native_metal_schema::{
+    gpu_profile_for_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
+    NmGpuProfile, NmResourceDescriptor, NmResourceToken, ADRENO740_CHIP_ID,
 };
 
 use crate::ioctl::*;
@@ -60,12 +74,29 @@ pub struct MsmHwParams {
 pub enum LinuxMsmError {
     Io(io::Error),
     WrongChipId { expected: u32, got: u32 },
+    UnsupportedChip { chip_id: u32, reason: &'static str },
     InvalidArgument(&'static str),
     StaleGeneration { expected: u64, got: u64 },
     UnknownBo(NmResourceToken),
     GpuFault { faults_before: u64, faults_after: u64 },
     GpuHang { fence: NmFenceToken },
     UnsupportedPlatform,
+}
+
+/// Resolve the authoritative GPU profile for a Linux `drm/msm` chip ID and verify whether
+/// execution (PM4 emit) is enabled for that chip under Contract 7.
+pub fn validate_msm_chip_support(chip_id: u32) -> Result<&'static NmGpuProfile, LinuxMsmError> {
+    let profile = gpu_profile_for_chip(chip_id).ok_or(LinuxMsmError::UnsupportedChip {
+        chip_id,
+        reason: "unknown Adreno chip_id",
+    })?;
+    if !profile.supports_pm4_emit() {
+        return Err(LinuxMsmError::UnsupportedChip {
+            chip_id,
+            reason: "GPU profile known, but Linux MSM PM4 execution is not yet implemented for this generation",
+        });
+    }
+    Ok(profile)
 }
 
 impl From<io::Error> for LinuxMsmError {
@@ -77,9 +108,13 @@ impl From<io::Error> for LinuxMsmError {
 #[derive(Debug)]
 struct MsmBo {
     token: NmResourceToken,
+    #[cfg(target_os = "linux")]
     gem_handle: u32,
+    #[cfg(target_os = "linux")]
     iova: u64,
+    #[cfg(target_os = "linux")]
     size_bytes: u64,
+    #[cfg(target_os = "linux")]
     mmap_ptr: Option<*mut u8>,
     descriptor: NmResourceDescriptor,
 }
@@ -87,6 +122,7 @@ struct MsmBo {
 // SAFETY: `LinuxMsmBackend` owns its BO mmaps exclusively (`&mut self` required for all operations).
 unsafe impl Send for MsmBo {}
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct PendingIbBo {
     fence: NmFenceToken,
@@ -95,6 +131,7 @@ struct PendingIbBo {
     size_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
 unsafe impl Send for PendingIbBo {}
 
 #[derive(Debug, Clone, Copy)]
@@ -111,16 +148,24 @@ pub struct MsmBoRef {
 
 pub struct LinuxMsmBackend {
     _file: File,
+    #[cfg(target_os = "linux")]
     fd: RawFd,
     hw: MsmHwParams,
+    gpu_profile: &'static NmGpuProfile,
     queue_id: u32,
     address_space_generation: u64,
+    #[cfg(target_os = "linux")]
     next_token_id: u64,
     bos: BTreeMap<u64, MsmBo>,
+    #[cfg(target_os = "linux")]
     pending_ibs: VecDeque<PendingIbBo>,
 }
 
 impl LinuxMsmBackend {
+    pub fn gpu_profile(&self) -> &'static NmGpuProfile {
+        self.gpu_profile
+    }
+
     #[cfg(target_os = "linux")]
     pub fn open(node_path: &str, cfg: LinuxMsmConfig, as_generation: u64) -> Result<Self, LinuxMsmError> {
         let file = OpenOptions::new().read(true).write(true).open(node_path)?;
@@ -133,6 +178,7 @@ impl LinuxMsmBackend {
                 got: chip_id,
             });
         }
+        let gpu_profile = validate_msm_chip_support(chip_id)?;
 
         let hw = MsmHwParams {
             chip_id,
@@ -165,6 +211,7 @@ impl LinuxMsmBackend {
             _file: file,
             fd,
             hw,
+            gpu_profile,
             queue_id: sq.id,
             address_space_generation: as_generation.max(1),
             next_token_id: 1,
@@ -915,6 +962,10 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
         let chip_ok = chip_id
             .map(|v| v == u64::from(ADRENO740_CHIP_ID))
             .unwrap_or(false);
+        let profile = chip_id.and_then(|v| gpu_profile_for_chip(v as u32));
+        let chip_gen = profile.map(|p| u64::from(p.gpu_gen));
+        let chip_known = profile.is_some();
+        let chip_ready = profile.is_some_and(|p| p.supports_pm4_emit());
         let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let fmt_hex32 = |v: Option<u64>| {
             v.map(|x| format!("\"0x{:08x}\"", x))
@@ -928,6 +979,7 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
         Ok(format!(
             "{{\"device\":\"{}\",\"drm_driver\":\"{}\",\"drm_version\":\"{}.{}.{}\",\
 \"chip_id\":{},\"chip_id_hex\":{},\"chip_id_matches_a740\":{},\
+\"chip_gen\":{},\"chip_known\":{},\"chip_execution_ready\":{},\
 \"gpu_id\":{},\"gmem_size\":{},\"gmem_base_hex\":{},\"max_freq_hz\":{},\
 \"timestamp\":{},\"priorities\":{},\"faults\":{},\"suspends\":{},\
 \"va_start_hex\":{},\"va_size_hex\":{},\"highest_bank_bit\":{},\
@@ -940,6 +992,9 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
             fmt_u64(chip_id),
             fmt_hex32(chip_id),
             chip_ok,
+            fmt_u64(chip_gen),
+            chip_known,
+            chip_ready,
             fmt_u64(gpu_id),
             fmt_u64(gmem_size),
             fmt_hex64(gmem_base),
@@ -999,5 +1054,31 @@ mod tests {
         assert_eq!(mode_wc, CoherencyMode::NonCoherent);
         assert_ne!(flags_wc & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
         assert_ne!(flags_wc & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
+    }
+
+    #[test]
+    fn msm_chip_support_accepts_a740_a750_and_gates_a830_honestly() {
+        use native_metal_schema::{GpuGen, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
+        let p740 = validate_msm_chip_support(ADRENO740_CHIP_ID).unwrap();
+        assert_eq!(p740.gpu_gen, GpuGen::A7xx as u32);
+        let p750 = validate_msm_chip_support(ADRENO750_CHIP_ID).unwrap();
+        assert_eq!(p750.gpu_gen, GpuGen::A7xx as u32);
+
+        let err_a830 = validate_msm_chip_support(ADRENO830_CHIP_ID).unwrap_err();
+        assert!(matches!(
+            err_a830,
+            LinuxMsmError::UnsupportedChip {
+                chip_id: ADRENO830_CHIP_ID,
+                ..
+            }
+        ));
+        let err_unknown = validate_msm_chip_support(0x1234_5678).unwrap_err();
+        assert!(matches!(
+            err_unknown,
+            LinuxMsmError::UnsupportedChip {
+                chip_id: 0x1234_5678,
+                ..
+            }
+        ));
     }
 }

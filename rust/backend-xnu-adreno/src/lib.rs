@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
-    is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
-    NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    gpu_profile_for_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
+    NmGpuAddress, NmGpuProfile, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     ADRENO740_PAGE_BYTES,
 };
 
@@ -153,6 +153,11 @@ pub enum XnuAdrenoError {
     InvalidArgument(&'static str),
     AbiMismatch(&'static str),
     UnsupportedChip(u32),
+    UnimplementedChip {
+        chip_id: u32,
+        gpu_gen: u32,
+        reason: &'static str,
+    },
     UnsupportedMethod(u32),
     InvalidBoHandle,
     VaSpaceExhausted,
@@ -498,6 +503,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
     dev_info: NativeAdrenoAbiDeviceInfo,
+    gpu_profile: &'static NmGpuProfile,
     queue_id: u64,
     address_space_generation: u64,
     next_token_id: u64,
@@ -618,8 +624,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
-        if !is_supported_adreno_chip(dev_info.chip_id) {
-            return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
+        let gpu_profile = gpu_profile_for_chip(dev_info.chip_id)
+            .ok_or(XnuAdrenoError::UnsupportedChip(dev_info.chip_id))?;
+        if !gpu_profile.supports_xnu_submit() {
+            return Err(XnuAdrenoError::UnimplementedChip {
+                chip_id: dev_info.chip_id,
+                gpu_gen: gpu_profile.gpu_gen,
+                reason: "XNU Adreno backend transport/submit not yet implemented for this GPU generation",
+            });
         }
 
         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
@@ -673,6 +685,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             transport,
             params,
             dev_info,
+            gpu_profile,
             queue_id: q_rep.queue,
             address_space_generation,
             next_token_id: 1,
@@ -780,6 +793,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.record_cpu_clean(len);
         }
         Ok(())
+    }
+
+    /// Authoritative hardware profile for the connected Adreno GPU.
+    pub fn gpu_profile(&self) -> &'static NmGpuProfile {
+        self.gpu_profile
     }
 
     /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
@@ -7464,6 +7482,46 @@ mod tests {
         ));
         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
         assert_eq!(va_64k_4k, PAGE);
+    }
+
+    #[test]
+    fn xnu_backend_resolves_gpu_profile_and_rejects_a830_until_phase2() {
+        use native_metal_schema::{GpuGen, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
+
+        let b740 = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert_eq!(b740.gpu_profile().chip_id, ADRENO740_CHIP_ID);
+        assert_eq!(b740.gpu_profile().gpu_gen, GpuGen::A7xx as u32);
+
+        let mut tr750 = MockXnuTransport::default();
+        tr750.chip_id_override = Some(ADRENO750_CHIP_ID);
+        let b750 = XnuAdrenoBackend::new(tr750, 1).unwrap();
+        assert_eq!(b750.gpu_profile().chip_id, ADRENO750_CHIP_ID);
+        assert_eq!(b750.gpu_profile().gmem_usable_bytes, 0x002A_C000);
+
+        // Contract 7: Adreno 830 (0x44050001) is recognized in the profile table, but XNU submit
+        // must fail explicitly until Sm8750Gpu transport/submit is implemented in Phase 2.
+        let mut tr830 = MockXnuTransport::default();
+        tr830.chip_id_override = Some(ADRENO830_CHIP_ID);
+        let err830 = match XnuAdrenoBackend::new(tr830, 1) {
+            Ok(_) => panic!("Adreno 830 must be rejected in Phase 0"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err830,
+            XnuAdrenoError::UnimplementedChip {
+                chip_id: ADRENO830_CHIP_ID,
+                gpu_gen: 8,
+                ..
+            }
+        ));
+
+        let mut tr_unk = MockXnuTransport::default();
+        tr_unk.chip_id_override = Some(0xDEAD_BEEF);
+        let err_unk = match XnuAdrenoBackend::new(tr_unk, 1) {
+            Ok(_) => panic!("unknown chip must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err_unk, XnuAdrenoError::UnsupportedChip(0xDEAD_BEEF));
     }
 }
 

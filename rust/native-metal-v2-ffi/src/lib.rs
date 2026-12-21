@@ -25,12 +25,12 @@ use metal_plan::{
     ACCESS_READ, ACCESS_WRITE,
 };
 use native_metal_schema::{
-    BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode, ImageLayout,
-    IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress,
-    NmIbSegmentDesc, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
-    NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
-    RenderMode, ResourceKind, StoreAction, VertexFormat, VisibilityResultMode,
-    VisibilityResultType, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    gpu_profile_for_chip, BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc, CullMode,
+    ImageLayout, IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload,
+    NmGpuAddress, NmGpuProfile, NmIbSegmentDesc, NmRenderPipelineExt2Payload,
+    NmRenderPipelineLinkageExtPayload, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction, VertexFormat,
+    VisibilityResultMode, VisibilityResultType, ADRENO740_CHIP_ID,
 };
 
 const MAX_BINDLESS_REFS: u32 = 4096;
@@ -1248,6 +1248,7 @@ pub struct NmV2CachedRenderPipeline {
 pub struct NmV2Device {
     device_id: u64,
     chip_id: u32,
+    profile: &'static NmGpuProfile,
     next_batch_id: AtomicU64,
     /// Monotonic view/subresource token sequence shared by locked & deferred heap sub-alloc paths.
     next_view_seq: AtomicU64,
@@ -1749,6 +1750,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     };
     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
     let chip_id = backend.device_info().chip_id;
+    let profile = backend.gpu_profile();
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let wait_fence_handle = backend.transport().wait_fence_handle();
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -1772,6 +1774,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let dev = Box::new(NmV2Device {
         device_id,
         chip_id,
+        profile,
         next_batch_id: AtomicU64::new(1),
         next_view_seq: AtomicU64::new(1),
         submitted_fence: AtomicU64::new(0),
@@ -1968,17 +1971,39 @@ pub extern "C" fn nm_v2_device_get_info(
         };
         let di = g.backend.device_info();
         let params = g.backend.params();
+        let prof = d.profile;
         unsafe {
             *out_info = NmV2DeviceInfo {
-                chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
-                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
-                gpu_core_count: 8,
+                chip_id: if di.chip_id != 0 { di.chip_id } else { prof.chip_id },
+                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { prof.gmem_total_bytes },
+                gpu_core_count: if prof.gpu_gen >= native_metal_schema::GpuGen::A8xx as u32 { 12 } else { 8 },
                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
                 va_start: di.va_start,
                 va_size: di.va_size,
                 max_bo_bytes: params.max_bo_bytes,
                 address_space_generation: g.backend.address_space_generation(),
             };
+        }
+        NM_V2_OK
+    })
+}
+
+/// Query the authoritative GPU hardware profile for `chip_id` (A740, A750, A830).
+/// Returns `NM_V2_OK` and populates `out_profile` when recognized, or `NM_V2_ERR_UNSUPPORTED`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_gpu_profile_for_chip(
+    chip_id: u32,
+    out_profile: *mut NmGpuProfile,
+) -> i32 {
+    guard_ffi(|| {
+        if out_profile.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Some(prof) = gpu_profile_for_chip(chip_id) else {
+            return NM_V2_ERR_UNSUPPORTED;
+        };
+        unsafe {
+            *out_profile = *prof;
         }
         NM_V2_OK
     })
@@ -4756,6 +4781,9 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
+        if !d.profile.supports_pm4_emit() {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let Ok(g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
@@ -4845,6 +4873,9 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
+        if !d.profile.supports_pm4_emit() {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let Ok(g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
@@ -10590,6 +10621,10 @@ fn batch_commit_impl(
         }
         let d = unsafe { &*dev };
         let b = unsafe { &*batch };
+        // Contract 7: refuse PM4/submit execution on chips whose backend/emitter is not ready yet.
+        if !d.profile.supports_pm4_emit() || !d.profile.supports_xnu_submit() {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         // C2-P0.5: Reject committing a batch against a different device than created it.
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
@@ -10997,14 +11032,9 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
-                        // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
-                        let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
-                            12 * 1024 * 1024
-                        } else {
-                            6 * 1024 * 1024
-                        };
+                        // Profile-driven LRZ scratch budget:
+                        // A750/A830: 12 MiB / 8 active slots = 1.5 MiB/slot; A740: 6 MiB / 12 slots = 512 KiB/slot.
+                        let lrz_scratch_bytes_cfg: u64 = u64::from(d.profile.lrz_scratch_bytes);
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
                             size_bytes: lrz_scratch_bytes_cfg,
@@ -11060,11 +11090,11 @@ fn batch_commit_impl(
                         _ => -1,
                     }
                 });
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !d.profile
+                        .has_feature(native_metal_schema::gpu_feature_flags::HW_VSC_DEFAULT)
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
@@ -11092,12 +11122,15 @@ fn batch_commit_impl(
                             }
                             g.vsc_last_used = None;
                         }
-                        // A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
-                        // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
-                        // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
-                        const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
-                        let vsc_bo_bytes_cfg: u64 = if is_a750 {
-                            (2 * A750_VSC_SLOT_STRIDE) as u64
+                        // Concurrent-binning chips (e.g. A750): double-buffered 82 MiB VSC BO
+                        // (2 x 41 MiB slots) for HW Concurrent Binning (BV + BR), zeroing only the
+                        // 8 KiB size+state tail per slot. Single-binning A740: 8..64 MiB (default 8 MiB).
+                        const CONCURRENT_VSC_SLOT_STRIDE: usize = 0x2900000;
+                        let concurrent_vsc = d
+                            .profile
+                            .has_feature(native_metal_schema::gpu_feature_flags::CONCURRENT_BINNING);
+                        let vsc_bo_bytes_cfg: u64 = if concurrent_vsc {
+                            (2 * CONCURRENT_VSC_SLOT_STRIDE) as u64
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
                                 std::sync::OnceLock::new();
@@ -11127,13 +11160,13 @@ fn batch_commit_impl(
                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
                                 if !ptr.is_null() {
-                                    if is_a750 {
+                                    if concurrent_vsc {
                                         // Only zero the VSC size + state tail (8 KiB @ +0x2800000) in both slots;
                                         // prim/draw streams are written by VSC_BINNING_START before any read.
                                         const VSC_META_OFF: usize = 0x2800000;
                                         const VSC_META_BYTES: usize = 0x2000;
                                         for slot_i in 0..2usize {
-                                            let off = slot_i * A750_VSC_SLOT_STRIDE + VSC_META_OFF;
+                                            let off = slot_i * CONCURRENT_VSC_SLOT_STRIDE + VSC_META_OFF;
                                             if len >= off + VSC_META_BYTES {
                                                 unsafe {
                                                     core::ptr::write_bytes(
@@ -11655,8 +11688,7 @@ fn batch_commit_impl(
                 if lrz_reset_tracker {
                     **tr = NmPm4LrzTracker::default();
                 }
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let active_slots: usize = if is_a750 { 8 } else { 12 };
+                let active_slots: usize = d.profile.lrz_active_slots as usize;
                 if lrz_scratch_va != 0 && lrz_scratch_bytes >= (active_slots as u32) * 0x2000 {
                     let slot_bytes = (lrz_scratch_bytes / (active_slots as u32)) & !0xFFF;
                     if tr.slot_bytes != slot_bytes || tr.slots[0].lrz_buf_va != lrz_scratch_va {
@@ -21062,6 +21094,46 @@ mod tests {
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, 9, 10));
         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+    }
+
+    #[test]
+    fn ffi_gpu_profile_lookup_covers_a740_a750_a830_and_gates_execution() {
+        use native_metal_schema::{
+            gpu_support_flags, GpuGen, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID,
+        };
+        let mut prof = unsafe { core::mem::zeroed::<NmGpuProfile>() };
+        assert_eq!(
+            nm_v2_gpu_profile_for_chip(ADRENO830_CHIP_ID, &mut prof),
+            NM_V2_OK
+        );
+        assert_eq!(prof.chip_id, ADRENO830_CHIP_ID);
+        assert_eq!(prof.gpu_gen, GpuGen::A8xx as u32);
+        assert_eq!(prof.gmem_base, 0x0000_0000_0400_0000);
+        assert_eq!(prof.gmem_total_bytes, 0x00C0_0000);
+        assert_eq!(prof.gmem_usable_bytes, 0x009C_C000);
+        assert_eq!(prof.ubwc_version, 5);
+        assert_eq!(prof.highest_bank_bit, 16);
+        assert_eq!(prof.ubwc_swizzle, 6);
+        assert_eq!(prof.macrotile_mode, 1);
+        assert_eq!(prof.scanout_width, 3392);
+        assert_eq!(prof.scanout_height, 2400);
+        assert_eq!(prof.support_flags, gpu_support_flags::PROFILE_KNOWN);
+
+        assert_eq!(
+            nm_v2_gpu_profile_for_chip(ADRENO750_CHIP_ID, &mut prof),
+            NM_V2_OK
+        );
+        assert_eq!(prof.lrz_active_slots, 8);
+        assert!(prof.supports_pm4_emit());
+
+        assert_eq!(
+            nm_v2_gpu_profile_for_chip(0xDEAD_BEEF, &mut prof),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_gpu_profile_for_chip(ADRENO830_CHIP_ID, core::ptr::null_mut()),
+            NM_V2_ERR_INVALID_ARG
+        );
     }
 }
 

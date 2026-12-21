@@ -5,10 +5,8 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 
 use native_metal_schema::{
-    ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
-    ADRENO740_MACROTILE_MODE, ADRENO740_UBWC_SWIZZLE, ADRENO740_UBWC_VERSION,
-    ADRENO740_UCHE_TRAP_BASE, ADRENO740_VA_SIZE, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
-    GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
+    gpu_profile_for_chip_or_default, ADRENO740_CHIP_ID, ADRENO740_VA_SIZE, ADRENO740_VA_START,
+    GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
 };
 
 use crate::abi::{
@@ -684,6 +682,7 @@ unsafe impl Send for MockKernelBo {}
 
 pub struct MockXnuTransport {
     pub params_flags: u32,
+    pub chip_id_override: Option<u32>,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
     pub fail_map_cpu_view: bool,
@@ -745,6 +744,7 @@ impl Default for MockXnuTransport {
         });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            chip_id_override: None,
             va_size_override: None,
             fail_method: None,
             fail_map_cpu_view: false,
@@ -844,17 +844,19 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
+                let chip_id = self.chip_id_override.unwrap_or(ADRENO740_CHIP_ID);
+                let prof = gpu_profile_for_chip_or_default(chip_id);
                 let info = NativeAdrenoAbiDeviceInfo {
-                    chip_id: ADRENO740_CHIP_ID,
-                    gmem_bytes: ADRENO740_GMEM_BYTES,
-                    gmem_base: ADRENO740_GMEM_BASE,
-                    uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
+                    chip_id,
+                    gmem_bytes: prof.gmem_total_bytes,
+                    gmem_base: prof.gmem_base,
+                    uche_trap_base: prof.uche_trap_base,
                     va_start: ADRENO740_VA_START,
                     va_size: self.va_size_override.unwrap_or(ADRENO740_VA_SIZE),
-                    highest_bank_bit: ADRENO740_HIGHEST_BANK_BIT,
-                    ubwc_swizzle: ADRENO740_UBWC_SWIZZLE,
-                    macrotile_mode: ADRENO740_MACROTILE_MODE,
-                    ubwc_version: ADRENO740_UBWC_VERSION,
+                    highest_bank_bit: prof.highest_bank_bit,
+                    ubwc_swizzle: prof.ubwc_swizzle,
+                    macrotile_mode: prof.macrotile_mode,
+                    ubwc_version: prof.ubwc_version,
                     flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
                     reserved: 0,
                 };

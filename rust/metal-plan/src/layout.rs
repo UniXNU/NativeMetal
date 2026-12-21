@@ -3,23 +3,23 @@
 //! GOP 3048x2032@120Hz scanout contract, and complete 10-dimension PipelineCacheKey (Phase 4 ready).
 
 use native_metal_schema::{
-    is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
+    gpu_feature_flags, gpu_profile_for_chip, gpu_profile_for_chip_or_default,
+    is_known_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
     ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
-    ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
+    ADRENO830_SCANOUT_HEIGHT, ADRENO830_SCANOUT_STRIDE_BYTES, ADRENO830_SCANOUT_WIDTH,
+    GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
 };
 
-/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
-/// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
-pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
-pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
+/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) / Adreno 830
+/// (`0x44050001`, Gen8) GMEM hardware constants locked to Mesa (`freedreno_devices.py`,
+/// `tu_pass.cc`, `fd6_gmem_cache.h`).
+pub use native_metal_schema::{
+    ADRENO740_GMEM_USABLE_BYTES, ADRENO750_GMEM_USABLE_BYTES, ADRENO830_GMEM_USABLE_BYTES,
+};
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
-    if chip_id == ADRENO750_CHIP_ID {
-        ADRENO750_GMEM_USABLE_BYTES
-    } else {
-        ADRENO740_GMEM_USABLE_BYTES
-    }
+    gpu_profile_for_chip_or_default(chip_id).gmem_usable_bytes
 }
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
 pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
@@ -1175,6 +1175,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             reason: "gmem_disabled_by_batch_flag",
         };
     }
+    let profile = gpu_profile_for_chip_or_default(chip_id);
+    if !profile.supports_gmem_plan() {
+        return RenderModeDecision::Sysmem {
+            reason: "gmem_plan_not_implemented_for_chip",
+        };
+    }
     if has_self_feedback {
         return RenderModeDecision::Sysmem {
             reason: "real_self_feedback_loop",
@@ -1294,16 +1300,16 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         }
     }
 
-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 GMEM block layout math driven by NmGpuProfile.
+    let mut tile_align_w = profile.tile_align_w;
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
         block_align_shift -= 1;
     }
-    let tile_align_h = ADRENO740_TILE_ALIGN_H;
+    let tile_align_h = profile.tile_align_h;
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
-    let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
+    let mut gmem_blocks = profile.gmem_usable_bytes / gmem_align;
     let mut rem_cpp = cpp_total;
     let mut max_pixels = u32::MAX;
 
@@ -1321,9 +1327,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let max_w = (profile.tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (profile.tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;
@@ -1744,6 +1750,45 @@ pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'
     Ok(())
 }
 
+/// Profile-driven scanout validator covering A740/A750 (`3048x2032` / `3000x2120`, optional UBWC4
+/// direct scanout) and A830 / OPD2413 `Sm8750Dpu` (`3392x2400`, linear `'BGRA'` 64B-aligned only).
+pub fn validate_scanout_target_for_chip(
+    chip_id: u32,
+    desc: &NmResourceDescriptor,
+) -> Result<(), &'static str> {
+    let profile = gpu_profile_for_chip(chip_id).ok_or("unknown GPU chip_id for scanout validation")?;
+    if (desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) == 0 {
+        return Err("target missing SCANOUT_COMPATIBLE backend flag");
+    }
+    if profile.gpu_gen == native_metal_schema::GpuGen::A8xx as u32 {
+        if desc.width != profile.scanout_width || desc.height != profile.scanout_height {
+            return Err("scanout dimensions must match Adreno 830 panel geometry (3392x2400)");
+        }
+        if desc.layout != ImageLayout::Linear as u16
+            && desc.layout != ImageLayout::ScanoutLinear as u16
+        {
+            return Err("Adreno 830 Sm8750Dpu scanout requires linear BGRA layout");
+        }
+        let valid_fmt = desc.pixel_format == PixelFormat::Bgra8Unorm as u16
+            || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16;
+        if !valid_fmt {
+            return Err("Adreno 830 Sm8750Dpu direct flip requires BGRA8 pixel format");
+        }
+        let row_align = profile.scanout_row_align.max(1);
+        let min_stride = ADRENO830_SCANOUT_STRIDE_BYTES.max(desc.width.saturating_mul(4));
+        let min_bytes = u64::from(desc.stride_bytes).saturating_mul(u64::from(desc.height));
+        if (desc.stride_bytes % row_align) != 0
+            || desc.stride_bytes < min_stride
+            || desc.gpu_addr.size_bytes < min_bytes
+        {
+            return Err("Adreno 830 scanout stride or backing size violates 64B-aligned linear BGRA frame");
+        }
+        return Ok(());
+    }
+    let _ = (ADRENO830_SCANOUT_WIDTH, ADRENO830_SCANOUT_HEIGHT, gpu_feature_flags::SCANOUT_UBWC_DIRECT);
+    validate_gop_scanout_target(desc)
+}
+
 /// Phase 4 / Contract 7 pipeline cache key covering all 10 mandatory dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineCacheKeyInput {
@@ -1775,7 +1820,7 @@ impl PipelineCacheKeyInput {
     /// Computes deterministic 128-bit digest across all 10 required dimensions.
     /// Contract 7: missing linked functions ALWAYS error — never silently stubbed!
     pub fn compute_digest(&self) -> Result<PipelineCacheDigest, PipelineKeyError> {
-        if !is_supported_adreno_chip(self.chip_id) {
+        if !is_known_adreno_chip(self.chip_id) {
             return Err(PipelineKeyError::WrongChipId(self.chip_id));
         }
         if self.compiler_rev.is_empty() {
