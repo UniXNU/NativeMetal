@@ -14,7 +14,10 @@ to the tablet by this script.
 
   build-erhai-lab.py --onepluspad ~/onepluspad-2pro-macos \\
       --installer-img ~/build-v0131/ram-installer/installer.img \\
-      --pm4-runner out/pm4-runner --out out/boot-erhai-nmlab.img
+      --pm4-runner target/aarch64-unknown-linux-musl/release/pm4-runner \\
+      --out out/boot-erhai-nmlab.img
+
+--pm4-runner is the static musl runner-tablet build (see README.md).
 """
 import argparse
 import gzip
@@ -92,7 +95,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--onepluspad", type=Path, required=True, help="onepluspad-2pro-macos checkout")
     p.add_argument("--installer-img", type=Path, required=True, help="its tools/installer-build installer.img")
-    p.add_argument("--pm4-runner", type=Path, required=True, help="static aarch64 linux-busybox pm4-runner")
+    p.add_argument("--pm4-runner", type=Path, required=True, help="static aarch64 musl pm4-runner (runner-tablet)")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
 

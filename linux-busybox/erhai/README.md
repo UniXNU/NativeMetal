@@ -21,16 +21,19 @@ v0.13.1. Its RAM installer image (`tools/installer-build`) already boots this ta
 ## Build (on the build VM)
 
 ```sh
-# static pm4-runner (rustup target add aarch64-unknown-linux-musl, once)
-rustc --edition=2024 --target aarch64-unknown-linux-musl -C linker=rust-lld \
-    -C target-feature=+crt-static -C opt-level=2 -C strip=symbols \
-    linux-busybox/src/pm4_runner_bringup.rs -o out/pm4-runner
+# static runner-tablet (rustup target add aarch64-unknown-linux-musl, once; .cargo/config.toml
+# links it with aarch64-linux-gnu-gcc)
+cargo build --release -p runner-tablet --target aarch64-unknown-linux-musl
 
 python3 -I linux-busybox/erhai/build-erhai-lab.py \
     --onepluspad ~/onepluspad-2pro-macos \
     --installer-img ~/build-v0131/ram-installer/installer.img \
-    --pm4-runner out/pm4-runner --out out/boot-erhai-nmlab.img
+    --pm4-runner target/aarch64-unknown-linux-musl/release/pm4-runner \
+    --out out/boot-erhai-nmlab.img
 ```
+
+Use `runner-tablet`, which executes submits on the GPU. The `linux-busybox/src/pm4_runner_bringup.rs`
+runner is enough for the boot checks but cannot run the harness suites.
 
 The output is reproducible. `out/boot-erhai-nmlab.json` records its hashes.
 
