@@ -1061,7 +1061,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    const bool use_a750_generic_clear = writer.uses_generic_sysmem_clear() && !sDisableA750GenericClear;
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
@@ -1377,7 +1377,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
     if (emitted_clear) {
-        if (!pass_has_draws && writer.is_a750() && !emitted_ds_clear) {
+        if (!pass_has_draws && writer.uses_generic_sysmem_clear() && !emitted_ds_clear) {
             // Clear-only SYSMEM pass (0 draws): defer A2D->3D CCU flush/invalidate until a
             // subsequent barrier actually consumes this RT, keeping hot 3 MiB Color CCU intact.
             writer.mark_a2d_clear_dirty(emitted_color_clear, emitted_ds_clear);
@@ -1402,7 +1402,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         writer.sysmem_fast_chain();
     if (use_fast_chain) {
         const enum a6xx_single_prim_mode fc_rof_mode =
-            writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+            writer.uses_flush_per_overlap_overwrite() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
         const auto gras_sc_fc = GRAS_SC_CNTL(
             A7XX,
             .single_prim_mode = raster_order_feedback ? fc_rof_mode : NO_FLUSH,
@@ -1527,7 +1527,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     // Mesa Turnip tu_pipeline.cc (a7xx has_coherent_ubwc_flag_caches): Adreno 740 uses
     // FLUSH_PER_OVERLAP (0x3) for feedback loops rather than FLUSH_PER_OVERLAP_AND_OVERWRITE (0x1).
     const auto fb_prim_mode =
-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+        writer.uses_flush_per_overlap_overwrite() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A7XX,
         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,

@@ -312,7 +312,8 @@ NmCompilerStatus nm_compiler_create(uint32_t chip_id, NmCompilerContext **out_ct
         return NM_COMPILER_ERR_INVALID_ARGUMENT;
     }
     *out_ctx = nullptr;
-    if (chip_id != NM_ADRENO740_CHIP_ID) {
+    const NmGpuProfile *profile = nm_gpu_profile_for_chip(chip_id);
+    if (!profile || !nm_gpu_profile_supports(profile, NM_GPU_SUPPORT_AIR_IR3)) {
         return NM_COMPILER_ERR_UNSUPPORTED_CHIP;
     }
     auto *ctx = static_cast<NmCompilerContext *>(std::calloc(1, sizeof(NmCompilerContext)));
@@ -324,7 +325,7 @@ NmCompilerStatus nm_compiler_create(uint32_t chip_id, NmCompilerContext **out_ct
 #ifdef NM_COMPILER_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != profile->gpu_gen) {
         std::free(ctx);
         return NM_COMPILER_ERR_UNSUPPORTED_CHIP;
     }

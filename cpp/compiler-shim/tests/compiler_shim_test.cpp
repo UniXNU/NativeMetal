@@ -29,6 +29,15 @@ void test_context_and_negative_gates() {
     assert(nm_compiler_create(0x12345678u, &ctx) == NM_COMPILER_ERR_UNSUPPORTED_CHIP);
     assert(ctx == nullptr);
 
+    // Contract 7 (Phase 0): Adreno 830 profile is frozen, but IR3 compilation is gated off.
+    assert(nm_compiler_create(NM_ADRENO830_CHIP_ID, &ctx) == NM_COMPILER_ERR_UNSUPPORTED_CHIP);
+    assert(ctx == nullptr);
+
+    assert(nm_compiler_create(NM_ADRENO750_CHIP_ID, &ctx) == NM_COMPILER_OK);
+    assert(ctx != nullptr);
+    nm_compiler_destroy(ctx);
+    ctx = nullptr;
+
     assert(nm_compiler_create(NM_ADRENO740_CHIP_ID, &ctx) == NM_COMPILER_OK);
     assert(ctx != nullptr);
     assert(std::strstr(nm_compiler_revision(), "85fda3b36405") != nullptr);

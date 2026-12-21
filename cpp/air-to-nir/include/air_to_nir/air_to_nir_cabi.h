@@ -14,10 +14,71 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+#define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050001)
 #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+
+/* Zero-dependency compiler-side Adreno hardware profile table (mirrors schema NmGpuProfile).
+ * Keeps standalone air-to-nir C11/C++20 builds decoupled from schema include paths while
+ * centralizing per-generation IR3/lowering policy across A740, A750, and A830. */
+typedef struct NmAirChipProfile {
+    uint32_t chip_id;
+    uint32_t gpu_gen;                    /* 7 = A7XX, 8 = A8XX */
+    uint32_t reg_size_vec4;              /* 96 vec4s per SP */
+    uint32_t cs_shared_mem_bytes;        /* 32768 (32 KiB) */
+    uint32_t fibers_per_sp;              /* A7xx: 128*2*16 = 4096, A8xx: 64*2*32 = 4096 */
+    uint32_t wave_granularity;           /* 2 */
+    uint8_t  air_ir3_supported;          /* 1 = A740/A750, 0 = A830 (Phase 0 Contract 7 gate) */
+    uint8_t  early_preamble_default;     /* 0 = A740, 1 = A750, 0 = A830 */
+    uint8_t  preamble_consts_default;    /* 0 = A740, 1 = A750, 0 = A830 */
+    uint8_t  native_msaa_default;        /* 0 = A740, 1 = A750, 1 = A830 */
+    uint8_t  supports_double_threadsize; /* 1 = A740/A750, 0 = A830 (dual-wave dispatch) */
+    uint8_t  has_dual_wave_dispatch;     /* 0 = A740/A750, 1 = A830 */
+    uint8_t  pvtmem_double_per_wave;     /* 0 = A740/A750, 1 = A830 (QCTDD10982019) */
+    uint8_t  reserved;
+} NmAirChipProfile;
+
+static inline const NmAirChipProfile *nm_air_chip_profile_for_chip(uint32_t chip_id) {
+    static const NmAirChipProfile kA740 = {
+        NM_AIR_CHIP_ADRENO_740,
+        UINT32_C(7),
+        UINT32_C(96),
+        UINT32_C(32768),
+        UINT32_C(4096),
+        UINT32_C(2),
+        1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u,
+    };
+    static const NmAirChipProfile kA750 = {
+        NM_AIR_CHIP_ADRENO_750,
+        UINT32_C(7),
+        UINT32_C(96),
+        UINT32_C(32768),
+        UINT32_C(4096),
+        UINT32_C(2),
+        1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u,
+    };
+    static const NmAirChipProfile kA830 = {
+        NM_AIR_CHIP_ADRENO_830,
+        UINT32_C(8),
+        UINT32_C(96),
+        UINT32_C(32768),
+        UINT32_C(4096),
+        UINT32_C(2),
+        0u, 0u, 0u, 1u, 0u, 1u, 1u, 0u,
+    };
+    switch (chip_id) {
+        case NM_AIR_CHIP_ADRENO_740:
+            return &kA740;
+        case NM_AIR_CHIP_ADRENO_750:
+            return &kA750;
+        case NM_AIR_CHIP_ADRENO_830:
+            return &kA830;
+        default:
+            return NULL;
+    }
+}
 
 typedef struct NmAirCompiler NmAirCompiler;
 

@@ -27,7 +27,8 @@ bool precompile_single_sample_enabled(uint32_t chip_id) {
     if (env != nullptr && env[0] != '\0') {
         return std::strcmp(env, "0") != 0;
     }
-    return chip_id != NM_AIR_CHIP_ADRENO_750;
+    const NmAirChipProfile *prof = nm_air_chip_profile_for_chip(chip_id);
+    return !(prof && prof->native_msaa_default);
 }
 
 bool precompile_tier2_argbuf_enabled() {
@@ -394,6 +395,8 @@ int main(int argc, char **argv) {
                 chip_id = NM_AIR_CHIP_ADRENO_740;
             } else if (std::strcmp(c, "a750") == 0 || std::strcmp(c, "A750") == 0 || std::strcmp(c, "750") == 0) {
                 chip_id = NM_AIR_CHIP_ADRENO_750;
+            } else if (std::strcmp(c, "a830") == 0 || std::strcmp(c, "A830") == 0 || std::strcmp(c, "830") == 0) {
+                chip_id = NM_AIR_CHIP_ADRENO_830;
             } else {
                 char *endp = nullptr;
                 const unsigned long parsed = std::strtoul(c, &endp, 0);

@@ -246,6 +246,7 @@ std::string json_escape_ident(const std::string &s) {
 
 struct NmAirCompiler {
     uint32_t chip_id = 0;
+    const NmAirChipProfile *profile = nullptr;
 #ifdef NM_AIR_HAS_MESA
     struct fd_dev_id dev_id{};
     struct fd_dev_info dev_info{};
@@ -265,18 +266,22 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    const NmAirChipProfile *profile = nm_air_chip_profile_for_chip(chip_id);
+    // Contract 7: reject unknown chips and chips whose AIR->IR3 backend is not yet implemented
+    // (e.g. Adreno 830 / Gen8 during Phase 0).
+    if (!profile || !profile->air_ir3_supported) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
     ctx->chip_id = chip_id;
+    ctx->profile = profile;
 
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != profile->gpu_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -287,15 +292,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
-        // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+    if (profile->early_preamble_default) {
+        // Profiles with early preambles enabled by default (e.g. Adreno 750 / a7xx_gen3) allow
+        // opt-out via NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
-    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
-               (!a740_early_preamble_enabled() || early_preamble_disabled())) {
-        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
-        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
-        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+    } else if (!a740_early_preamble_enabled() || early_preamble_disabled()) {
+        // Profiles with standard wave-0 preambles by default (e.g. Adreno 740 / a7xx_gen2) keep
+        // `has_early_preamble = false` unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC
+        // culled draws trigger the A740 early-preamble HW erratum). Both dev_info and dev_info_gfx
+        // inherit this setting.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -305,13 +310,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // GatherDiffuseShs). Keep a dedicated has_scalar_alu=false compiler for 1x1x1 compute shaders.
     ctx->dev_info_nosalu = ctx->dev_info;
     ctx->dev_info_nosalu.props.has_scalar_alu = false;
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true
-    // by default; Adreno 740 supports opt-in A/B via NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
+    // Profiles with preamble_consts_default (e.g. Adreno 750 / a7xx_gen3) enable
+    // load_shader_consts_via_preamble=true by default; A740 supports opt-in A/B via
+    // NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
     // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the shader preamble
     // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
     if (!preamble_consts_disabled() &&
-        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+        (profile->preamble_consts_default ||
          (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }

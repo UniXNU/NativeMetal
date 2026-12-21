@@ -683,7 +683,33 @@ public:
     [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
-    [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    [[nodiscard]] const NmGpuProfile *profile() const { return profile_; }
+    [[nodiscard]] uint32_t gpu_gen() const { return profile_->gpu_gen; }
+    [[nodiscard]] uint64_t gmem_base() const { return profile_->gmem_base; }
+    [[nodiscard]] bool has_feature(uint32_t flag) const {
+        return nm_gpu_profile_has_feature(profile_, flag) != 0;
+    }
+    [[nodiscard]] bool supports(uint32_t flag) const {
+        return nm_gpu_profile_supports(profile_, flag) != 0;
+    }
+    [[nodiscard]] bool uses_strict_uche_clean() const {
+        return has_feature(NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV);
+    }
+    [[nodiscard]] bool has_concurrent_binning() const {
+        return has_feature(NM_GPU_FEAT_CONCURRENT_BINNING);
+    }
+    [[nodiscard]] bool has_gmem_vpc_attr_buf() const {
+        return has_feature(NM_GPU_FEAT_GMEM_VPC_ATTR_BUF);
+    }
+    [[nodiscard]] bool uses_generic_sysmem_clear() const {
+        return has_feature(NM_GPU_FEAT_GENERIC_SYSMEM_CLEAR);
+    }
+    [[nodiscard]] bool uses_flush_per_overlap_overwrite() const {
+        return has_feature(NM_GPU_FEAT_FLUSH_PER_OVERLAP_OVERWRITE);
+    }
+    [[nodiscard]] bool is_a7xx_gen3() const {
+        return profile_->gpu_gen == NM_GPU_GEN_A7XX && has_gmem_vpc_attr_buf();
+    }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
@@ -708,7 +734,7 @@ private:
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {
         if (!limits_.emit_ib1_preamble) return 0u;
-        return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
+        return has_gmem_vpc_attr_buf() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
@@ -722,7 +748,7 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+        return has_gmem_vpc_attr_buf() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,
@@ -786,6 +812,7 @@ private:
     uint32_t current_segment_relocs() const;
 
     IbLimits limits_;
+    const NmGpuProfile *profile_ = nm_gpu_profile_for_chip_or_default(NM_ADRENO740_CHIP_ID);
     SegmentedBatch batch_;
     bool present_only_ = false;
     bool segment_open_ = false;

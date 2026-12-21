@@ -1182,7 +1182,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
 
     bool dummy_dis = false;
     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+    const uint64_t gmem_va = writer.gmem_base() + static_cast<uint64_t>(gmem_offset);
 
     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
     const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
@@ -1379,6 +1379,14 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     std::memset(out_plan, 0, sizeof(*out_plan));
 
+    const uint32_t eff_chip = chip_id ? chip_id : NM_ADRENO740_CHIP_ID;
+    const NmGpuProfile *chip_profile = nm_gpu_profile_for_chip(eff_chip);
+    // Contract 7: reject unknown chips and chips whose GMEM planner/emitter is not yet implemented
+    // (e.g. Adreno 830 / Gen8 during Phase 0).
+    if (!chip_profile || !nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_GMEM_PLAN)) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
     if (rp->color_count > 8u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
@@ -1518,18 +1526,17 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 GMEM layout math driven by NmGpuProfile:
     // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
-    uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    uint32_t tile_align_w = chip_profile->tile_align_w;
     uint32_t block_align_shift = 3u;
     if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
         tile_align_w *= 2u;
         block_align_shift -= 1u;
     }
-    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+    const uint32_t tile_align_h = chip_profile->tile_align_h;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+    const uint32_t usable_gmem_bytes = chip_profile->gmem_usable_bytes;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1567,10 +1574,10 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(chip_profile->tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(chip_profile->tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     static const bool sLinearWideTiles = []() {
@@ -1710,8 +1717,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         //    (0x000000..0x2ABFFF); always drain CCU_CLEAN_* with CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE
         //    BEFORE CCU_INVALIDATE_* and wait for CCU_INVALIDATE_* before reprogramming RB_CCU_CACHE_CNTL
         //    so dirty 16x4 SYSMEM CCU lines can never be discarded/clobbered before reaching DDR.
+        const bool strict_uche = writer.uses_strict_uche_clean();
         const bool a750_ccu_dirty =
-            !writer.is_a750() ||
+            !strict_uche ||
             ((writer.dirty_domains() &
               (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
         if (a750_ccu_dirty) {
@@ -1719,7 +1727,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             if (st != NM_EMIT_OK) return st;
             st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
             if (st != NM_EMIT_OK) return st;
-            if (!writer.is_a750() || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+            if (!strict_uche || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
                 st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
                 if (st != NM_EMIT_OK) return st;
             }
@@ -1732,7 +1740,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a750()) {
+        if (strict_uche) {
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
@@ -1760,7 +1768,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
         const uint32_t gmem_ccu_offset =
-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+            writer.has_gmem_vpc_attr_buf() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
         const auto ccu_cache = RB_CCU_CACHE_CNTL(
             A7XX,
             .depth_offset_hi = 0,
@@ -1817,7 +1825,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto fb_prim_mode =
-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+        writer.uses_flush_per_overlap_overwrite() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A7XX,
         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
@@ -2242,8 +2250,13 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
                          uint32_t vsc_bo_bytes,
                          uint32_t chip_id) {
     out_vsc = {};
-    const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
-    const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+    const uint32_t eff_chip = chip_id ? chip_id : NM_ADRENO740_CHIP_ID;
+    const NmGpuProfile *prof = nm_gpu_profile_for_chip(eff_chip);
+    if (!prof || !nm_gpu_profile_supports(prof, NM_GPU_SUPPORT_GMEM_PLAN)) {
+        return false;
+    }
+    const bool fixed_large_vsc = nm_gpu_profile_has_feature(prof, NM_GPU_FEAT_HW_VSC_DEFAULT) != 0;
+    const uint32_t min_bo_bytes = prof->vsc_min_bo_bytes;
     if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
         vsc_bo_bytes < min_bo_bytes) {
         return false;
@@ -2253,7 +2266,7 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
     uint32_t prim_offset = 0u;
     uint32_t draw_offset = 0u;
     uint32_t size_offset = 0u;
-    if (is_a750) {
+    if (fixed_large_vsc) {
         // Adreno 750 fixed 40 MiB/slot layout (1 MiB prim / 256 KiB draw, no dynamic pitch scaling).
         prim_pitch = NM_A750_VSC_PRIM_STRM_PITCH;
         draw_pitch = NM_A750_VSC_DRAW_STRM_PITCH;
@@ -2327,7 +2340,7 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
 
 NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va, const NmA740VscPlan *vsc) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    const bool a750 = writer.is_a750();
+    const bool a750 = writer.has_feature(NM_GPU_FEAT_HW_VSC_DEFAULT);
     const uint32_t prim_off = (vsc && vsc->prim_strm_pitch)
         ? vsc->prim_offset
         : (a750 ? NM_A750_VSC_PRIM_OFFSET : NM_A740_VSC_PRIM_OFFSET);
@@ -2362,7 +2375,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const bool a750 = writer.is_a750();
+    const bool a750 = writer.has_feature(NM_GPU_FEAT_HW_VSC_DEFAULT);
     const uint32_t prim_pitch = vsc.prim_strm_pitch
         ? vsc.prim_strm_pitch
         : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
@@ -2507,7 +2520,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     //    (tu_cmd_buffer.cc:2645-2675, 2814). Record per-pipe draw/prim stream overflow into
     //    vsc_bo + state_offset + 0x100/0x104 so the host driver can grow stream pitches cleanly.
     //    Adreno 750 uses fixed 40 MiB/slot VSC streams and skips this overflow test.
-    if (!writer.is_a750() && !concurrent_bin && vsc != nullptr && vsc->used_pipes > 0u) {
+    if (!writer.has_feature(NM_GPU_FEAT_HW_VSC_DEFAULT) && !concurrent_bin && vsc != nullptr && vsc->used_pipes > 0u) {
         static const bool sDisableOverflowTest = []() {
             const char *e = std::getenv("NATIVE_METAL_DISABLE_VSC_OVERFLOW_TEST");
             return e && e[0] != '\0' && e[0] != '0';
@@ -2560,7 +2573,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
-    if (writer.is_a750()) {
+    if (writer.is_a7xx_gen3()) {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
             : NM_A750_VSC_STATE_OFFSET;
@@ -2767,7 +2780,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         vst = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (vst != NM_EMIT_OK) return vst;
 
-        const bool a750 = writer.is_a750();
+        const bool a750 = writer.is_a7xx_gen3();
         const uint32_t draw_pitch = vsc->draw_strm_pitch
             ? vsc->draw_strm_pitch
             : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
@@ -3196,7 +3209,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
-        if (writer.is_a750() && !writer.has_dirty_uche() && !sNoSubpassFenceTile) {
+        if (writer.is_a7xx_gen3() && !writer.has_dirty_uche() && !sNoSubpassFenceTile) {
             // Adreno 750 (subpass_fence_cleans_resolve=true): SUBPASS_FENCE implicitly cleans
             // resolve/blit writes and invalidates only the GMEM UCHE aperture with slice-local wait.
             st = emit_event_write7(writer, SUBPASS_FENCE);
@@ -3560,7 +3573,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         return atoi(e);
     }();
     const bool need_tile_end_wfi =
-        !writer.is_a750() ||
+        !writer.is_a7xx_gen3() ||
         cp_blit_store_mask != 0u ||
         cp_blit_resolve_mask != 0u ||
         disable_sample_counter ||

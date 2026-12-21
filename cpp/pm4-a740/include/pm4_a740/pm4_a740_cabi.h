@@ -26,11 +26,10 @@ extern "C" {
 #define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
-/* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
- * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
- * A740 uses 12 slots x 512 KiB = 6 MiB. */
+/* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS],
+ * resolved from the canonical NmGpuProfile table (A740: 12, A750/A830: 8). */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
-    return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
+    return nm_gpu_profile_for_chip_or_default(chip_id)->lrz_active_slots;
 }
 
 typedef struct NmPm4LrzSlot {
@@ -60,7 +59,7 @@ typedef struct NmPm4EmitConfig {
     uint32_t max_bo_refs_per_ib;
     uint32_t max_relocs_per_ib;
     uint32_t max_segments;
-    uint32_t chip_id; /* 0 defaults to NM_ADRENO740_CHIP_ID; pass NM_ADRENO750_CHIP_ID for A750 */
+    uint32_t chip_id; /* 0 defaults to NM_ADRENO740_CHIP_ID; A740/A750 supported, A830 gated in Phase 0 */
     uint32_t flags;   /* bitmask of NM_PM4_EMIT_FLAG_* */
     uint64_t lrz_scratch_va;    /* optional 4 KiB-aligned GPU VA for intra-pass Sysmem HW LRZ */
     uint32_t lrz_scratch_bytes; /* byte capacity of lrz_scratch_va (0 disables HW LRZ) */
@@ -150,6 +149,8 @@ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 /* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
                                   uint32_t *cmd_index_out, uint32_t *opcode_out);
+/* Read thread-local human-readable diagnostic summary of the last PM4 emit failure. */
+const char *nm_pm4_a740_last_error_detail(void);
 
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
