@@ -356,6 +356,17 @@ impl NmrpClient {
         Ok(new_gen)
     }
 
+    /// Pins the GPU to `freq_hz` (one of the devfreq node's available_frequencies; the runner
+    /// switches the governor to userspace and sets min = max). Returns the frequency now running.
+    pub fn set_devfreq_opp(&mut self, freq_hz: u64) -> Result<u64, RpcClientError> {
+        let (_, p) =
+            self.roundtrip(RpcMessageType::SetDevfreqOpp, self.session_id, &freq_hz.to_le_bytes())?;
+        if p.len() < 8 {
+            return Err(RpcClientError::Protocol("short SET_DEVFREQ_OPP reply".into()));
+        }
+        Ok(u64::from_le_bytes(p[0..8].try_into().unwrap()))
+    }
+
     pub fn run_turnip_compare(&mut self, arg: &str) -> Result<String, RpcClientError> {
         let (_, p) = self.roundtrip(
             RpcMessageType::RunTurnipCompare,
@@ -503,7 +514,7 @@ const fn pm4_odd_parity_bit(v: u32) -> u32 {
 }
 
 /// Type-7 packet header (Mesa `pm4_pkt7_hdr`).
-const fn pm4_pkt7_hdr(opcode: u32, cnt: u32) -> u32 {
+pub(crate) const fn pm4_pkt7_hdr(opcode: u32, cnt: u32) -> u32 {
     0x7000_0000
         | cnt
         | (pm4_odd_parity_bit(cnt) << 15)

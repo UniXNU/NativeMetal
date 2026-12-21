@@ -27,12 +27,12 @@ use crate::rpc_client::{NmrpClient, RpcClientError};
 use crate::sha256::sha256_hex;
 
 /// Shader offsets inside the single 4 KiB 128B-aligned shader BO.
-const OFF_VS_TRI: u64 = 0x000;
+pub(crate) const OFF_VS_TRI: u64 = 0x000;
 const OFF_VS_BOX_TRI: u64 = 0x100;
-const OFF_FS_RED: u64 = 0x200;
-const OFF_FS_GREEN: u64 = 0x300;
-const OFF_FS_YELLOW: u64 = 0x400;
-const SHADER_BO_BYTES: u64 = 4096;
+pub(crate) const OFF_FS_RED: u64 = 0x200;
+pub(crate) const OFF_FS_GREEN: u64 = 0x300;
+pub(crate) const OFF_FS_YELLOW: u64 = 0x400;
+pub(crate) const SHADER_BO_BYTES: u64 = 4096;
 
 /// `smoke_vs_tri`: fullscreen triangle from `[[vertex_id]]`:
 ///   vid=0: (-1,-1), vid=1: (3,-1), vid=2: (-1,3), z=0, w=1.
@@ -49,7 +49,7 @@ const SMOKE_VS_TRI_IR3: [u8; 128] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
-const SMOKE_VS_TRI_IMM: [u32; 4] = [0x4040_0000, 0xbf80_0000, 0, 0];
+pub(crate) const SMOKE_VS_TRI_IMM: [u32; 4] = [0x4040_0000, 0xbf80_0000, 0, 0];
 
 /// `smoke_vs_box_tri`: lower-left right triangle inside NDC [-0.5..0.5]:
 ///   vid=0: (-0.5, +0.5) -> screen (W/4, H/4)
@@ -217,6 +217,32 @@ pub fn live_rd_path(case: &str) -> Option<std::path::PathBuf> {
     dir.is_dir().then(|| dir.join(format!("{case}.rd")))
 }
 
+/// Per-IB caps handed to the emitter. [`EmitLimits::SMOKE`] keeps the smoke cases small;
+/// [`EmitLimits::DESKTOP`] matches the macOS runtime (`native-metal-v2-ffi` `DESKTOP_MAX_*`), so a
+/// long render pass stays in one IB instead of failing with `UNSPLITTABLE_PASS`.
+#[derive(Clone, Copy, Debug)]
+pub struct EmitLimits {
+    pub max_dwords_per_ib: u32,
+    pub max_bo_refs_per_ib: u32,
+    pub max_relocs_per_ib: u32,
+    pub max_segments: u32,
+}
+
+impl EmitLimits {
+    pub const SMOKE: Self = Self {
+        max_dwords_per_ib: 65536,
+        max_bo_refs_per_ib: 256,
+        max_relocs_per_ib: 1024,
+        max_segments: 16,
+    };
+    pub const DESKTOP: Self = Self {
+        max_dwords_per_ib: 1_000_000,
+        max_bo_refs_per_ib: 65_536,
+        max_relocs_per_ib: 1_048_576,
+        max_segments: 128,
+    };
+}
+
 /// Emits `batch_bytes` with `chip_id`'s register layout (see [`emit_chip`]).
 pub fn emit_batch_to_ibs(
     batch_bytes: &[u8],
@@ -224,12 +250,23 @@ pub fn emit_batch_to_ibs(
     rd_out_path: Option<&std::path::Path>,
     chip_id: u32,
 ) -> Result<EmittedSmokeIbs, String> {
+    emit_batch_to_ibs_limited(batch_bytes, as_gen, rd_out_path, chip_id, EmitLimits::SMOKE)
+}
+
+/// [`emit_batch_to_ibs`] with explicit per-IB caps.
+pub fn emit_batch_to_ibs_limited(
+    batch_bytes: &[u8],
+    as_gen: u64,
+    rd_out_path: Option<&std::path::Path>,
+    chip_id: u32,
+    limits: EmitLimits,
+) -> Result<EmittedSmokeIbs, String> {
     let chip_id = emit_chip(chip_id);
     let cfg = NmPm4EmitConfig {
-        max_dwords_per_ib: 65536,
-        max_bo_refs_per_ib: 256,
-        max_relocs_per_ib: 1024,
-        max_segments: 16,
+        max_dwords_per_ib: limits.max_dwords_per_ib,
+        max_bo_refs_per_ib: limits.max_bo_refs_per_ib,
+        max_relocs_per_ib: limits.max_relocs_per_ib,
+        max_segments: limits.max_segments,
         chip_id,
         flags: 0,
         lrz_scratch_va: 0,
@@ -338,7 +375,7 @@ pub fn ir3_instrlen(code: &[u8]) -> u32 {
     used.div_ceil(16) as u32
 }
 
-fn pack_shader_bo_image(chip_id: u32) -> Vec<u8> {
+pub(crate) fn pack_shader_bo_image(chip_id: u32) -> Vec<u8> {
     let vs_tri = if gen8_shaders(chip_id) { SMOKE_VS_TRI_IR3_A830 } else { &SMOKE_VS_TRI_IR3 };
     let mut img = vec![0u8; SHADER_BO_BYTES as usize];
     img[OFF_VS_TRI as usize..OFF_VS_TRI as usize + 128].copy_from_slice(vs_tri);
@@ -350,7 +387,7 @@ fn pack_shader_bo_image(chip_id: u32) -> Vec<u8> {
     img
 }
 
-fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
+pub(crate) fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
     for &w in words {
         out.extend_from_slice(&w.to_le_bytes());
@@ -358,7 +395,7 @@ fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
-fn make_smoke_pso(
+pub(crate) fn make_smoke_pso(
     shader_tok: NmResourceToken,
     vs_off: u64,
     vs_out_reg0: u32,
@@ -411,7 +448,7 @@ fn make_smoke_pso(
     }
 }
 
-fn register_smoke_resources(
+pub(crate) fn register_smoke_resources(
     as_gen: u64,
     shader_tok: NmResourceToken,
     shader_va: u64,

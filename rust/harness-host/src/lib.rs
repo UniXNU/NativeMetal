@@ -5,6 +5,7 @@
 //! Enforces Contract 5 (bounded NMRP RPC + chunked 32 MiB readback + fault/recovery)
 //! and Contract 7 (strict 8-class acceptance reporting; non-pass NEVER counted as pass).
 
+pub mod bench;
 pub mod report;
 pub mod rpc_client;
 pub mod sha256;

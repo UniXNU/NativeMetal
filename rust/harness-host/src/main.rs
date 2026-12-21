@@ -5,6 +5,7 @@ use std::env;
 use std::path::Path;
 use std::time::Duration;
 
+use harness_host::bench::{parse_scene, run_rpc_bench, BenchOptions};
 use harness_host::{
     audit_tier2_rd_manifest, normalize_tier3_metal_trace, run_rpc_bisect_gmem,
     run_rpc_bisect_sysmem, run_rpc_smoke_3d, run_rpc_smoke_frame2,
@@ -25,8 +26,37 @@ fn usage() {
          \x20 --rpc-smoke-3d <host:port>      Run live Adreno 740 3D Sysmem + GMEM + 3K-dw multi-draw proof\n\
          \x20 --rpc-smoke-frame2 <host:port>  Run live Adreno 740 Frame #2 (VFD/DMA/Bindless/Prefetch/LateZ/3K) proof\n\
          \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
-         \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)"
+         \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)\n\
+         \x20 --rpc-bench <host:port> [--freq HZ] [--iters N] [--scene KIND:W:H:COUNT:MODE]...\n\
+         \x20                                 GPU-time benchmark scenes (A/B with turnip-runner --bench-ab)"
     );
+}
+
+fn rpc_bench(args: &[String]) {
+    let mut opts = BenchOptions::default();
+    let mut scenes = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let val = it.next();
+        let parsed = match (a.as_str(), val) {
+            ("--freq", Some(v)) => v.parse().map(|f| opts.freq_hz = Some(f)).is_ok(),
+            ("--iters", Some(v)) => v.parse().map(|n| opts.iters = n).is_ok(),
+            ("--scene", Some(v)) => parse_scene(v).map(|s| scenes.push(s)).is_some(),
+            _ => false,
+        };
+        if !parsed {
+            usage();
+            std::process::exit(2);
+        }
+    }
+    if !scenes.is_empty() {
+        opts.scenes = scenes;
+    }
+    let rep = run_rpc_bench(&args[0], Duration::from_secs(30), &opts);
+    println!("{}", rep.to_json());
+    if !rep.all_passed {
+        std::process::exit(1);
+    }
 }
 
 fn main() {
@@ -142,6 +172,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "--rpc-bench" => rpc_bench(&args[2..]),
         _ => {
             usage();
             std::process::exit(2);
