@@ -16,9 +16,22 @@
 #include <vector>
 
 namespace {
-// iceland NMUP7 (0047): upstream bd92010 draws with USE_VISIBILITY for its A7XX HW VSC path; gen8 has no
-// HW VSC here and keeps f884d7e's IGNORE_VISIBILITY.
-constexpr enum pc_di_vis_cull_mode kDrawVisCull = nm::kPm4Gen8 ? IGNORE_VISIBILITY : USE_VISIBILITY;
+// Gen8 draws take USE_VISIBILITY when HW VSC is enabled (iceland 0058; NM_A830_VSC=0 or
+// NM_A840_VSC=0 restores IGNORE_VISIBILITY). Culling remains gated by CP_SET_VISIBILITY_OVERRIDE.
+enum pc_di_vis_cull_mode draw_vis_cull() {
+    if constexpr (!nm::kPm4Gen8) {
+        return USE_VISIBILITY;
+    } else {
+        static const bool vsc_off = []() {
+            const char *e30 = std::getenv("NM_A830_VSC");
+            if (e30 && e30[0] == '0') return true;
+            const char *e40 = std::getenv("NM_A840_VSC");
+            if (e40 && e40[0] == '0') return true;
+            return false;
+        }();
+        return vsc_off ? IGNORE_VISIBILITY : USE_VISIBILITY;
+    }
+}
 }  // namespace
 
 namespace nm::pm4 {
@@ -3790,14 +3803,18 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
             // In SYSMEM direct rendering (RM6_DIRECT_RENDER, no binning pass), draws execute strictly
             // in-order, so stencil tagging (FUNC_ALWAYS, ZFAIL=KEEP, ZPASS=REPLACE) never retroactively
             // alters earlier draws' depth (cf. Mesa tu_lrz.cc:1111 & tu_lrz_track_stencil_tag_state).
-            if (sDisableLrzV126 && sten_dep_depth) {
+            if ((sDisableLrzV126 || lrz.is_gmem_binning) && sten_dep_depth) {
                 lrz.disable_write_for_rp = true;
             }
         }
 
-        if (sDisableLrzV126) {
+        if (sDisableLrzV126 || lrz.is_gmem_binning) {
             if (lrz.pipe_blend_reads_or_partial && z_write) {
-                lrz.disable_write_for_rp = true;
+                if (lrz.is_gmem_binning) {
+                    draw_disable_lrz_write = true;
+                } else {
+                    lrz.disable_write_for_rp = true;
+                }
             }
             if (lrz.pipe_all_color_writes_skipped && z_write) {
                 if (lrz.color_written_with_z_test) {
@@ -4208,7 +4225,7 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
         .source_select = DI_SRC_SEL_AUTO_INDEX,
-        .vis_cull = kDrawVisCull,
+        .vis_cull = draw_vis_cull(),
     );
     const uint32_t pkt[3] = {
         static_cast<uint32_t>(d0.value),
@@ -4277,7 +4294,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
         .source_select = DI_SRC_SEL_DMA,
-        .vis_cull = kDrawVisCull,
+        .vis_cull = draw_vis_cull(),
         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
     );
     // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
@@ -4327,7 +4344,7 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
     const uint32_t w0 =
         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull);
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(draw_vis_cull());
     const uint32_t w1 =
         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
@@ -4394,7 +4411,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
     const uint32_t w0 =
         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull) |
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(draw_vis_cull()) |
         A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
     const uint32_t w1 =
         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |

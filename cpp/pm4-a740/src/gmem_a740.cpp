@@ -2241,12 +2241,13 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     NmEmitStatus st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa fd6_gmem.cc:1013-1035,1254-1261).
-    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
+    // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa tu6_emit_bin_size<CHIP>,
+    //    iceland 0058): templated on NM_PM4_CHIP for Gen8 (A830/A840) and A7XX.
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = false));
     if (st != NM_EMIT_OK) return st;
 
     const auto gras_bin = GRAS_SC_BIN_CNTL(
-        A7XX,
+        NM_PM4_CHIP,
         .binw = plan.bin_w,
         .binh = plan.bin_h,
         .render_mode = BINNING_PASS,
@@ -2254,27 +2255,30 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
     );
     const auto rb_cntl = RB_CNTL(
-        A7XX,
+        NM_PM4_CHIP,
         .binw = plan.bin_w,
         .binh = plan.bin_h,
         .render_mode = BINNING_PASS,
         .buffers_location = BUFFERS_IN_GMEM,
         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
     );
-    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
+    const auto res_cntl3 = RB_RESOLVE_CNTL_3(NM_PM4_CHIP, .binw = plan.bin_w, .binh = plan.bin_h);
     st = writer.emit_reg32(gras_bin);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(res_cntl3);
     if (st != NM_EMIT_OK) return st;
+    // CHIP >= A8XX half of tu6_emit_bin_size (TPL1/SP bin sizes + GMEM dimensions); no-op on A7XX.
+    st = writer.emit_a8xx_bin_size(plan.bin_w, plan.bin_h);
+    if (st != NM_EMIT_OK) return st;
 
     const uint32_t wx2 = std::min<uint32_t>(rp.render_width, 16384u) - 1u;
     const uint32_t wy2 = std::min<uint32_t>(rp.render_height, 16384u) - 1u;
-    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
-    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
-    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
-    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
+    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(NM_PM4_CHIP, .x = wx2, .y = wy2);
+    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+    const auto a2d_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = wx2, .y = wy2);
     const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
     const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
     st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
@@ -2297,8 +2301,9 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_reg32(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
     if (st != NM_EMIT_OK) return st;
 
-    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642).
-    st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
+    // 3. Emit VSC pipe table & stream strides/lengths (Mesa update_vsc_pipe<CHIP>:
+    //    VSC_BIN_SIZE A8XX encodes binh at shift 16, A7XX at shift 8).
+    st = writer.emit_reg32(VSC_BIN_SIZE(NM_PM4_CHIP, .binw = plan.bin_w, .binh = plan.bin_h));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
     if (st != NM_EMIT_OK) return st;
@@ -2329,7 +2334,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     return writer.emit_context_reg_bunch(bin_wo, 2);
 }
 
-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va) {
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
 
     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
@@ -2341,8 +2346,12 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va) {
     NmEmitStatus st = writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Finish VSC stream generation and flush UCHE -> RAM so CP can read visibility stream
-    //    (Mesa fd6_gmem.cc:1048-1075, tu_cmd_buffer.cc:2798-2820).
+    // 2. Finish VSC stream generation and flush UCHE (+ LRZ cache when active) -> RAM
+    //    so CP reads visibility streams and BR tiles see binning-populated LRZ (iceland 0088).
+    if (flush_lrz) {
+        st = emit_event_write7(writer, LRZ_FLUSH_INVALIDATE);
+        if (st != NM_EMIT_OK) return st;
+    }
     st = emit_event_write7(writer, VSC_BINNING_END);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CACHE_CLEAN);
@@ -2360,7 +2369,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va) {
 
     // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
     // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
-    return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
+    return writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
 }
 
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
@@ -2723,8 +2732,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         st = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (st != NM_EMIT_OK) return st;
 
-        // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
-        if (writer.is_a750()) {
+        // Adreno 750 / Gen8 (a7xx_gen3 has_abs_bin_mask=true, iceland 0058) uses 5-dword
+        // CP_SET_BIN_DATA5_OFFSET with ABS_MASK; A740 stays 4-dword.
+        if (writer.is_a7xx_gen3_or_gen8()) {
             const uint32_t bin_pkt[5] = {
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |

@@ -247,6 +247,35 @@ bool hw_vsc_disabled() {
     return disabled;
 }
 
+// Gen8 HW VSC binning (iceland 0058): on by default; NM_A830_VSC=0 or NM_A840_VSC=0 turns it off.
+bool a840_vsc_enabled() {
+    static const bool enabled = []() {
+        const char *e30 = std::getenv("NM_A830_VSC");
+        if (e30 && e30[0] == '0') return false;
+        const char *e40 = std::getenv("NM_A840_VSC");
+        if (e40 && e40[0] == '0') return false;
+        return true;
+    }();
+    return enabled;
+}
+
+// Gen8 GMEM+VSC hardware LRZ (iceland 0088): on by default; NM_A830_GMEM_LRZ=0 / NM_A840_GMEM_LRZ=0
+// / NATIVE_METAL_DISABLE_GMEM_LRZ=1 / NATIVE_METAL_DISABLE_LRZ=1 turns it off.
+bool a840_gmem_lrz_enabled() {
+    static const bool enabled = []() {
+        const char *e30 = std::getenv("NM_A830_GMEM_LRZ");
+        if (e30 && e30[0] == '0') return false;
+        const char *e40 = std::getenv("NM_A840_GMEM_LRZ");
+        if (e40 && e40[0] == '0') return false;
+        const char *e1 = std::getenv("NATIVE_METAL_DISABLE_LRZ");
+        if (e1 && e1[0] != '\0' && e1[0] != '0') return false;
+        const char *e2 = std::getenv("NATIVE_METAL_DISABLE_GMEM_LRZ");
+        if (e2 && e2[0] != '\0' && e2[0] != '0') return false;
+        return true;
+    }();
+    return enabled;
+}
+
 bool vsc_gmem_tiled_1x_enabled() {
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
@@ -1669,6 +1698,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
             case NM_CMD_SET_VISIBILITY_RESULT: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                // Gen8 OQ-compatible VSC (iceland 0058): never run ZPASS_DONE inside the binning IB.
+                if (pstate.binning_only && nm::kPm4Gen8) return NM_EMIT_OK;
                 const uint32_t new_mode = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
                 const uint64_t new_offset = c.inline_args[1];
                 if (new_mode > NM_VISIBILITY_RESULT_COUNTING) {
@@ -2852,6 +2883,58 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              has_sep_stencil);
                         gmem_pstate.color_count = rp.color_count;
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                        // Gen8 GMEM+VSC Hardware LRZ eligibility peek (iceland 0088).
+                        static const bool sDisableCrossPassLrzGmem = []() {
+                            const char *e = getenv("NATIVE_METAL_DISABLE_CROSS_PASS_LRZ");
+                            return e && e[0] != '\0' && e[0] != '0';
+                        }();
+                        bool gmem_lrz_eligible = false;
+                        bool gmem_lrz_is_reuse = false;
+                        int32_t gmem_lrz_reuse_slot = -1;
+                        uint8_t gmem_lrz_init_prev_dir = 0u;
+                        if (nm::kPm4Gen8 && a840_gmem_lrz_enabled() &&
+                            !raster_order_feedback &&
+                            (rp.sample_count <= 1u) &&
+                            (rp.reserved <= 1u) &&
+                            plan.total_tiles >= 2u &&
+                            !hw_vsc_disabled() &&
+                            a840_vsc_enabled() &&
+                            limits.vsc_bo_va != 0ULL &&
+                            limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+                            limits.lrz_tracker &&
+                            limits.lrz_tracker->slot_bytes >= 0x2000u &&
+                            rp.has_depth_stencil &&
+                            rp.depth_stencil.va != 0ULL &&
+                            rp.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
+                            scan_pass_fb_fetch_mask(ci, end_ci) == 0u) {
+                            const auto &ds = rp.depth_stencil;
+                            if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+                                gmem_lrz_eligible = true;
+                            } else if (ds.load_action == NM_LOAD_ACTION_LOAD &&
+                                       !sDisableCrossPassLrzGmem &&
+                                       (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
+                                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                                    const auto &s = limits.lrz_tracker->slots[si];
+                                    if (s.valid && s.depth_va == ds.va &&
+                                        s.width == rp.render_width && s.height == rp.render_height &&
+                                        s.pixel_format == ds.pixel_format) {
+                                        gmem_lrz_eligible = true;
+                                        gmem_lrz_is_reuse = true;
+                                        gmem_lrz_reuse_slot = static_cast<int32_t>(si);
+                                        gmem_lrz_init_prev_dir = s.prev_dir;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (gmem_lrz_eligible) {
+                            // Tile replay reads LRZ only; the binning pass populates it.
+                            gmem_pstate.lrz.active = true;
+                            gmem_pstate.lrz.valid = true;
+                            gmem_pstate.lrz.dirty = true;
+                            gmem_pstate.lrz.disable_write_for_rp = true;
+                            gmem_pstate.lrz.prev_dir = gmem_lrz_init_prev_dir;
+                        }
                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
                         if (!gmem_oq_slots.empty()) {
                             gmem_pstate.oq_vis_buf_va = cur_pass_oq.vis_buf_va;
@@ -3909,10 +3992,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // tile replay so CP skips invisible draws & empty tiles! Works cleanly even
                         // when scissor_clip.active is true (full-screen or sub-rect draw scissors).
                         NmA740VscPlan vsc_plan{};
-                        // iceland NMUP7 (0047): upstream's HW VSC binning (bd92010) is A7XX code; the A830 /
-                        // A840 keep the pre-VSC GMEM path they had on f884d7e.
+                        // Gen8 HW VSC binning (iceland 0058): enabled behind a840_vsc_enabled()
+                        // (NM_A830_VSC=0 / NM_A840_VSC=0 restores pre-VSC GMEM).
                         const bool vsc_bo_ready =
-                            !nm::kPm4Gen8 &&
+                            (!nm::kPm4Gen8 || a840_vsc_enabled()) &&
                             !hw_vsc_disabled() &&
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
@@ -4101,18 +4184,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
                         SegmentedBatch binning_body_batch{};
+                        NmSysmemLrzState bin_lrz_result{};
                         if (use_hw_vsc) {
                             IbWriter bin_scratch(scratch_lim);
                             NmEmitStatus bst = bin_scratch.ensure_budget(
                                 scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                                 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                             if (bst == NM_EMIT_OK) bst = bin_scratch.begin_pass(pass_id, true);
+                            PassInnerState bin_pstate{};
                             for (size_t si = 0; bst == NM_EMIT_OK && si < fused_spans.size(); ++si) {
                                 if (si > 0u) {
                                     bst = emit_metal_default_dynamic_state(bin_scratch, rp.render_width, rp.render_height);
                                     if (bst == NM_EMIT_OK) bst = bin_scratch.emit_disable_all_draw_states();
                                 }
-                                PassInnerState bin_pstate{};
+                                bin_pstate = PassInnerState{};
                                 bin_pstate.rt_w = rp.render_width;
                                 bin_pstate.rt_h = rp.render_height;
                                 bin_pstate.ds_is_s8_only = gmem_pstate.ds_is_s8_only;
@@ -4120,6 +4205,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
                                 bin_pstate.color_count = rp.color_count;
                                 bin_pstate.binning_only = true;
+                                if (gmem_lrz_eligible && si == 0u) {
+                                    bin_pstate.lrz.active = true;
+                                    bin_pstate.lrz.valid = true;
+                                    bin_pstate.lrz.dirty = true;
+                                    bin_pstate.lrz.is_gmem_binning = true;
+                                    bin_pstate.lrz.disable_write_for_rp = false;
+                                    bin_pstate.lrz.prev_dir = gmem_lrz_init_prev_dir;
+                                }
                                 for (uint32_t j = fused_spans[si].first + 1u; bst == NM_EMIT_OK && j < fused_spans[si].second; ++j) {
                                     const uint16_t op = commands[j].opcode;
                                     if (si == 0u && op == NM_CMD_WAIT_FENCE && commands[j].inline_args[0] == 0ULL &&
@@ -4132,6 +4225,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                     bst = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
                                 }
+                                if (si == 0u) bin_lrz_result = bin_pstate.lrz;
                             }
                             if (bst == NM_EMIT_OK) bst = bin_scratch.end_pass(pass_id);
                             if (bst == NM_EMIT_OK) bst = bin_scratch.finish(binning_body_batch);
@@ -4154,6 +4248,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             ? 0ULL
                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
                                6ULL * static_cast<uint64_t>(gmem_active_tiles));
+                        const uint64_t gmem_lrz_dw = gmem_lrz_eligible ? 48ULL : 0ULL;
 
                         // Pass A P1 (Mesa tu_cmd_buffer.cc:3733-3744): multi-tile GMEM replays the
                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
@@ -4180,8 +4275,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else {
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
-                        } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw > UINT32_MAX ||
-                                   gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw > limits.max_dwords_per_ib) {
+                        } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > UINT32_MAX ||
+                                   gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > limits.max_dwords_per_ib) {
                             if (log_vsc_enabled()) g_vsc_diag_over_budget.fetch_add(1u, std::memory_order_relaxed);
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
@@ -4207,7 +4302,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return unseen;
                             };
                             const uint32_t req_ib1 = static_cast<uint32_t>(
-                                gmem_budget.ib1_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw);
+                                gmem_budget.ib1_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw + gmem_lrz_dw);
                             const uint32_t req_ib2 = static_cast<uint32_t>(gmem_budget.ib2_words + vsc_bin_ib2_dw);
                             // If CCU is currently in GMEM mode from the prior pass and this pass
                             // requires a segment split, flush the GMEM epilogue onto the closing
@@ -4273,20 +4368,99 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             const bool gmem_fb_order =
                                 raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
-                            if (rp.has_depth_stencil) {
-                                invalidate_lrz_va(rp.depth_stencil.va);
-                            }
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active, sep_stencil_ptr);
                             if (st != NM_EMIT_OK) return st;
                             gmem_ccu_active = true;
+
+                            const bool gmem_has_oq = !cur_pass_oq.slots.empty();
+                            const uint32_t body_word_count = static_cast<uint32_t>(body_batch.words.size());
+                            const bool split_body_for_fb_load =
+                                gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
+                            const bool run_hw_vsc = use_hw_vsc && (!gmem_has_oq || nm::kPm4Gen8) && !split_body_for_fb_load &&
+                                                    gmem_budget.use_ib2 && body_word_count > 0u &&
+                                                    !binning_body_batch.words.empty();
+
+                            NmSysmemLrzState gmem_lrz_state{};
+                            int32_t gmem_lrz_slot = -1;
+                            if (gmem_lrz_eligible && limits.lrz_tracker) {
+                                const auto &ds = rp.depth_stencil;
+                                if (!gmem_lrz_is_reuse) {
+                                    int32_t chosen = -1;
+                                    for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                                        if (limits.lrz_tracker->slots[si].depth_va == ds.va) {
+                                            chosen = static_cast<int32_t>(si);
+                                            break;
+                                        }
+                                    }
+                                    if (chosen < 0) {
+                                        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                                            if (!limits.lrz_tracker->slots[si].valid) {
+                                                chosen = static_cast<int32_t>(si);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (chosen < 0) {
+                                        uint64_t best_seq = UINT64_MAX;
+                                        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                                            if (limits.lrz_tracker->slots[si].last_use_seq < best_seq) {
+                                                best_seq = limits.lrz_tracker->slots[si].last_use_seq;
+                                                chosen = static_cast<int32_t>(si);
+                                            }
+                                        }
+                                    }
+                                    auto &slot = limits.lrz_tracker->slots[chosen];
+                                    st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                               limits.lrz_tracker->slot_bytes, rp,
+                                                               gmem_lrz_state, false, 0u);
+                                    if (st != NM_EMIT_OK) return st;
+                                    if (gmem_lrz_state.active) {
+                                        slot.depth_va = ds.va;
+                                        slot.width = rp.render_width;
+                                        slot.height = rp.render_height;
+                                        slot.pixel_format = ds.pixel_format;
+                                        slot.clear_depth_bits = ds.clear_value[0];
+                                        slot.valid = 1u;
+                                        slot.prev_dir = 0u;
+                                        slot.disable_write_for_rp = 0u;
+                                        slot.color_written_with_z_test = 0u;
+                                        slot.last_use_seq = ++limits.lrz_tracker->seq;
+                                        gmem_lrz_slot = chosen;
+                                        gmem_lrz_state.tracker_slot = chosen;
+                                        gmem_lrz_state.keep_for_next_pass =
+                                            run_hw_vsc &&
+                                            !sDisableCrossPassLrzGmem &&
+                                            (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u &&
+                                            (ds.store_action == NM_STORE_ACTION_STORE);
+                                    } else {
+                                        invalidate_lrz_va(ds.va);
+                                    }
+                                } else if (gmem_lrz_reuse_slot >= 0 &&
+                                           gmem_lrz_reuse_slot < static_cast<int32_t>(NM_PM4_LRZ_MAX_SLOTS)) {
+                                    auto &slot = limits.lrz_tracker->slots[gmem_lrz_reuse_slot];
+                                    st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                               limits.lrz_tracker->slot_bytes, rp,
+                                                               gmem_lrz_state, true,
+                                                               slot.clear_depth_bits);
+                                    if (st != NM_EMIT_OK) return st;
+                                    if (gmem_lrz_state.active) {
+                                        gmem_lrz_slot = gmem_lrz_reuse_slot;
+                                        gmem_lrz_state.tracker_slot = gmem_lrz_reuse_slot;
+                                        gmem_lrz_state.prev_dir = slot.prev_dir;
+                                        gmem_lrz_state.keep_for_next_pass = (ds.store_action == NM_STORE_ACTION_STORE);
+                                        slot.last_use_seq = ++limits.lrz_tracker->seq;
+                                    } else {
+                                        slot.valid = 0u;
+                                    }
+                                }
+                            } else if (rp.has_depth_stencil) {
+                                invalidate_lrz_va(rp.depth_stencil.va);
+                            }
 
                             // G2-1 + OPT-NM1: Append IB2 body (whole, or split after each framebuffer-
                             // fetch bind) and optional SB6_FS_TEX descriptors strictly AFTER
                             // committing this pass to its final segment.
                             uint32_t ib2_word_offset = 0u;
-                            const uint32_t body_word_count = static_cast<uint32_t>(body_batch.words.size());
-                            const bool split_body_for_fb_load =
-                                gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
                             std::vector<GmemBodyChunk> body_chunks;
                             if (split_body_for_fb_load) {
                                 body_chunks = split_body_at_fb_loads();
@@ -4310,13 +4484,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (st != NM_EMIT_OK) return st;
                             }
 
-                            const bool gmem_has_oq = !cur_pass_oq.slots.empty();
-                            // Hardware VSC Binning Pass: run VS-only binning IB2 (zero CP_LOAD_STATE6_FRAG)
-                            // once in BINNING_PASS mode to populate per-tile visibility streams in vsc_bo!
-                            // Skip HW-VSC when occlusion queries are active so ZPASS_DONE never runs in BINNING_PASS.
-                            const bool run_hw_vsc = use_hw_vsc && !gmem_has_oq && !split_body_for_fb_load &&
-                                                    gmem_budget.use_ib2 && body_word_count > 0u &&
-                                                    !binning_body_batch.words.empty();
+                            // Hardware VSC Binning Pass (run_hw_vsc computed above).
                             if (run_hw_vsc) {
                                 uint32_t bin_ib2_offset = 0u;
                                 const uint32_t bin_ib2_count = static_cast<uint32_t>(binning_body_batch.words.size());
@@ -4327,7 +4495,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (st != NM_EMIT_OK) return st;
                                 st = writer.emit_ib2_call(bin_ib2_offset, bin_ib2_count);
                                 if (st != NM_EMIT_OK) return st;
-                                st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va);
+                                st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
                                 if (st != NM_EMIT_OK) return st;
 
                                 const uint64_t vp = g_hw_vsc_passes.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -4397,6 +4565,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
 
+                            if (gmem_lrz_state.active) {
+                                const bool lrz_remained_valid =
+                                    run_hw_vsc ? (bin_lrz_result.valid && gmem_pstate.lrz.valid)
+                                               : (gmem_lrz_is_reuse && gmem_pstate.lrz.valid);
+                                gmem_lrz_state.valid = lrz_remained_valid;
+                                const uint8_t final_dir =
+                                    (run_hw_vsc && bin_lrz_result.prev_dir != 0u)
+                                        ? bin_lrz_result.prev_dir
+                                        : gmem_pstate.lrz.prev_dir;
+                                const bool keep_next = gmem_lrz_state.keep_for_next_pass;
+                                st = emit_sysmem_lrz_end(writer, gmem_lrz_state);
+                                if (st != NM_EMIT_OK) return st;
+                                if (limits.lrz_tracker && gmem_lrz_slot >= 0 &&
+                                    gmem_lrz_slot < static_cast<int32_t>(NM_PM4_LRZ_MAX_SLOTS)) {
+                                    auto &slot = limits.lrz_tracker->slots[gmem_lrz_slot];
+                                    if (keep_next && lrz_remained_valid) {
+                                        slot.valid = 1u;
+                                        slot.prev_dir = final_dir;
+                                        slot.last_use_seq = ++limits.lrz_tracker->seq;
+                                    } else {
+                                        slot.valid = 0u;
+                                    }
+                                }
+                            }
                             // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
                             // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
                             // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
