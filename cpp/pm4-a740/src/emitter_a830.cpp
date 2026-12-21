@@ -1249,9 +1249,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_SET_VERTEX_BUFFERS:
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_BLEND_COLOR:
-            case NM_CMD_SET_GRAPHICS_CONSTANTS:
             case NM_CMD_SET_GRAPHICS_BINDLESS:
-            case NM_CMD_SET_SHADER_UBO:
             case NM_CMD_PRESENT_SCANOUT:
             case NM_CMD_SET_FS_PREFETCH:
             case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
@@ -1259,6 +1257,116 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_SET_DEPTH_BIAS:
             case NM_CMD_SET_VISIBILITY_RESULT:
                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+            case NM_CMD_SET_GRAPHICS_CONSTANTS: {
+                // Phase 2 supports compute-stage (SB6_CS_SHADER == 5) immediate constants & driver
+                // params; graphics stages (VS/FS) stay rejected until Phase 3 per Contract 7.
+                const uint32_t stage = static_cast<uint32_t>(cmd.inline_args[0]);
+                if (stage != 5u) {
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                }
+                const uint32_t dst_off = static_cast<uint32_t>(cmd.inline_args[1]);
+                const bool is_indirect =
+                    (cmd.payload_bytes == 0u && cmd.inline_args[2] != 0ULL && cmd.inline_args[3] != 0ULL);
+                if (is_indirect) {
+                    const uint64_t src_va = cmd.inline_args[2];
+                    const uint32_t num_vec4s = static_cast<uint32_t>(cmd.inline_args[3]);
+                    if (src_va == 0ULL || (src_va & 0x3FULL) != 0ULL ||
+                        (dst_off & 3u) != 0u || (num_vec4s & 3u) != 0u) {
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                    }
+                    if (dst_off >= 512u || num_vec4s > 512u || dst_off + num_vec4s > 512u) {
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                    }
+                    st = writer.ensure_budget(10u, n_bos + 1u, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                    if (st != NM_EMIT_OK) return st;
+                    st = attach_refs_for(ci);
+                    if (st != NM_EMIT_OK) return st;
+                    const auto ls0 = CP_LOAD_STATE6_0(
+                        .dst_off = dst_off,
+                        .state_type = ST6_CONSTANTS,
+                        .state_src = SS6_INDIRECT,
+                        .state_block = SB6_CS_SHADER,
+                        .num_unit = num_vec4s,
+                    );
+                    const uint32_t pkt[3] = {
+                        static_cast<uint32_t>(ls0.value),
+                        static_cast<uint32_t>(src_va & 0xFFFFFFFFu),
+                        static_cast<uint32_t>((src_va >> 32u) & 0xFFFFFFFFu),
+                    };
+                    st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, pkt, 3u);
+                    if (st != NM_EMIT_OK) return st;
+                } else if (cmd.payload_bytes > 0u) {
+                    const uint32_t num_vec4s = (cmd.payload_bytes + 15u) / 16u;
+                    if (dst_off >= 512u || num_vec4s > 512u || dst_off + num_vec4s > 512u) {
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                    }
+                    const uint32_t dwords = num_vec4s * 4u;
+                    st = writer.ensure_budget(10u + dwords, n_bos, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                    if (st != NM_EMIT_OK) return st;
+                    st = attach_refs_for(ci);
+                    if (st != NM_EMIT_OK) return st;
+                    const auto ls0 = CP_LOAD_STATE6_0(
+                        .dst_off = dst_off,
+                        .state_type = ST6_CONSTANTS,
+                        .state_src = SS6_DIRECT,
+                        .state_block = SB6_CS_SHADER,
+                        .num_unit = num_vec4s,
+                    );
+                    std::vector<uint32_t> pkt(3u + dwords, 0u);
+                    pkt[0] = static_cast<uint32_t>(ls0.value);
+                    std::memcpy(pkt.data() + 3u,
+                                batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                cmd.payload_bytes);
+                    st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, pkt.data(),
+                                          static_cast<uint32_t>(pkt.size()));
+                    if (st != NM_EMIT_OK) return st;
+                }
+                break;
+            }
+
+            case NM_CMD_SET_SHADER_UBO: {
+                // Phase 2 supports compute-stage (SB6_CS_SHADER == 5) embedded constant-data UBO;
+                // graphics stages (VS/FS) stay rejected until Phase 3 per Contract 7.
+                const uint32_t stage = static_cast<uint32_t>(cmd.inline_args[0]);
+                if (stage != 5u) {
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                }
+                const uint32_t ubo_idx = static_cast<uint32_t>(cmd.inline_args[1]);
+                const uint64_t ubo_va = cmd.inline_args[2];
+                const uint64_t ubo_bytes = cmd.inline_args[3];
+                if (ubo_idx >= 16u) {
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                }
+                if (ubo_va != 0ULL && ubo_bytes != 0ULL && (ubo_va & 0xFULL) != 0ULL) {
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                }
+                st = writer.ensure_budget(10u, n_bos + 1u, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                if (st != NM_EMIT_OK) return st;
+                st = attach_refs_for(ci);
+                if (st != NM_EMIT_OK) return st;
+                uint32_t ubo0 = 0u, ubo1 = 0u;
+                if (ubo_va != 0ULL && ubo_bytes != 0ULL) {
+                    uint64_t vec4s = (ubo_bytes + 15ULL) / 16ULL;
+                    if (vec4s > 0x7FFFULL) vec4s = 0x7FFFULL;
+                    ubo0 = A6XX_UBO_0_BASE_LO(static_cast<uint32_t>(ubo_va & 0xFFFFFFFFULL));
+                    ubo1 = A6XX_UBO_1_BASE_HI(static_cast<uint32_t>((ubo_va >> 32u) & 0x1FFFFULL)) |
+                           A6XX_UBO_1_SIZE(static_cast<uint32_t>(vec4s));
+                }
+                const auto ls0 = CP_LOAD_STATE6_0(
+                    .dst_off = ubo_idx,
+                    .state_type = ST6_UBO,
+                    .state_src = SS6_DIRECT,
+                    .state_block = SB6_CS_SHADER,
+                    .num_unit = 1u,
+                );
+                const uint32_t pkt[5] = {
+                    static_cast<uint32_t>(ls0.value), 0u, 0u, ubo0, ubo1,
+                };
+                st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, pkt, 5u);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
 
             case NM_CMD_SET_COMPUTE_BINDLESS: {
                 const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);

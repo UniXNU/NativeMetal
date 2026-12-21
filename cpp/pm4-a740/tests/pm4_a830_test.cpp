@@ -432,6 +432,27 @@ void test_full_compute_and_blit(const char *rd_out_path) {
         cmds.push_back(c);
     }
 
+    // 2b. Compute-stage (SB6_CS_SHADER = 5) immediate constants + embedded constant-data UBO
+    {
+        const uint32_t imm[4] = {0x3E003800u, 0x3F800000u, 0x40000000u, 0x0u};
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_SET_GRAPHICS_CONSTANTS;
+        c.inline_args[0] = 5u; // SB6_CS_SHADER
+        c.inline_args[1] = 4u; // dst_off_vec4s
+        append_payload(payload, imm, sizeof(imm), &c.payload_offset, &c.payload_bytes);
+        cmds.push_back(c);
+
+        NmCommandRecord u{};
+        u.opcode = NM_CMD_SET_SHADER_UBO;
+        u.resource_start = 0;
+        u.resource_count = 1;
+        u.inline_args[0] = 5u; // SB6_CS_SHADER
+        u.inline_args[1] = 0u; // ubo_idx
+        u.inline_args[2] = kShaderVa + 256u;
+        u.inline_args[3] = 64u;
+        cmds.push_back(u);
+    }
+
     // 3. Direct compute dispatch with inline push constants
     {
         const uint32_t push_consts[8] = {1u, 2u, 3u, 4u, 0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u};
@@ -954,9 +975,9 @@ void test_contract7_and_negative_validation() {
         NM_CMD_SET_VERTEX_BUFFERS,
         NM_CMD_SET_DEPTH_STENCIL_STATE,
         NM_CMD_SET_BLEND_COLOR,
-        NM_CMD_SET_GRAPHICS_CONSTANTS,
+        NM_CMD_SET_GRAPHICS_CONSTANTS, // stage=0 (VS) rejected; stage=5 (CS) tested above
         NM_CMD_SET_GRAPHICS_BINDLESS,
-        NM_CMD_SET_SHADER_UBO,
+        NM_CMD_SET_SHADER_UBO,         // stage=0 (VS) rejected; stage=5 (CS) tested above
         NM_CMD_PRESENT_SCANOUT,
         NM_CMD_SET_FS_PREFETCH,
         NM_CMD_DRAW_PRIMITIVES_INDIRECT,
