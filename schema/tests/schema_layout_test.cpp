@@ -288,11 +288,64 @@ static void test_abi_v1_1_3d_layouts() {
     assert(nm_command_batch_validate(vfuture.data(), vfuture.size(), 7) == NM_EMIT_ERR_UNSUPPORTED_ABI_VERSION);
 }
 
+static void test_gpu_profiles() {
+    static_assert(sizeof(NmGpuProfile) == 112, "NmGpuProfile == 112B");
+    static_assert(alignof(NmGpuProfile) == 8, "NmGpuProfile align == 8");
+
+    const NmGpuProfile *p740 = nm_gpu_profile_for_chip(NM_ADRENO740_CHIP_ID);
+    const NmGpuProfile *p750 = nm_gpu_profile_for_chip(NM_ADRENO750_CHIP_ID);
+    const NmGpuProfile *p830 = nm_gpu_profile_for_chip(NM_ADRENO830_CHIP_ID);
+    assert(p740 != nullptr && p750 != nullptr && p830 != nullptr);
+    assert(nm_gpu_profile_for_chip(0xDEADBEEFu) == nullptr);
+    assert(nm_gpu_profile_for_chip_or_default(0u) == p740);
+
+    assert(p740->gpu_gen == NM_GPU_GEN_A7XX);
+    assert(p740->gmem_base == NM_ADRENO740_GMEM_BASE);
+    assert(p740->gmem_total_bytes == NM_ADRENO740_GMEM_BYTES);
+    assert(p740->gmem_usable_bytes == NM_ADRENO740_GMEM_USABLE_BYTES);
+    assert(p740->ubwc_version == 4u && p740->highest_bank_bit == 16u);
+    assert(p740->ubwc_swizzle == 6u && p740->macrotile_mode == 1u);
+    assert(nm_is_known_adreno_chip(NM_ADRENO740_CHIP_ID) == 1);
+    assert(nm_is_supported_adreno_chip(NM_ADRENO740_CHIP_ID) == 1);
+
+    assert(p750->gpu_gen == NM_GPU_GEN_A7XX);
+    assert(p750->gmem_usable_bytes == NM_ADRENO750_GMEM_USABLE_BYTES);
+    assert(p750->lrz_active_slots == 8u && p750->lrz_scratch_bytes == 12u * 1024u * 1024u);
+    assert(nm_gpu_profile_has_feature(p750, NM_GPU_FEAT_CONCURRENT_BINNING) == 1);
+    assert(nm_is_supported_adreno_chip(NM_ADRENO750_CHIP_ID) == 1);
+
+    assert(p830->chip_id == NM_ADRENO830_CHIP_ID);
+    assert(p830->gpu_gen == NM_GPU_GEN_A8XX);
+    assert(p830->gmem_base == UINT64_C(0x0000000004000000));
+    assert(p830->gmem_total_bytes == UINT32_C(0x00C00000));
+    assert(p830->gmem_usable_bytes == UINT32_C(0x009CC000));
+    assert(p830->num_ccu == 6u && p830->num_slices == 3u);
+    assert(p830->tile_align_w == 96u && p830->tile_align_h == 32u);
+    assert(p830->tile_max_w == 16416u && p830->tile_max_h == 16384u);
+    assert(p830->ubwc_version == 5u && p830->highest_bank_bit == 16u);
+    assert(p830->ubwc_swizzle == 6u && p830->macrotile_mode == 1u);
+    assert(p830->min_access_length == 32u);
+    assert(p830->scanout_width == 3392u && p830->scanout_height == 2400u);
+    assert(p830->scanout_refresh_hz == 120u && p830->scanout_row_align == 64u);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_DUAL_WAVE_DISPATCH) == 1);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE) == 1);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) == 0);
+    /* Contract 7: A830 profile is known, but execution bits remain gated off in Phase 0. */
+    assert(nm_is_known_adreno_chip(NM_ADRENO830_CHIP_ID) == 1);
+    assert(nm_is_supported_adreno_chip(NM_ADRENO830_CHIP_ID) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PROFILE_KNOWN) == 1);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_AIR_IR3) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_EMIT) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_XNU_SUBMIT) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_GMEM_PLAN) == 0);
+}
+
 int main() {
     test_crc32_vector();
     test_command_batch_validation();
     test_abi_v1_1_3d_layouts();
     test_rpc_frame_validation();
-    std::printf("PASS: C++ schema_layout_test (Contracts 1-5 + ABI v1.1 3D, ASan/UBSan clean)\n");
+    test_gpu_profiles();
+    std::printf("PASS: C++ schema_layout_test (Contracts 1-5 + ABI v1.1 3D + GPU Profiles, ASan/UBSan clean)\n");
     return 0;
 }

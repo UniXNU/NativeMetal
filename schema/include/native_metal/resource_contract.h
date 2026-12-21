@@ -10,20 +10,38 @@
 extern "C" {
 #endif
 
-/* Locked Adreno 740 / 750 hardware constants */
+/* Locked Adreno 740 / 750 / 830 hardware constants */
 #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
 #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
+#define NM_ADRENO830_CHIP_ID              UINT32_C(0x44050001)
 #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
 #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
+#define NM_ADRENO740_GMEM_USABLE_BYTES    UINT32_C(0x002F4000)
+#define NM_ADRENO750_GMEM_BASE            UINT64_C(0x0000000001000000)
+#define NM_ADRENO750_GMEM_BYTES           UINT32_C(3145728)
+#define NM_ADRENO750_GMEM_USABLE_BYTES    UINT32_C(0x002AC000)
+#define NM_ADRENO830_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO830_GMEM_BYTES           UINT32_C(0x00C00000) /* 12 MiB */
+#define NM_ADRENO830_GMEM_USABLE_BYTES    UINT32_C(0x009CC000) /* 12 MiB - 6*(32K+48K+24K+16K+256K) */
 #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)
 #define NM_ADRENO740_VA_SIZE              UINT64_C(0x0000ffff00000000)
 #define NM_ADRENO740_VA_INPUT_BITS        UINT32_C(48)
 #define NM_ADRENO740_PA_OUTPUT_BITS       UINT32_C(40)
 #define NM_ADRENO740_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO830_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
 #define NM_ADRENO740_UBWC_VERSION         UINT32_C(4)
 #define NM_ADRENO740_HIGHEST_BANK_BIT     UINT32_C(16)
 #define NM_ADRENO740_UBWC_SWIZZLE         UINT32_C(6)
 #define NM_ADRENO740_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO830_UBWC_VERSION         UINT32_C(5)
+#define NM_ADRENO830_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO830_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO830_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO830_MIN_ACCESS_LENGTH    UINT32_C(32)
+#define NM_ADRENO830_TILE_ALIGN_W         UINT32_C(96)
+#define NM_ADRENO830_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO830_TILE_MAX_W           UINT32_C(16416)
+#define NM_ADRENO830_TILE_MAX_H           UINT32_C(16384)
 #define NM_ADRENO740_LINEAR_ALIGN_BGRA8   UINT32_C(256)
 #define NM_ADRENO740_LINEAR_ALIGN_RGBA16F UINT32_C(512)
 #define NM_ADRENO740_PAGE_BYTES           UINT32_C(4096)
@@ -33,6 +51,57 @@ extern "C" {
 #define NM_GOP_SCANOUT_REFRESH_HZ         UINT32_C(120)
 #define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(12192)
 #define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(24774144)
+
+#define NM_ADRENO830_SCANOUT_WIDTH        UINT32_C(3392)
+#define NM_ADRENO830_SCANOUT_HEIGHT       UINT32_C(2400)
+#define NM_ADRENO830_SCANOUT_REFRESH_HZ   UINT32_C(120)
+#define NM_ADRENO830_SCANOUT_STRIDE_BYTES UINT32_C(13568)
+#define NM_ADRENO830_SCANOUT_TOTAL_BYTES  UINT32_C(32563200)
+#define NM_ADRENO830_SCANOUT_ROW_ALIGN    UINT32_C(64)
+
+enum NmGpuGen {
+    NM_GPU_GEN_UNKNOWN = 0,
+    NM_GPU_GEN_A7XX    = 7,
+    NM_GPU_GEN_A8XX    = 8,
+};
+
+enum NmGpuFeatureFlags {
+    NM_GPU_FEAT_GMEM_VPC_ATTR_BUF            = 1u << 0,
+    NM_GPU_FEAT_GMEM_VPC_POS_BUF             = 1u << 1,
+    NM_GPU_FEAT_CONCURRENT_BINNING           = 1u << 2,
+    NM_GPU_FEAT_HW_VSC_DEFAULT               = 1u << 3,
+    NM_GPU_FEAT_GENERIC_SYSMEM_CLEAR         = 1u << 4,
+    NM_GPU_FEAT_FLUSH_PER_OVERLAP_OVERWRITE  = 1u << 5,
+    NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV = 1u << 6,
+    NM_GPU_FEAT_LARGE_SYSMEM_CCU             = 1u << 7,
+    NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT       = 1u << 8,
+    NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT      = 1u << 9,
+    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT          = 1u << 10,
+    NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT    = 1u << 11,
+    NM_GPU_FEAT_IOS_FEATURE_SETS_DEFAULT     = 1u << 12,
+    NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT       = 1u << 13,
+    NM_GPU_FEAT_TILED63_MIPS_DEFAULT         = 1u << 14,
+    NM_GPU_FEAT_SMALL_CS_TILE63_DEFAULT      = 1u << 15,
+    NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS = 1u << 16,
+    NM_GPU_FEAT_BINNING_VS_DEFAULT           = 1u << 17,
+    NM_GPU_FEAT_SHORT_PRESENT_IB             = 1u << 18,
+    NM_GPU_FEAT_SCANOUT_UBWC_DIRECT          = 1u << 19,
+    NM_GPU_FEAT_CLIENT_LOW_PRIORITY_DEFAULT  = 1u << 20,
+    NM_GPU_FEAT_SHARED_RT_IOSURFACE_WC       = 1u << 21,
+    NM_GPU_FEAT_DUAL_WAVE_DISPATCH           = 1u << 22,
+    NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE       = 1u << 23,
+};
+
+enum NmGpuSupportFlags {
+    NM_GPU_SUPPORT_PROFILE_KNOWN   = 1u << 0,
+    NM_GPU_SUPPORT_AIR_IR3         = 1u << 1,
+    NM_GPU_SUPPORT_PM4_EMIT        = 1u << 2,
+    NM_GPU_SUPPORT_XNU_SUBMIT      = 1u << 3,
+    NM_GPU_SUPPORT_GMEM_PLAN       = 1u << 4,
+    NM_GPU_SUPPORT_UBWC_DIRECT     = 1u << 5,
+    NM_GPU_SUPPORT_EXECUTION_READY =
+        NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT | NM_GPU_SUPPORT_XNU_SUBMIT,
+};
 
 enum NmBackendKind {
     NM_BACKEND_INVALID    = 0,
@@ -241,6 +310,35 @@ typedef struct NmResourceDescriptor {
     uint32_t stride_bytes;
 } NmResourceDescriptor;
 
+typedef struct NmGpuProfile {
+    uint32_t chip_id;
+    uint32_t gpu_gen;
+    uint64_t gmem_base;
+    uint64_t uche_trap_base;
+    uint32_t gmem_total_bytes;
+    uint32_t gmem_usable_bytes;
+    uint32_t num_ccu;
+    uint32_t num_slices;
+    uint32_t tile_align_w;
+    uint32_t tile_align_h;
+    uint32_t tile_max_w;
+    uint32_t tile_max_h;
+    uint32_t ubwc_version;
+    uint32_t highest_bank_bit;
+    uint32_t ubwc_swizzle;
+    uint32_t macrotile_mode;
+    uint32_t min_access_length;
+    uint32_t lrz_active_slots;
+    uint32_t lrz_scratch_bytes;
+    uint32_t vsc_min_bo_bytes;
+    uint32_t scanout_width;
+    uint32_t scanout_height;
+    uint32_t scanout_refresh_hz;
+    uint32_t scanout_row_align;
+    uint32_t feature_flags;
+    uint32_t support_flags;
+} NmGpuProfile;
+
 #if defined(__cplusplus)
 #define NM_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -277,6 +375,170 @@ NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, pixel_format) == 66, "NmResource
 NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, width) == 68, "NmResourceDescriptor.width");
 NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, height) == 72, "NmResourceDescriptor.height");
 NM_STATIC_ASSERT(offsetof(NmResourceDescriptor, stride_bytes) == 76, "NmResourceDescriptor.stride_bytes");
+
+NM_STATIC_ASSERT(sizeof(NmGpuProfile) == 112, "NmGpuProfile must be 112 bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, chip_id) == 0, "NmGpuProfile.chip_id");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, gpu_gen) == 4, "NmGpuProfile.gpu_gen");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, gmem_base) == 8, "NmGpuProfile.gmem_base");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, uche_trap_base) == 16, "NmGpuProfile.uche_trap_base");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, gmem_total_bytes) == 24, "NmGpuProfile.gmem_total_bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, gmem_usable_bytes) == 28, "NmGpuProfile.gmem_usable_bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, num_ccu) == 32, "NmGpuProfile.num_ccu");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, num_slices) == 36, "NmGpuProfile.num_slices");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, tile_align_w) == 40, "NmGpuProfile.tile_align_w");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, tile_align_h) == 44, "NmGpuProfile.tile_align_h");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, tile_max_w) == 48, "NmGpuProfile.tile_max_w");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, tile_max_h) == 52, "NmGpuProfile.tile_max_h");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, ubwc_version) == 56, "NmGpuProfile.ubwc_version");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, highest_bank_bit) == 60, "NmGpuProfile.highest_bank_bit");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, ubwc_swizzle) == 64, "NmGpuProfile.ubwc_swizzle");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, macrotile_mode) == 68, "NmGpuProfile.macrotile_mode");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, min_access_length) == 72, "NmGpuProfile.min_access_length");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, lrz_active_slots) == 76, "NmGpuProfile.lrz_active_slots");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, lrz_scratch_bytes) == 80, "NmGpuProfile.lrz_scratch_bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, vsc_min_bo_bytes) == 84, "NmGpuProfile.vsc_min_bo_bytes");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, scanout_width) == 88, "NmGpuProfile.scanout_width");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, scanout_height) == 92, "NmGpuProfile.scanout_height");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, scanout_refresh_hz) == 96, "NmGpuProfile.scanout_refresh_hz");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, scanout_row_align) == 100, "NmGpuProfile.scanout_row_align");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, feature_flags) == 104, "NmGpuProfile.feature_flags");
+NM_STATIC_ASSERT(offsetof(NmGpuProfile, support_flags) == 108, "NmGpuProfile.support_flags");
+
+/* Authoritative GPU profile table (A740, A750, A830).
+ * Keep bit-exact parity with `schema/rust/src/resource.rs`. */
+static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
+    static const NmGpuProfile kA740 = {
+        NM_ADRENO740_CHIP_ID,
+        NM_GPU_GEN_A7XX,
+        NM_ADRENO740_GMEM_BASE,
+        NM_ADRENO740_UCHE_TRAP_BASE,
+        NM_ADRENO740_GMEM_BYTES,
+        NM_ADRENO740_GMEM_USABLE_BYTES,
+        UINT32_C(6),
+        UINT32_C(1),
+        UINT32_C(96),
+        UINT32_C(32),
+        UINT32_C(2016),
+        UINT32_C(2032),
+        NM_ADRENO740_UBWC_VERSION,
+        NM_ADRENO740_HIGHEST_BANK_BIT,
+        NM_ADRENO740_UBWC_SWIZZLE,
+        NM_ADRENO740_MACROTILE_MODE,
+        UINT32_C(32),
+        UINT32_C(12),
+        UINT32_C(6 * 1024 * 1024),
+        UINT32_C(0x00602000),
+        NM_GOP_SCANOUT_WIDTH,
+        NM_GOP_SCANOUT_HEIGHT,
+        NM_GOP_SCANOUT_REFRESH_HZ,
+        NM_ADRENO740_LINEAR_ALIGN_BGRA8,
+        (uint32_t)(NM_GPU_FEAT_SCANOUT_UBWC_DIRECT | NM_GPU_FEAT_SHARED_RT_IOSURFACE_WC),
+        (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT |
+                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT),
+    };
+    static const NmGpuProfile kA750 = {
+        NM_ADRENO750_CHIP_ID,
+        NM_GPU_GEN_A7XX,
+        NM_ADRENO750_GMEM_BASE,
+        NM_ADRENO740_UCHE_TRAP_BASE,
+        NM_ADRENO750_GMEM_BYTES,
+        NM_ADRENO750_GMEM_USABLE_BYTES,
+        UINT32_C(6),
+        UINT32_C(1),
+        UINT32_C(96),
+        UINT32_C(32),
+        UINT32_C(2016),
+        UINT32_C(2032),
+        NM_ADRENO740_UBWC_VERSION,
+        NM_ADRENO740_HIGHEST_BANK_BIT,
+        NM_ADRENO740_UBWC_SWIZZLE,
+        NM_ADRENO740_MACROTILE_MODE,
+        UINT32_C(32),
+        UINT32_C(8),
+        UINT32_C(12 * 1024 * 1024),
+        UINT32_C(0x02802000),
+        NM_GOP_SCANOUT_WIDTH,
+        NM_GOP_SCANOUT_HEIGHT,
+        NM_GOP_SCANOUT_REFRESH_HZ,
+        NM_ADRENO740_LINEAR_ALIGN_BGRA8,
+        (uint32_t)(NM_GPU_FEAT_GMEM_VPC_ATTR_BUF | NM_GPU_FEAT_CONCURRENT_BINNING |
+                   NM_GPU_FEAT_HW_VSC_DEFAULT | NM_GPU_FEAT_GENERIC_SYSMEM_CLEAR |
+                   NM_GPU_FEAT_FLUSH_PER_OVERLAP_OVERWRITE | NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV |
+                   NM_GPU_FEAT_LARGE_SYSMEM_CCU | NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT |
+                   NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT | NM_GPU_FEAT_NATIVE_MSAA_DEFAULT |
+                   NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT | NM_GPU_FEAT_IOS_FEATURE_SETS_DEFAULT |
+                   NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT | NM_GPU_FEAT_TILED63_MIPS_DEFAULT |
+                   NM_GPU_FEAT_SMALL_CS_TILE63_DEFAULT | NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS |
+                   NM_GPU_FEAT_BINNING_VS_DEFAULT | NM_GPU_FEAT_SHORT_PRESENT_IB |
+                   NM_GPU_FEAT_SCANOUT_UBWC_DIRECT | NM_GPU_FEAT_CLIENT_LOW_PRIORITY_DEFAULT),
+        (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT |
+                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT),
+    };
+    static const NmGpuProfile kA830 = {
+        NM_ADRENO830_CHIP_ID,
+        NM_GPU_GEN_A8XX,
+        NM_ADRENO830_GMEM_BASE,
+        NM_ADRENO830_UCHE_TRAP_BASE,
+        NM_ADRENO830_GMEM_BYTES,
+        NM_ADRENO830_GMEM_USABLE_BYTES,
+        UINT32_C(6),
+        UINT32_C(3),
+        NM_ADRENO830_TILE_ALIGN_W,
+        NM_ADRENO830_TILE_ALIGN_H,
+        NM_ADRENO830_TILE_MAX_W,
+        NM_ADRENO830_TILE_MAX_H,
+        NM_ADRENO830_UBWC_VERSION,
+        NM_ADRENO830_HIGHEST_BANK_BIT,
+        NM_ADRENO830_UBWC_SWIZZLE,
+        NM_ADRENO830_MACROTILE_MODE,
+        NM_ADRENO830_MIN_ACCESS_LENGTH,
+        UINT32_C(8),
+        UINT32_C(12 * 1024 * 1024),
+        UINT32_C(0x02802000),
+        NM_ADRENO830_SCANOUT_WIDTH,
+        NM_ADRENO830_SCANOUT_HEIGHT,
+        NM_ADRENO830_SCANOUT_REFRESH_HZ,
+        NM_ADRENO830_SCANOUT_ROW_ALIGN,
+        (uint32_t)(NM_GPU_FEAT_GMEM_VPC_ATTR_BUF | NM_GPU_FEAT_GMEM_VPC_POS_BUF |
+                   NM_GPU_FEAT_CONCURRENT_BINNING | NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV |
+                   NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
+                   NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
+                   NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
+        /* Contract 7 (Phase 0): profile parameters frozen; IR3/PM4/XNU/GMEM execution gated off. */
+        (uint32_t)NM_GPU_SUPPORT_PROFILE_KNOWN,
+    };
+    switch (chip_id) {
+        case NM_ADRENO740_CHIP_ID:
+            return &kA740;
+        case NM_ADRENO750_CHIP_ID:
+            return &kA750;
+        case NM_ADRENO830_CHIP_ID:
+            return &kA830;
+        default:
+            return NULL;
+    }
+}
+
+static inline const NmGpuProfile *nm_gpu_profile_for_chip_or_default(uint32_t chip_id) {
+    const NmGpuProfile *p = nm_gpu_profile_for_chip(chip_id);
+    return p ? p : nm_gpu_profile_for_chip(NM_ADRENO740_CHIP_ID);
+}
+
+static inline int nm_gpu_profile_has_feature(const NmGpuProfile *p, uint32_t flag) {
+    return (p != NULL && (p->feature_flags & flag) == flag) ? 1 : 0;
+}
+
+static inline int nm_gpu_profile_supports(const NmGpuProfile *p, uint32_t flag) {
+    return (p != NULL && (p->support_flags & flag) == flag) ? 1 : 0;
+}
+
+static inline int nm_is_known_adreno_chip(uint32_t chip_id) {
+    return nm_gpu_profile_for_chip(chip_id) != NULL ? 1 : 0;
+}
+
+static inline int nm_is_supported_adreno_chip(uint32_t chip_id) {
+    return nm_gpu_profile_supports(nm_gpu_profile_for_chip(chip_id), NM_GPU_SUPPORT_EXECUTION_READY);
+}
 
 #ifdef __cplusplus
 }

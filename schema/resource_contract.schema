@@ -13,17 +13,36 @@
   ],
   "hardware_constants": {
     "ADRENO740_CHIP_ID": "0x43050a01",
+    "ADRENO750_CHIP_ID": "0x43051401",
+    "ADRENO830_CHIP_ID": "0x44050001",
     "ADRENO740_GMEM_BASE": "0x0000000001000000",
     "ADRENO740_GMEM_BYTES": 3145728,
+    "ADRENO740_GMEM_USABLE_BYTES": 3096576,
+    "ADRENO750_GMEM_BASE": "0x0000000001000000",
+    "ADRENO750_GMEM_BYTES": 3145728,
+    "ADRENO750_GMEM_USABLE_BYTES": 2801664,
+    "ADRENO830_GMEM_BASE": "0x0000000004000000",
+    "ADRENO830_GMEM_BYTES": 12582912,
+    "ADRENO830_GMEM_USABLE_BYTES": 10272768,
     "ADRENO740_VA_START": "0x0000000100000000",
     "ADRENO740_VA_SIZE": "0x0000ffff00000000",
     "ADRENO740_VA_INPUT_BITS": 48,
     "ADRENO740_PA_OUTPUT_BITS": 40,
     "ADRENO740_UCHE_TRAP_BASE": "0x0001fffffffff000",
+    "ADRENO830_UCHE_TRAP_BASE": "0x0001fffffffff000",
     "ADRENO740_UBWC_VERSION": 4,
     "ADRENO740_HIGHEST_BANK_BIT": 16,
     "ADRENO740_UBWC_SWIZZLE": 6,
     "ADRENO740_MACROTILE_MODE": 1,
+    "ADRENO830_UBWC_VERSION": 5,
+    "ADRENO830_HIGHEST_BANK_BIT": 16,
+    "ADRENO830_UBWC_SWIZZLE": 6,
+    "ADRENO830_MACROTILE_MODE": 1,
+    "ADRENO830_MIN_ACCESS_LENGTH": 32,
+    "ADRENO830_TILE_ALIGN_W": 96,
+    "ADRENO830_TILE_ALIGN_H": 32,
+    "ADRENO830_TILE_MAX_W": 16416,
+    "ADRENO830_TILE_MAX_H": 16384,
     "ADRENO740_LINEAR_ALIGN_BGRA8": 256,
     "ADRENO740_LINEAR_ALIGN_RGBA16F": 512,
     "ADRENO740_PAGE_BYTES": 4096,
@@ -31,9 +50,63 @@
     "GOP_SCANOUT_HEIGHT": 2032,
     "GOP_SCANOUT_REFRESH_HZ": 120,
     "GOP_SCANOUT_STRIDE_BYTES": 12192,
-    "GOP_SCANOUT_TOTAL_BYTES": 24774144
+    "GOP_SCANOUT_TOTAL_BYTES": 24774144,
+    "ADRENO830_SCANOUT_WIDTH": 3392,
+    "ADRENO830_SCANOUT_HEIGHT": 2400,
+    "ADRENO830_SCANOUT_REFRESH_HZ": 120,
+    "ADRENO830_SCANOUT_STRIDE_BYTES": 13568,
+    "ADRENO830_SCANOUT_TOTAL_BYTES": 32563200,
+    "ADRENO830_SCANOUT_ROW_ALIGN": 64
   },
   "enums": {
+    "NmGpuGen": {
+      "repr": "u32",
+      "values": {
+        "UNKNOWN": 0,
+        "A7XX": 7,
+        "A8XX": 8
+      }
+    },
+    "NmGpuFeatureFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "GMEM_VPC_ATTR_BUF": 1,
+        "GMEM_VPC_POS_BUF": 2,
+        "CONCURRENT_BINNING": 4,
+        "HW_VSC_DEFAULT": 8,
+        "GENERIC_SYSMEM_CLEAR": 16,
+        "FLUSH_PER_OVERLAP_OVERWRITE": 32,
+        "STRICT_UCHE_CLEAN_BEFORE_INV": 64,
+        "LARGE_SYSMEM_CCU": 128,
+        "EARLY_PREAMBLE_DEFAULT": 256,
+        "PREAMBLE_CONSTS_DEFAULT": 512,
+        "NATIVE_MSAA_DEFAULT": 1024,
+        "SCHEDULED_PRESENT_DEFAULT": 2048,
+        "IOS_FEATURE_SETS_DEFAULT": 4096,
+        "SHARED_RT_UBWC_DEFAULT": 8192,
+        "TILED63_MIPS_DEFAULT": 16384,
+        "SMALL_CS_TILE63_DEFAULT": 32768,
+        "REEMIT_CS_CONSTS_ON_BINDLESS": 65536,
+        "BINNING_VS_DEFAULT": 131072,
+        "SHORT_PRESENT_IB": 262144,
+        "SCANOUT_UBWC_DIRECT": 524288,
+        "CLIENT_LOW_PRIORITY_DEFAULT": 1048576,
+        "SHARED_RT_IOSURFACE_WC": 2097152,
+        "DUAL_WAVE_DISPATCH": 4194304,
+        "PVTMEM_DOUBLE_PER_WAVE": 8388608
+      }
+    },
+    "NmGpuSupportFlags": {
+      "repr": "u32",
+      "bitflags": {
+        "PROFILE_KNOWN": 1,
+        "AIR_IR3": 2,
+        "PM4_EMIT": 4,
+        "XNU_SUBMIT": 8,
+        "GMEM_PLAN": 16,
+        "UBWC_DIRECT": 32
+      }
+    },
     "NmBackendKind": {
       "repr": "u32",
       "values": {
@@ -256,6 +329,38 @@
         {"name": "width", "type": "u32", "offset": 68},
         {"name": "height", "type": "u32", "offset": 72},
         {"name": "stride_bytes", "type": "u32", "offset": 76}
+      ]
+    },
+    "NmGpuProfile": {
+      "size": 112,
+      "align": 8,
+      "fields": [
+        {"name": "chip_id", "type": "u32", "offset": 0},
+        {"name": "gpu_gen", "type": "u32", "offset": 4},
+        {"name": "gmem_base", "type": "u64", "offset": 8},
+        {"name": "uche_trap_base", "type": "u64", "offset": 16},
+        {"name": "gmem_total_bytes", "type": "u32", "offset": 24},
+        {"name": "gmem_usable_bytes", "type": "u32", "offset": 28},
+        {"name": "num_ccu", "type": "u32", "offset": 32},
+        {"name": "num_slices", "type": "u32", "offset": 36},
+        {"name": "tile_align_w", "type": "u32", "offset": 40},
+        {"name": "tile_align_h", "type": "u32", "offset": 44},
+        {"name": "tile_max_w", "type": "u32", "offset": 48},
+        {"name": "tile_max_h", "type": "u32", "offset": 52},
+        {"name": "ubwc_version", "type": "u32", "offset": 56},
+        {"name": "highest_bank_bit", "type": "u32", "offset": 60},
+        {"name": "ubwc_swizzle", "type": "u32", "offset": 64},
+        {"name": "macrotile_mode", "type": "u32", "offset": 68},
+        {"name": "min_access_length", "type": "u32", "offset": 72},
+        {"name": "lrz_active_slots", "type": "u32", "offset": 76},
+        {"name": "lrz_scratch_bytes", "type": "u32", "offset": 80},
+        {"name": "vsc_min_bo_bytes", "type": "u32", "offset": 84},
+        {"name": "scanout_width", "type": "u32", "offset": 88},
+        {"name": "scanout_height", "type": "u32", "offset": 92},
+        {"name": "scanout_refresh_hz", "type": "u32", "offset": 96},
+        {"name": "scanout_row_align", "type": "u32", "offset": 100},
+        {"name": "feature_flags", "type": "u32", "offset": 104},
+        {"name": "support_flags", "type": "u32", "offset": 108}
       ]
     }
   }
