@@ -167,19 +167,35 @@ struct NmCompilerContext {
 #ifdef NM_COMPILER_HAS_MESA
 namespace {
 
-static bool lower_push_constant_intr(nir_builder *b, nir_intrinsic_instr *intr, void * /*data*/) {
-    if (intr->intrinsic != nir_intrinsic_load_push_constant) {
-        return false;
+static bool lower_vulkan_io_intr(nir_builder *b, nir_intrinsic_instr *intr, void * /*data*/) {
+    if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+        b->cursor = nir_before_instr(&intr->instr);
+        const int base_dwords = static_cast<int>(nir_intrinsic_base(intr) / 4u);
+        nir_def *dword_off = nir_ushr_imm(b, intr->src[0].ssa, 2);
+        _nir_load_const_ir3_indices idx{};
+        idx.base = base_dwords;
+        nir_def *load = _nir_build_load_const_ir3(b, intr->num_components, intr->def.bit_size,
+                                                  dword_off, idx);
+        nir_def_replace(&intr->def, load);
+        return true;
     }
-    b->cursor = nir_before_instr(&intr->instr);
-    const int base_dwords = static_cast<int>(nir_intrinsic_base(intr) / 4u);
-    nir_def *dword_off = nir_ushr_imm(b, intr->src[0].ssa, 2);
-    _nir_load_const_ir3_indices idx{};
-    idx.base = base_dwords;
-    nir_def *load = _nir_build_load_const_ir3(b, intr->num_components, intr->def.bit_size,
-                                              dword_off, idx);
-    nir_def_replace(&intr->def, load);
-    return true;
+    if (intr->intrinsic == nir_intrinsic_vulkan_resource_index) {
+        b->cursor = nir_before_instr(&intr->instr);
+        nir_def *slot = nir_iadd_imm(b, intr->src[0].ssa, static_cast<int>(nir_intrinsic_binding(intr)));
+        struct _nir_bindless_resource_ir3_indices idx{};
+        idx.desc_set = nir_intrinsic_desc_set(intr);
+        nir_def *handle = _nir_build_bindless_resource_ir3(b, 32, slot, idx);
+        nir_def *res = (intr->def.num_components == 2u)
+                           ? nir_vec2(b, handle, nir_imm_int(b, 0))
+                           : handle;
+        nir_def_replace(&intr->def, res);
+        return true;
+    }
+    if (intr->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+        nir_def_replace(&intr->def, intr->src[0].ssa);
+        return true;
+    }
+    return false;
 }
 
 // Full Mesa SPIR-V/AIR -> NIR lowering pipeline required before ir3_shader_from_nir
@@ -214,7 +230,8 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, nullptr);
     NIR_PASS(_, nir, nir_lower_system_values);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
-        NIR_PASS(_, nir, nir_lower_compute_system_values, nullptr);
+        nir_lower_compute_system_values_options cs_opts{};
+        NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_opts);
         NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                  glsl_get_natural_size_align_bytes);
         NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
@@ -225,7 +242,7 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
              nir_address_format_32bit_index_offset);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
              nir_address_format_32bit_offset);
-    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant_intr,
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vulkan_io_intr,
              nir_metadata_control_flow, nullptr);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
              nir_address_format_64bit_global);
@@ -421,6 +438,11 @@ NmCompilerStatus nm_compiler_compile_spirv_to_ir3(NmCompilerContext *ctx,
     struct spirv_to_nir_options spirv_opts{};
     spirv_opts.environment = NIR_SPIRV_VULKAN;
     spirv_opts.mediump_16bit_alu = (req->flags & NM_COMPILE_FLAG_ALLOW_FP16) != 0;
+    spirv_opts.ubo_addr_format = nir_address_format_32bit_index_offset;
+    spirv_opts.ssbo_addr_format = nir_address_format_32bit_index_offset;
+    spirv_opts.phys_ssbo_addr_format = nir_address_format_64bit_global;
+    spirv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+    spirv_opts.shared_addr_format = nir_address_format_32bit_offset;
     spirv_opts.capabilities = &spirv_caps;
 
     struct nir_spirv_specialization *spec = nullptr;
