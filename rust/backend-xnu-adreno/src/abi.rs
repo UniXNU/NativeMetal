@@ -42,7 +42,11 @@ pub mod method {
     pub const BO_CPU_UNMAP: u32 = 14;
     pub const GET_DEVICE_INFO: u32 = 15;
     pub const BO_IMPORT: u32 = 16;
+    /// UniXNU tunnel selector 17 (`NativeAdrenoAbiPriority`). Collides with Sm8750Gpu `DISPLAY_HOLD`.
     pub const SET_PRIORITY: u32 = 17;
+    /// Sm8750Gpu direct IOKit selector 17 (`NativeAdrenoAbiDisplayHold` -> `NativeAdrenoAbiDisplayHoldReply`).
+    /// Only valid on Direct (`Sm8750Gpu`) transports.
+    pub const DISPLAY_HOLD: u32 = 17;
     pub const NOTE: u32 = 18;
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
@@ -52,7 +56,10 @@ pub mod method {
 pub mod params_flags {
     pub const HOST_IMPORT: u32 = 1;
     pub const OWNED_COHERENT: u32 = 2;
+    /// UniXNU tunnel bit 2: memory pressure. Collides with Sm8750Gpu `GPU_PRIVATE`.
     pub const MEMORY_PRESSURE: u32 = 4;
+    /// Sm8750Gpu direct ABI bit 2 (`NativeAdrenoParamsGpuPrivate`): GPU-private BoAlloc accepted.
+    pub const GPU_PRIVATE: u32 = 4;
     pub const SUBMIT_MANIFEST: u32 = 8;
     pub const SUBMIT_MANIFEST_SEED: u32 = 16;
     pub const STATUS_PAGE: u32 = 32;
@@ -95,6 +102,30 @@ pub mod status_page {
     pub const FLAG_IRQ_RETIRE: u32 = 1 << 0;
     pub const FLAG_POISONED: u32 = 1 << 1;
     pub const FLAG_PREEMPTION: u32 = 1 << 2;
+}
+
+/// Sm8750Gpu read-only shared retired-fence page (`NativeAdrenoFencePageType = 'FN'`, ABI v2).
+pub mod fence_page {
+    pub const MEMORY_TYPE: u32 = 0x464E; // 'FN'
+    pub const MAGIC: u32 = 0x464E_4331; // 'FNC1'
+    pub const VERSION: u32 = 2;
+    pub const FLAG_LOST: u32 = 1 << 0;
+    pub const FLAG_POLLING: u32 = 1 << 1;
+    pub const FLAG_RECOVERING: u32 = 1 << 2;
+}
+
+/// Sm8750Gpu `DisplayHold` selector 17 operations (`DisplayHold.h`).
+pub mod display_hold_op {
+    pub const TAKE_OR_END: u32 = 0;
+    pub const ABANDON: u32 = 1;
+    pub const NOTE_SYNC: u32 = 2;
+}
+
+/// Sm8750Gpu `NativeAdrenoAbiBoAlloc::contiguous` mode flags.
+pub mod bo_alloc_flags {
+    pub const ORDINARY: u32 = 0;
+    pub const CONTIGUOUS: u32 = 1;
+    pub const GPU_PRIVATE: u32 = 4;
 }
 
 pub mod device_flags {
@@ -321,6 +352,34 @@ pub struct NativeAdrenoSharedStatus {
     pub reserved: [u32; 5],
 }
 
+/// Sm8750Gpu read-only shared retired-fence page (24 bytes, mapped via `0x464E` `'FN'` with `kIOMapReadOnly`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiFencePage {
+    pub magic: u32,
+    pub version: u32,
+    pub retired: u32,
+    pub flags: u32,
+    pub epoch: u32,
+    pub reserved: u32,
+}
+
+/// Sm8750Gpu selector 17 `DisplayHold` input record (16 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiDisplayHold {
+    pub ticket: u64,
+    pub op: u32,
+    pub reserved: u32,
+}
+
+/// Sm8750Gpu selector 17 `DisplayHold` reply record (8 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiDisplayHoldReply {
+    pub ticket: u64,
+}
+
 const _: () = {
     assert!(size_of::<NativeAdrenoAbiSubmitAccessLegacy>() == 16);
     assert!(size_of::<NativeAdrenoAbiSubmitAccess>() == 24);
@@ -339,6 +398,9 @@ const _: () = {
     assert!(size_of::<NativeAdrenoAbiSurfaceGenQuery>() == 8);
     assert!(size_of::<NativeAdrenoAbiSurfaceGenReply>() == 8);
     assert!(size_of::<NativeAdrenoSharedStatus>() == 64);
+    assert!(size_of::<NativeAdrenoAbiFencePage>() == 24);
+    assert!(size_of::<NativeAdrenoAbiDisplayHold>() == 16);
+    assert!(size_of::<NativeAdrenoAbiDisplayHoldReply>() == 8);
 };
 
 #[repr(C)]
@@ -571,6 +633,9 @@ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifestFlexHdr {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
 unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
+unsafe impl AbiWirePod for NativeAdrenoAbiFencePage {}
+unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHold {}
+unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHoldReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}
 unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
