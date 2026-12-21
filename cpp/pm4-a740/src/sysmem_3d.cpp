@@ -1054,16 +1054,16 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
     if (init_st != NM_EMIT_OK) return init_st;
 
-    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use A750
+    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use gen3+
     //    hardware generic clear (BLIT_EVENT_CLEAR + CLEAR_MODE_SYSMEM, Mesa has_generic_clear).
-    //    On Adreno 750, eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
+    //    On Adreno 750/830, eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
     //    inside RM6_DIRECT_RENDER as a single hardware resolve group (Step 2.5 below) with
     //    hardware UBWC fast-clear and zero post-clear WFI before 3D draws.
     static const bool sDisableA750GenericClear = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    const bool use_a750_generic_clear = writer.has_generic_clear() && !sDisableA750GenericClear;
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
@@ -1379,9 +1379,9 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
         if (st != NM_EMIT_OK) return st;
     }
     if (emitted_clear) {
-        if (!pass_has_draws && writer.is_a750() && !emitted_ds_clear) {
+        if (!pass_has_draws && writer.has_generic_clear() && !emitted_ds_clear) {
             // Clear-only SYSMEM pass (0 draws): defer A2D->3D CCU flush/invalidate until a
-            // subsequent barrier actually consumes this RT, keeping hot 3 MiB Color CCU intact.
+            // subsequent barrier actually consumes this RT, keeping hot Color CCU intact.
             writer.mark_a2d_clear_dirty(emitted_color_clear, emitted_ds_clear);
         } else {
             NmEmitStatus st = writer.emit_a740_sysmem_clear_sync(emitted_color_clear, emitted_ds_clear);

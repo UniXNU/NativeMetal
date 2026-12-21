@@ -1409,6 +1409,37 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
         check_a830_gmem_carveouts(r8.words, r8.word_count, false);
         check_a830_draw_state_regs(r8.words, r8.word_count);
+        // Adreno 830 inherits a7xx_gen3 has_generic_clear: eligible SYSMEM clears emit
+        // BLIT_EVENT_CLEAR via RB_RESOLVE_OPERATION instead of A2D CP_BLIT.
+        {
+            const char *dis_gc = std::getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
+            const bool gc_disabled = dis_gc && dis_gc[0] != '\0' && dis_gc[0] != '0';
+            bool saw_resolve_op = false;
+            bool saw_a2d_blt = false;
+            for (uint32_t wi = 0; wi < r8.word_count;) {
+                const uint32_t hdr = r8.words[wi];
+                if ((hdr >> 28u) == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+                    if (base <= REG_A6XX_RB_RESOLVE_OPERATION &&
+                        REG_A6XX_RB_RESOLVE_OPERATION < base + cnt) {
+                        saw_resolve_op = true;
+                    }
+                    if (base <= REG_A6XX_RB_A2D_BLT_CNTL &&
+                        REG_A6XX_RB_A2D_BLT_CNTL < base + cnt) {
+                        saw_a2d_blt = true;
+                    }
+                    wi += 1u + cnt;
+                } else if ((hdr >> 28u) == 7u) {
+                    wi += 1u + (hdr & 0x7FFFu);
+                } else {
+                    wi += 1u;
+                }
+            }
+            if (!gc_disabled) {
+                assert(saw_resolve_op && !saw_a2d_blt);
+            }
+        }
         // A830 keeps a CP-loaded constant for one draw only: both loads are replayed, in order,
         // right before the second draw.
         for (const uint32_t blk : {static_cast<uint32_t>(SB6_VS_SHADER), static_cast<uint32_t>(SB6_FS_SHADER)}) {

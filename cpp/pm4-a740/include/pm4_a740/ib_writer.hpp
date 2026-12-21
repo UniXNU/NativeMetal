@@ -687,6 +687,9 @@ public:
     // stricter side of every choice.
     [[nodiscard]] bool has_ubwc_coherency_quirk() const { return is_a750() || is_a8xx(); }
     [[nodiscard]] bool has_abs_bin_mask() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_generic_clear() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_concurrent_resolve() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_subpass_fence() const { return is_a750() || is_a8xx(); }
     // CP_ALWAYS_ON_COUNTER (19.2 MHz) for CP_REG_TO_MEM timestamps: 0x980 on A6XX/A7XX, 0x8e7 on
     // A8XX (Turnip reads it as __CP_ALWAYS_ON_COUNTER<CHIP>).
     [[nodiscard]] uint32_t cp_always_on_counter_reg() const {
