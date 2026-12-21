@@ -26,6 +26,7 @@ fn main() {
         "gmem_a740.cpp",
         "ubwc_a740.cpp",
         "descriptors_a740.cpp",
+        "descriptors_a830.cpp",
     ];
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());

@@ -37,12 +37,13 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
             run_args.append(str(GOLDEN_IR3_DIR))
         subprocess.run(run_args, check=True)
 
-        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, gmem_a740.h, and ubwc_a740.h
+        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, descriptors_a830.h, gmem_a740.h, and ubwc_a740.h
         c_check = Path(td) / "c11_cabi_check.c"
         c_check.write_text(
             '#include "compiler_shim/compiler_shim_cabi.h"\n'
             '#include "pm4_a740/pm4_a740_cabi.h"\n'
             '#include "pm4_a740/descriptors_a740.h"\n'
+            '#include "pm4_a740/descriptors_a830.h"\n'
             '#include "pm4_a740/gmem_a740.h"\n'
             '#include "pm4_a740/ubwc_a740.h"\n'
             "int main(void) { return 0; }\n"
@@ -100,6 +101,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a830.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
             "-o",
             str(bin_path),
@@ -677,8 +679,40 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         )
 
 
+def run_descriptors_a830_tests(repo_root: Path) -> None:
+    pm4_dir = repo_root / "cpp/pm4-a740"
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "descriptors_a830_test"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-missing-field-initializers",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            f"-I{pm4_dir / 'include'}",
+            f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+            str(pm4_dir / "src/ib_writer.cpp"),
+            str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a830.cpp"),
+            str(pm4_dir / "tests/descriptors_a830_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path)], check=True)
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
+    run_descriptors_a830_tests(repo_root)
     run_pm4_a740_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0

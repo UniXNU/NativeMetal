@@ -35,6 +35,7 @@ PM4_SOURCES = (
     "src/gmem_a740.cpp",
     "src/ubwc_a740.cpp",
     "src/descriptors_a740.cpp",
+    "src/descriptors_a830.cpp",
 )
 
 AIR_SOURCES = (
