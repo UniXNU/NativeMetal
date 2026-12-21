@@ -2113,79 +2113,91 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
 
     // A non-binning bind of a pipeline with prebuilt state (SDS) writes only the pipeline's dynamic
     // registers (`emit_render_pipeline_state_dynamic`): one CP_CONTEXT_REG_BUNCH, then single
-    // register PKT4s. They are a function of the bind payload alone (and of the chip, fixed for the
-    // batch), yet computing them means deriving most of the program state. A pass that keeps
-    // switching between a few pipelines would redo that for every bind, so the register writes of
-    // the last few payloads are kept and replayed through the same IbWriter calls: the IB words and
-    // every writer side effect are those of the original calls.
-    constexpr uint32_t kSdsDynamicMaxBunch = 16u;
-    constexpr uint32_t kSdsDynamicMaxRegs = 16u;
-    struct SdsDynamicRegs {
+    // register PKT4s, plus small scalar metadata derived from the bind payload. They are a function
+    // of the bind payload alone (and of the chip, fixed for the batch), yet computing them means
+    // copying ~600 B of payload structs and deriving most of the program state. A pass that keeps
+    // switching between a few pipelines (whose wire payloads are deduplicated to the same offset by
+    // metal-plan) replays the pre-validated register words directly through `emit_reg_words` and
+    // applies the cached scalars with zero payload copies or memcmps.
+    constexpr uint32_t kSdsDynamicMaxWords = 64u;
+    struct SdsDynamicEntry {
         uint32_t payload_off = 0u;
         uint32_t payload_len = 0u; // 0: empty slot
-        uint32_t bunch_count = 0u;
-        uint32_t reg_count = 0u;
-        std::pair<uint32_t, uint32_t> bunch[kSdsDynamicMaxBunch];
-        std::pair<uint32_t, uint32_t> regs[kSdsDynamicMaxRegs];
+        uint32_t raw_count = 0u;
+        uint32_t raw_words[kSdsDynamicMaxWords];
+        uint32_t vs_sideband_cnt = 0u;
+        uint32_t cull_mode = 0u;
+        uint32_t vs_dp_offset = 0u;
+        uint32_t vs_dp_dwords = 0u;
+        bool reads_fb = false;
+        bool front_cw = false;
+        bool pipe_has_a2c_or_ss = false;
+        bool pipe_base_lz_no_s8 = false;
+        bool lrz_fs_kill = false;
+        bool lrz_sample_shading = false;
+        bool lrz_a2c = false;
+        bool lrz_blend_or_partial = false;
+        bool lrz_any_color_written = false;
     };
-    constexpr uint32_t kSdsDynamicSlots = 4u;
-    SdsDynamicRegs sds_dynamic_regs[kSdsDynamicSlots]{};
+    constexpr uint32_t kSdsDynamicSlots = 8u;
+    SdsDynamicEntry sds_dynamic_cache[kSdsDynamicSlots]{};
     uint32_t sds_dynamic_next = 0u;
-    auto emit_sds_pipeline_dynamic = [&](IbWriter &w, const NmCommandRecord &c, const uint8_t *pipe_ptr,
-                                         const NmRenderPipelinePayload &pl,
-                                         const NmRenderPipelineMrtExtPayload *mrt,
-                                         const NmRenderPipelineLinkageExtPayload *link,
-                                         const NmRenderPipelineExt2Payload *ext2) -> NmEmitStatus {
+    auto find_sds_dynamic = [&](const NmCommandRecord &c, const uint8_t *pipe_ptr) -> const SdsDynamicEntry * {
         const uint8_t *payloads = batch_bytes + hdr.payload_offset;
-        for (const SdsDynamicRegs &e : sds_dynamic_regs) {
-            if (e.payload_len != c.payload_bytes ||
-                (e.payload_off != c.payload_offset &&
-                 std::memcmp(payloads + e.payload_off, pipe_ptr, c.payload_bytes) != 0)) {
-                continue;
+        for (const SdsDynamicEntry &e : sds_dynamic_cache) {
+            if (e.payload_len == c.payload_bytes &&
+                (e.payload_off == c.payload_offset ||
+                 std::memcmp(payloads + e.payload_off, pipe_ptr, c.payload_bytes) == 0)) {
+                return &e;
             }
-            NmEmitStatus s = w.emit_context_reg_bunch(e.bunch, e.bunch_count);
-            for (uint32_t i = 0; s == NM_EMIT_OK && i < e.reg_count; ++i) {
-                fd_reg_pair r{};
-                r.reg = e.regs[i].first;
-                r.value = e.regs[i].second;
-                s = w.emit_reg32(r);
-            }
-            return s;
         }
-        const uint32_t start = w.word_count();
-        const uint32_t segments = w.segment_count();
-        const NmEmitStatus s = emit_render_pipeline_state_dynamic(w, pl, mrt, link, ext2, false);
-        if (s != NM_EMIT_OK || c.payload_bytes == 0u || w.segment_count() != segments) return s;
-        // Read the writes back: CP_CONTEXT_REG_BUNCH(reg, value pairs), then PKT4(reg, 1 value)s.
-        // Anything else is left uncached.
-        SdsDynamicRegs e{};
+        return nullptr;
+    };
+    auto record_sds_dynamic = [&](const IbWriter &w, uint32_t start, uint32_t segments,
+                                  const NmCommandRecord &c,
+                                  bool reads_fb, uint32_t vs_sideband_cnt, uint32_t cull_mode,
+                                  bool front_cw, uint32_t vs_dp_offset, uint32_t vs_dp_dwords,
+                                  bool pipe_has_a2c_or_ss, bool pipe_base_lz_no_s8,
+                                  bool lrz_fs_kill, bool lrz_sample_shading, bool lrz_a2c,
+                                  bool lrz_blend_or_partial, bool lrz_any_color_written) {
+        if (c.payload_bytes == 0u || w.segment_count() != segments) return;
         const uint32_t *words = w.word_data() + start;
         const uint32_t n = w.word_count() - start;
-        if (n == 0u) return s;
+        if (n == 0u || n > kSdsDynamicMaxWords) return;
+        // Verify the recorded slice is strictly CP_CONTEXT_REG_BUNCH + PKT4(1) register writes
+        // so replaying via emit_reg_words has identical IbWriter side effects.
         const uint32_t bunch_dw = words[0] & 0x3FFFu;
-        if (bunch_dw == 0u || (bunch_dw & 1u) != 0u || bunch_dw / 2u > kSdsDynamicMaxBunch ||
-            1u + bunch_dw > n ||
+        if (bunch_dw == 0u || (bunch_dw & 1u) != 0u || 1u + bunch_dw > n ||
             words[0] != pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                      static_cast<uint16_t>(bunch_dw))) {
-            return s;
-        }
-        e.bunch_count = bunch_dw / 2u;
-        for (uint32_t i = 0; i < e.bunch_count; ++i) {
-            e.bunch[i] = {words[1u + 2u * i], words[2u + 2u * i]};
+            return;
         }
         for (uint32_t p = 1u + bunch_dw; p < n; p += 2u) {
             const uint32_t reg = (words[p] >> 8u) & 0x7FFFFu;
-            if (p + 1u >= n || e.reg_count == kSdsDynamicMaxRegs || reg == 0u || reg > 0xFFFFu ||
+            if (p + 1u >= n || reg == 0u || reg > 0xFFFFu ||
                 words[p] != pm4_pkt4_hdr(static_cast<uint16_t>(reg), 1u)) {
-                return s;
+                return;
             }
-            e.regs[e.reg_count++] = {reg, words[p + 1u]};
         }
+        SdsDynamicEntry &e = sds_dynamic_cache[sds_dynamic_next];
         e.payload_off = c.payload_offset;
         e.payload_len = c.payload_bytes;
-        sds_dynamic_regs[sds_dynamic_next] = e;
+        e.raw_count = n;
+        std::memcpy(e.raw_words, words, n * sizeof(uint32_t));
+        e.vs_sideband_cnt = vs_sideband_cnt;
+        e.cull_mode = cull_mode;
+        e.vs_dp_offset = vs_dp_offset;
+        e.vs_dp_dwords = vs_dp_dwords;
+        e.reads_fb = reads_fb;
+        e.front_cw = front_cw;
+        e.pipe_has_a2c_or_ss = pipe_has_a2c_or_ss;
+        e.pipe_base_lz_no_s8 = pipe_base_lz_no_s8;
+        e.lrz_fs_kill = lrz_fs_kill;
+        e.lrz_sample_shading = lrz_sample_shading;
+        e.lrz_a2c = lrz_a2c;
+        e.lrz_blend_or_partial = lrz_blend_or_partial;
+        e.lrz_any_color_written = lrz_any_color_written;
         sds_dynamic_next = (sds_dynamic_next + 1u) % kSdsDynamicSlots;
-        return s;
     };
 
     // Shared render-pass inner command emitter used for both direct Sysmem emission
@@ -2408,14 +2420,159 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     c.payload_bytes == pstate.last_pipe_len &&
                     pstate.last_sds_va == eff_sds_va &&
                     pstate.last_sds_dwords == eff_sds_dwords &&
-                    std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
-                                c.payload_bytes) == 0) {
+                    (c.payload_offset == pstate.last_pipe_off ||
+                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
+                                 c.payload_bytes) == 0)) {
                     if (prof_is_armed()) pstate.dstat.pipe_skipped++;
                     if (!record_only) {
                         rs = attach_refs_for(idx);
                         if (rs != NM_EMIT_OK) return rs;
                     }
                     return NM_EMIT_OK;
+                }
+                const bool in_per_draw_sds =
+                    record_only && pstate.per_draw_sds != nullptr && !pstate.binning_only;
+                if (!pstate.binning_only && eff_sds_va != 0ULL && !prof_is_armed()) {
+                    if (const SdsDynamicEntry *hit = find_sds_dynamic(c, cur_pipe_ptr)) {
+                        const bool reads_fb = hit->reads_fb;
+                        if (!record_only) {
+                            const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+                            const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+                            const uint32_t pipe_budget = 96u + fb_load_budget + oq_z_budget;
+                            rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel,
+                                                          NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = attach_refs_for(idx);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        pstate.cur_pipe_reads_fb = reads_fb;
+                        if (pstate.last_sds_va != eff_sds_va || pstate.last_sds_dwords != eff_sds_dwords) {
+                            rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        rs = dst_writer.emit_reg_words(hit->raw_words, hit->raw_count);
+                        if (rs != NM_EMIT_OK) return rs;
+                        pstate.last_sds_va = eff_sds_va;
+                        pstate.last_sds_dwords = eff_sds_dwords;
+                        if (pstate.ds_is_s8_only) {
+                            rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = A6XX_LATE_Z));
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = dst_writer.emit_reg32(RB_RENDER_CNTL(
+                                CHIP, .fs_disable = false, .raster_mode = TYPE_TILED, .raster_direction = LR_TB));
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = dst_writer.emit_reg32(GRAS_SU_RENDER_CNTL(CHIP, .fs_disable = false));
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = dst_writer.emit_reg32(SP_RENDER_CNTL(CHIP, .fs_disable = false));
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        const bool pipe_has_a2c_or_ss = hit->pipe_has_a2c_or_ss;
+                        const bool pipe_base_lz = pstate.ds_is_s8_only || hit->pipe_base_lz_no_s8;
+                        pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
+                        pstate.pipe_base_late_z = pipe_base_lz;
+                        if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+                            rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = A6XX_LATE_Z));
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        std::memset(pstate.last_ubo_valid, 0, sizeof(pstate.last_ubo_valid));
+                        pstate.sds_ubo_dirty_mask[0] = 0u;
+                        pstate.sds_ubo_dirty_mask[1] = 0u;
+                        if (in_per_draw_sds) {
+                            auto &ctx = *pstate.per_draw_sds;
+                            if (ctx.pf_group_active) {
+                                rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidPrefetch);
+                                if (rs != NM_EMIT_OK) return rs;
+                                ctx.pf_group_active = false;
+                            }
+                            if (ctx.vi_group_active) {
+                                rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidViFull);
+                                if (rs != NM_EMIT_OK) return rs;
+                                rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidViBufs);
+                                if (rs != NM_EMIT_OK) return rs;
+                                ctx.vi_group_active = false;
+                            }
+                            rs = ctx.disable_ubo_and_const_groups(dst_writer);
+                            if (rs != NM_EMIT_OK) return rs;
+                            if (reads_fb && ctx.bl1_group_active) {
+                                rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidBl1);
+                                if (rs != NM_EMIT_OK) return rs;
+                                ctx.bl1_group_active = false;
+                                if (pstate.last_bl_valid[1]) {
+                                    rs = emit_graphics_bindless(dst_writer, 1u, pstate.last_bl_va[1], true);
+                                    if (rs != NM_EMIT_OK) return rs;
+                                }
+                            }
+                        }
+                        if (reads_fb) {
+                            if (pstate.fb_load_offsets != nullptr) {
+                                dst_writer.break_sds_coalesce();
+                                pstate.fb_load_offsets->push_back(dst_writer.word_count());
+                            } else if (pstate.fb_tex_count > 0u) {
+                                rs = dst_writer.emit_fs_tex_indirect_load(pstate.fb_tex_desc_off, pstate.fb_tex_count);
+                                if (rs != NM_EMIT_OK) return rs;
+                            }
+                        }
+                        if (!record_only) {
+                            const bool want_flush =
+                                pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                            if (want_flush != pstate.single_prim_flush_active) {
+                                const auto gras_sc = GRAS_SC_CNTL(
+                                    CHIP,
+                                    .single_prim_mode = want_flush ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+                                    .raster_mode = TYPE_TILED,
+                                    .raster_direction = LR_TB,
+                                    .sequenced_thread_distribution = DIST_SCREEN_COORD,
+                                    .ccusinglecachelinesize = 2,
+                                );
+                                rs = dst_writer.emit_reg32(gras_sc);
+                                if (rs != NM_EMIT_OK) return rs;
+                                dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
+                                pstate.single_prim_flush_active = want_flush;
+                            }
+                        }
+                        pstate.pipe_bound = true;
+                        pstate.vs_sideband_cnt = hit->vs_sideband_cnt;
+                        pstate.cull_mode = hit->cull_mode;
+                        pstate.front_cw = hit->front_cw;
+                        pstate.vs_dp_offset = hit->vs_dp_offset;
+                        pstate.vs_dp_dwords = hit->vs_dp_dwords;
+                        pstate.bin_vfd_active = false;
+                        pstate.bin_vfd_attr_count = 0u;
+                        pstate.last_pipe_valid = true;
+                        pstate.last_pipe_off = c.payload_offset;
+                        pstate.last_pipe_len = c.payload_bytes;
+                        pstate.last_dbias_valid = false;
+                        pstate.last_pf_valid = false;
+                        pstate.last_vi_valid = false;
+                        pstate.last_vs_dp_valid = false;
+                        if (pstate.lrz.active || (pstate.has_depth_plane && !pstate.ds_is_s8_only)) {
+                            pstate.lrz.pipe_force_late_z =
+                                pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
+                            pstate.lrz.pipe_fs_kill_fragments = hit->lrz_fs_kill;
+                            pstate.lrz.pipe_sample_shading = hit->lrz_sample_shading;
+                            pstate.lrz.pipe_alpha_to_coverage = hit->lrz_a2c;
+                            pstate.lrz.has_depth_plane = pstate.has_depth_plane;
+                            pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
+                            pstate.lrz.last_z_mode_valid = true;
+                            pstate.lrz.last_z_mode = static_cast<uint32_t>(
+                                (pstate.ds_is_s8_only || pstate.lrz.pipe_force_late_z ||
+                                 pstate.lrz.pipe_fs_kill_fragments || pstate.lrz.pipe_alpha_to_coverage)
+                                    ? A6XX_LATE_Z
+                                    : A6XX_EARLY_Z);
+                            if (pstate.has_depth_plane && !pstate.ds_is_s8_only) {
+                                pstate.lrz.zmode_dirty = true;
+                            }
+                            if (pstate.lrz.active) {
+                                pstate.lrz.pipe_blend_reads_or_partial = hit->lrz_blend_or_partial;
+                                pstate.lrz.pipe_all_color_writes_skipped = !hit->lrz_any_color_written;
+                                pstate.lrz.dirty = true;
+                            }
+                        }
+                        return NM_EMIT_OK;
+                    }
                 }
                 if (prof_is_armed()) {
                     pstate.dstat.pipe_emitted++;
@@ -2459,8 +2616,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 pstate.cur_pipe_reads_fb = reads_fb;
-                const bool in_per_draw_sds =
-                    record_only && pstate.per_draw_sds != nullptr && !pstate.binning_only;
+                uint32_t sds_dyn_start = 0u;
+                uint32_t sds_dyn_segments = 0u;
+                bool sds_dyn_emitted = false;
                 if (pstate.binning_only) {
                     // BINNING_PASS (CP_SET_MODE=1): NEVER bind combined VS+FS SDS or enable FS state.
                     // 1. Prefer stripped position-only VS SDS (NmRenderPipelineBinningExtPayload).
@@ -2505,9 +2663,12 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         if (rs != NM_EMIT_OK) return rs;
                         if (prof_is_armed()) pstate.dstat.sds_emitted++;
                     }
-                    rs = emit_sds_pipeline_dynamic(dst_writer, c, cur_pipe_ptr, rp_pl, mrt_ext_ptr, link_ext_ptr,
-                                                   ext2_ptr);
+                    sds_dyn_start = dst_writer.word_count();
+                    sds_dyn_segments = dst_writer.segment_count();
+                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
+                                                            false);
                     if (rs != NM_EMIT_OK) return rs;
+                    sds_dyn_emitted = true;
                     pstate.last_sds_va = eff_sds_va;
                     pstate.last_sds_dwords = eff_sds_dwords;
                 } else {
@@ -2726,6 +2887,48 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         pstate.lrz.dirty = true;
                     }
                 }
+                if (sds_dyn_emitted) {
+                    const bool lrz_fs_kill =
+                        (link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_FS_HAS_KILL) != 0u) ||
+                        valid_r(pipe_m_reg);
+                    const bool lrz_ss =
+                        link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u);
+                    const bool lrz_a2c =
+                        ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
+                    const bool pipe_base_lz_no_s8 =
+                        (link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u)) ||
+                        valid_r(pipe_d_reg) || valid_r(pipe_m_reg) || valid_r(pipe_s_reg);
+                    bool blend_or_partial = false;
+                    bool any_color_written = false;
+                    if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
+                        const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
+                        for (uint32_t mi = 0u; mi < mc; ++mi) {
+                            const auto &m = mrt_ext_ptr->mrts[mi];
+                            if (m.pixel_format == NM_FMT_NONE) continue;
+                            const uint8_t wm = m.color_write_mask & 0xFu;
+                            if (wm != 0u) {
+                                any_color_written = true;
+                                if (m.blend_enable != 0u || wm != 0xFu) {
+                                    blend_or_partial = true;
+                                }
+                            }
+                        }
+                    } else if (rp_pl.mrt0_format != NM_FMT_NONE) {
+                        const uint32_t wm = rp_pl.color_write_mask & 0xFu;
+                        if (wm != 0u) {
+                            any_color_written = true;
+                            if (rp_pl.blend_enable != 0u || wm != 0xFu) {
+                                blend_or_partial = true;
+                            }
+                        }
+                    }
+                    record_sds_dynamic(dst_writer, sds_dyn_start, sds_dyn_segments, c,
+                                       reads_fb, pstate.vs_sideband_cnt, pstate.cull_mode,
+                                       pstate.front_cw, pstate.vs_dp_offset, pstate.vs_dp_dwords,
+                                       pipe_has_a2c_or_ss, pipe_base_lz_no_s8,
+                                       lrz_fs_kill, lrz_ss, lrz_a2c,
+                                       blend_or_partial, any_color_written);
+                }
                 return NM_EMIT_OK;
             }
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
@@ -2745,13 +2948,19 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (count == 0u || count > 16u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NmViewportScissorPayload vps[16]{};
-                std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
+                if (__builtin_expect(count == 1u, 1)) {
+                    NmViewportScissorPayload vp1;
+                    std::memcpy(&vp1, cur_vp_ptr, sizeof(vp1));
+                    rs = emit_viewports_scissors_state(dst_writer, &vp1, 1u, pstate.rt_w, pstate.rt_h);
+                } else {
+                    NmViewportScissorPayload vps[16];
+                    std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+                    rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
+                }
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
                     pstate.last_vp_valid = true;

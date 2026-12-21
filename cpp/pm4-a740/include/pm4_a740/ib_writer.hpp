@@ -534,6 +534,21 @@ public:
     }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    // Emit pre-validated register-write packets (PKT4 / CP_CONTEXT_REG_BUNCH only; no draw/barrier
+    // side effects). Preserves exact IbWriter state transitions of emitting those packets individually.
+    inline NmEmitStatus emit_reg_words(const uint32_t *words, uint32_t count) {
+        if (__builtin_expect(count == 0u, 0)) {
+            return NM_EMIT_OK;
+        }
+        if (__builtin_expect(!words, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        const NmEmitStatus st = claim_ib1_words(count);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        append_claimed_words(words, count);
+        return NM_EMIT_OK;
+    }
     inline NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
         if (__builtin_expect(count == 0u, 0)) {
             return NM_EMIT_OK;

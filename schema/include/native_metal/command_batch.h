@@ -913,52 +913,112 @@ static inline NmEmitStatus nm_command_batch_validate_opts(const uint8_t *batch_b
         }
     }
 
+    const int aligned8 = (((uintptr_t)batch_bytes) & 7u) == 0u;
+
     /* Validate every resource's address_space_generation and VA bounds. */
-    for (uint32_t i = 0; i < hdr.resource_count; ++i) {
-        NmResourceDescriptor desc;
-        memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc), sizeof(desc));
-        if (desc.token.id == 0) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+    if (aligned8) {
+        const NmResourceDescriptor *res_arr =
+            (const NmResourceDescriptor *)(const void *)(batch_bytes + hdr.resources_offset);
+        for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+            const NmResourceDescriptor *desc = &res_arr[i];
+            if (desc->token.id == 0) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if (desc->gpu_addr.va > UINT64_MAX - desc->gpu_addr.size_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (desc->gpu_addr.address_space_generation != hdr.address_space_generation) {
+                return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+            }
         }
-        if (desc.gpu_addr.va > UINT64_MAX - desc.gpu_addr.size_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-        }
-        if (desc.gpu_addr.address_space_generation != hdr.address_space_generation) {
-            return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+    } else {
+        for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+            NmResourceDescriptor desc;
+            memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc), sizeof(desc));
+            if (desc.token.id == 0) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if (desc.gpu_addr.va > UINT64_MAX - desc.gpu_addr.size_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (desc.gpu_addr.address_space_generation != hdr.address_space_generation) {
+                return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+            }
         }
     }
 
     /* Validate command resource slices and payload ranges. */
-    for (uint32_t i = 0; i < hdr.command_count; ++i) {
-        NmCommandRecord cmd;
-        memcpy(&cmd, batch_bytes + hdr.commands_offset + (size_t)i * sizeof(cmd), sizeof(cmd));
-        uint64_t res_end = (uint64_t)cmd.resource_start + (uint64_t)cmd.resource_count;
-        if (res_end > (uint64_t)hdr.resource_count) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    if (aligned8) {
+        const NmCommandRecord *cmd_arr =
+            (const NmCommandRecord *)(const void *)(batch_bytes + hdr.commands_offset);
+        const uint64_t max_res = (uint64_t)hdr.resource_count;
+        const uint64_t max_pay = (uint64_t)hdr.payload_bytes;
+        for (uint32_t i = 0; i < hdr.command_count; ++i) {
+            const NmCommandRecord *cmd = &cmd_arr[i];
+            uint64_t res_end = (uint64_t)cmd->resource_start + (uint64_t)cmd->resource_count;
+            if (res_end > max_res) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            uint64_t pay_end = (uint64_t)cmd->payload_offset + (uint64_t)cmd->payload_bytes;
+            if (pay_end > max_pay) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
         }
-        uint64_t pay_end = (uint64_t)cmd.payload_offset + (uint64_t)cmd.payload_bytes;
-        if (pay_end > (uint64_t)hdr.payload_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    } else {
+        for (uint32_t i = 0; i < hdr.command_count; ++i) {
+            NmCommandRecord cmd;
+            memcpy(&cmd, batch_bytes + hdr.commands_offset + (size_t)i * sizeof(cmd), sizeof(cmd));
+            uint64_t res_end = (uint64_t)cmd.resource_start + (uint64_t)cmd.resource_count;
+            if (res_end > (uint64_t)hdr.resource_count) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            uint64_t pay_end = (uint64_t)cmd.payload_offset + (uint64_t)cmd.payload_bytes;
+            if (pay_end > (uint64_t)hdr.payload_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
         }
     }
 
     /* Validate reloc indices, overflow-safe VA arithmetic, and offsets. */
-    for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
-        NmRelocEntry reloc;
-        memcpy(&reloc, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc), sizeof(reloc));
-        if (reloc.command_index >= hdr.command_count || reloc.resource_index >= hdr.resource_count) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    if (aligned8) {
+        const NmRelocEntry *reloc_arr =
+            (const NmRelocEntry *)(const void *)(batch_bytes + hdr.relocs_offset);
+        const NmResourceDescriptor *res_arr =
+            (const NmResourceDescriptor *)(const void *)(batch_bytes + hdr.resources_offset);
+        for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+            const NmRelocEntry *reloc = &reloc_arr[i];
+            if (reloc->command_index >= hdr.command_count || reloc->resource_index >= hdr.resource_count) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            const NmResourceDescriptor *desc = &res_arr[reloc->resource_index];
+            if (reloc->offset_in_resource > desc->gpu_addr.size_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (reloc->offset_in_resource > UINT64_MAX - desc->gpu_addr.va) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (desc->gpu_addr.va + reloc->offset_in_resource != reloc->expected_va) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
         }
-        NmResourceDescriptor desc;
-        memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)reloc.resource_index * sizeof(desc), sizeof(desc));
-        if (reloc.offset_in_resource > desc.gpu_addr.size_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-        }
-        if (reloc.offset_in_resource > UINT64_MAX - desc.gpu_addr.va) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-        }
-        if (desc.gpu_addr.va + reloc.offset_in_resource != reloc.expected_va) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+    } else {
+        for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+            NmRelocEntry reloc;
+            memcpy(&reloc, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc), sizeof(reloc));
+            if (reloc.command_index >= hdr.command_count || reloc.resource_index >= hdr.resource_count) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            NmResourceDescriptor desc;
+            memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)reloc.resource_index * sizeof(desc), sizeof(desc));
+            if (reloc.offset_in_resource > desc.gpu_addr.size_bytes) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (reloc.offset_in_resource > UINT64_MAX - desc.gpu_addr.va) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            if (desc.gpu_addr.va + reloc.offset_in_resource != reloc.expected_va) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
         }
     }
 
