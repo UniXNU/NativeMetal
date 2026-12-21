@@ -10,6 +10,7 @@
 #include "sysmem_3d_a830.hpp"
 
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/ubwc_a830.h"
 
 #include <algorithm>
 #include <bit>
@@ -382,7 +383,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                         enum adreno_2d_ifmt ifmt, enum a6xx_tile_mode tile,
                                         bool srgb, bool half_prec,
                                         enum adreno_2d_output_ifmt_type out_ifmt,
-                                        const uint32_t clear_dw[4], bool use_scissor) -> NmEmitStatus {
+                                        const uint32_t clear_dw[4], bool use_scissor,
+                                        bool dst_ubwc = false, uint64_t dst_flag_va = 0ULL,
+                                        uint32_t dst_flag_pitch_reg = 0u) -> NmEmitStatus {
         const uint32_t marker = pack_a830_set_marker(RM6_BLIT2DSCALE);
         NmEmitStatus s = writer.emit_pkt7(CP_SET_MARKER, &marker, 1u);
         if (s != NM_EMIT_OK) return s;
@@ -409,7 +412,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
             .color_format = hw_fmt, .tile_mode = tile, .color_swap = eff_swap,
-            .flags = false, .srgb = srgb, .samples = MSAA_ONE);
+            .flags = dst_ubwc, .srgb = srgb, .samples = MSAA_ONE);
         const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
         const uint32_t dst_regs[4] = {
             static_cast<uint32_t>(dst_info.value),
@@ -420,8 +423,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         s = writer.emit_pkt4(dst_info.reg, dst_regs, 4u);
         if (s != NM_EMIT_OK) return s;
 
-        const uint32_t zero_flags[3] = {0u, 0u, 0u};
-        s = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+        const uint32_t dst_flags[3] = {
+            dst_ubwc ? static_cast<uint32_t>(dst_flag_va & 0xFFFFFFFFu) : 0u,
+            dst_ubwc ? static_cast<uint32_t>((dst_flag_va >> 32u) & 0xFFFFFFFFu) : 0u,
+            dst_ubwc ? dst_flag_pitch_reg : 0u,
+        };
+        s = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
         if (s != NM_EMIT_OK) return s;
 
         const auto tl = GRAS_A2D_DEST_TL(A8XX, .x = dst_x, .y = dst_y);
@@ -467,7 +474,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                        enum a6xx_tile_mode dst_tile, bool dst_srgb,
                                        enum adreno_2d_ifmt dst_ifmt, bool half_prec,
                                        enum adreno_2d_output_ifmt_type out_ifmt,
-                                       bool filter_bilinear, bool use_scissor) -> NmEmitStatus {
+                                       bool filter_bilinear, bool use_scissor,
+                                       bool src_ubwc = false, uint64_t src_flag_va = 0ULL,
+                                       uint32_t src_tpl_flag_pitch_reg = 0u,
+                                       bool dst_ubwc = false, uint64_t dst_flag_va = 0ULL,
+                                       uint32_t dst_flag_pitch_reg = 0u) -> NmEmitStatus {
         const uint32_t marker = pack_a830_set_marker(RM6_BLIT2DSCALE);
         NmEmitStatus s = writer.emit_pkt7(CP_SET_MARKER, &marker, 1u);
         if (s != NM_EMIT_OK) return s;
@@ -492,7 +503,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR) ? WZYX : dst_swap;
         const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
             A8XX, .color_format = hw_src_fmt, .tile_mode = src_tile,
-            .color_swap = eff_src_swap, .flags = false, .srgb = src_srgb,
+            .color_swap = eff_src_swap, .flags = src_ubwc, .srgb = src_srgb,
             .samples = MSAA_ONE, .filter = filter_bilinear, .unk20 = true, .unk22 = true);
         const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = src_w, .height = src_h);
         const auto src_pitch_r = TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = src_pitch);
@@ -506,14 +517,18 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         s = writer.emit_pkt4(src_info.reg, src_regs, 5u);
         if (s != NM_EMIT_OK) return s;
 
-        const uint32_t zero_flags[3] = {0u, 0u, 0u};
+        const uint32_t src_flags[3] = {
+            src_ubwc ? static_cast<uint32_t>(src_flag_va & 0xFFFFFFFFu) : 0u,
+            src_ubwc ? static_cast<uint32_t>((src_flag_va >> 32u) & 0xFFFFFFFFu) : 0u,
+            src_ubwc ? src_tpl_flag_pitch_reg : 0u,
+        };
         const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg;
-        s = writer.emit_pkt4(src_flag_reg, zero_flags, 3u);
+        s = writer.emit_pkt4(src_flag_reg, src_flags, 3u);
         if (s != NM_EMIT_OK) return s;
 
         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
             .color_format = hw_dst_fmt, .tile_mode = dst_tile, .color_swap = eff_dst_swap,
-            .flags = false, .srgb = dst_srgb, .samples = MSAA_ONE);
+            .flags = dst_ubwc, .srgb = dst_srgb, .samples = MSAA_ONE);
         const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
         const uint32_t dst_regs[4] = {
             static_cast<uint32_t>(dst_info.value),
@@ -524,7 +539,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         s = writer.emit_pkt4(dst_info.reg, dst_regs, 4u);
         if (s != NM_EMIT_OK) return s;
 
-        s = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+        const uint32_t dst_flags[3] = {
+            dst_ubwc ? static_cast<uint32_t>(dst_flag_va & 0xFFFFFFFFu) : 0u,
+            dst_ubwc ? static_cast<uint32_t>((dst_flag_va >> 32u) & 0xFFFFFFFFu) : 0u,
+            dst_ubwc ? dst_flag_pitch_reg : 0u,
+        };
+        s = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
         if (s != NM_EMIT_OK) return s;
 
         const auto tl = GRAS_A2D_DEST_TL(A8XX, .x = dst_x, .y = dst_y);
@@ -2839,10 +2859,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     static_cast<uint32_t>(cmd.inline_args[4] >> 32u),
                 };
 
-                if (layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                }
-                if (layout != NM_LAYOUT_LINEAR && layout != NM_LAYOUT_TILED_6_3) {
+                if (layout != NM_LAYOUT_LINEAR && layout != NM_LAYOUT_TILED_6_3 &&
+                    layout != NM_LAYOUT_UBWC_4) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (dst_va == 0ULL || (dst_va & 0x3FULL) != 0ULL || width == 0u || height == 0u ||
@@ -2854,23 +2872,41 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 bool srgb = false;
                 const enum a6xx_format hw_fmt = map_a830_pixel_format(fmt, swap, ifmt, srgb);
                 if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                if (layout == NM_LAYOUT_TILED_6_3) {
+
+                bool dst_is_ubwc = (layout == NM_LAYOUT_UBWC_4);
+                NmA830Ubwc5Layout dst_ubwc{};
+                uint64_t dst_pixel_va = dst_va;
+                uint64_t dst_flag_va = 0ULL;
+                if (dst_is_ubwc) {
+                    st = nm_a830_validate_ubwc5_surface(
+                        dst_va, 0ULL, 0u, width, height, stride, fmt, 1u, 1u, 1u, &dst_ubwc);
+                    if (st != NM_EMIT_OK) return st;
+                    for (uint32_t r = 0u; r < cmd.resource_count; ++r) {
+                        const auto &res = resources[cmd.resource_start + r];
+                        if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0ULL &&
+                            res.gpu_addr.size_bytes < dst_ubwc.total_bo_bytes) {
+                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                        }
+                    }
+                    dst_pixel_va = dst_va + dst_ubwc.pixel_offset;
+                    dst_flag_va = dst_va;
+                } else if (layout == NM_LAYOUT_TILED_6_3) {
                     NmA740Tiled63Layout tiled{};
                     st = nm_a740_validate_tiled63_surface(
                         dst_va, 0u, 0u, width, height, stride, fmt, 1u, 1u, &tiled);
                     if (st != NM_EMIT_OK) return st;
                 }
                 const enum a6xx_tile_mode tile =
-                    (layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+                    (layout == NM_LAYOUT_TILED_6_3 || dst_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
 
                 st = writer.ensure_budget(64u, n_bos + 1u, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_refs_for(ci);
                 if (st != NM_EMIT_OK) return st;
                 st = emit_a830_a2d_solid_rect(
-                    dst_va, stride, 0u, 0u, width, height, hw_fmt, swap, ifmt, tile, srgb,
+                    dst_pixel_va, stride, 0u, 0u, width, height, hw_fmt, swap, ifmt, tile, srgb,
                     map_a830_a2d_half_precision(fmt), map_a830_a2d_output_ifmt(fmt),
-                    clear_dw, false);
+                    clear_dw, false, dst_is_ubwc, dst_flag_va, dst_ubwc.flag_pitch_reg_val);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -2887,11 +2923,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32u) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48u) & 0xFFFFu);
 
-                if (src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                }
-                if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3) ||
-                    (dst_layout != NM_LAYOUT_LINEAR && dst_layout != NM_LAYOUT_TILED_6_3)) {
+                if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
+                     src_layout != NM_LAYOUT_UBWC_4) ||
+                    (dst_layout != NM_LAYOUT_LINEAR && dst_layout != NM_LAYOUT_TILED_6_3 &&
+                     dst_layout != NM_LAYOUT_UBWC_4)) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (src_va == 0ULL || dst_va == 0ULL || (src_va & 0x3FULL) != 0ULL ||
@@ -2906,7 +2941,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint16_t d_alias = a830_bc_raw_copy_alias(dst_fmt, dbw, dbh);
                 if (s_alias != NM_FMT_NONE || d_alias != NM_FMT_NONE) {
                     if (s_alias == NM_FMT_NONE || d_alias == NM_FMT_NONE ||
-                        s_alias != d_alias || sbw != dbw || sbh != dbh) {
+                        s_alias != d_alias || sbw != dbw || sbh != dbh ||
+                        src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                     }
                     src_fmt = s_alias;
@@ -2924,13 +2960,103 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
 
+                const bool src_is_ubwc = (src_layout == NM_LAYOUT_UBWC_4);
+                const bool dst_is_ubwc = (dst_layout == NM_LAYOUT_UBWC_4);
+                struct ExplicitCopyUbwc {
+                    uint64_t src_pixel_va, src_flag_va, dst_pixel_va, dst_flag_va;
+                    uint32_t src_flag_pitch, src_flag_layer_size, dst_flag_pitch, dst_flag_layer_size;
+                };
+                ExplicitCopyUbwc ex_cu{};
+                if (cmd.payload_bytes >= sizeof(ExplicitCopyUbwc)) {
+                    std::memcpy(&ex_cu, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(ex_cu));
+                }
+                uint64_t src_pixel_va = src_va;
+                uint64_t src_flag_va = 0ULL;
+                uint32_t src_tpl_flag_pitch_reg = 0u;
+                uint64_t dst_pixel_va = dst_va;
+                uint64_t dst_flag_va = 0ULL;
+                uint32_t dst_flag_pitch_reg = 0u;
+                if (src_is_ubwc) {
+                    if (ex_cu.src_flag_va != 0ULL) {
+                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
+                        st = nm_a830_ubwc5_format_info(src_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        if (st != NM_EMIT_OK) return st;
+                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
+                        if (ex_cu.src_pixel_va == 0ULL || (ex_cu.src_pixel_va & 0xFFFULL) != 0ULL ||
+                            (ex_cu.src_flag_va & 0xFFFULL) != 0ULL ||
+                            ex_cu.src_flag_pitch == 0u || (ex_cu.src_flag_pitch & 63u) != 0u ||
+                            ((ex_cu.src_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+                            ex_cu.src_flag_layer_size == 0u || (ex_cu.src_flag_layer_size & 4095u) != 0u ||
+                            (src_stride % pa_bytes) != 0u) {
+                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                        }
+                        src_pixel_va = ex_cu.src_pixel_va;
+                        src_flag_va = ex_cu.src_flag_va;
+                        src_tpl_flag_pitch_reg = static_cast<uint32_t>(
+                            TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(
+                                A8XX, .tpl1_a2d_src_texture_flag_pitch = ex_cu.src_flag_pitch).value);
+                    } else {
+                        NmA830Ubwc5Layout src_ubwc{};
+                        st = nm_a830_validate_ubwc5_surface(
+                            src_va, 0ULL, 0u, width, height, src_stride, src_fmt, 1u, 1u, 1u, &src_ubwc);
+                        if (st != NM_EMIT_OK) return st;
+                        for (uint32_t r = 0u; r < cmd.resource_count; ++r) {
+                            const auto &res = resources[cmd.resource_start + r];
+                            if (res.gpu_addr.va == src_va && res.gpu_addr.size_bytes != 0ULL &&
+                                res.gpu_addr.size_bytes < src_ubwc.total_bo_bytes) {
+                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                            }
+                        }
+                        src_pixel_va = src_va + src_ubwc.pixel_offset;
+                        src_flag_va = src_va;
+                        src_tpl_flag_pitch_reg = src_ubwc.tpl_flag_pitch_reg_val;
+                    }
+                }
+                if (dst_is_ubwc) {
+                    if (ex_cu.dst_flag_va != 0ULL) {
+                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
+                        st = nm_a830_ubwc5_format_info(dst_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        if (st != NM_EMIT_OK) return st;
+                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
+                        if (ex_cu.dst_pixel_va == 0ULL || (ex_cu.dst_pixel_va & 0xFFFULL) != 0ULL ||
+                            (ex_cu.dst_flag_va & 0xFFFULL) != 0ULL ||
+                            ex_cu.dst_flag_pitch == 0u || (ex_cu.dst_flag_pitch & 63u) != 0u ||
+                            ((ex_cu.dst_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+                            ex_cu.dst_flag_layer_size == 0u || (ex_cu.dst_flag_layer_size & 4095u) != 0u ||
+                            (dst_stride % pa_bytes) != 0u) {
+                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                        }
+                        dst_pixel_va = ex_cu.dst_pixel_va;
+                        dst_flag_va = ex_cu.dst_flag_va;
+                        dst_flag_pitch_reg = static_cast<uint32_t>(
+                            A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+                                .pitch = ex_cu.dst_flag_pitch,
+                                .array_pitch = ex_cu.dst_flag_layer_size >> 2u).value);
+                    } else {
+                        NmA830Ubwc5Layout dst_ubwc{};
+                        st = nm_a830_validate_ubwc5_surface(
+                            dst_va, 0ULL, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc);
+                        if (st != NM_EMIT_OK) return st;
+                        for (uint32_t r = 0u; r < cmd.resource_count; ++r) {
+                            const auto &res = resources[cmd.resource_start + r];
+                            if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0ULL &&
+                                res.gpu_addr.size_bytes < dst_ubwc.total_bo_bytes) {
+                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                            }
+                        }
+                        dst_pixel_va = dst_va + dst_ubwc.pixel_offset;
+                        dst_flag_va = dst_va;
+                        dst_flag_pitch_reg = dst_ubwc.flag_pitch_reg_val;
+                    }
+                }
+
                 const bool same_raw = (raw_src_fmt == raw_dst_fmt);
                 const auto hw_src_fmt = same_raw ? map_a830_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
                 const auto hw_dst_fmt = same_raw ? map_a830_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
                 const enum a6xx_tile_mode src_tile =
-                    (src_layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+                    (src_layout == NM_LAYOUT_TILED_6_3 || src_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
                 const enum a6xx_tile_mode dst_tile =
-                    (dst_layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+                    (dst_layout == NM_LAYOUT_TILED_6_3 || dst_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
                 enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
                 const enum a6xx_format tpl_src_fmt =
                     map_a830_a2d_src_fmt(src_fmt, src_tile, hw_src_fmt, eff_src_swap);
@@ -2940,12 +3066,14 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 st = attach_refs_for(ci);
                 if (st != NM_EMIT_OK) return st;
                 st = emit_a830_a2d_copy_rect(
-                    src_va, width, height, src_stride, 0u, 0u, width, height,
+                    src_pixel_va, width, height, src_stride, 0u, 0u, width, height,
                     tpl_src_fmt, eff_src_swap, src_tile, src_srgb,
-                    dst_va, dst_stride, 0u, 0u, width, height,
+                    dst_pixel_va, dst_stride, 0u, 0u, width, height,
                     hw_dst_fmt, dst_swap, dst_tile, dst_srgb,
                     dst_ifmt, map_a830_a2d_half_precision(dst_fmt),
-                    map_a830_a2d_output_ifmt(dst_fmt), false, false);
+                    map_a830_a2d_output_ifmt(dst_fmt), false, false,
+                    src_is_ubwc, src_flag_va, src_tpl_flag_pitch_reg,
+                    dst_is_ubwc, dst_flag_va, dst_flag_pitch_reg);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -2957,10 +3085,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 NmBufferTextureCopyPayload cp{};
                 std::memcpy(&cp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(cp));
-                if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                }
-                if (cp.tex_layout != NM_LAYOUT_LINEAR && cp.tex_layout != NM_LAYOUT_TILED_6_3) {
+                if (cp.tex_layout != NM_LAYOUT_LINEAR && cp.tex_layout != NM_LAYOUT_TILED_6_3 &&
+                    cp.tex_layout != NM_LAYOUT_UBWC_4) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (cp.buf_va == 0ULL || cp.tex_va == 0ULL || cp.copy_width == 0u ||
@@ -2974,6 +3100,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 uint16_t eff_fmt = cp.pixel_format;
                 const uint16_t bc_alias = a830_bc_raw_copy_alias(cp.pixel_format, bc_bw, bc_bh);
                 if (bc_alias != NM_FMT_NONE) {
+                    if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                    }
                     if ((cp.origin_x % bc_bw) != 0u || (cp.origin_y % bc_bh) != 0u) {
                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
                     }
@@ -3002,6 +3131,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
 
                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                const bool tex_is_ubwc = (cp.tex_layout == NM_LAYOUT_UBWC_4);
                 const bool a2d_aligned =
                     ((cp.buf_va & 0x3FULL) == 0ULL) &&
                     ((cp.tex_va & 0x3FULL) == 0ULL) &&
@@ -3009,8 +3139,52 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
 
                 if (a2d_aligned) {
+                    uint64_t tex_pixel_va = cp.tex_va;
+                    uint64_t tex_flag_va = 0ULL;
+                    NmA830Ubwc5Layout tex_ubwc{};
+                    if (tex_is_ubwc && (cp.flags & 1u) != 0u) {
+                        const uint64_t ex_px = cmd.inline_args[2];
+                        const uint64_t ex_fl = cmd.inline_args[3];
+                        const uint32_t ex_fp = static_cast<uint32_t>(cmd.inline_args[4] & 0xFFFFFFFFu);
+                        const uint32_t ex_fls = static_cast<uint32_t>(cmd.inline_args[4] >> 32u);
+                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
+                        st = nm_a830_ubwc5_format_info(eff_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        if (st != NM_EMIT_OK) return st;
+                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
+                        if (ex_px == 0ULL || (ex_px & 0xFFFULL) != 0ULL ||
+                            ex_fl == 0ULL || (ex_fl & 0xFFFULL) != 0ULL ||
+                            ex_fp == 0u || (ex_fp & 63u) != 0u || ((ex_fp >> 6u) & 0xFFFFFF80u) != 0u ||
+                            ex_fls == 0u || (ex_fls & 4095u) != 0u ||
+                            (cp.tex_bytes_per_row % pa_bytes) != 0u) {
+                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                        }
+                        tex_pixel_va = ex_px;
+                        tex_flag_va = ex_fl;
+                        tex_ubwc.flag_pitch_reg_val = static_cast<uint32_t>(
+                            A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+                                .pitch = ex_fp, .array_pitch = ex_fls >> 2u).value);
+                        tex_ubwc.tpl_flag_pitch_reg_val = static_cast<uint32_t>(
+                            TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(
+                                A8XX, .tpl1_a2d_src_texture_flag_pitch = ex_fp).value);
+                    } else if (tex_is_ubwc) {
+                        st = nm_a830_validate_ubwc5_surface(
+                            cp.tex_va, cp.tex_size_bytes, cp.tex_size_bytes != 0ULL ? 1u : 0u,
+                            cp.tex_width, cp.tex_height, cp.tex_bytes_per_row,
+                            eff_fmt, 1u, 1u, 1u, &tex_ubwc);
+                        if (st != NM_EMIT_OK) return st;
+                        tex_pixel_va = cp.tex_va + tex_ubwc.pixel_offset;
+                        tex_flag_va = cp.tex_va;
+                    } else if (cp.tex_layout == NM_LAYOUT_TILED_6_3) {
+                        NmA740Tiled63Layout tiled{};
+                        st = nm_a740_validate_tiled63_surface(
+                            cp.tex_va, cp.tex_size_bytes, cp.tex_size_bytes != 0ULL ? 1u : 0u,
+                            cp.tex_width, cp.tex_height, cp.tex_bytes_per_row,
+                            eff_fmt, 1u, 1u, &tiled);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+
                     const enum a6xx_tile_mode tex_tile =
-                        (cp.tex_layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+                        (cp.tex_layout == NM_LAYOUT_TILED_6_3 || tex_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
                     const enum a6xx_format copy_hw_fmt = map_a830_a2d_raw_copy_fmt(hw_fmt);
                     const enum adreno_2d_ifmt raw_ifmt =
                         (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
@@ -3022,13 +3196,15 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     const enum a6xx_tile_mode dst_tile = b2t ? tex_tile : TILE6_LINEAR;
                     const enum a6xx_format tpl_src_fmt =
                         map_a830_a2d_src_fmt(eff_fmt, src_tile, copy_hw_fmt, src_swap);
+                    const bool src_ubwc = !b2t && tex_is_ubwc;
+                    const bool dst_ubwc = b2t && tex_is_ubwc;
 
                     st = writer.ensure_budget(80u, n_bos + 2u, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                     if (st != NM_EMIT_OK) return st;
                     st = attach_refs_for(ci);
                     if (st != NM_EMIT_OK) return st;
                     st = emit_a830_a2d_copy_rect(
-                        b2t ? cp.buf_va : cp.tex_va,
+                        b2t ? cp.buf_va : tex_pixel_va,
                         b2t ? cp.copy_width : cp.tex_width,
                         b2t ? cp.copy_height : cp.tex_height,
                         b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row,
@@ -3036,14 +3212,18 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         b2t ? 0u : cp.origin_y,
                         cp.copy_width, cp.copy_height,
                         tpl_src_fmt, src_swap, src_tile, false,
-                        b2t ? cp.tex_va : cp.buf_va,
+                        b2t ? tex_pixel_va : cp.buf_va,
                         b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row,
                         b2t ? cp.origin_x : 0u,
                         b2t ? cp.origin_y : 0u,
                         cp.copy_width, cp.copy_height,
                         copy_hw_fmt, dst_swap, dst_tile, false,
                         raw_ifmt, map_a830_a2d_half_precision(eff_fmt),
-                        map_a830_a2d_output_ifmt(eff_fmt), false, true);
+                        map_a830_a2d_output_ifmt(eff_fmt), false, true,
+                        src_ubwc, src_ubwc ? tex_flag_va : 0ULL,
+                        src_ubwc ? tex_ubwc.tpl_flag_pitch_reg_val : 0u,
+                        dst_ubwc, dst_ubwc ? tex_flag_va : 0ULL,
+                        dst_ubwc ? tex_ubwc.flag_pitch_reg_val : 0u);
                     if (st != NM_EMIT_OK) return st;
                     break;
                 }
@@ -3105,17 +3285,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 NmMipmapGenPayload mp{};
                 std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
-                if (mp.layout == NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                }
-                if (mp.layout != NM_LAYOUT_LINEAR && mp.layout != NM_LAYOUT_TILED_6_3) {
+                const bool is_tiled = (mp.layout == NM_LAYOUT_TILED_6_3);
+                const bool is_ubwc = (mp.layout == NM_LAYOUT_UBWC_4);
+                if (mp.layout != NM_LAYOUT_LINEAR && !is_tiled && !is_ubwc) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
                 if (mp.mip_levels < 2u || mp.mip_levels > 15u || mp.array_layers == 0u ||
                     mp.width0 == 0u || mp.height0 == 0u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                if (mp.base_va == 0ULL || (mp.base_va & 0x3FULL) != 0ULL) {
+                if (mp.base_va == 0ULL || (mp.base_va & (is_ubwc ? 0xFFFULL : 0x3FULL)) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
                 enum a3xx_color_swap sw{};
@@ -3123,42 +3302,91 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 bool srgb = false;
                 const enum a6xx_format hw_fmt = map_a830_pixel_format(mp.pixel_format, sw, ifmt, srgb);
                 if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                const bool is_tiled = (mp.layout == NM_LAYOUT_TILED_6_3);
-                const enum a6xx_tile_mode mip_tile = is_tiled ? TILE6_3 : TILE6_LINEAR;
+                const enum a6xx_tile_mode mip_tile =
+                    (is_tiled || is_ubwc) ? TILE6_3 : TILE6_LINEAR;
+
                 NmA740LinearMipLayout lay{};
-                st = is_tiled
-                    ? nm_a740_compute_tiled63_mip_layout_ex(
-                          mp.width0, mp.height0, mp.pixel_format, mp.mip_levels, mp.array_layers,
-                          mp.pitch0, &lay)
-                    : nm_a740_compute_linear_mip_layout_ex(
-                          mp.width0, mp.height0, mp.pixel_format, mp.mip_levels, mp.array_layers,
-                          mp.pitch0, &lay);
-                if (st != NM_EMIT_OK) return st;
-                const uint32_t layer_stride =
-                    mp.layer_size_bytes ? mp.layer_size_bytes : lay.layer_size_bytes;
-                enum a3xx_color_swap eff_src_sw = is_tiled ? WZYX : sw;
+                NmA830Ubwc5MipLayout ubwc_mip{};
+                if (is_ubwc) {
+                    st = nm_a830_compute_ubwc5_mip_layout(
+                        mp.width0, mp.height0, mp.pixel_format, 1u,
+                        mp.mip_levels, mp.array_layers, &ubwc_mip);
+                    if (st != NM_EMIT_OK) return st;
+                    if (mp.pitch0 != 0u && mp.pitch0 != ubwc_mip.base.pixel_pitch) {
+                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                    }
+                    if (mp.total_size_bytes != 0ULL &&
+                        mp.total_size_bytes < ubwc_mip.base.total_bo_bytes) {
+                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                    }
+                } else {
+                    st = is_tiled
+                        ? nm_a740_compute_tiled63_mip_layout_ex(
+                              mp.width0, mp.height0, mp.pixel_format, mp.mip_levels, mp.array_layers,
+                              mp.pitch0, &lay)
+                        : nm_a740_compute_linear_mip_layout_ex(
+                              mp.width0, mp.height0, mp.pixel_format, mp.mip_levels, mp.array_layers,
+                              mp.pitch0, &lay);
+                    if (st != NM_EMIT_OK) return st;
+                    if (mp.total_size_bytes != 0ULL && mp.total_size_bytes < lay.total_bo_bytes) {
+                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                    }
+                }
+                const uint32_t layer_stride = is_ubwc
+                    ? ubwc_mip.base.pixel_layer_size
+                    : (mp.layer_size_bytes ? mp.layer_size_bytes : lay.layer_size_bytes);
+                enum a3xx_color_swap eff_src_sw = (is_tiled || is_ubwc) ? WZYX : sw;
                 const enum a6xx_format tpl_src_fmt =
                     map_a830_a2d_src_fmt(mp.pixel_format, mip_tile, hw_fmt, eff_src_sw);
 
                 for (uint32_t layer = 0u; layer < mp.array_layers; ++layer) {
-                    const uint64_t layer_base =
-                        mp.base_va + static_cast<uint64_t>(layer) * layer_stride;
+                    const uint64_t layer_base = is_ubwc
+                        ? (mp.base_va + ubwc_mip.base.pixel_offset +
+                           static_cast<uint64_t>(layer) * layer_stride)
+                        : (mp.base_va + static_cast<uint64_t>(layer) * layer_stride);
+                    const uint64_t flag_layer_base = is_ubwc
+                        ? (mp.base_va + static_cast<uint64_t>(layer) * ubwc_mip.base.flag_layer_size)
+                        : 0ULL;
                     for (uint32_t lvl = 0u; lvl + 1u < mp.mip_levels; ++lvl) {
                         const uint32_t sw_px = std::max<uint32_t>(1u, mp.width0 >> lvl);
                         const uint32_t sh_px = std::max<uint32_t>(1u, mp.height0 >> lvl);
                         const uint32_t dw_px = std::max<uint32_t>(1u, mp.width0 >> (lvl + 1u));
                         const uint32_t dh_px = std::max<uint32_t>(1u, mp.height0 >> (lvl + 1u));
+                        const uint64_t src_px_va = layer_base +
+                            (is_ubwc ? ubwc_mip.pixel_level_offset[lvl] : lay.level_offset[lvl]);
+                        const uint64_t dst_px_va = layer_base +
+                            (is_ubwc ? ubwc_mip.pixel_level_offset[lvl + 1u] : lay.level_offset[lvl + 1u]);
+                        const uint32_t src_p =
+                            is_ubwc ? ubwc_mip.pixel_level_pitch[lvl] : lay.level_pitch[lvl];
+                        const uint32_t dst_p =
+                            is_ubwc ? ubwc_mip.pixel_level_pitch[lvl + 1u] : lay.level_pitch[lvl + 1u];
+                        const uint64_t src_fva =
+                            is_ubwc ? (flag_layer_base + ubwc_mip.flag_level_offset[lvl]) : 0ULL;
+                        const uint64_t dst_fva =
+                            is_ubwc ? (flag_layer_base + ubwc_mip.flag_level_offset[lvl + 1u]) : 0ULL;
+                        const uint32_t src_tpl_fp = is_ubwc
+                            ? static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(
+                                  A8XX, .tpl1_a2d_src_texture_flag_pitch = ubwc_mip.flag_level_pitch[lvl]).value)
+                            : 0u;
+                        const uint32_t dst_rb_fp = is_ubwc
+                            ? static_cast<uint32_t>(A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+                                  .pitch = ubwc_mip.flag_level_pitch[lvl + 1u],
+                                  .array_pitch = ubwc_mip.base.flag_layer_size >> 2u).value)
+                            : 0u;
+
                         st = writer.ensure_budget(104u, n_bos + 1u, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                         if (st != NM_EMIT_OK) return st;
                         st = attach_refs_for(ci);
                         if (st != NM_EMIT_OK) return st;
                         st = emit_a830_a2d_copy_rect(
-                            layer_base + lay.level_offset[lvl], sw_px, sh_px, lay.level_pitch[lvl],
+                            src_px_va, sw_px, sh_px, src_p,
                             0u, 0u, sw_px, sh_px, tpl_src_fmt, eff_src_sw, mip_tile, srgb,
-                            layer_base + lay.level_offset[lvl + 1u], lay.level_pitch[lvl + 1u],
+                            dst_px_va, dst_p,
                             0u, 0u, dw_px, dh_px, hw_fmt, sw, mip_tile, srgb,
                             ifmt, map_a830_a2d_half_precision(mp.pixel_format),
-                            map_a830_a2d_output_ifmt(mp.pixel_format), true, false);
+                            map_a830_a2d_output_ifmt(mp.pixel_format), true, false,
+                            is_ubwc, src_fva, src_tpl_fp,
+                            is_ubwc, dst_fva, dst_rb_fp);
                         if (st != NM_EMIT_OK) return st;
                         st = writer.emit_barrier(true, true, true);
                         if (st != NM_EMIT_OK) return st;

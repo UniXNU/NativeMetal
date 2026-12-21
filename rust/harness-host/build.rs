@@ -28,6 +28,7 @@ fn main() {
         "gmem_a740.cpp",
         "gmem_a830.cpp",
         "ubwc_a740.cpp",
+        "ubwc_a830.cpp",
         "descriptors_a740.cpp",
         "descriptors_a830.cpp",
     ];

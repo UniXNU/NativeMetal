@@ -60,7 +60,9 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
             '#include "pm4_a740/descriptors_a740.h"\n'
             '#include "pm4_a740/descriptors_a830.h"\n'
             '#include "pm4_a740/gmem_a740.h"\n'
+            '#include "pm4_a740/gmem_a830.h"\n'
             '#include "pm4_a740/ubwc_a740.h"\n'
+            '#include "pm4_a740/ubwc_a830.h"\n'
             "int main(void) { return 0; }\n"
         )
         subprocess.run(
@@ -118,6 +120,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a830.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
             str(pm4_dir / "tests/pm4_a740_test.cpp"),
@@ -721,6 +724,7 @@ def run_descriptors_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a830.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
             str(pm4_dir / "tests/descriptors_a830_test.cpp"),
@@ -740,6 +744,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
         split_rd = td_path / "a830_split.rd"
         rd_3d = td_path / "a830_sysmem_3d.rd"
         rd_gmem = td_path / "a830_gmem_vsc_lrz.rd"
+        rd_ubwc = td_path / "a830_ubwc5.rd"
         cmd = [
             "g++",
             "-std=c++20",
@@ -760,6 +765,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a830.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
             str(pm4_dir / "tests/pm4_a830_test.cpp"),
@@ -767,7 +773,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc)], check=True)
 
         if GOLDEN_CFFDUMP.is_file():
             env = os.environ.copy()
@@ -919,7 +925,42 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             for line in out_gmem.splitlines():
                 if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
                     raise SystemExit(f"#225.1 regression in a830_gmem_vsc_lrz.rd: {line.strip()}")
-            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d + gmem_vsc_lrz .rd)")
+
+            p_ubwc = subprocess.run(
+                [str(GOLDEN_CFFDUMP), "--no-color", str(rd_ubwc)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            out_ubwc = p_ubwc.stdout + p_ubwc.stderr
+            assert "could not find" not in out_ubwc.lower(), f"cffdump missing BO in a830_ubwc5.rd:\n{out_ubwc}"
+            for token in (
+                "0x44050001",
+                "TILE6_3",
+                "FLAGS",
+                "LOSSLESSCOMPEN",
+                "RB_A2D_DEST_FLAG_BUFFER_BASE",
+                "RB_A2D_DEST_FLAG_BUFFER_PITCH",
+                "TPL1_A2D_SRC_TEXTURE_FLAG_BASE",
+                "TPL1_A2D_SRC_TEXTURE_FLAG_PITCH",
+                "RB_COLOR_FLAG_BUFFER[0].ADDR",
+                "RB_DEPTH_FLAG_BUFFER_BASE",
+                "RB_DEPTH_FLAG_BUFFER_PITCH",
+                "RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE",
+                "RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH",
+                "RM6_DIRECT_RENDER",
+                "RM6_BIN_RENDER_START",
+                "TILE6_2",
+                "CACHE_CLEAN",
+                "CACHE_INVALIDATE7",
+            ):
+                if token not in out_ubwc:
+                    raise SystemExit(f"cffdump a830_ubwc5.rd missing A830 UBWC 5.0 token '{token}':\n{out_ubwc}")
+            for line in out_ubwc.splitlines():
+                if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
+                    raise SystemExit(f"#225.1 regression in a830_ubwc5.rd: {line.strip()}")
+            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d + gmem_vsc_lrz + ubwc5 .rd)")
 
 
 def main() -> int:

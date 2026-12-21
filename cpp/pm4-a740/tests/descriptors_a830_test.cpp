@@ -3,6 +3,7 @@
 
 #include "pm4_a740/descriptors_a830.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
+#include "pm4_a740/ubwc_a830.h"
 
 #include <cassert>
 #include <cstdio>
@@ -165,10 +166,108 @@ void test_texture_descriptors_and_ubwc_gate() {
     assert(d[0] == 0x00000004u);
     assert(d[2] == 1024u);
 
-    // 6. Contract 7: UBWC layout MUST be rejected on A830 until Phase 4 (UBWC 5.0).
-    NmA740TextureDescParams ubwc = p;
-    ubwc.layout = NM_LAYOUT_UBWC_4;
-    assert(nm_a830_pack_texture_descriptor(&ubwc, d) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    // 6. Phase 4B: Adreno 830 UBWC 5.0 A8XX_TEX_MEMOBJ packing (implicit BO, explicit flag_va,
+    //    2D array, 3D single-mip, MSAA 4x, SNORM/RGB565, and strict format/dimension rejections).
+    {
+        NmA830Ubwc5Layout lay{};
+        assert(nm_a830_compute_ubwc5_layout(512u, 256u, NM_FMT_BGRA8_UNORM_SRGB, 1u, 4u, 2u, &lay) ==
+               NM_EMIT_OK);
+        NmA740TextureDescParams ubwc{};
+        ubwc.gpu_va = 0x0000000240000000ULL;
+        ubwc.width = 512u;
+        ubwc.height = 256u;
+        ubwc.depth_or_layers = 2u;
+        ubwc.stride_bytes = lay.pixel_pitch;
+        ubwc.mip_levels = 4u;
+        ubwc.sample_count = 1u;
+        ubwc.pixel_format = NM_FMT_BGRA8_UNORM_SRGB;
+        ubwc.layout = NM_LAYOUT_UBWC_4;
+        ubwc.tex_type = NM_A740_TEX_2D_ARRAY;
+
+        assert(nm_a830_pack_texture_descriptor(&ubwc, d) == NM_EMIT_OK);
+        const uint64_t exp_px_va = ubwc.gpu_va + lay.pixel_offset;
+        assert(d[0] == A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(exp_px_va & 0xFFFFFFFFu)));
+        assert(d[1] == (A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>(exp_px_va >> 32u)) |
+                        A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_2D) |
+                        A8XX_TEX_MEMOBJ_1_DEPTH(2u)));
+        // #225.1: UBWC / TILE6_3 must ALWAYS use WZYX (never WXYZ even for BGRA8).
+        assert((d[3] & A8XX_TEX_MEMOBJ_3_SWAP__MASK) == A8XX_TEX_MEMOBJ_3_SWAP(WZYX));
+        // d[4]: TILE6_3 | SRGB | FLAG | TILE_ALL | FLAG_LO(bo_va)
+        assert(d[4] == (A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_3) |
+                        A8XX_TEX_MEMOBJ_4_SRGB |
+                        A8XX_TEX_MEMOBJ_4_FLAG |
+                        A8XX_TEX_MEMOBJ_4_TILE_ALL |
+                        A8XX_TEX_MEMOBJ_4_FLAG_LO(static_cast<uint32_t>(ubwc.gpu_va & 0xFFFFFFFFu))));
+        // d[5]: FLAG_HI | FLAG_BUFFER_PITCH
+        assert(d[5] == (A8XX_TEX_MEMOBJ_5_FLAG_HI(static_cast<uint32_t>(ubwc.gpu_va >> 32u)) |
+                        A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(lay.flag_pitch)));
+        // d[6]: TEX_LINE_OFFSET | MIN_LINE_OFFSET(pitchalign_rel) | MIPLVLS
+        assert(d[6] == (A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(lay.pixel_pitch * 8u) |
+                        A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(lay.pitchalign_rel) |
+                        A8XX_TEX_MEMOBJ_6_MIPLVLS(3u)));
+        // d[7]: ARRAY_SLICE_OFFSET(pixel_layer_size)
+        assert(d[7] == A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET(lay.pixel_layer_size));
+        // d[8]: FLAG_ARRAY_PITCH takes RAW bytes (shr=12, NO >> 2 like A7XX!) | LOGW | LOGH
+        assert(d[8] == (A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH(lay.flag_layer_size) |
+                        A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW(lay.flag_logw) |
+                        A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGH(lay.flag_logh)));
+
+        // Explicit split-plane ubwc_flag_va (sub-mip / IOSurface external layout).
+        NmA740TextureDescParams ex_ubwc = ubwc;
+        ex_ubwc.gpu_va = 0x0000000300040000ULL; // direct pixel VA
+        ex_ubwc.ubwc_flag_va = 0x0000000300000000ULL;
+        ex_ubwc.ubwc_flag_pitch = lay.flag_pitch;
+        ex_ubwc.ubwc_flag_array_pitch = lay.flag_layer_size;
+        assert(nm_a830_pack_texture_descriptor(&ex_ubwc, d) == NM_EMIT_OK);
+        assert(d[0] == A8XX_TEX_MEMOBJ_0_BASE_LO(0x00040000u));
+        assert((d[4] & A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK) == A8XX_TEX_MEMOBJ_4_FLAG_LO(0u));
+        assert((d[5] & A8XX_TEX_MEMOBJ_5_FLAG_HI__MASK) == A8XX_TEX_MEMOBJ_5_FLAG_HI(3u));
+
+        // 3D single-mip UBWC 5.0 sets MIN_ARRAY_SLIZE_OFFSET; 3D multi-mip UBWC rejected.
+        NmA830Ubwc5Layout lay3d{};
+        assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 8u, &lay3d) == NM_EMIT_OK);
+        NmA740TextureDescParams u3d{};
+        u3d.gpu_va = 0x100000000ULL;
+        u3d.width = 64u;
+        u3d.height = 64u;
+        u3d.depth_or_layers = 8u;
+        u3d.stride_bytes = lay3d.pixel_pitch;
+        u3d.mip_levels = 1u;
+        u3d.pixel_format = NM_FMT_RGBA8_UNORM;
+        u3d.layout = NM_LAYOUT_UBWC_4;
+        u3d.tex_type = NM_A740_TEX_3D;
+        assert(nm_a830_pack_texture_descriptor(&u3d, d) == NM_EMIT_OK);
+        assert((d[7] & A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET__MASK) ==
+               A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET(lay3d.pixel_layer_size));
+        u3d.mip_levels = 2u;
+        assert(nm_a830_pack_texture_descriptor(&u3d, d) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // A830 UBWC 5.0 supports SNORM + RGB565 + MSAA 4x; rejects 8bpp (R8/A8), width < 16, 1D.
+        NmA830Ubwc5Layout lay_snorm{}, lay_565{}, lay_msaa{};
+        assert(nm_a830_compute_ubwc5_layout(128u, 128u, NM_FMT_RGBA8_SNORM, 1u, 1u, 1u, &lay_snorm) == NM_EMIT_OK);
+        assert(nm_a830_compute_ubwc5_layout(128u, 128u, NM_FMT_B5G6R5_UNORM, 1u, 1u, 1u, &lay_565) == NM_EMIT_OK);
+        assert(nm_a830_compute_ubwc5_layout(128u, 128u, NM_FMT_RGBA16_FLOAT, 4u, 1u, 1u, &lay_msaa) == NM_EMIT_OK);
+
+        NmA740TextureDescParams u_snorm{};
+        u_snorm.gpu_va = 0x100000000ULL;
+        u_snorm.width = 128u;
+        u_snorm.height = 128u;
+        u_snorm.stride_bytes = lay_snorm.pixel_pitch;
+        u_snorm.pixel_format = NM_FMT_RGBA8_SNORM;
+        u_snorm.layout = NM_LAYOUT_UBWC_4;
+        u_snorm.tex_type = NM_A740_TEX_2D;
+        assert(nm_a830_pack_texture_descriptor(&u_snorm, d) == NM_EMIT_OK);
+        assert((d[4] & A8XX_TEX_MEMOBJ_4_FLAG) != 0u);
+
+        NmA740TextureDescParams u_r8 = r8;
+        u_r8.layout = NM_LAYOUT_UBWC_4;
+        assert(nm_a830_pack_texture_descriptor(&u_r8, d) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // Contract 7: Public chip dispatcher MUST still reject UBWC on A830 until
+        // NM_GPU_SUPPORT_UBWC_DIRECT is enabled after live silicon verification.
+        assert(nm_pack_texture_descriptor_for_chip(NM_ADRENO830_CHIP_ID, &ubwc, d) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
 
     // 7. Null texture descriptor.
     assert(nm_a830_pack_null_texture_descriptor(d) == NM_EMIT_OK);

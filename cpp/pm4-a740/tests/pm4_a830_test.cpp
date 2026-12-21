@@ -21,8 +21,10 @@
 #include "pm4_a740/emitter_a830.hpp"
 #include "pm4_a740/gmem_a830.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
+#include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/pm4_a830_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
+#include "pm4_a740/ubwc_a830.h"
 
 namespace {
 
@@ -95,6 +97,19 @@ struct ScanStats {
     uint32_t bin_render_start_gmem_count = 0;
     uint32_t bin_resolve_count = 0;
     uint32_t bin_render_end_count = 0;
+    // Phase 4B UBWC 5.0 assertions
+    bool saw_a2d_dst_ubwc_flags = false;
+    bool saw_a2d_src_ubwc_flags = false;
+    bool saw_a2d_dst_flag_base_nz = false;
+    bool saw_a2d_src_flag_base_nz = false;
+    bool saw_a2d_src_flag_pitch_hi_bug = false;
+    bool saw_rb_mrt_lossless = false;
+    bool saw_rb_depth_lossless = false;
+    bool saw_rb_color_flag_addr_nz = false;
+    bool saw_rb_depth_flag_base_nz = false;
+    bool saw_rb_resolve_sys_flags = false;
+    bool saw_rb_resolve_sys_flag_base_nz = false;
+    bool saw_cache_clean_event = false;
 };
 
 ScanStats scan_a830_ib_stream(const uint32_t *words, uint32_t word_count) {
@@ -134,6 +149,48 @@ ScanStats scan_a830_ib_stream(const uint32_t *words, uint32_t word_count) {
             if (tile == TILE6_3 && swap == WXYZ) {
                 st.saw_tiled63_wxyz_bug = true;
             }
+            if ((val & A6XX_RB_A2D_DEST_BUFFER_INFO_FLAGS) != 0u) {
+                st.saw_a2d_dst_ubwc_flags = true;
+            }
+        }
+        if (reg == REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE && val != 0u) {
+            st.saw_a2d_dst_flag_base_nz = true;
+        }
+        if (reg == __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg && val != 0u) {
+            st.saw_a2d_src_flag_base_nz = true;
+        }
+        if (reg == (__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg + 2u)) {
+            // TPL1_A2D_SRC_TEXTURE_FLAG_PITCH (0xb2cc) is 8-bit on A8XX (bits [31:8] MUST be 0).
+            if ((val & 0xFFFFFF00u) != 0u) {
+                st.saw_a2d_src_flag_pitch_hi_bug = true;
+            }
+        }
+        const uint32_t kMrtLosslessBit =
+            static_cast<uint32_t>(RB_MRT_BUF_INFO(A8XX, 0u, .losslesscompen = true).value);
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (reg == RB_MRT_BUF_INFO(A8XX, m, .dword = 0u).reg &&
+                (val & kMrtLosslessBit) != 0u) {
+                st.saw_rb_mrt_lossless = true;
+            }
+            if (reg == REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(m) && val != 0u) {
+                st.saw_rb_color_flag_addr_nz = true;
+            }
+        }
+        const uint32_t kDepthLosslessBit =
+            static_cast<uint32_t>(RB_DEPTH_BUFFER_INFO(A8XX, .losslesscompen = true).value);
+        if (reg == RB_DEPTH_BUFFER_INFO(A8XX, .dword = 0u).reg &&
+            (val & kDepthLosslessBit) != 0u) {
+            st.saw_rb_depth_lossless = true;
+        }
+        if (reg == REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE && val != 0u) {
+            st.saw_rb_depth_flag_base_nz = true;
+        }
+        if (reg == REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO &&
+            (val & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_FLAGS) != 0u) {
+            st.saw_rb_resolve_sys_flags = true;
+        }
+        if (reg == REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE && val != 0u) {
+            st.saw_rb_resolve_sys_flag_base_nz = true;
         }
         if (reg == 0x881fu) st.saw_rb_ps_cntl = true;
         if (reg == 0x8866u && val == 7u) st.saw_rb_lb_param_limit = true;
@@ -192,6 +249,11 @@ ScanStats scan_a830_ib_stream(const uint32_t *words, uint32_t word_count) {
             const uint32_t tile = (val >> 8u) & 3u;
             st.last_a2d_src_is_tile62 = (tile == TILE6_2);
             if (st.last_a2d_src_is_tile62) st.saw_tile62_a2d_src = true;
+            const uint32_t kSrcFlagsBit =
+                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .flags = true).value);
+            if ((val & kSrcFlagsBit) != 0u) {
+                st.saw_a2d_src_ubwc_flags = true;
+            }
         }
         if (reg == __TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg && st.last_a2d_src_is_tile62) {
             // Gen8 TILE6_2 GMEM source must use raw gmem_offset WITHOUT gmem_base (0x04000000)!
@@ -257,6 +319,9 @@ ScanStats scan_a830_ib_stream(const uint32_t *words, uint32_t word_count) {
                 st.cp_m2m_count += 1u;
             } else if (op == CP_EVENT_WRITE7) {
                 st.cp_event_write7_count += 1u;
+                if (cnt >= 1u && (words[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_CLEAN)) {
+                    st.saw_cache_clean_event = true;
+                }
             } else if (op == CP_DRAW_INDX_OFFSET) {
                 st.draw_indx_offset_count += 1u;
             } else if (op == CP_DRAW_INDIRECT_MULTI) {
@@ -1854,8 +1919,13 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
     }
 
-    // Contract 7: GMEM with UBWC_4 surfaces stays rejected until Phase 4B (UBWC 5.0).
+    // Contract 7: Public dispatcher (nm_pm4_a740_emit_batch with chip_id=A830) still rejects
+    // GMEM + UBWC 5.0 until live OPD2413 verification enables GMEM_PLAN + UBWC_DIRECT;
+    // isolated A830 GMEM emitter rejects 8bpp STENCIL8 UBWC.
     {
+        NmA830Ubwc5Layout u_lay{};
+        assert(nm_a830_compute_ubwc5_layout(192u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
+               NM_EMIT_OK);
         NmRenderPassBeginPayload rp{};
         rp.color_count = 1;
         rp.render_width = 192;
@@ -1863,10 +1933,10 @@ void test_contract7_and_negative_validation() {
         rp.sample_count = 1;
         rp.render_mode = NM_RENDER_MODE_GMEM;
         rp.colors[0].va = 0x110000000ULL;
-        rp.colors[0].size_bytes = 256u * 1024u;
+        rp.colors[0].size_bytes = u_lay.total_bo_bytes;
         rp.colors[0].width = 192;
         rp.colors[0].height = 64;
-        rp.colors[0].stride_bytes = 768;
+        rp.colors[0].stride_bytes = u_lay.pixel_pitch;
         rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
         rp.colors[0].layout = NM_LAYOUT_UBWC_4;
         rp.colors[0].sample_count = 1;
@@ -1884,8 +1954,29 @@ void test_contract7_and_negative_validation() {
         ep.pass_id = 1;
         ep.inline_args[0] = 1;
         const auto batch = build_batch(kGen, {bp, ep}, {}, {}, {}, pl);
+        NmPm4SegmentedResult pub_res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&pub_res);
+
+        // Isolated A830 GMEM emitter rejects 8bpp STENCIL8 UBWC.
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil.va = 0x112000000ULL;
+        rp.depth_stencil.size_bytes = 256u * 1024u;
+        rp.depth_stencil.width = 192;
+        rp.depth_stencil.height = 64;
+        rp.depth_stencil.stride_bytes = 256;
+        rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.sample_count = 1;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        std::vector<uint8_t> bad_pl;
+        NmCommandRecord bad_bp = bp;
+        append_payload(bad_pl, &rp, sizeof(rp), &bad_bp.payload_offset, &bad_bp.payload_bytes);
+        const auto bad_batch = build_batch(kGen, {bad_bp, ep}, {}, {}, {}, bad_pl);
         NmPm4SegmentedResult res{};
-        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) ==
+        assert(nm_pm4_a830_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }
@@ -1931,8 +2022,13 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
     }
 
-    // Contract 7: UBWC_4 surfaces in 3D render passes & blits remain rejected (UBWC 5.0 is Phase 4).
+    // Contract 7: Public dispatcher (nm_pm4_a740_emit_command_batch_opts with chip_id=A830)
+    // MUST still reject UBWC 5.0 and GMEM on A830 until live OPD2413 verification enables
+    // NM_GPU_SUPPORT_GMEM_PLAN / NM_GPU_SUPPORT_UBWC_DIRECT.
     {
+        NmA830Ubwc5Layout u_lay{};
+        assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
+               NM_EMIT_OK);
         NmRenderPassBeginPayload rp{};
         rp.color_count = 1;
         rp.render_width = 64;
@@ -1940,10 +2036,10 @@ void test_contract7_and_negative_validation() {
         rp.sample_count = 1;
         rp.render_mode = NM_RENDER_MODE_SYSMEM;
         rp.colors[0].va = 0x110000000ULL;
-        rp.colors[0].size_bytes = 65536;
+        rp.colors[0].size_bytes = u_lay.total_bo_bytes;
         rp.colors[0].width = 64;
         rp.colors[0].height = 64;
-        rp.colors[0].stride_bytes = 256;
+        rp.colors[0].stride_bytes = u_lay.pixel_pitch;
         rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
         rp.colors[0].layout = NM_LAYOUT_UBWC_4;
         rp.colors[0].sample_count = 1;
@@ -1953,9 +2049,27 @@ void test_contract7_and_negative_validation() {
         c.opcode = NM_CMD_BEGIN_PASS;
         c.inline_args[0] = 1;
         append_payload(pl, &rp, sizeof(rp), &c.payload_offset, &c.payload_bytes);
-        const auto batch = build_batch(kGen, {c}, {}, {}, {}, pl);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.inline_args[0] = 1;
+        const auto batch = build_batch(kGen, {c, ep}, {}, {}, {}, pl);
+
+        // Public chip dispatcher blocks UBWC on A830 while NM_GPU_SUPPORT_UBWC_DIRECT == 0.
+        NmPm4SegmentedResult pub_res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&pub_res);
+
+        // Isolated A830 emitter rejects ineligible UBWC 5.0 formats (8bpp R8_UNORM, width < 16).
+        rp.colors[0].pixel_format = NM_FMT_R8_UNORM;
+        std::vector<uint8_t> bad_pl;
+        NmCommandRecord bad_c{};
+        bad_c.opcode = NM_CMD_BEGIN_PASS;
+        bad_c.inline_args[0] = 1;
+        append_payload(bad_pl, &rp, sizeof(rp), &bad_c.payload_offset, &bad_c.payload_bytes);
+        const auto bad_batch = build_batch(kGen, {bad_c, ep}, {}, {}, {}, bad_pl);
         NmPm4SegmentedResult res{};
-        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) ==
+        assert(nm_pm4_a830_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }
@@ -2037,17 +2151,30 @@ void test_contract7_and_negative_validation() {
                                                   out_w, 256u, &out_n) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
     }
 
-    // UBWC_4 surfaces in 2D blits remain rejected.
+    // Public dispatcher still gates UBWC 5.0 2D blits on A830 (Contract 7);
+    // isolated A830 emitter rejects 8bpp/narrow UBWC 5.0 blits.
     {
+        NmA830Ubwc5Layout u_lay{};
+        assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
+               NM_EMIT_OK);
         NmCommandRecord c{};
         c.opcode = NM_CMD_BLIT_CLEAR_TEXTURE;
         c.inline_args[0] = 0x100500000ULL;
         c.inline_args[1] = 64ULL | (64ULL << 32u);
-        c.inline_args[2] = 256ULL | (static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) << 32u) |
+        c.inline_args[2] = static_cast<uint64_t>(u_lay.pixel_pitch) |
+                           (static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) << 32u) |
                            (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
         const auto batch = build_batch(kGen, {c}, {}, {}, {}, {});
+        NmPm4SegmentedResult pub_res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&pub_res);
+
+        // Width < 16 UBWC rejected by isolated emitter.
+        c.inline_args[1] = 8ULL | (64ULL << 32u);
+        const auto narrow_batch = build_batch(kGen, {c}, {}, {}, {}, {});
         NmPm4SegmentedResult res{};
-        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) ==
+        assert(nm_pm4_a830_emit_batch(narrow_batch.data(), narrow_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }
@@ -2692,6 +2819,678 @@ void test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(const char *rd_gmem_path) {
                 total.cp_cond_reg_exec_count, total.cp_blit_count);
 }
 
+void test_ubwc5_a830_layout_matrix() {
+    NmA830Ubwc5Config cfg{};
+    nm_a830_ubwc5_default_config(&cfg);
+    assert(cfg.ubwc_version == 5u);
+    assert(cfg.highest_bank_bit == 16u);
+    assert(cfg.ubwc_swizzle == 6u);
+    assert(cfg.macrotile_mode == 1u);
+    assert(cfg.min_access_length == 32u);
+
+    // 1. OPD2413 native 3392x2400 BGRA8 UBWC 5.0
+    NmA830Ubwc5Layout disp{};
+    assert(nm_a830_compute_ubwc5_layout(3392u, 2400u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &disp) ==
+           NM_EMIT_OK);
+    assert(disp.block_width == 16u && disp.block_height == 4u && disp.cpp == 4u);
+    assert(disp.pitchalign_rel == 2u);
+    assert(disp.pixel_pitch == 13568u);
+    assert(disp.pixel_height_aligned == 2400u);
+    assert(disp.flag_pitch == 256u);
+    assert(disp.flag_height_aligned == 608u);
+    assert(disp.flag_layer_size == 155648u);
+    assert(disp.pixel_offset == 155648u);
+    assert(disp.flag_logw == 8u && disp.flag_logh == 10u);
+    assert((disp.tpl_flag_pitch_reg_val & 0xFFFFFF00u) == 0u);
+    assert(disp.tpl_flag_pitch_reg_val == (256u >> 6u));
+    assert(disp.flag_pitch_reg_val != disp.tpl_flag_pitch_reg_val);
+
+    // 2. RG8 2-component special 16x8 block + height_align=32, pitchalign_rel=1
+    NmA830Ubwc5Layout rg8{};
+    assert(nm_a830_compute_ubwc5_layout(128u, 64u, NM_FMT_RG8_UNORM, 1u, 1u, 1u, &rg8) == NM_EMIT_OK);
+    assert(rg8.block_width == 16u && rg8.block_height == 8u && rg8.cpp == 2u);
+    assert(rg8.pitchalign_rel == 1u && rg8.pixel_pitch == 256u && rg8.pixel_height_aligned == 64u);
+
+    // 3. A830 UBWC 5.0 enables SNORM + RGB565 + MSAA 4x; rejects 8bpp (R8/A8/S8), RGB9E5, width<16, 64B cpp.
+    NmA830Ubwc5Layout tmp{};
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_SNORM, 1u, 1u, 1u, &tmp) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_B5G6R5_UNORM, 1u, 1u, 1u, &tmp) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA16_FLOAT, 4u, 1u, 1u, &tmp) == NM_EMIT_OK);
+    assert(tmp.block_width == 4u && tmp.block_height == 2u && tmp.cpp == 32u);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_R8_UNORM, 1u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_A8_UNORM, 1u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_STENCIL8, 1u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGB9E5_FLOAT, 1u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA32_FLOAT, 4u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(nm_a830_compute_ubwc5_layout(8u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &tmp) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+    // 4. Multi-mip + multi-layer UBWC 5.0 (300x200 5 mips, 2 layers)
+    NmA830Ubwc5MipLayout mip{};
+    assert(nm_a830_compute_ubwc5_mip_layout(300u, 200u, NM_FMT_RGBA8_UNORM, 1u, 5u, 2u, &mip) ==
+           NM_EMIT_OK);
+    assert(mip.mip_levels == 5u && mip.layers == 2u);
+    assert(mip.base.flag_pitch == 64u);
+    assert(mip.base.flag_height_aligned == 64u);
+    assert(mip.flag_level_offset[0] == 0u && mip.flag_level_offset[1] == 4096u);
+    assert(mip.base.flag_layer_size == 5u * 4096u);
+    assert(mip.base.flag_total_bytes == 10u * 4096u);
+    assert(mip.base.pixel_offset == 10u * 4096u);
+
+    // 5. Combined D32F_S8 UBWC 5.0 layout includes trailing TILE6_3 stencil plane.
+    NmA830Ubwc5Layout d32s8{};
+    assert(nm_a830_compute_ubwc5_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, 1u, &d32s8) ==
+           NM_EMIT_OK);
+    uint64_t st_off = 0ULL;
+    NmA740Tiled63Layout st_lay{};
+    assert(nm_a830_compute_d32s8_stencil_plane_ubwc5(256u, 256u, 1u, &st_off, &st_lay) == NM_EMIT_OK);
+    assert(st_off == d32s8.pixel_offset + d32s8.pixel_layer_size);
+    assert(d32s8.total_bo_bytes == st_off + st_lay.layer_size);
+
+    std::printf("PASS: test_ubwc5_a830_layout_matrix\n");
+}
+
+void test_ubwc5_a830_full_and_export_rd(const char *rd_ubwc_path) {
+    constexpr uint64_t kGen = 45ULL;
+
+    // Layouts for all UBWC 5.0 test surfaces.
+    NmA830Ubwc5Layout u_bgra{}, u_f16{}, u_snorm{}, u_565{}, u_d32s8{};
+    NmA830Ubwc5Layout u_msaa_c{}, u_msaa_f16{}, u_msaa_d{}, u_res_c{}, u_res_f16{};
+    NmA830Ubwc5MipLayout u_mip{};
+    assert(nm_a830_compute_ubwc5_layout(192u, 128u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u_bgra) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(192u, 128u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &u_f16) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(192u, 128u, NM_FMT_RGBA8_SNORM, 1u, 1u, 1u, &u_snorm) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(192u, 128u, NM_FMT_B5G6R5_UNORM, 1u, 1u, 1u, &u_565) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(192u, 128u, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, 1u, &u_d32s8) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_mip_layout(128u, 128u, NM_FMT_RGBA8_UNORM, 1u, 4u, 2u, &u_mip) == NM_EMIT_OK);
+
+    // GMEM multi-tile UBWC 5.0 surfaces (2112x1536 -> multiple 96x32-aligned tiles)
+    NmA830Ubwc5Layout g_bgra{}, g_f16{}, g_d32s8{};
+    assert(nm_a830_compute_ubwc5_layout(2112u, 1536u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &g_bgra) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(2112u, 1536u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &g_f16) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(2112u, 1536u, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, 1u, &g_d32s8) == NM_EMIT_OK);
+
+    // MSAA 4x UBWC 5.0 -> 1x UBWC 5.0 resolve surfaces (192x128 Sysmem + 1056x768 GMEM)
+    assert(nm_a830_compute_ubwc5_layout(1056u, 768u, NM_FMT_RGBA8_UNORM, 4u, 1u, 1u, &u_msaa_c) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(1056u, 768u, NM_FMT_RGBA16_FLOAT, 4u, 1u, 1u, &u_msaa_f16) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(1056u, 768u, NM_FMT_DEPTH32_FLOAT, 4u, 1u, 1u, &u_msaa_d) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(1056u, 768u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_res_c) == NM_EMIT_OK);
+    assert(nm_a830_compute_ubwc5_layout(1056u, 768u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &u_res_f16) == NM_EMIT_OK);
+
+    constexpr uint64_t kLinBufVa = 0x1A0000000ULL;
+    constexpr uint64_t kLinTexVa = 0x1A1000000ULL;
+    constexpr uint64_t kUbwcBgraVa = 0x1A2000000ULL;
+    constexpr uint64_t kUbwcF16Va = 0x1A3000000ULL;
+    constexpr uint64_t kUbwcSnormVa = 0x1A4000000ULL;
+    constexpr uint64_t kUbwc565Va = 0x1A5000000ULL;
+    constexpr uint64_t kUbwcD32S8Va = 0x1A6000000ULL;
+    constexpr uint64_t kUbwcMipVa = 0x1A7000000ULL;
+    constexpr uint64_t kGmemBgraVa = 0x1B0000000ULL;
+    constexpr uint64_t kGmemF16Va = 0x1B4000000ULL;
+    constexpr uint64_t kGmemD32S8Va = 0x1B8000000ULL;
+    constexpr uint64_t kMsaaCVa = 0x1C0000000ULL;
+    constexpr uint64_t kMsaaF16Va = 0x1C4000000ULL;
+    constexpr uint64_t kMsaaDVa = 0x1C8000000ULL;
+    constexpr uint64_t kResCVa = 0x1CC000000ULL;
+    constexpr uint64_t kResF16Va = 0x1CE000000ULL;
+
+    std::vector<NmCommandRecord> cmds;
+    std::vector<uint8_t> pl;
+
+    // 1. A2D Solid Clears to UBWC 5.0 (BGRA8, RGBA16F, B5G6R5)
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_CLEAR_TEXTURE;
+        c.inline_args[0] = kUbwcBgraVa;
+        c.inline_args[1] = 192ULL | (128ULL << 32u);
+        c.inline_args[2] = static_cast<uint64_t>(u_bgra.pixel_pitch) |
+                           (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
+        c.inline_args[3] = 0x3F800000ULL | (0x3F000000ULL << 32u);
+        c.inline_args[4] = 0x3E800000ULL | (0x3F800000ULL << 32u);
+        cmds.push_back(c);
+
+        c.inline_args[0] = kUbwc565Va;
+        c.inline_args[2] = static_cast<uint64_t>(u_565.pixel_pitch) |
+                           (static_cast<uint64_t>(NM_FMT_B5G6R5_UNORM) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
+        cmds.push_back(c);
+    }
+
+    // 2. A2D Copy: Linear BGRA8 -> UBWC 5.0 -> Linear BGRA8 (decompress) + ExplicitCopyUbwc mip0->mip0
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.inline_args[0] = kLinTexVa;
+        c.inline_args[1] = kUbwcBgraVa;
+        c.inline_args[2] = 192ULL | (128ULL << 32u);
+        c.inline_args[3] = (192ULL * 4ULL) | (static_cast<uint64_t>(u_bgra.pixel_pitch) << 32u);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                           (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
+        cmds.push_back(c);
+
+        // UBWC 5.0 BGRA8 -> Linear BGRA8 decompress (verifies TILE6_3 WZYX -> LINEAR WXYZ + 8-bit TPL1 flag pitch)
+        c.inline_args[0] = kUbwcBgraVa;
+        c.inline_args[1] = kLinTexVa;
+        c.inline_args[3] = static_cast<uint64_t>(u_bgra.pixel_pitch) | ((192ULL * 4ULL) << 32u);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                           (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+        cmds.push_back(c);
+
+        // ExplicitCopyUbwc UBWC 5.0 -> UBWC 5.0 (mip 1 -> mip 1)
+        struct ExplicitCopyUbwc {
+            uint64_t src_pixel_va, src_flag_va, dst_pixel_va, dst_flag_va;
+            uint32_t src_flag_pitch, src_flag_layer_size, dst_flag_pitch, dst_flag_layer_size;
+        };
+        ExplicitCopyUbwc ex{};
+        ex.src_pixel_va = kUbwcMipVa + u_mip.base.pixel_offset + u_mip.pixel_level_offset[1];
+        ex.src_flag_va = kUbwcMipVa + u_mip.flag_level_offset[1];
+        ex.dst_pixel_va = kUbwcMipVa + u_mip.base.pixel_offset + u_mip.base.pixel_layer_size +
+                          u_mip.pixel_level_offset[1];
+        ex.dst_flag_va = kUbwcMipVa + u_mip.base.flag_layer_size + u_mip.flag_level_offset[1];
+        ex.src_flag_pitch = u_mip.flag_level_pitch[1];
+        ex.src_flag_layer_size = u_mip.base.flag_layer_size;
+        ex.dst_flag_pitch = u_mip.flag_level_pitch[1];
+        ex.dst_flag_layer_size = u_mip.base.flag_layer_size;
+        NmCommandRecord ce{};
+        ce.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        ce.inline_args[0] = kUbwcMipVa;
+        ce.inline_args[1] = kUbwcMipVa;
+        ce.inline_args[2] = 64ULL | (64ULL << 32u);
+        ce.inline_args[3] = static_cast<uint64_t>(u_mip.pixel_level_pitch[1]) |
+                            (static_cast<uint64_t>(u_mip.pixel_level_pitch[1]) << 32u);
+        ce.inline_args[4] = static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) |
+                            (static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) << 16u) |
+                            (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 32u) |
+                            (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
+        append_payload(pl, &ex, sizeof(ex), &ce.payload_offset, &ce.payload_bytes);
+        cmds.push_back(ce);
+    }
+
+    // 3. A2D B2T (implicit UBWC 5.0) + T2B (explicit mip1 UBWC 5.0 via cp.flags & 1)
+    {
+        NmBufferTextureCopyPayload b2t{};
+        b2t.buf_va = kLinBufVa;
+        b2t.tex_va = kUbwcBgraVa;
+        b2t.buf_bytes_per_row = 192u * 4u;
+        b2t.tex_bytes_per_row = u_bgra.pixel_pitch;
+        b2t.tex_width = 192u;
+        b2t.tex_height = 128u;
+        b2t.copy_width = 192u;
+        b2t.copy_height = 128u;
+        b2t.pixel_format = NM_FMT_BGRA8_UNORM;
+        b2t.tex_layout = NM_LAYOUT_UBWC_4;
+        b2t.tex_size_bytes = u_bgra.total_bo_bytes;
+        NmCommandRecord c1{};
+        c1.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+        append_payload(pl, &b2t, sizeof(b2t), &c1.payload_offset, &c1.payload_bytes);
+        cmds.push_back(c1);
+
+        NmBufferTextureCopyPayload t2b{};
+        t2b.buf_va = kLinBufVa;
+        t2b.tex_va = kUbwcMipVa;
+        t2b.buf_bytes_per_row = 64u * 4u;
+        t2b.tex_bytes_per_row = u_mip.pixel_level_pitch[1];
+        t2b.tex_width = 64u;
+        t2b.tex_height = 64u;
+        t2b.copy_width = 64u;
+        t2b.copy_height = 64u;
+        t2b.pixel_format = NM_FMT_RGBA8_UNORM;
+        t2b.tex_layout = NM_LAYOUT_UBWC_4;
+        t2b.flags = 1u;
+        NmCommandRecord c2{};
+        c2.opcode = NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+        c2.inline_args[2] = kUbwcMipVa + u_mip.base.pixel_offset + u_mip.pixel_level_offset[1];
+        c2.inline_args[3] = kUbwcMipVa + u_mip.flag_level_offset[1];
+        c2.inline_args[4] = static_cast<uint64_t>(u_mip.flag_level_pitch[1]) |
+                            (static_cast<uint64_t>(u_mip.base.flag_layer_size) << 32u);
+        append_payload(pl, &t2b, sizeof(t2b), &c2.payload_offset, &c2.payload_bytes);
+        cmds.push_back(c2);
+    }
+
+    // 4. A2D Bilinear MipmapGen on 4-mip 2-layer UBWC 5.0 texture
+    {
+        NmMipmapGenPayload mp{};
+        mp.base_va = kUbwcMipVa;
+        mp.width0 = 128u;
+        mp.height0 = 128u;
+        mp.pixel_format = NM_FMT_RGBA8_UNORM;
+        mp.layout = NM_LAYOUT_UBWC_4;
+        mp.mip_levels = 4u;
+        mp.array_layers = 2u;
+        mp.pitch0 = u_mip.base.pixel_pitch;
+        mp.total_size_bytes = u_mip.base.total_bo_bytes;
+        NmCommandRecord cm{};
+        cm.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+        append_payload(pl, &mp, sizeof(mp), &cm.payload_offset, &cm.payload_bytes);
+        cmds.push_back(cm);
+    }
+
+    // Shared simple PSO for Sysmem + GMEM UBWC 5.0 render passes
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = 0x110500000ULL;
+    pso.vs_instrlen = 2;
+    pso.vs_constlen_vec4s = 8;
+    pso.vs_full_regs = 4;
+    pso.vs_half_regs = 2;
+    pso.vs_branchstack = 1;
+    pso.fs_va = 0x110510000ULL;
+    pso.fs_instrlen = 3;
+    pso.fs_constlen_vec4s = 8;
+    pso.fs_full_regs = 4;
+    pso.fs_half_regs = 4;
+    pso.fs_branchstack = 1;
+    pso.vfd_vertex_regid = 0x00;
+    pso.vfd_instance_regid = 0xFC;
+    pso.pos_loc = 0;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.vpc_stride = 4;
+    pso.num_nonpos_var = 0;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.ps_output_regid = 0x04;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+    pso.sample_count = 1;
+
+    NmRenderPipelineMrtExtPayload mrt_ext{};
+    mrt_ext.mrt_count = 2;
+    mrt_ext.fs_depth_regid = 0xFC;
+    mrt_ext.fs_smask_regid = 0xFC;
+    mrt_ext.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    mrt_ext.mrts[0].color_write_mask = 0xFu;
+    mrt_ext.mrts[0].ps_output_regid = 0x04;
+    mrt_ext.mrts[1].pixel_format = NM_FMT_RGBA16_FLOAT;
+    mrt_ext.mrts[1].color_write_mask = 0xFu;
+    mrt_ext.mrts[1].ps_output_regid = 0x08;
+
+    auto push_simple_draw = [&](uint32_t pid, uint32_t w, uint32_t h, bool with_barrier) {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bp.pass_id = pid;
+        const uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(off + sizeof(pso) + sizeof(mrt_ext));
+        std::memcpy(pl.data() + off, &pso, sizeof(pso));
+        std::memcpy(pl.data() + off + sizeof(pso), &mrt_ext, sizeof(mrt_ext));
+        bp.payload_offset = off;
+        bp.payload_bytes = static_cast<uint32_t>(sizeof(pso) + sizeof(mrt_ext));
+        cmds.push_back(bp);
+
+        NmViewportScissorPayload vp{};
+        vp.width = static_cast<float>(w);
+        vp.height = static_cast<float>(h);
+        vp.zfar = 1.0f;
+        vp.scissor_w = w;
+        vp.scissor_h = h;
+        vp.viewport_count = 1;
+        NmCommandRecord cvp{};
+        cvp.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        cvp.pass_id = pid;
+        append_payload(pl, &vp, sizeof(vp), &cvp.payload_offset, &cvp.payload_bytes);
+        cmds.push_back(cvp);
+
+        NmDepthStencilPayload ds{};
+        ds.depth_test_enable = 1;
+        ds.depth_write_enable = 1;
+        ds.depth_compare_func = NM_COMPARE_LESS;
+        NmCommandRecord cds{};
+        cds.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+        cds.pass_id = pid;
+        append_payload(pl, &ds, sizeof(ds), &cds.payload_offset, &cds.payload_bytes);
+        cmds.push_back(cds);
+
+        NmCommandRecord d{};
+        d.opcode = NM_CMD_DRAW_PRIMITIVES;
+        d.pass_id = pid;
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 3ULL << 32u;
+        d.inline_args[2] = 1ULL;
+        cmds.push_back(d);
+
+        if (with_barrier) {
+            NmCommandRecord b{};
+            b.opcode = NM_CMD_BARRIER;
+            b.pass_id = pid;
+            cmds.push_back(b);
+            cmds.push_back(d);
+        }
+    };
+
+    // 5. Sysmem 3D Render Pass with UBWC 5.0 MRT (BGRA8 + RGBA16F + RGBA8_SNORM) + UBWC 5.0 D32F_S8
+    //    + in-pass feedback barrier (CACHE_CLEAN + CACHE_INVALIDATE7 ubwc_coherency_quirk)
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 3;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 192u;
+        rp.render_height = 128u;
+        rp.sample_count = 1;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va = kUbwcBgraVa;
+        rp.colors[0].width = 192u;
+        rp.colors[0].height = 128u;
+        rp.colors[0].stride_bytes = u_bgra.pixel_pitch;
+        rp.colors[0].size_bytes = u_bgra.total_bo_bytes;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[1].va = kUbwcF16Va;
+        rp.colors[1].width = 192u;
+        rp.colors[1].height = 128u;
+        rp.colors[1].stride_bytes = u_f16.pixel_pitch;
+        rp.colors[1].size_bytes = u_f16.total_bo_bytes;
+        rp.colors[1].pixel_format = NM_FMT_RGBA16_FLOAT;
+        rp.colors[1].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[1].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[1].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[2].va = kUbwcSnormVa;
+        rp.colors[2].width = 192u;
+        rp.colors[2].height = 128u;
+        rp.colors[2].stride_bytes = u_snorm.pixel_pitch;
+        rp.colors[2].size_bytes = u_snorm.total_bo_bytes;
+        rp.colors[2].pixel_format = NM_FMT_RGBA8_SNORM;
+        rp.colors[2].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[2].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[2].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = kUbwcD32S8Va;
+        rp.depth_stencil.width = 192u;
+        rp.depth_stencil.height = 128u;
+        rp.depth_stencil.stride_bytes = u_d32s8.pixel_pitch;
+        rp.depth_stencil.size_bytes = u_d32s8.total_bo_bytes;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 10;
+        bp.inline_args[0] = 10;
+        bp.inline_args[1] = 1;
+        append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+        cmds.push_back(bp);
+        push_simple_draw(10, 192u, 128u, true);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 10;
+        ep.inline_args[0] = 10;
+        cmds.push_back(ep);
+    }
+
+    // 6. Sysmem MSAA 4x UBWC 5.0 -> 1x UBWC 5.0 Generic Clear & A2D Resolve
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 1056u;
+        rp.render_height = 768u;
+        rp.sample_count = 4;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va = kMsaaCVa;
+        rp.colors[0].width = 1056u;
+        rp.colors[0].height = 768u;
+        rp.colors[0].stride_bytes = u_msaa_c.pixel_pitch;
+        rp.colors[0].size_bytes = u_msaa_c.total_bo_bytes;
+        rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].sample_count = 4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+        rp.colors[0].flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+        rp.depth_stencil.va = kMsaaDVa;
+        rp.depth_stencil.width = 1056u;
+        rp.depth_stencil.height = 768u;
+        rp.depth_stencil.stride_bytes = u_msaa_d.pixel_pitch;
+        rp.depth_stencil.size_bytes = u_msaa_d.total_bo_bytes;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.sample_count = 4;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        NmRenderPassAttachmentDesc res_c{};
+        res_c.va = kResCVa;
+        res_c.width = 1056u;
+        res_c.height = 768u;
+        res_c.stride_bytes = u_res_c.pixel_pitch;
+        res_c.size_bytes = u_res_c.total_bo_bytes;
+        res_c.pixel_format = NM_FMT_RGBA8_UNORM;
+        res_c.layout = NM_LAYOUT_UBWC_4;
+        res_c.sample_count = 1;
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 11;
+        bp.inline_args[0] = 11;
+        bp.inline_args[1] = 1;
+        const uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(off + sizeof(rp) + sizeof(res_c));
+        std::memcpy(pl.data() + off, &rp, sizeof(rp));
+        std::memcpy(pl.data() + off + sizeof(rp), &res_c, sizeof(res_c));
+        bp.payload_offset = off;
+        bp.payload_bytes = static_cast<uint32_t>(sizeof(rp) + sizeof(res_c));
+        cmds.push_back(bp);
+        push_simple_draw(11, 1056u, 768u, false);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 11;
+        ep.inline_args[0] = 11;
+        cmds.push_back(ep);
+    }
+
+    // 7. GMEM 12 MiB Multi-Tile UBWC 5.0 MRT + UBWC 5.0 D32F_S8 + HW VSC + 3-Slice LRZ + IB2
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 2;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 2112u;
+        rp.render_height = 1536u;
+        rp.sample_count = 1;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = kGmemBgraVa;
+        rp.colors[0].width = 2112u;
+        rp.colors[0].height = 1536u;
+        rp.colors[0].stride_bytes = g_bgra.pixel_pitch;
+        rp.colors[0].size_bytes = g_bgra.total_bo_bytes;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[1].va = kGmemF16Va;
+        rp.colors[1].width = 2112u;
+        rp.colors[1].height = 1536u;
+        rp.colors[1].stride_bytes = g_f16.pixel_pitch;
+        rp.colors[1].size_bytes = g_f16.total_bo_bytes;
+        rp.colors[1].pixel_format = NM_FMT_RGBA16_FLOAT;
+        rp.colors[1].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[1].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[1].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = kGmemD32S8Va;
+        rp.depth_stencil.width = 2112u;
+        rp.depth_stencil.height = 1536u;
+        rp.depth_stencil.stride_bytes = g_d32s8.pixel_pitch;
+        rp.depth_stencil.size_bytes = g_d32s8.total_bo_bytes;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 12;
+        bp.inline_args[0] = 12;
+        bp.inline_args[1] = 1;
+        append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+        cmds.push_back(bp);
+        push_simple_draw(12, 2112u, 1536u, false);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 12;
+        ep.inline_args[0] = 12;
+        cmds.push_back(ep);
+    }
+
+    // 8. GMEM 12 MiB MSAA 4x UBWC 5.0 Dual Resolve:
+    //    MRT0 (RGBA8 -> BLIT_EVENT_STORE UBWC 5.0) + MRT1 (RGBA16F -> store_cp_blit TILE6_2 -> UBWC 5.0)
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 2;
+        rp.has_depth_stencil = 1;
+        rp.render_width = 1056u;
+        rp.render_height = 768u;
+        rp.sample_count = 4;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = kMsaaCVa;
+        rp.colors[0].width = 1056u;
+        rp.colors[0].height = 768u;
+        rp.colors[0].stride_bytes = u_msaa_c.pixel_pitch;
+        rp.colors[0].size_bytes = u_msaa_c.total_bo_bytes;
+        rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].sample_count = 4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+        rp.colors[0].flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+        rp.colors[1].va = kMsaaF16Va;
+        rp.colors[1].width = 1056u;
+        rp.colors[1].height = 768u;
+        rp.colors[1].stride_bytes = u_msaa_f16.pixel_pitch;
+        rp.colors[1].size_bytes = u_msaa_f16.total_bo_bytes;
+        rp.colors[1].pixel_format = NM_FMT_RGBA16_FLOAT;
+        rp.colors[1].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[1].sample_count = 4;
+        rp.colors[1].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[1].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+        rp.colors[1].flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+        rp.depth_stencil.va = kMsaaDVa;
+        rp.depth_stencil.width = 1056u;
+        rp.depth_stencil.height = 768u;
+        rp.depth_stencil.stride_bytes = u_msaa_d.pixel_pitch;
+        rp.depth_stencil.size_bytes = u_msaa_d.total_bo_bytes;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp.depth_stencil.sample_count = 4;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        NmRenderPassAttachmentDesc res0{};
+        res0.va = kResCVa;
+        res0.width = 1056u;
+        res0.height = 768u;
+        res0.stride_bytes = u_res_c.pixel_pitch;
+        res0.size_bytes = u_res_c.total_bo_bytes;
+        res0.pixel_format = NM_FMT_RGBA8_UNORM;
+        res0.layout = NM_LAYOUT_UBWC_4;
+        res0.sample_count = 1;
+
+        NmRenderPassAttachmentDesc res1{};
+        res1.va = kResF16Va;
+        res1.width = 1056u;
+        res1.height = 768u;
+        res1.stride_bytes = u_res_f16.pixel_pitch;
+        res1.size_bytes = u_res_f16.total_bo_bytes;
+        res1.pixel_format = NM_FMT_RGBA16_FLOAT;
+        res1.layout = NM_LAYOUT_UBWC_4;
+        res1.sample_count = 1;
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 13;
+        bp.inline_args[0] = 13;
+        bp.inline_args[1] = 1;
+        const uint32_t off = static_cast<uint32_t>(pl.size());
+        pl.resize(off + sizeof(rp) + sizeof(res0) + sizeof(res1));
+        std::memcpy(pl.data() + off, &rp, sizeof(rp));
+        std::memcpy(pl.data() + off + sizeof(rp), &res0, sizeof(res0));
+        std::memcpy(pl.data() + off + sizeof(rp) + sizeof(res0), &res1, sizeof(res1));
+        bp.payload_offset = off;
+        bp.payload_bytes = static_cast<uint32_t>(sizeof(rp) + sizeof(res0) + sizeof(res1));
+        cmds.push_back(bp);
+        push_simple_draw(13, 1056u, 768u, false);
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 13;
+        ep.inline_args[0] = 13;
+        cmds.push_back(ep);
+    }
+
+    const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 32768u;
+    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+    cfg.lrz_scratch_va = 0x1D0000000ULL;
+    cfg.lrz_scratch_bytes = 4u * 1024u * 1024u;
+    cfg.vsc_bo_va = 0x1D4000000ULL;
+    cfg.vsc_bo_bytes = NM_A830_VSC_MIN_BO_BYTES;
+
+    NmPm4SegmentedResult res{};
+    assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+    assert(res.segment_count >= 1u && res.word_count > 1000u);
+
+    ScanStats total{};
+    for (uint32_t s = 0u; s < res.segment_count; ++s) {
+        const auto &seg = res.segments[s];
+        const ScanStats ss = scan_a830_ib_stream(res.words + seg.word_offset, seg.word_count);
+        assert(!ss.saw_a7xx_v2_reg_bug);
+        assert(!ss.saw_tiled63_wxyz_bug);
+        assert(!ss.saw_tile62_gmem_base_bug);
+        assert(!ss.saw_a2d_src_flag_pitch_hi_bug);
+        total.cp_blit_count += ss.cp_blit_count;
+        total.bin_render_start_gmem_count += ss.bin_render_start_gmem_count;
+        total.saw_a2d_dst_ubwc_flags |= ss.saw_a2d_dst_ubwc_flags;
+        total.saw_a2d_src_ubwc_flags |= ss.saw_a2d_src_ubwc_flags;
+        total.saw_a2d_dst_flag_base_nz |= ss.saw_a2d_dst_flag_base_nz;
+        total.saw_a2d_src_flag_base_nz |= ss.saw_a2d_src_flag_base_nz;
+        total.saw_rb_mrt_lossless |= ss.saw_rb_mrt_lossless;
+        total.saw_rb_depth_lossless |= ss.saw_rb_depth_lossless;
+        total.saw_rb_color_flag_addr_nz |= ss.saw_rb_color_flag_addr_nz;
+        total.saw_rb_depth_flag_base_nz |= ss.saw_rb_depth_flag_base_nz;
+        total.saw_rb_resolve_sys_flags |= ss.saw_rb_resolve_sys_flags;
+        total.saw_rb_resolve_sys_flag_base_nz |= ss.saw_rb_resolve_sys_flag_base_nz;
+        total.saw_tile62_a2d_src |= ss.saw_tile62_a2d_src;
+        total.saw_cache_clean_event |= ss.saw_cache_clean_event;
+    }
+
+    assert(total.saw_a2d_dst_ubwc_flags);
+    assert(total.saw_a2d_src_ubwc_flags);
+    assert(total.saw_a2d_dst_flag_base_nz);
+    assert(total.saw_a2d_src_flag_base_nz);
+    assert(total.saw_rb_mrt_lossless);
+    assert(total.saw_rb_depth_lossless);
+    assert(total.saw_rb_color_flag_addr_nz);
+    assert(total.saw_rb_depth_flag_base_nz);
+    assert(total.saw_rb_resolve_sys_flags);
+    assert(total.saw_rb_resolve_sys_flag_base_nz);
+    assert(total.saw_tile62_a2d_src);
+    assert(total.saw_cache_clean_event);
+    assert(total.bin_render_start_gmem_count >= 4u);
+    assert(total.cp_blit_count >= 12u);
+
+    if (rd_ubwc_path && rd_ubwc_path[0] != '\0') {
+        assert(nm_pm4_a830_write_rd(&res, 0x107000000ULL, rd_ubwc_path) == NM_EMIT_OK);
+    }
+    const uint32_t words_n = res.word_count;
+    const uint32_t segs_n = res.segment_count;
+    nm_pm4_a740_result_free(&res);
+    std::printf("PASS: test_ubwc5_a830_full_and_export_rd (segs=%u, ib1=%u dw, blits=%u, gmem_tiles=%u)\n",
+                segs_n, words_n, total.cp_blit_count, total.bin_render_start_gmem_count);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2699,16 +3498,17 @@ int main(int argc, char **argv) {
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
     const char *rd_gmem = (argc >= 5) ? argv[4] : nullptr;
-
+    const char *rd_ubwc = (argc >= 6) ? argv[5] : nullptr;
     test_cp_protect_and_pvtmem_helpers();
     test_full_compute_and_blit(full_rd);
     test_auto_segmentation_state_restore(split_rd);
     test_qctdd10982019_pvtmem_validation();
     test_sysmem_3d_full_and_export_rd(rd_3d);
+    test_contract7_and_negative_validation();
     test_gmem_a830_planner_vsc_and_lrz();
     test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(rd_gmem);
-    test_contract7_and_negative_validation();
-
-    std::printf("ALL PM4 A830 TESTS PASSED\n");
+    test_ubwc5_a830_layout_matrix();
+    test_ubwc5_a830_full_and_export_rd(rd_ubwc);
+    std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B Gen8 assertions passed)\n");
     return 0;
 }

@@ -1267,6 +1267,87 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
             }
         }
+        if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_UBWC_DIRECT)) {
+            NmCommandBatchHeader a8_hdr{};
+            std::memcpy(&a8_hdr, batch_bytes, sizeof(a8_hdr));
+            for (uint32_t ci = 0; ci < a8_hdr.command_count; ++ci) {
+                NmCommandRecord rec{};
+                std::memcpy(&rec, batch_bytes + a8_hdr.commands_offset + ci * sizeof(rec),
+                            sizeof(rec));
+                bool uses_ubwc = false;
+                if (rec.opcode == NM_CMD_BEGIN_PASS &&
+                    rec.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
+                    NmRenderPassBeginPayload rp_chk{};
+                    const uint8_t *pl_ptr =
+                        batch_bytes + a8_hdr.payload_offset + rec.payload_offset;
+                    std::memcpy(&rp_chk, pl_ptr, sizeof(rp_chk));
+                    uint32_t res_count = 0u;
+                    for (uint32_t k = 0; k < rp_chk.color_count && k < 8u; ++k) {
+                        if (rp_chk.colors[k].layout == NM_LAYOUT_UBWC_4) {
+                            uses_ubwc = true;
+                        }
+                        if ((rp_chk.colors[k].flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) != 0u) {
+                            ++res_count;
+                        }
+                    }
+                    if (rp_chk.has_depth_stencil &&
+                        rp_chk.depth_stencil.layout == NM_LAYOUT_UBWC_4) {
+                        uses_ubwc = true;
+                    }
+                    const uint32_t extra_atts =
+                        res_count +
+                        ((rp_chk.has_depth_stencil &&
+                          (rp_chk.depth_stencil.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u)
+                             ? 1u
+                             : 0u);
+                    if (!uses_ubwc && extra_atts > 0u &&
+                        rec.payload_bytes >=
+                            sizeof(NmRenderPassBeginPayload) +
+                                extra_atts * sizeof(NmRenderPassAttachmentDesc)) {
+                        for (uint32_t e = 0u; e < extra_atts; ++e) {
+                            NmRenderPassAttachmentDesc ex{};
+                            std::memcpy(&ex,
+                                        pl_ptr + sizeof(NmRenderPassBeginPayload) +
+                                            e * sizeof(NmRenderPassAttachmentDesc),
+                                        sizeof(ex));
+                            if (ex.layout == NM_LAYOUT_UBWC_4) {
+                                uses_ubwc = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if (rec.opcode == NM_CMD_BLIT_CLEAR_TEXTURE) {
+                    const uint16_t lay =
+                        static_cast<uint16_t>((rec.inline_args[2] >> 48u) & 0xFFFFu);
+                    uses_ubwc = (lay == NM_LAYOUT_UBWC_4);
+                } else if (rec.opcode == NM_CMD_BLIT_COPY_TEXTURE) {
+                    const uint16_t slay =
+                        static_cast<uint16_t>((rec.inline_args[4] >> 32u) & 0xFFFFu);
+                    const uint16_t dlay =
+                        static_cast<uint16_t>((rec.inline_args[4] >> 48u) & 0xFFFFu);
+                    uses_ubwc = (slay == NM_LAYOUT_UBWC_4 || dlay == NM_LAYOUT_UBWC_4);
+                } else if ((rec.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
+                            rec.opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) &&
+                           rec.payload_bytes >= sizeof(NmBufferTextureCopyPayload)) {
+                    NmBufferTextureCopyPayload cp_chk{};
+                    std::memcpy(&cp_chk,
+                                batch_bytes + a8_hdr.payload_offset + rec.payload_offset,
+                                sizeof(cp_chk));
+                    uses_ubwc = (cp_chk.tex_layout == NM_LAYOUT_UBWC_4);
+                } else if (rec.opcode == NM_CMD_BLIT_GENERATE_MIPMAPS &&
+                           rec.payload_bytes >= sizeof(NmMipmapGenPayload)) {
+                    NmMipmapGenPayload mp_chk{};
+                    std::memcpy(&mp_chk,
+                                batch_bytes + a8_hdr.payload_offset + rec.payload_offset,
+                                sizeof(mp_chk));
+                    uses_ubwc = (mp_chk.layout == NM_LAYOUT_UBWC_4);
+                }
+                if (uses_ubwc) {
+                    g_pm4_last_tag = "a8xx_unsupported_feature";
+                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                }
+            }
+        }
         NmEmitStatus a830_st = nm::pm4::a830::emit_command_batch(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, out);
         if (a830_st == NM_EMIT_ERR_UNSUPPORTED_FEATURE) {

@@ -83,6 +83,7 @@ def main() -> int:
                 str(pm4_dir / "src/gmem_a740.cpp"),
                 str(pm4_dir / "src/gmem_a830.cpp"),
                 str(pm4_dir / "src/ubwc_a740.cpp"),
+                str(pm4_dir / "src/ubwc_a830.cpp"),
                 str(pm4_dir / "src/descriptors_a740.cpp"),
                 str(pm4_dir / "src/descriptors_a830.cpp"),
                 str(pm4_dir / "tests/pm4_batch_to_rd.cpp"),

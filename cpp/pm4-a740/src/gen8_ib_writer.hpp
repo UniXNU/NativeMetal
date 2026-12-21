@@ -556,13 +556,15 @@ public:
         return emit_wfi();
     }
 
-    // Turnip 0029-turnip-darwin-sysmem-feedback-flush.patch:
-    // On A830 Sysmem, a draw reading its own attachment (or an in-pass barrier) cleans CCU
-    // color/depth, invalidates UCHE, cleans blit cache, and drains writes + WFI + WFM.
+    // Turnip 0029-turnip-darwin-sysmem-feedback-flush.patch + Mesa a7xx_gen3/a830
+    // `ubwc_coherency_quirk`: clean CCU color/depth, clean + invalidate UCHE (required for
+    // UBWC UAV-write -> texture-read coherency), clean blit cache, and drain writes + WFI + WFM.
     NmEmitStatus emit_sysmem_feedback_barrier() {
         NmEmitStatus st = emit_event(CCU_CLEAN_COLOR);
         if (st != NM_EMIT_OK) return st;
         st = emit_event(CCU_CLEAN_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_event(CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
         st = emit_event(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
