@@ -120,46 +120,51 @@ of every SUBMIT_IB.
 
 ### Results (2026-12-21, GPU pinned at 734 MHz)
 
-NativeMetal ran on the tablet (`nm-harness` over loopback, runtime PM on `auto`) with both linear
-and `:ubwc` targets (`b4da76b`; `:ubwc` scenes decompress via A2D `UBWC_4 -> LINEAR` after timing to
-hash the pixels). "Turnip best" is Turnip's fastest mode with an optimal (UBWC) image. Every run
-matched the CPU reference with zero GPU faults.
+NativeMetal ran on the tablet (`nm-harness` over loopback) with both linear and `:ubwc` targets
+(`5c36b05`: 4 MiB TLS scratch reuse + 1-tile GMEM fast path, A830 hardware generic clear,
+HW-VSC / Concurrent Resolve / A830 SYSMEM-GMEM routing, and A830 `fast_sync` + `SUBPASS_FENCE`;
+`:ubwc` scenes decompress via A2D `UBWC_4 -> LINEAR` after timing to hash the pixels). "Turnip best"
+is Turnip's fastest mode with an optimal (UBWC) image. Every suite (`bisect-sysmem` 3/3,
+`bisect-gmem` 3/3, `smoke-3d` 4/4, `smoke-frame2` 14/14, and all bench scenes) matched the CPU
+reference with zero GPU faults.
 
 GPU time in µs, the median of 15 submits. Turnip's draws x1 is shown at a 250 µs gap, NativeMetal's
 spacing, with back to back in brackets:
 
-| scene | NM inline linear (sys / gmem) | NM sds linear (sys / gmem) | NM sds UBWC (sys / gmem) | Turnip linear (sys / gmem) | Turnip best |
+| scene | NM inline linear (sys / gmem) | NM sds linear `5c36b05` (sys / gmem) | NM sds UBWC `5c36b05` (sys / gmem) | Turnip linear (sys / gmem) | Turnip best |
 |---|---:|---:|---:|---:|---:|
-| draws 256x256 x1 | 16.8 / 17.3 | 16.9 / 18.1 | **11.7 / 13.0** | 17.5 / 23.2 (10.1 / 14.7) | 13.6 (6.7) |
-| draws 1024x1024 x3000 | 2286 / 3000 | 2733 / 2239 | **2199 / 2163** | 4103 / 3509 | 3430 |
-| fill 2048x2048 x32 | 13770 / 4261 | 13732 / 4264 | **3953 / 3952** | 13397 / 4232 | 3911 |
+| draws 256x256 x1 | 16.8 / 17.3 | 14.4 / 14.2 | **9.4 / 9.5** | 17.5 / 23.2 (10.1 / 14.7) | 13.6 (6.7) |
+| draws 1024x1024 x3000 | 2286 / 3000 | 2655 / 2233 | **2194 / 2165** | 4103 / 3509 | 3430 |
+| fill 2048x2048 x32 | 13770 / 4261 | 13714 / 4264 | **3957 / 3958** | 13397 / 4232 | 3911 |
+| fill 3392x2400 x32 (`erhai` native) | — | — | **7651 / 7653** | — | — |
 
 CPU time in µs on the tablet CPU (median). The kernel has no cpufreq driver, so both sides run
 at the boot clocks.
 
 * **NM freeze path** (initial `--rpc-bench` path): fresh `CommandPlan` + `freeze_to_batch` +
   `nm-emit-bench` (copying IBs out).
-* **NM runtime path (`--cpu-bench`, `b4da76b`)**: what the macOS runtime actually runs — pooled
+* **NM runtime path (`--cpu-bench`, `5c36b05`)**: what the macOS runtime actually runs — pooled
   `CommandPlan::reset_for_reuse`, `prepare_inprocess_in_place_with_scratch` (with wire pipeline
   dedup), `serialize_inprocess_into`, and `nm_pm4_a740_emit_batch_inprocess_borrowed` (with
-  `RUNTIME_EMIT_FLAGS`, 8-slot raw-PM4 SDS dynamic cache, zero-copy validate, and 1-viewport /
-  no-zero-fill constant fast paths).
+  `RUNTIME_EMIT_FLAGS`, 4 MiB TLS scratch reuse, 1-tile GMEM fast path, 8-slot raw-PM4 SDS dynamic
+  cache, zero-copy validate, and 1-viewport / no-zero-fill constant fast paths).
 * Turnip's figure is its whole `vkBeginCommandBuffer`…`vkEndCommandBuffer` record (excluding
   metal2vulkan translation).
 
-| scene (sds) | NM freeze path (plan + emit) | NM runtime path (`b4da76b`, sys / gmem) | Turnip record (sys / gmem) |
-|---|---:|---:|---:|
-| draws 256x256 x1 | ~74 / ~84 | **8.3 / 16.3** | 5.9 / 7.4 |
-| draws 1024x1024 x3000 | ~35,000 / ~37,000 | **1646 / 2807** (`272 rec + 266 prep + 52 ser + 1056 emit` sys) | 4976 / 4968 |
-| fill 2048x2048 x32 | ~465 / ~470 | **33.4** (linear) / **36.2** (UBWC) | 48 / 50 |
+| scene (sds) | NM freeze path (plan + emit) | NM runtime path `b4da76b` (sys / gmem) | NM runtime path `5c36b05` (sys / gmem) | Turnip record (sys / gmem) |
+|---|---:|---:|---:|---:|
+| draws 256x256 x1 | ~74 / ~84 | 8.3 / 16.3 | **8.3 / 8.2** | 5.9 / 7.4 |
+| draws 1024x1024 x3000 | ~35,000 / ~37,000 | 1646 / 2807 | **1637 / 1539** (`273 rec + 290 prep + 51 ser + 924 emit` gmem) | 4976 / 4968 |
+| fill 2048x2048 x32 | ~465 / ~470 | 33.4 (lin) / 36.2 (UBWC) | **32.7 (lin) / 32.1 (UBWC)** | 48 / 50 |
 
-* On the GPU, NativeMetal with UBWC beats or matches Turnip across all three scenes:
-  * **Draw-heavy (`draws 1024x1024 x3000`)**: **2.16–2.20 ms** vs Turnip's best **3.43 ms** (**1.56–1.59× faster**).
-  * **Single draw (`draws 256x256 x1`)**: **11.7 µs** (sysmem UBWC) / **13.0 µs** (GMEM UBWC) vs Turnip best **13.6 µs** at the same 250 µs spacing.
-  * **Fill-bound (`fill 2048x2048 x32`)**: **3.95 ms** with UBWC (3.47× faster than 13.73 ms linear sysmem, beating 4.26 ms linear GMEM) vs Turnip's best **3.91 ms** (within 1%).
-* On the CPU, the runtime path + `df00055`/`b4da76b` optimizations flipped a 7× deficit on the old
-  freeze path into a clear lead: **1.65 ms (sysmem) / 2.81 ms (GMEM)** for 3000 draws vs Turnip's
-  **4.97 ms** Vulkan record (**1.77–3.02× faster** before even counting metal2vulkan translation).
+* On the GPU, NativeMetal (`5c36b05`) with UBWC + hardware generic clear + `fast_sync` beats or matches Turnip across all scenes:
+  * **Single draw (`draws 256x256 x1`)**: **9.4 µs** (sysmem UBWC) / **9.5 µs** (GMEM UBWC, routed to SYSMEM for small 2D UI) — **−20% to −27%** vs `b4da76b` (`11.7 / 13.0 µs`) and **1.45× faster** than Turnip best **13.6 µs** at the same 250 µs spacing.
+  * **Draw-heavy (`draws 1024x1024 x3000`)**: **2.16–2.19 ms** vs Turnip's best **3.43 ms** (**1.56–1.58× faster**).
+  * **Fill-bound (`fill 2048x2048 x32`)**: **3.96 ms** with UBWC (3.47× faster than 13.71 ms linear sysmem, beating 4.26 ms linear GMEM) vs Turnip's best **3.91 ms** (within 1%); native `3392x2400` UBWC runs in **7.65 ms** with 100% pixel match (`0xe015bcfda845e325`).
+* On the CPU, raising the TLS scratch caps to 4 MiB and skipping the 1-tile reset scan (`0de0b2b`)
+  eliminated per-submit musl `munmap` + zero-page faults in GMEM, slashing `draws3000_gmem_sds` emit
+  from **2193 µs → 924 µs (−58%)** and total time from **2807 µs → 1539 µs**: **3.04× (sysmem) to
+  3.23× (GMEM) faster** than Turnip's **4.97 ms** Vulkan record before even counting metal2vulkan!
 * `pm4-runner` allocates a fresh GEM BO for every IB of every submit and receives the IB over the
   RPC socket. For 3000 draws its submit + wait takes 5.2 ms inline and 3.1–3.6 ms sds. Moving the
   IB over loopback adds about 38 ms (3.7 MB) and 12 ms (1.2 MB) to each iteration. These are lab
