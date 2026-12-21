@@ -4824,14 +4824,14 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         scratch_lim.emit_ib1_preamble = false;
 
                         // R16-4: Reuse thread-local SegmentedBatch scratch for GMEM preamble &
-                        // draw body (zero per-pass operator new/delete; trimmed if > 262144 words).
+                        // draw body (zero per-pass operator new/delete; trimmed if > 4 MiB).
                         static thread_local SegmentedBatch tls_gmem_preamble_batch;
                         static thread_local SegmentedBatch tls_gmem_body_batch;
                         static thread_local std::vector<uint32_t> tls_body_fb_load_offsets;
                         if (tls_gmem_preamble_batch.words.capacity() > 65536u) {
                             std::vector<uint32_t>().swap(tls_gmem_preamble_batch.words);
                         }
-                        if (tls_gmem_body_batch.words.capacity() > 262144u) {
+                        if (tls_gmem_body_batch.words.capacity() > 1048576u) {
                             std::vector<uint32_t>().swap(tls_gmem_body_batch.words);
                         }
                         IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
@@ -4931,6 +4931,14 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         bool gmem_hoisted_signal_fence = false;
                         auto record_gmem_body_pass1 = [&](bool use_sds) -> NmEmitStatus {
                             tls_gmem_body_batch.words.clear();
+                            if (!use_sds && facts.sys_words > 0u) {
+                                const size_t want_cap = std::min<size_t>(
+                                    static_cast<size_t>(facts.sys_words) + 64u,
+                                    static_cast<size_t>(limits.max_dwords_per_ib));
+                                if (tls_gmem_body_batch.words.capacity() < want_cap) {
+                                    tls_gmem_body_batch.words.reserve(want_cap);
+                                }
+                            }
                             tls_body_fb_load_offsets.clear();
                             gmem_hoisted_wait_fence = false;
                             gmem_hoisted_signal_fence = false;
@@ -5256,7 +5264,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         };
 
                         std::vector<std::pair<uint32_t, uint32_t>> fused_spans = {{ci, end_ci}};
-                        uint32_t tile_reset_mask = compute_tile_reset_mask(fused_spans, nullptr);
+                        uint32_t tile_reset_mask =
+                            (plan.total_tiles > 1u) ? compute_tile_reset_mask(fused_spans, nullptr) : 0u;
                         GmemBudget gmem_budget = compute_gmem_budget(
                             rp, plan, plan.total_tiles, preamble_batch.words.size(), body_batch.words.size(), tile_reset_mask);
 
@@ -5744,7 +5753,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                     const size_t cand_body_len = body_batch.words.size() + cand_p2_batch.words.size();
                                     const std::pair<uint32_t, uint32_t> cand_extra_span{next_ci, end2};
                                     const uint32_t cand_reset_mask =
-                                        compute_tile_reset_mask(fused_spans, &cand_extra_span);
+                                        (cand_plan.total_tiles > 1u)
+                                            ? compute_tile_reset_mask(fused_spans, &cand_extra_span)
+                                            : 0u;
                                     const GmemBudget cand_budget = compute_gmem_budget(
                                         cand_rp, cand_plan, cand_plan.total_tiles, cand_pre_batch.words.size(), cand_body_len,
                                         cand_reset_mask);
@@ -6457,7 +6468,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
                         static thread_local SegmentedBatch tls_gmem_bin_batch;
-                        if (tls_gmem_bin_batch.words.capacity() > 262144u) {
+                        if (tls_gmem_bin_batch.words.capacity() > 1048576u) {
                             std::vector<uint32_t>().swap(tls_gmem_bin_batch.words);
                         }
                         tls_gmem_bin_batch.words.clear();
@@ -6546,7 +6557,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         // SDS groups (1..27) so CP skips executing state loads for VSC-culled draws
                         // across every tile instead of re-executing HLSQ/VFD loads for invisible geometry.
                         static thread_local SegmentedBatch tls_gmem_sds_body_batch;
-                        if (tls_gmem_sds_body_batch.words.capacity() > 262144u) {
+                        if (tls_gmem_sds_body_batch.words.capacity() > 1048576u) {
                             std::vector<uint32_t>().swap(tls_gmem_sds_body_batch.words);
                         }
                         tls_gmem_sds_body_batch.words.clear();
@@ -11383,12 +11394,13 @@ thread_local nm::pm4::SegmentedBatch g_tls_emit_batch;
 thread_local bool g_tls_emit_borrowed = false;
 
 void trim_tls_emit_batch(nm::pm4::SegmentedBatch &batch) {
-    // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
-    // frames do not pin excess memory permanently on idle threads.
-    if (batch.words.capacity() > 524288u) {
+    // Cap retained TLS scratch capacity (<= 4 MiB words / 2 MiB IB2) so occasional huge
+    // frames do not pin excess memory permanently on idle threads while keeping multi-thousand-draw
+    // submits (up to ~1M dwords) free of per-submit mmap/munmap page-fault churn.
+    if (batch.words.capacity() > 1048576u) {
         std::vector<uint32_t>().swap(batch.words);
     }
-    if (batch.ib2_words.capacity() > 262144u) {
+    if (batch.ib2_words.capacity() > 524288u) {
         std::vector<uint32_t>().swap(batch.ib2_words);
     }
     if (batch.bo_refs.capacity() > 4096u) {
