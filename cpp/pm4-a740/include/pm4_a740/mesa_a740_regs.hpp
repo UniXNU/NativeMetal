@@ -48,9 +48,12 @@ struct fd_reg_pair {
 #include "adreno_pm4.xml.h"
 #include "a6xx_enums.xml.h"
 #include "a7xx_enums.xml.h"
+#include "a8xx_enums.xml.h"
 #include "a6xx_descriptors.xml.h"
+#include "a8xx_descriptors.xml.h"
 #include "a6xx.xml.h"
 #include "a6xx-pack.xml.h"
+#include "a8xx-descriptors-pack.xml.h"
 #include "adreno-pm4-pack.xml.h"
 #include "freedreno_pm4.h"
 

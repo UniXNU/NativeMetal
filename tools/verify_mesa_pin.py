@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,12 +22,31 @@ GEN_SPECS = [
     ("adreno/a6xx_enums.xml", "c-defines", "a6xx_enums.xml.h"),
     ("adreno/a7xx_enums.xml", "c-defines", "a7xx_enums.xml.h"),
     ("adreno/a7xx_perfcntrs.xml", "c-defines", "a7xx_perfcntrs.xml.h"),
+    ("adreno/a8xx_descriptors.xml", "c-defines", "a8xx_descriptors.xml.h"),
+    ("adreno/a8xx_descriptors.xml", "c-pack-structs", "a8xx-descriptors-pack.xml.h"),
+    ("adreno/a8xx_enums.xml", "c-defines", "a8xx_enums.xml.h"),
+    ("adreno/a8xx_perfcntrs.xml", "c-defines", "a8xx_perfcntrs.xml.h"),
     ("adreno/adreno_common.xml", "c-defines", "adreno_common.xml.h"),
     ("adreno/adreno_control_regs.xml", "c-defines", "adreno_control_regs.xml.h"),
     ("adreno/adreno_pipe_regs.xml", "c-defines", "adreno_pipe_regs.xml.h"),
     ("adreno/adreno_pm4.xml", "c-defines", "adreno_pm4.xml.h"),
     ("adreno/adreno_pm4.xml", "c-pack-structs", "adreno-pm4-pack.xml.h"),
 ]
+
+
+def _select_generator_python() -> str:
+    """Pick Python 3.11+ for Mesa gen_header.py so PYTHONHASHSEED=0 matches upstream SipHash-1-3."""
+    if sys.version_info >= (3, 11):
+        return sys.executable
+    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
+        found = shutil.which(name)
+        if found:
+            return found
+        for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
+            cand = Path(prefix) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return sys.executable
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -42,6 +62,7 @@ def main() -> int:
 
     write_manifest = "--write-manifest" in sys.argv
     manifest_path = repo_root / "manifests/mesa_pin.json"
+    gen_python = _select_generator_python()
 
     repro_results = {}
     mismatches = []
@@ -50,7 +71,7 @@ def main() -> int:
         xml_path = xml_root / xml_rel
         hdr_path = gen_root / hdr_name
         cmd = [
-            sys.executable,
+            gen_python,
             str(gen_py),
             "--rnn",
             str(xml_root),
@@ -108,9 +129,12 @@ def main() -> int:
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     elif manifest_path.is_file():
         expected = json.loads(manifest_path.read_text())
-        for hdr, info in expected["generated_headers"].items():
-            if repro_results[hdr]["sha256"] != info["sha256"]:
-                mismatches.append((hdr, info["sha256"], repro_results[hdr]["sha256"]))
+        exp_hdrs = expected["generated_headers"]
+        for hdr in sorted(set(exp_hdrs) | set(repro_results)):
+            exp_sha = exp_hdrs.get(hdr, {}).get("sha256", "<missing>")
+            got_sha = repro_results.get(hdr, {}).get("sha256", "<missing>")
+            if got_sha != exp_sha:
+                mismatches.append((hdr, exp_sha, got_sha))
 
     if mismatches:
         for hdr, exp, got in mismatches:
