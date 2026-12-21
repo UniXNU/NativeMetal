@@ -787,7 +787,7 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+        return (is_a750() || is_a8xx()) ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,

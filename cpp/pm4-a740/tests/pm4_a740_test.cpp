@@ -15994,6 +15994,85 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         assert(count_events(w_a750, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
         assert(count_events(w_a750, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
         assert(count_pkt7(w_a750, CP_SET_BIN_DATA5_OFFSET) >= 2u);
+#if NM_PM4_ENABLE_A8XX
+        {
+            // A830 4K UBWC color + UBWC D32F (>= 4 tiles even in 11 MiB usable GMEM) with
+            // double-buffered VSC BO: verifies HW-VSC, 5-dw ABS_MASK, Concurrent Binning (BV/BR),
+            // VSC scratch-mem snapshot, and Concurrent Resolve (no per-tile WFI before RM6_BIN_RENDER_END).
+            const uint32_t W8 = 3840u, H8 = 2160u;
+            NmA740Ubwc4Layout cu8{}, du8{};
+            assert(nm_a740_compute_ubwc4_layout(W8, H8, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &cu8) == NM_EMIT_OK);
+            assert(nm_a740_compute_ubwc4_layout(W8, H8, NM_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &du8) == NM_EMIT_OK);
+            std::vector<NmResourceDescriptor> r8s = ress;
+            r8s[0].width = W8; r8s[0].height = H8; r8s[0].stride_bytes = cu8.pixel_pitch;
+            r8s[0].gpu_addr.size_bytes = cu8.total_bo_bytes;
+            r8s[1].width = W8; r8s[1].height = H8; r8s[1].stride_bytes = du8.pixel_pitch;
+            r8s[1].gpu_addr.size_bytes = du8.total_bo_bytes;
+            std::vector<uint8_t> pay8;
+            auto push8 = [&](const auto &v) {
+                const uint32_t off = static_cast<uint32_t>(pay8.size());
+                const auto *p = reinterpret_cast<const uint8_t *>(&v);
+                pay8.insert(pay8.end(), p, p + sizeof(v));
+                return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+            };
+            NmRenderPassBeginPayload rp8 = rp;
+            rp8.render_width = W8; rp8.render_height = H8;
+            rp8.colors[0].width = W8; rp8.colors[0].height = H8;
+            rp8.colors[0].stride_bytes = cu8.pixel_pitch; rp8.colors[0].size_bytes = cu8.total_bo_bytes;
+            rp8.depth_stencil.width = W8; rp8.depth_stencil.height = H8;
+            rp8.depth_stencil.stride_bytes = du8.pixel_pitch; rp8.depth_stencil.size_bytes = du8.total_bo_bytes;
+            auto [rp8_off, rp8_sz] = push8(rp8);
+            auto [pso8_off, pso8_sz] = push8(pso);
+            std::vector<NmCommandRecord> cmds8 = cmds;
+            cmds8[0].payload_offset = rp8_off; cmds8[0].payload_bytes = rp8_sz;
+            cmds8[1].payload_offset = pso8_off; cmds8[1].payload_bytes = pso8_sz;
+            auto blob8 = build_batch(as_gen, cmds8, r8s, {}, {}, pay8);
+
+            NmPm4LrzTracker lrz8{};
+            lrz8.slot_bytes = 1024u * 1024u;
+            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                lrz8.slots[si].lrz_buf_va = 0x00000001B0000000ULL + static_cast<uint64_t>(si) * 1024ULL * 1024ULL;
+            }
+            NmPm4EmitConfig cfg8{};
+            cfg8.max_dwords_per_ib = 65536u;
+            cfg8.max_bo_refs_per_ib = 256u;
+            cfg8.max_relocs_per_ib = 1024u;
+            cfg8.max_segments = 128u;
+            cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+            cfg8.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+            cfg8.lrz_scratch_va = 0x00000001B0000000ULL;
+            cfg8.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 1024u * 1024u;
+            cfg8.lrz_tracker = &lrz8;
+            cfg8.vsc_bo_va = 0x00000001C0000000ULL;
+            cfg8.vsc_bo_bytes = NM_A750_VSC_CB_MIN_BO_BYTES;
+            nm_pm4_a740_reset_pass_emit_stats();
+            NmPm4SegmentedResult res8{};
+            assert(nm_pm4_a740_emit_batch(blob8.data(), blob8.size(), as_gen, &cfg8, &res8) == NM_EMIT_OK);
+            NmPm4PassEmitStats st_a830{};
+            nm_pm4_a740_get_pass_emit_stats(&st_a830);
+            std::vector<uint32_t> w_a830(res8.words, res8.words + res8.word_count);
+            assert(st_a830.gmem_emitted == 1u && st_a830.sysmem_emitted == 0u);
+            assert(count_events(w_a830, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);
+            assert(count_events(w_a830, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+            assert(count_events(w_a830, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 1u);
+            assert(count_events(w_a830, static_cast<uint32_t>(LRZ_CACHE_INVALIDATE)) >= 1u);
+            assert(count_pkt7(w_a830, CP_SET_BIN_DATA5_OFFSET) >= 3u);
+            assert(count_pkt7(w_a830, CP_MEM_TO_SCRATCH_MEM) >= 1u);
+            const char *cb_env = std::getenv("NM_A750_CONCURRENT_BIN");
+            const bool cb_on = cb_env && cb_env[0] != '\0' && cb_env[0] != '0';
+            if (cb_on) {
+                assert(count_pkt7(w_a830, CP_BV_BR_COUNT_OPS) >= 3u);
+            } else {
+                assert(count_pkt7(w_a830, CP_BV_BR_COUNT_OPS) == 0u);
+            }
+            if (const char *vsc_rd = std::getenv("NM_A830_VSC_RD_OUT"); vsc_rd && vsc_rd[0]) {
+                assert(nm_pm4_a740_write_rd_for_chip(&res8, 0x0000000125000000ULL, vsc_rd,
+                                                     NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+            }
+            nm_pm4_a740_result_free(&res8);
+            std::printf("PASS: A830 4K GMEM HW-VSC + Concurrent Binning + LRZ + Concurrent Resolve\n");
+        }
+#endif
     }
 
     // 2b. Wave 2 H2: Dynamic VSC stream sizing (8/16/32 MiB) & A740 4-dw vs A750 5-dw BIN_DATA5_OFFSET.

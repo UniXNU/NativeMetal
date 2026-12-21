@@ -10365,11 +10365,12 @@ fn batch_commit_impl(
                         _ => -1,
                     }
                 });
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+                let is_gen3_vsc = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
+                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !is_gen3_vsc
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
@@ -10397,11 +10398,11 @@ fn batch_commit_impl(
                             }
                             g.vsc_last_used = None;
                         }
-                        // A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
+                        // A750/A830: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
                         // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
                         // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
                         const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
-                        let vsc_bo_bytes_cfg: u64 = if is_a750 {
+                        let vsc_bo_bytes_cfg: u64 = if is_gen3_vsc {
                             (2 * A750_VSC_SLOT_STRIDE) as u64
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
@@ -10432,7 +10433,7 @@ fn batch_commit_impl(
                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
                                 if !ptr.is_null() {
-                                    if is_a750 {
+                                    if is_gen3_vsc {
                                         // Only zero the VSC size + state tail (8 KiB @ +0x2800000) in both slots;
                                         // prim/draw streams are written by VSC_BINNING_START before any read.
                                         const VSC_META_OFF: usize = 0x2800000;

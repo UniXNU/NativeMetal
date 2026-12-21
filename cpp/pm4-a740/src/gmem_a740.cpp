@@ -1742,7 +1742,7 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        if (!writer.is_a750()) {
+        if (!writer.has_concurrent_resolve()) {
             st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
             if (st != NM_EMIT_OK) return st;
             st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
@@ -2268,8 +2268,8 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
                          uint32_t vsc_bo_bytes,
                          uint32_t chip_id) {
     out_vsc = {};
-    const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
-    const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+    const bool is_gen3_vsc = (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID);
+    const uint32_t min_bo_bytes = is_gen3_vsc ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
     if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
         vsc_bo_bytes < min_bo_bytes) {
         return false;
@@ -2279,8 +2279,8 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
     uint32_t prim_offset = 0u;
     uint32_t draw_offset = 0u;
     uint32_t size_offset = 0u;
-    if (is_a750) {
-        // Adreno 750 fixed 40 MiB/slot layout (1 MiB prim / 256 KiB draw, no dynamic pitch scaling).
+    if (is_gen3_vsc) {
+        // Adreno 750/830 fixed 40 MiB/slot layout (1 MiB prim / 256 KiB draw, no dynamic pitch scaling).
         prim_pitch = NM_A750_VSC_PRIM_STRM_PITCH;
         draw_pitch = NM_A750_VSC_DRAW_STRM_PITCH;
         prim_offset = NM_A750_VSC_PRIM_OFFSET;
@@ -2353,16 +2353,16 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
 
 NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va, const NmA740VscPlan *vsc) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    const bool a750 = writer.is_a750();
+    const bool gen3_vsc = writer.has_abs_bin_mask();
     const uint32_t prim_off = (vsc && vsc->prim_strm_pitch)
         ? vsc->prim_offset
-        : (a750 ? NM_A750_VSC_PRIM_OFFSET : NM_A740_VSC_PRIM_OFFSET);
+        : (gen3_vsc ? NM_A750_VSC_PRIM_OFFSET : NM_A740_VSC_PRIM_OFFSET);
     const uint32_t draw_off = (vsc && vsc->prim_strm_pitch)
         ? vsc->draw_offset
-        : (a750 ? NM_A750_VSC_DRAW_OFFSET : NM_A740_VSC_DRAW_OFFSET);
+        : (gen3_vsc ? NM_A750_VSC_DRAW_OFFSET : NM_A740_VSC_DRAW_OFFSET);
     const uint32_t size_off = (vsc && vsc->size_offset)
         ? vsc->size_offset
-        : (a750 ? NM_A750_VSC_SIZE_OFFSET : NM_A740_VSC_SIZE_OFFSET);
+        : (gen3_vsc ? NM_A750_VSC_SIZE_OFFSET : NM_A740_VSC_SIZE_OFFSET);
     const uint64_t prim_base = vsc_bo_va + prim_off;
     const uint64_t draw_base = vsc_bo_va + draw_off;
     const uint64_t size_base = vsc_bo_va + size_off;
@@ -2389,13 +2389,13 @@ static NmEmitStatus emit_gmem_binning_pass_begin_for(IbWriter &writer,
     if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const bool a750 = writer.is_a750();
+    const bool gen3_vsc = writer.has_abs_bin_mask();
     const uint32_t prim_pitch = vsc.prim_strm_pitch
         ? vsc.prim_strm_pitch
-        : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
+        : (gen3_vsc ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
     const uint32_t draw_pitch = vsc.draw_strm_pitch
         ? vsc.draw_strm_pitch
-        : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
+        : (gen3_vsc ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
     if (prim_pitch <= NM_A740_VSC_PAD_BYTES || draw_pitch <= NM_A740_VSC_PAD_BYTES) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -2543,8 +2543,8 @@ static NmEmitStatus emit_gmem_binning_pass_end_for(IbWriter &writer, uint64_t vs
     // 3. Adreno 740 non-concurrent-binning: Mesa Turnip emit_vsc_overflow_test
     //    (tu_cmd_buffer.cc:2645-2675, 2814). Record per-pipe draw/prim stream overflow into
     //    vsc_bo + state_offset + 0x100/0x104 so the host driver can grow stream pitches cleanly.
-    //    Adreno 750 uses fixed 40 MiB/slot VSC streams and skips this overflow test.
-    if (!writer.is_a750() && !concurrent_bin && vsc != nullptr && vsc->used_pipes > 0u) {
+    //    Adreno 750/830 use fixed 40 MiB/slot VSC streams and skip this overflow test.
+    if (!writer.has_abs_bin_mask() && !concurrent_bin && vsc != nullptr && vsc->used_pipes > 0u) {
         static const bool sDisableOverflowTest = []() {
             const char *e = std::getenv("NATIVE_METAL_DISABLE_VSC_OVERFLOW_TEST");
             return e && e[0] != '\0' && e[0] != '0';
@@ -2594,10 +2594,10 @@ static NmEmitStatus emit_gmem_binning_pass_end_for(IbWriter &writer, uint64_t vs
     st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
+    // Adreno 750/830 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
-    if (writer.is_a750()) {
+    if (writer.has_abs_bin_mask()) {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
             : NM_A750_VSC_STATE_OFFSET;
@@ -2813,13 +2813,13 @@ static NmEmitStatus emit_gmem_tile_begin_for(IbWriter &writer,
         vst = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (vst != NM_EMIT_OK) return vst;
 
-        const bool a750 = writer.is_a750();
+        const bool gen3_vsc = writer.has_abs_bin_mask();
         const uint32_t draw_pitch = vsc->draw_strm_pitch
             ? vsc->draw_strm_pitch
-            : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
+            : (gen3_vsc ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
         const uint32_t prim_pitch = vsc->prim_strm_pitch
             ? vsc->prim_strm_pitch
-            : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
+            : (gen3_vsc ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
         // Adreno 750 and 830 (a7xx_gen3, has_abs_bin_mask=true) use 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
         // Adreno 740 (a7xx_gen2, has_abs_bin_mask=false) uses 4-dword CP_SET_BIN_DATA5_OFFSET (Mesa tu_cmd_buffer.cc:1664).
         if (writer.has_abs_bin_mask()) {
@@ -3626,7 +3626,7 @@ static NmEmitStatus emit_gmem_tile_end_mrt_for(IbWriter &writer,
         return atoi(e);
     }();
     const bool need_tile_end_wfi =
-        !writer.is_a750() ||
+        !writer.has_concurrent_resolve() ||
         cp_blit_store_mask != 0u ||
         cp_blit_resolve_mask != 0u ||
         disable_sample_counter ||

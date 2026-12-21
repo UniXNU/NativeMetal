@@ -2469,12 +2469,12 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init_for() {
     }
 
     // After shared BOTH-thread static init completes:
-    // - On Adreno 750 with a double-buffered VSC BO (>= 82 MiB) and NM_A750_CONCURRENT_BIN != 0,
+    // - On Adreno 750/830 with a double-buffered VSC BO (>= 82 MiB) and NM_A750_CONCURRENT_BIN != 0,
     //   arm Hardware Concurrent Binning (BV + BR) with BR_OFFSET = 2, initialize shared on-chip
     //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
     // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
     const bool enable_cb =
-        a750 && a750_concurrent_bin_enabled() &&
+        (a750 || is_a8xx()) && a750_concurrent_bin_enabled() &&
         limits_.vsc_bo_va != 0ULL &&
         limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
     if (enable_cb) {
