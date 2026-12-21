@@ -194,6 +194,12 @@ impl ServerState {
     }
 }
 
+/// `NM_RUNNER_SUBMIT_TIMING=1` logs each SUBMIT_IB's submit / wait / retire split to stderr.
+fn submit_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env::var("NM_RUNNER_SUBMIT_TIMING").as_deref() == Ok("1"))
+}
+
 fn error_payload(
     code: RpcErrorCode,
     class: TestResultClass,
@@ -628,10 +634,25 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
                                         if missing_bo {
                                             Err((RpcErrorCode::InternalError, TestResultClass::Fault, false, "referenced BO not owned by session".into()))
                                         } else {
-                                            match b.submit_ibs(&slices, &refs) {
+                                            let t_submit = Instant::now();
+                                            let submitted = b.submit_ibs(&slices, &refs);
+                                            let submit_dur = t_submit.elapsed();
+                                            match submitted {
                                                 Ok(fence) => match b.wait(fence, u64::from(timeout_ms) * 1_000_000) {
                                                     Ok(_) => {
+                                                        let wait_end = t_submit.elapsed();
                                                         let _ = b.retire(fence);
+                                                        if submit_timing_enabled() {
+                                                            eprintln!(
+                                                                "submit_ib: ibs={} words={} bos={} submit={}us wait={}us retire={}us",
+                                                                slices.len(),
+                                                                all_words.len(),
+                                                                refs.len(),
+                                                                submit_dur.as_micros(),
+                                                                (wait_end - submit_dur).as_micros(),
+                                                                (t_submit.elapsed() - wait_end).as_micros()
+                                                            );
+                                                        }
                                                         Ok((fence, TestResultClass::Pass))
                                                     }
                                                     Err(LinuxMsmError::GpuHang { .. }) => {
