@@ -33,6 +33,7 @@
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#include "../../../cpp/air-to-nir/include/air_to_nir/mip_write.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -1153,6 +1154,92 @@ static id<MTLRenderPipelineState> make_reflected_pipeline(id<MTLDevice> dev, id<
     if (!p) fprintf(stderr, "reflected pipeline %s: %s\n", fs.name.UTF8String, err.localizedDescription.UTF8String);
     assert(p != nil);
     return p;
+}
+
+extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice>, uint8_t, uint64_t *);
+
+static void test_compute_mip_write_layout(id<MTLDevice> dev) {
+    using Layout = nm::air::MipWriteLayout;
+    Layout boundary{};
+    assert(!boundary.append(128, 232, 16, true, false));
+    assert(!boundary.append(0, 216, 16, true, false));
+    assert(!boundary.append(0, 232, 17, true, false));
+    assert(boundary.append(0, 232, 16, false, false)); // legacy single-table layout
+    assert(!boundary.append(0, 1280, 16, true, false));
+    assert(!boundary.append(1, 1280, 16, false, false));
+    assert(!boundary.append(1, 256, 16, true, false));
+    for (uint32_t t = 1; t < 128; ++t) assert(boundary.append(t, 1280 + (t - 1) * 16, 16, true, false));
+    assert(boundary.end == 3312);
+
+    assert(!boundary.append(127, UINT32_MAX, UINT32_MAX, true, false));
+    Layout dense{};
+    assert(dense.append(127, 232, 16, true, true));
+    assert(!dense.append(0, 1280, 16, true, true));
+    assert(dense.append(0, 248, 16, true, true));
+    assert(!dense.append(1, 1296, 16, true, false));
+
+    auto make = [&](unsigned first, unsigned second, bool tier2) {
+        id<MTLFunction> fn = make_reflected_function(dev, @"mip_writes", MTLFunctionTypeKernel, YES, 247, NO);
+        Layout layout{};
+        assert(layout.append(first, 232, 16, true, tier2));
+        assert(layout.append(second, tier2 ? 248 : 1280, 16, true, tier2));
+        set_ivar_bytes(fn, "_mipWrites", &layout, sizeof(layout));
+        const uint64_t bit = 1ULL << 3; // texture(3) and texture(67)
+        set_ivar_bytes(fn, "_usedTexSlotMaskLo", &bit, sizeof(bit));
+        set_ivar_bytes(fn, "_usedTexSlotMaskHi", &bit, sizeof(bit));
+        set_ivar_bytes(fn, "_rwTexSlotMaskLo", &bit, sizeof(bit));
+        set_ivar_bytes(fn, "_rwTexSlotMaskHi", &bit, sizeof(bit));
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        assert(pso && !err);
+        return pso;
+    };
+    id<MTLComputePipelineState> a = make(3, 67, false), b = make(67, 3, false), c = make(3, 67, true);
+    assert(a != b && a != c);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                width:64 height:64 mipmapped:YES];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+    assert(tex && tex.mipmapLevelCount == 7);
+    auto dispatch = [&](id<MTLComputePipelineState> pso) {
+        [enc setComputePipelineState:pso];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        assert(!cb.error);
+        return desc_arena_offset(cb);
+    };
+    const uint64_t first = dispatch(a);
+    assert(first >= 1296u * NM_A740_BINDLESS_DESC_BYTES);
+    assert(dispatch(a) == first);
+    assert(dispatch(b) >= first + 1296u * NM_A740_BINDLESS_DESC_BYTES);
+    // Bound textures force a refresh on every dispatch. Check both table orders,
+    // including tail replication for textures with fewer than 16 levels.
+    id<MTLTexture> single = make_private_rgba8_64(dev);
+    [enc setTexture:tex atIndex:3];
+    [enc setTexture:single atIndex:67];
+    auto check = [&](id<MTLComputePipelineState> pso, unsigned multiSlot, unsigned singleSlot) {
+        const auto before = desc_arena_offset(cb);
+        const auto size = dispatch(pso) - before;
+        uint64_t end = 0;
+        const auto *arena = nm_v2_host_test_poison_shared_desc_arena(dev, 0, &end);
+        assert(arena && end >= size && size >= (MAX(multiSlot, singleSlot) + 16u) * NM_A740_BINDLESS_DESC_BYTES);
+        auto slot = [&](unsigned s) { return arena + end - size + s * NM_A740_BINDLESS_DESC_BYTES; };
+        uint32_t expected[16];
+        assert(nm_v2_host_test_texture_pack_a740_desc(single, expected));
+        assert(!memcmp(slot(singleSlot), expected, sizeof(expected)));
+        assert(!memcmp(slot(singleSlot + 15), expected, sizeof(expected)));
+        assert(nm_v2_host_test_texture_pack_a740_desc(tex, expected));
+        assert(!memcmp(slot(multiSlot), expected, sizeof(expected)));
+        assert(memcmp(slot(multiSlot + 6), expected, sizeof(expected)));
+        assert(!memcmp(slot(multiSlot + 6), slot(multiSlot + 15), sizeof(expected)));
+    };
+    check(a, 232, 1280);
+    check(b, 1280, 232);
+    check(c, 232, 248);
+    [enc endEncoding];
+    printf("PASS: compute mip tables reject invalid ranges, reuse identical layouts and repack reordered tables\n");
 }
 
 // Adreno 740 has no bounds register for SP_*_BINDLESS_BASE: a shader that reads a descriptor slot
@@ -5788,6 +5875,7 @@ int main() {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_compute_mip_write_layout, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);

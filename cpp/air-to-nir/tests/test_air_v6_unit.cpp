@@ -7793,6 +7793,107 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     return true;
 }
 
+#ifdef NM_AIR_HAS_MESA
+static bool test_compute_mip_write_tables(ir3_compiler *ir3) {
+    ModBuilder mb;
+    const auto tv = mb.t_void(), ti = mb.t_int(32), ti2 = mb.t_vec(ti, 2), tf4 = mb.t_vec(mb.t_float(), 4);
+    const auto tp = mb.t_ptr(mb.t_opaque("metal.texture2d"), 1);
+    const auto fn = mb.add_func("mip_writes", mb.t_fn(tv, {tp, tp, tp, ti}), false);
+    const auto store = mb.add_func("air.write_texture_2d.v4f32", mb.t_fn(tv, {tp, ti2, tf4, ti}), true);
+    const auto coord = mb.add_const_null(ti2), color = mb.add_const_null(tf4);
+    const auto zero = mb.add_const_int(ti, 0), one = mb.add_const_int(ti, 1);
+    mb.begin_func_body(fn, 1);
+    const auto &args = mb.mod.functions[fn].arg_value_ids;
+    auto write = [&](unsigned arg, uint32_t lod) {
+        AirInst call{};
+        call.kind = InstKind::Call;
+        call.type_id = tv;
+        call.callee_val_id = mb.mod.functions[store].value_id;
+        call.operands = {args[arg], coord, color, lod};
+        mb.emit(fn, 0, call, false);
+    };
+    write(0, zero); // ordinary LOD 0 needs no table
+    write(2, args[3]);
+    write(1, one);
+    write(2, one); // reuse the first table
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    mb.emit(fn, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fn].value_id;
+    ep.func_name = "mip_writes";
+    const uint32_t indices[] = {0, 3, 67};
+    for (uint32_t i = 0; i < 3; ++i) {
+        AirArgMeta t{};
+        t.arg_index = i;
+        t.kind = AirArgKind::Texture;
+        t.location_index = indices[i];
+        t.has_location_index = true;
+        t.tex_dim = 2;
+        t.access = NM_AIR_ACCESS_WRITE;
+        ep.inputs.push_back(t);
+    }
+    ep.inputs.push_back(make_sys_arg(3, AirArgKind::ThreadPosInGrid));
+    for (bool tier2 : {false, true}) {
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.tier2_argbuf = tier2;
+        auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        unsigned tables = 0;
+        for (const auto &b : res.meta.bindings) {
+            if (b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+            if (b.metal_index != (tables ? 3u : 67u) || b.desc_slot != (tables ? (tier2 ? 248u : 1280u) : 232u) ||
+                b.buffer_size != 16u || b.desc_set != 0u || b.access != NM_AIR_ACCESS_WRITE) {
+                std::fprintf(stderr, "[FAIL] unexpected compute mip table %u\n", tables);
+                return false;
+            }
+            ++tables;
+        }
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || tables != 2u) {
+            std::fprintf(stderr, "[FAIL] compute mip write tables: %u tables, %s\n", tables, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] compute mip write tables: Tier %d, LOD 0, dynamic/repeated stores (ir3=%zuB)\n",
+                    tier2 ? 2 : 1, res.ir3_bytes.size());
+    }
+    LoweringOptions opts{};
+    opts.bindless = true;
+    auto compile = [&] { return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts); };
+    ep.inputs[2].location_index = 128;
+    if (compile().status == NM_AIR_OK) {
+        std::fprintf(stderr, "[FAIL] mip write accepted out-of-range texture\n");
+        return false;
+    }
+    ep.inputs[2].location_index = 67;
+    ep.stage = AirStage::Fragment;
+    ep.inputs[3].kind = AirArgKind::FragmentInput;
+    ep.inputs[3].interp = AirInterpMode::Flat;
+    ep.inputs[3].stage_io_tag = "user(lod)";
+    opts.fs_desc_set_1 = true;
+    if (compile().status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+        std::fprintf(stderr, "[FAIL] multi-table mip writes must remain compute-only\n");
+        return false;
+    }
+    mb.mod.functions[fn].blocks[0].insts[2].operands[3] = zero;
+    auto fs = compile();
+    unsigned tables = 0;
+    for (const auto &b : fs.meta.bindings) {
+        if (b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+        if (b.metal_index != 67 || b.desc_slot != 232 || b.desc_set != 1 || b.buffer_size != 16) return false;
+        ++tables;
+    }
+    if (fs.status != NM_AIR_OK || fs.ir3_bytes.empty() || tables != 1) {
+        std::fprintf(stderr, "[FAIL] fragment single-table compatibility: %s\n", fs.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] mip write bounds and fragment set 1 compatibility\n");
+    return true;
+}
+#endif
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8139,6 +8240,7 @@ int main() {
     if (!test_v26_ubo_div_spec_and_wgs_div_spec(ir3)) ++failures;
     if (!test_v26_strict_24bit_imul_guard(ir3)) ++failures;
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
+    if (!test_compute_mip_write_tables(ir3)) ++failures;
     if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;

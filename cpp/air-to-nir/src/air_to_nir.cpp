@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "air_to_nir/mip_write.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -701,14 +702,14 @@ public:
             meta_.bindings.push_back(vb);
         }
 
-        if (mip_write_tex_index_ >= 0) {
+        for (uint32_t i = 0; i < mip_writes_.count; ++i) {
             NmAirBinding mb{};
             mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
             mb.access = NM_AIR_ACCESS_WRITE;
-            mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
+            mb.metal_index = mip_write_order_[i];
             mb.desc_set = stage_desc_set();
-            mb.desc_slot = 232u;
-            mb.buffer_size = 16u;
+            mb.desc_slot = mip_writes_.base[mb.metal_index];
+            mb.buffer_size = MipWriteLayout::levels;
             std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
             meta_.bindings.push_back(mb);
         }
@@ -727,7 +728,8 @@ private:
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
-    int32_t mip_write_tex_index_ = -1;
+    MipWriteLayout mip_writes_{};
+    uint8_t mip_write_order_[MipWriteLayout::textures]{};
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -3123,23 +3125,32 @@ private:
 
     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
     // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
-    // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
+    // texture, index its own runtime-populated table. Repeated stores share the table.
     nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod) {
         uint64_t lod_const = 0;
         if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
             return make_tex_bindless_handle(p);
         }
-        if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
-            if (mip_write_tex_index_ < 0) {
-                mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
-            } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                     "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
+        if (opts_.bindless && p.kind == PtrKind::Texture) {
+            // An argument-buffer field ID is not a direct texture binding index.
+            if (p.metal_index >= MipWriteLayout::textures || p.desc_slot >= MipWriteLayout::first || p.is_promoted_tp_argbuf) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mip writes require a direct texture binding");
                 return nullptr;
             }
+            if (!mip_writes_.base[p.metal_index]) {
+                const uint32_t index = mip_writes_.count;
+                if (!mip_writes_.append(p.metal_index, MipWriteLayout::slot(index, opts_.tier2_argbuf),
+                                        MipWriteLayout::levels,
+                                        entry_.stage == AirStage::Compute, opts_.tier2_argbuf)) {
+                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "multiple mip write tables require the compute stage");
+                    return nullptr;
+                }
+                mip_write_order_[index] = static_cast<uint8_t>(p.metal_index);
+            }
             meta_.uses_bindless = true;
-            nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, 15));
-            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
+            nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, MipWriteLayout::levels - 1));
+            return make_bindless_handle_dynamic(stage_desc_set(),
+                                                 nir_iadd_imm(&b_, clamped_lod, mip_writes_.base[p.metal_index]));
         }
         return make_tex_bindless_handle(p);
     }

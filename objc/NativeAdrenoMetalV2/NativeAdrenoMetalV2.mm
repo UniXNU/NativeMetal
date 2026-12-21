@@ -154,6 +154,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+#include "../../cpp/air-to-nir/include/air_to_nir/mip_write.hpp"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 
@@ -10626,6 +10627,10 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 
 static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
+static_assert(nm::air::MipWriteLayout::textures == kNMV2MaxTextureSlots);
+static_assert(nm::air::MipWriteLayout::levels == NM_A740_SLOT_MIP_WRITE_MAX);
+static_assert(nm::air::MipWriteLayout::first == NM_A740_SLOT_MIP_WRITE_BASE);
+static_assert(nm::air::MipWriteLayout::afterTier1 == NM_A740_BINDLESS_ARGBUF_SLOT_COUNT);
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 
 @class NMV2Library;
@@ -10756,9 +10761,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
     uint32_t _imageblockSampleBytes;
-    uint16_t _mipWriteSlotCount;
-    uint16_t _mipWriteTexIndex;
-    uint16_t _mipWriteBaseSlot;
+    nm::air::MipWriteLayout _mipWrites;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _usesDescSet1;
@@ -10983,9 +10986,7 @@ struct NMV2FastSpecEntry {
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
     uint32_t _imageblockSampleBytes;
-    uint16_t _mipWriteSlotCount;
-    uint16_t _mipWriteTexIndex;
-    uint16_t _mipWriteBaseSlot;
+    nm::air::MipWriteLayout _mipWrites;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _hasBindingReflection;
@@ -19754,6 +19755,28 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             return NO;
         }
 
+        // Validate compiler and cache results before publishing any function state.
+        nm::air::MipWriteLayout mipWrites{};
+        const auto &reflection = compiled.reflection;
+        const bool tier2 = (req.flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+        if (reflection.binding_count && !reflection.bindings) {
+            nm_air_shader_free(&compiled);
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"missing binding reflection");
+            return NO;
+        }
+        for (uint32_t i = 0; i < reflection.binding_count; ++i) {
+            const NmAirBinding &b = reflection.bindings[i];
+            if (b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+            const bool compute = reflection.stage == NM_AIR_STAGE_COMPUTE;
+            if (b.desc_set != (reflection.stage == NM_AIR_STAGE_FRAGMENT && (req.flags & NM_AIR_FLAG_FS_DESC_SET_1) ? 1u : 0u) ||
+                b.access != NM_AIR_ACCESS_WRITE ||
+                !mipWrites.append(b.metal_index, b.desc_slot, b.buffer_size, compute, tier2)) {
+                nm_air_shader_free(&compiled);
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid mip write reflection");
+                return NO;
+            }
+        }
+
         if (fn->_hasAirCompiled) {
             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
             fn->_airCompiledOwner = nil;
@@ -19927,9 +19950,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_usesArgbufSlots = NO;
         fn->_usesBufferVaTable = NO;
         fn->_imageblockSampleBytes = 0;
-        fn->_mipWriteSlotCount = 0u;
-        fn->_mipWriteTexIndex = 0u;
-        fn->_mipWriteBaseSlot = 0u;
+        fn->_mipWrites = mipWrites;
         fn->_dynTgSlotCount = 0u;
         fn->_argbufTpPtrCount = 0u;
         fn->_directUboCount = 0u;
@@ -19980,7 +20001,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             if (b.desc_set == 1u) {
                 fn->_usesDescSet1 = YES;
             }
-            if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
+            if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE && b.kind != NM_AIR_BIND_TEX_MIP_TABLE) {
                 fn->_usesArgbufSlots = YES;
             } else if (b.kind != NM_AIR_BIND_FRAMEBUFFER_FETCH &&
                        b.kind != NM_AIR_BIND_BUFFER_THREADGROUP) {
@@ -20056,15 +20077,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
                     else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
                 }
-            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE &&
-                       b.metal_index < kNMV2MaxTextureSlots &&
-                       b.buffer_size > 0u &&
-                       b.desc_slot + b.buffer_size <= NM_A740_BINDLESS_SLOT_COUNT) {
-                fn->_mipWriteTexIndex = (uint16_t)b.metal_index;
-                fn->_mipWriteBaseSlot = (uint16_t)b.desc_slot;
-                fn->_mipWriteSlotCount = (uint16_t)b.buffer_size;
-                for (uint32_t k = 0; k < b.buffer_size; ++k) {
-                    noteReflectedSlot(b.desc_slot + k);
+            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+                // Only the first table lives in the reflected compact mask.
+                if (b.desc_slot < NM_A740_BINDLESS_SLOT_COUNT) {
+                    for (uint32_t k = 0; k < b.buffer_size; ++k) noteReflectedSlot(b.desc_slot + k);
                 }
                 if (b.metal_index < 64u) {
                     fn->_usedTexSlotMaskLo |= (1ULL << b.metal_index);
@@ -21920,9 +21936,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_usesArgbufSlots = src->_usesArgbufSlots;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     fn->_imageblockSampleBytes = src->_imageblockSampleBytes;
-    fn->_mipWriteSlotCount = src->_mipWriteSlotCount;
-    fn->_mipWriteTexIndex = src->_mipWriteTexIndex;
-    fn->_mipWriteBaseSlot = src->_mipWriteBaseSlot;
+    fn->_mipWrites = src->_mipWrites;
     fn->_dynTgSlotCount = src->_dynTgSlotCount;
     memcpy(fn->_dynTgSlots, src->_dynTgSlots, sizeof(fn->_dynTgSlots));
     fn->_usesDescSet1 = src->_usesDescSet1;
@@ -32541,9 +32555,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastCsBindlessPso->_usesArgbufSlots != pso->_usesArgbufSlots ||
         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
         pso->_dynTgSlotCount >= 2u || pso->_imageblockSampleBytes || _lastCsBindlessPso->_imageblockSampleBytes ||
-        _lastCsBindlessPso->_mipWriteSlotCount != pso->_mipWriteSlotCount ||
-        _lastCsBindlessPso->_mipWriteTexIndex != pso->_mipWriteTexIndex ||
-        _lastCsBindlessPso->_mipWriteBaseSlot != pso->_mipWriteBaseSlot ||
+        !_lastCsBindlessPso->_mipWrites.matches(pso->_mipWrites) ||
         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
         _lastCsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask ||
@@ -33357,9 +33369,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _lastCsBindlessPso->_usesArgbufSlots != activePipe->_usesArgbufSlots ||
             _lastCsBindlessPso->_usesBufferVaTable != activePipe->_usesBufferVaTable ||
             activePipe->_dynTgSlotCount >= 2u || activePipe->_imageblockSampleBytes || _lastCsBindlessPso->_imageblockSampleBytes ||
-            _lastCsBindlessPso->_mipWriteSlotCount != activePipe->_mipWriteSlotCount ||
-            _lastCsBindlessPso->_mipWriteTexIndex != activePipe->_mipWriteTexIndex ||
-            _lastCsBindlessPso->_mipWriteBaseSlot != activePipe->_mipWriteBaseSlot ||
+            !_lastCsBindlessPso->_mipWrites.matches(activePipe->_mipWrites) ||
             _lastCsBindlessPso->_hasBindingReflection != activePipe->_hasBindingReflection ||
             _lastCsBindlessPso->_maxBindlessSlot < activePipe->_maxBindlessSlot ||
             _lastCsBindlessPso->_usedBufSlotMask != activePipe->_usedBufSlotMask ||
@@ -33586,13 +33596,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_pipeline->_usesBufferVaTable) {
             maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUF_VA_TABLE);
         }
-        if (_pipeline->_mipWriteSlotCount > 0u) {
-            const uint32_t hiMipSlot =
-                (uint32_t)_pipeline->_mipWriteBaseSlot + (uint32_t)_pipeline->_mipWriteSlotCount - 1u;
-            if (hiMipSlot < NM_A740_BINDLESS_SLOT_COUNT) {
-                maxSlot = std::max(maxSlot, hiMipSlot);
-            }
-        }
         const size_t csAlign = nm_v2_desc_page_align_enabled() ? 4096u : 64u;
         csPoolBytes = _pipeline->_usesArgbufSlots
             ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
@@ -33607,6 +33610,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (csPoolBytes > (size_t)NM_A740_BINDLESS_TABLE_BYTES) {
                 csPoolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
             }
+        }
+        // Extended tables are not part of the four-word reflected-slot mask.
+        if (_pipeline->_mipWrites.count) {
+            const size_t bytes = (size_t)_pipeline->_mipWrites.end * NM_A740_BINDLESS_DESC_BYTES;
+            csPoolBytes = std::max(csPoolBytes, (bytes + csAlign - 1u) & ~(csAlign - 1u));
         }
         (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, YES, &descPool, &descPoolOff);
         if (!descPool || !descPool->_res.cpu_ptr) {
@@ -33860,28 +33868,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return NO;
                 }
             }
-            if (_pipeline->_mipWriteSlotCount > 0u && _pipeline->_mipWriteTexIndex == t) {
+            const uint32_t baseSlot = _pipeline->_mipWrites.base[t];
+            if (baseSlot) {
                 const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips
                                     : (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1u);
-                const uint32_t slotCnt = _pipeline->_mipWriteSlotCount;
-                const uint32_t baseSlot = _pipeline->_mipWriteBaseSlot;
-                uint32_t lastValidSlot = baseSlot;
-                for (uint32_t m = 0; m < slotCnt; ++m) {
-                    const uint32_t dstSlot = baseSlot + m;
-                    if (dstSlot >= NM_A740_BINDLESS_SLOT_COUNT) break;
-                    if (m < mips) {
-                        if (![tex _packA740DescriptorForMipLevel:m outDwords:slotPtr(dstSlot)]) {
-                            nm_v2_oslog_err("cs.packTexMipDesc FAIL slot=%u mip=%u/%u fmt=%u lay=%u %lux%lu",
-                                            t, m, mips, (unsigned)tex->_nmPixelFormat, (unsigned)tex->_layout,
-                                            (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height);
-                            if (m > 0u) {
-                                memcpy(slotPtr(dstSlot), slotPtr(lastValidSlot), NM_A740_BINDLESS_DESC_BYTES);
-                            }
-                        } else {
-                            lastValidSlot = dstSlot;
+                if (!mips || (size_t)(baseSlot + NM_A740_SLOT_MIP_WRITE_MAX) * NM_A740_BINDLESS_DESC_BYTES > csPoolBytes) {
+                    NMV2_LOCK(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"short compute mip descriptor table");
+                    }
+                    return NO;
+                }
+                for (uint32_t m = 0; m < NM_A740_SLOT_MIP_WRITE_MAX; ++m) {
+                    if (m >= mips) {
+                        memcpy(slotPtr(baseSlot + m), slotPtr(baseSlot + mips - 1u), NM_A740_BINDLESS_DESC_BYTES);
+                    } else if (![tex _packA740DescriptorForMipLevel:m outDwords:slotPtr(baseSlot + m)]) {
+                        NMV2_LOCK(_cmdBuf) {
+                            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                                [NSString stringWithFormat:@"cannot pack texture %u mip %u", t, m]);
                         }
-                    } else {
-                        memcpy(slotPtr(dstSlot), slotPtr(lastValidSlot), NM_A740_BINDLESS_DESC_BYTES);
+                        return NO;
                     }
                 }
             }
@@ -44227,9 +44232,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     fn->_imageblockSampleBytes = src->_imageblockSampleBytes;
-    fn->_mipWriteSlotCount = src->_mipWriteSlotCount;
-    fn->_mipWriteTexIndex = src->_mipWriteTexIndex;
-    fn->_mipWriteBaseSlot = src->_mipWriteBaseSlot;
+    fn->_mipWrites = src->_mipWrites;
     NMV2_LOCK(src) {
         fn->_appleFunction = src->_appleFunction;
         fn->_glirData = src->_glirData;
@@ -44472,6 +44475,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (uint32_t)fn->_maxReflectedBindlessSlot,
         };
         CC_SHA256_Update(&ctx, compactMeta, (CC_LONG)sizeof(compactMeta));
+        if (fn->_mipWrites.count) {
+            CC_SHA256_Update(&ctx, fn->_mipWrites.base, (CC_LONG)sizeof(fn->_mipWrites.base));
+        }
         if (fn->_hasCompactSlots) {
             CC_SHA256_Update(&ctx, fn->_texDescSlots, (CC_LONG)sizeof(fn->_texDescSlots));
             CC_SHA256_Update(&ctx, fn->_sampDescSlots, (CC_LONG)sizeof(fn->_sampDescSlots));
@@ -44627,9 +44633,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
     pso->_imageblockSampleBytes = fn->_imageblockSampleBytes;
-    pso->_mipWriteSlotCount = fn->_mipWriteSlotCount;
-    pso->_mipWriteTexIndex = fn->_mipWriteTexIndex;
-    pso->_mipWriteBaseSlot = fn->_mipWriteBaseSlot;
+    pso->_mipWrites = fn->_mipWrites;
     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
     memcpy(pso->_reflectedSlotMask, fn->_reflectedSlotMask, sizeof(pso->_reflectedSlotMask));
     pso->_hasReflectedSlotMask = fn->_hasReflectedSlotMask;
