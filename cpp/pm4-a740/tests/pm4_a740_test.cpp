@@ -3329,6 +3329,35 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         assert(nm_pm4_a740_write_rd(&res, 0x0000000115000000ULL, rd_ubwc_path) == NM_EMIT_OK);
     }
     nm_pm4_a740_result_free(&res);
+#if NM_PM4_ENABLE_A8XX
+    {
+        // Bring-up builds: emit the full UBWC batch (A2D clear, LINEAR->UBWC compress,
+        // GMEM UBWC color+depth LOAD+STORE, SYSMEM UBWC clear+draw, UBWC->LINEAR decompress)
+        // for Adreno 830 (<rd_ubwc>.a830) and verify A8XX register invariants + flag addresses.
+        NmPm4EmitConfig cfg8 = cfg;
+        cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+        NmPm4SegmentedResult r8{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(r8.words, r8.word_count, false);
+        check_a830_bin_size_regs(r8.words, r8.word_count, true);
+        check_a830_gmem_carveouts(r8.words, r8.word_count, true);
+        check_a830_draw_state_regs(r8.words, r8.word_count);
+        // Verify A8XX UBWC flag registers were programmed for A2D dest, A2D src, GMEM resolve,
+        // color MRT0, and depth.
+        assert(!reg_writes(r8.words, r8.word_count, REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE).empty());
+        assert(!reg_writes(r8.words, r8.word_count, __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg).empty());
+        assert(!reg_writes(r8.words, r8.word_count, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE).empty());
+        assert(!reg_writes(r8.words, r8.word_count, REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0)).empty());
+        assert(!reg_writes(r8.words, r8.word_count, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE).empty());
+        if (rd_ubwc_path) {
+            const std::string rd8 = std::string(rd_ubwc_path) + ".a830";
+            assert(nm_pm4_a740_write_rd_for_chip(
+                       &r8, 0x0000000115000000ULL, rd8.c_str(), NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&r8);
+        std::printf("PASS: A830 UBWC clear/compress/GMEM/SYSMEM/decompress emit cleanly\n");
+    }
+#endif
 }
 
 void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16_path) {
@@ -3666,6 +3695,35 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
         assert(nm_pm4_a740_write_rd(&res, 0x0000000121000000ULL, rd_msaa_vp16_path) == NM_EMIT_OK);
     }
     nm_pm4_a740_result_free(&res);
+#if NM_PM4_ENABLE_A8XX
+    {
+        // Bring-up builds: emit the MSAA4x + UBWC resolve + 16-viewport + EDR GMEM CP_BLIT
+        // resolve batch for Adreno 830 (<rd_msaa_vp16>.a830).
+        NmPm4EmitConfig cfg8 = cfg;
+        cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+        NmPm4SegmentedResult r8{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
+        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(r8.words, r8.word_count, false);
+        check_a830_bin_size_regs(r8.words, r8.word_count, true);
+        check_a830_gmem_carveouts(r8.words, r8.word_count, true);
+        check_a830_draw_state_regs(r8.words, r8.word_count);
+        // Verify A8XX per-viewport RB_VIEWPORT_ZCLAMP_MIN[0..15] were written and TILE6_2 GMEM
+        // CP_BLIT resolve used bare GMEM offset (0x0, not NM_ADRENO740_GMEM_BASE).
+        assert(!reg_writes(r8.words, r8.word_count, RB_VIEWPORT_ZCLAMP_MIN_REG(A8XX, 15).reg).empty());
+        const auto a2d_src_lo = reg_writes(r8.words, r8.word_count, __TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg);
+        assert(!a2d_src_lo.empty());
+        for (const uint32_t v : a2d_src_lo) {
+            assert(v != static_cast<uint32_t>(NM_ADRENO740_GMEM_BASE));
+        }
+        if (rd_msaa_vp16_path) {
+            const std::string rd8 = std::string(rd_msaa_vp16_path) + ".a830";
+            assert(nm_pm4_a740_write_rd_for_chip(
+                       &r8, 0x0000000121000000ULL, rd8.c_str(), NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&r8);
+        std::printf("PASS: A830 MSAA4x UBWC resolve, 16 viewports, and bare-offset TILE6_2 GMEM resolve emit cleanly\n");
+    }
+#endif
 }
 
 void test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(const char *rd_layer67_path) {

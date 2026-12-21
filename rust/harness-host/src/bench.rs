@@ -23,12 +23,13 @@
 use std::time::{Duration, Instant};
 
 use metal_plan::{
-    CacheOwnershipTracker, CommandPlan, RenderPassAttachment, RenderPassDescriptor,
-    RenderPipelineState, ResourceRegistry, ScissorRect, ViewportRect,
+    compute_ubwc4_layout, CacheOwnershipTracker, CommandPlan, MemoryLimits, RenderPassAttachment,
+    RenderPassDescriptor, RenderPipelineState, ResourceRegistry, ScissorRect, Ubwc4Layout,
+    ViewportRect, ADRENO740_UBWC_UNCOMPRESSED_BYTE,
 };
 use native_metal_schema::{
-    adreno_chip_generation, batch_flags, BackendKind, CoherencyMode, ImageLayout, LoadAction,
-    NmGpuAddress, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
+    adreno_chip_generation, batch_flags, visibility_flags, BackendKind, CoherencyMode, ImageLayout,
+    LoadAction, NmGpuAddress, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
     NmRenderPipelineMrtExtPayload, NmRenderPipelinePayload, NmResourceDescriptor, NmResourceToken,
     NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, StoreAction, TestResultClass,
 };
@@ -80,13 +81,16 @@ pub struct BenchScene {
     pub mode: RenderMode,
     /// Bind the pipelines as prebuilt draw-state groups instead of inline program state.
     pub sds: bool,
+    /// Render into a UBWC compressed target (decompressed via A2D blit after timing for verification).
+    pub ubwc: bool,
 }
 
 impl BenchScene {
     pub fn name(&self) -> String {
         let mode = if self.mode == RenderMode::Gmem { "gmem" } else { "sysmem" };
         let bind = if self.sds { "_sds" } else { "" };
-        format!("{}{}_{}x{}_{}{}", self.kind.as_str(), self.count, self.width, self.height, mode, bind)
+        let layout = if self.ubwc { "_ubwc" } else { "" };
+        format!("{}{}_{}x{}_{}{}{}", self.kind.as_str(), self.count, self.width, self.height, mode, bind, layout)
     }
 
     /// The rectangle draw `i` covers: `(x, y, w, h)`.
@@ -139,7 +143,7 @@ pub fn default_scenes() -> Vec<BenchScene> {
     ] {
         for sds in [false, true] {
             for mode in [RenderMode::Sysmem, RenderMode::Gmem] {
-                out.push(BenchScene { kind, width, height, count, mode, sds });
+                out.push(BenchScene { kind, width, height, count, mode, sds, ubwc: false });
             }
         }
     }
@@ -288,6 +292,7 @@ pub fn build_bench_batch(
     let reg = bench_registry(scene, as_gen, shader_tok, shader_va, rt_tok, rt_va, sds)?;
     let mut cache = CacheOwnershipTracker::default();
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, bench_batch_flags(scene));
+    plan.set_chip_id(emit_chip(chip_id));
     record_bench_scene(&mut plan, scene, shader_tok, rt_tok, chip_id, sds)?;
     let frozen = plan
         .freeze_to_batch(&reg, &mut cache, 0)
@@ -296,7 +301,107 @@ pub fn build_bench_batch(
 }
 
 fn bench_batch_flags(scene: &BenchScene) -> u32 {
-    if scene.mode == RenderMode::Gmem { batch_flags::ALLOW_GMEM_BINNING } else { 0 }
+    let mut flags = 0u32;
+    if scene.mode == RenderMode::Gmem {
+        flags |= batch_flags::ALLOW_GMEM_BINNING;
+    }
+    if scene.ubwc {
+        flags |= batch_flags::ALLOW_UBWC;
+    }
+    flags
+}
+
+fn bench_rt_ubwc_layout(scene: &BenchScene) -> Result<Option<Ubwc4Layout>, String> {
+    if !scene.ubwc {
+        return Ok(None);
+    }
+    let u = compute_ubwc4_layout(
+        scene.width,
+        scene.height,
+        PixelFormat::Bgra8Unorm as u16,
+        1,
+        1,
+        1,
+    )
+    .ok_or_else(|| {
+        format!("UBWC layout unsupported for BGRA8 {}x{}", scene.width, scene.height)
+    })?;
+    Ok(Some(u))
+}
+
+/// Builds a standalone A2D `UBWC_4 -> LINEAR` decompress batch for verifying a `:ubwc` render
+/// target without adding decompress overhead to the timed render-pass loop.
+pub fn build_ubwc_decompress_batch(
+    batch_id: u64,
+    as_gen: u64,
+    ubwc_tok: NmResourceToken,
+    ubwc_va: u64,
+    linear_tok: NmResourceToken,
+    linear_va: u64,
+    width: u32,
+    height: u32,
+    chip_id: u32,
+) -> Result<Vec<u8>, String> {
+    let ubwc = compute_ubwc4_layout(width, height, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
+        .ok_or_else(|| format!("UBWC layout unsupported for BGRA8 {width}x{height}"))?;
+    let linear_stride = width * 4;
+    let linear_bytes = u64::from(linear_stride) * u64::from(height);
+    let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
+    let src_desc = NmResourceDescriptor {
+        token: ubwc_tok,
+        gpu_addr: NmGpuAddress {
+            va: ubwc_va,
+            address_space_generation: as_gen,
+            size_bytes: ubwc.total_bo_bytes,
+            align_bytes: 4096,
+            flags: 0,
+        },
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::NonCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: visibility_flags::UBWC_APPROVED_BY_BACKEND,
+        },
+        layout: ImageLayout::Ubwc4 as u16,
+        pixel_format: PixelFormat::Bgra8Unorm as u16,
+        width,
+        height,
+        stride_bytes: ubwc.pixel_pitch,
+    };
+    let dst_desc = NmResourceDescriptor {
+        token: linear_tok,
+        gpu_addr: NmGpuAddress {
+            va: linear_va,
+            address_space_generation: as_gen,
+            size_bytes: linear_bytes,
+            align_bytes: 4096,
+            flags: 0,
+        },
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::NonCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: 0,
+        },
+        layout: ImageLayout::Linear as u16,
+        pixel_format: PixelFormat::Bgra8Unorm as u16,
+        width,
+        height,
+        stride_bytes: linear_stride,
+    };
+    reg.register_resource(src_desc, None, None)
+        .map_err(|e| format!("register UBWC src failed: {e:?}"))?;
+    reg.register_resource(dst_desc, None, None)
+        .map_err(|e| format!("register linear dst failed: {e:?}"))?;
+
+    let mut cache = CacheOwnershipTracker::default();
+    let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, batch_flags::ALLOW_UBWC);
+    plan.set_chip_id(emit_chip(chip_id));
+    plan.blit_copy_texture(ubwc_tok, linear_tok, width, height);
+    let frozen = plan
+        .freeze_to_batch(&reg, &mut cache, 0)
+        .map_err(|e| format!("freeze decompress batch: {e:?}"))?;
+    Ok(frozen.batch_bytes)
 }
 
 /// The resources a `scene` batch references: the shader BO, the render target and, for an `sds`
@@ -311,9 +416,64 @@ fn bench_registry(
     sds: Option<&SdsTable>,
 ) -> Result<ResourceRegistry, String> {
     let gmem = scene.mode == RenderMode::Gmem;
-    let mut reg = register_smoke_resources(
-        as_gen, shader_tok, shader_va, rt_tok, rt_va, scene.width, scene.height, gmem,
-    )?;
+    let mut reg = if let Some(ubwc) = bench_rt_ubwc_layout(scene)? {
+        let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
+        let shader_desc = NmResourceDescriptor {
+            token: shader_tok,
+            gpu_addr: NmGpuAddress {
+                va: shader_va,
+                address_space_generation: as_gen,
+                size_bytes: SHADER_BO_BYTES,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::NonCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 1,
+                capability_flags: 0,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: SHADER_BO_BYTES as u32,
+            height: 1,
+            stride_bytes: SHADER_BO_BYTES as u32,
+        };
+        reg.register_resource(shader_desc, None, None)
+            .map_err(|e| format!("register shader BO failed: {e:?}"))?;
+        let mut cap_flags = visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        if gmem {
+            cap_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        }
+        let rt_desc = NmResourceDescriptor {
+            token: rt_tok,
+            gpu_addr: NmGpuAddress {
+                va: rt_va,
+                address_space_generation: as_gen,
+                size_bytes: ubwc.total_bo_bytes,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::NonCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: cap_flags,
+            },
+            layout: ImageLayout::Ubwc4 as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: scene.width,
+            height: scene.height,
+            stride_bytes: ubwc.pixel_pitch,
+        };
+        reg.register_resource(rt_desc, None, None)
+            .map_err(|e| format!("register UBWC RT BO failed: {e:?}"))?;
+        reg
+    } else {
+        register_smoke_resources(
+            as_gen, shader_tok, shader_va, rt_tok, rt_va, scene.width, scene.height, gmem,
+        )?
+    };
     match (scene.sds, sds) {
         (false, _) => {}
         (true, Some(t)) => register_sds_bo(&mut reg, as_gen, t)?,
@@ -522,6 +682,7 @@ pub fn run_cpu_bench(chip_id: u32, iters: usize, scenes: &[BenchScene]) -> Vec<C
             let flags = bench_batch_flags(scene);
             let mut cache = CacheOwnershipTracker::default();
             let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, flags);
+            plan.set_chip_id(emit_chip(chip_id));
             let mut scratch = PrepareScratch::default();
             let mut vecs = PreparedVecs::default();
             let mut wire = Vec::new();
@@ -635,7 +796,7 @@ impl BenchOutcome {
         let sw: Vec<f64> = self.submit_wait_us.iter().map(|&v| f64::from(v)).collect();
         let iters: Vec<f64> = self.iter_us.iter().map(|&v| f64::from(v)).collect();
         format!(
-            "{{\"name\":\"{}\",\"kind\":\"{}\",\"mode\":\"{}\",\"bind\":\"{}\",\"width\":{},\"height\":{},\"count\":{},\
+            "{{\"name\":\"{}\",\"kind\":\"{}\",\"mode\":\"{}\",\"bind\":\"{}\",\"layout\":\"{}\",\"width\":{},\"height\":{},\"count\":{},\
              \"result_class\":\"{}\",\"ib_segments\":{},\"ib_words\":{},\"host_plan_us_cold\":{},\"host_plan_us\":{},\
              \"host_emit_us\":{},\"iters\":{},\"gpu_us_median\":{:.1},\"gpu_us_min\":{:.1},\
              \"gpu_us_max\":{:.1},\"submit_wait_us_median\":{:.0},\"iter_us_median\":{:.0},\"ib_fnv1a\":\"0x{:016x}\",\"fb_fnv1a\":\"0x{:016x}\",\
@@ -644,6 +805,7 @@ impl BenchOutcome {
             self.scene.kind.as_str(),
             if self.scene.mode == RenderMode::Gmem { "gmem" } else { "sysmem" },
             if self.scene.sds { "sds" } else { "inline" },
+            if self.scene.ubwc { "ubwc" } else { "linear" },
             self.scene.width,
             self.scene.height,
             self.scene.count,
@@ -781,8 +943,17 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
 
     for (n, scene) in opts.scenes.iter().enumerate() {
         let mut out = BenchOutcome::new(*scene);
-        let rt_bytes = scene.width as usize * scene.height as usize * 4;
-        let (rt_tok, rt_addr) = match client.bo_alloc(rt_bytes as u64, 4096, 0, nc) {
+        let linear_bytes = scene.width as usize * scene.height as usize * 4;
+        let ubwc_layout = match bench_rt_ubwc_layout(scene) {
+            Ok(v) => v,
+            Err(e) => {
+                out.detail = e;
+                rep.outcomes.push(out);
+                continue;
+            }
+        };
+        let rt_bytes = ubwc_layout.map_or(linear_bytes as u64, |u| u.total_bo_bytes);
+        let (rt_tok, rt_addr) = match client.bo_alloc(rt_bytes, 4096, 0, nc) {
             Ok(v) => v,
             Err(e) => {
                 out.detail = format!("alloc RT: {}", classify_rpc_err(&e).1);
@@ -791,6 +962,11 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
             }
         };
         let run = (|| -> Result<(), String> {
+            let rpc = |what: &str, e| format!("{what}: {}", classify_rpc_err(&e).1);
+            if let Some(u) = ubwc_layout {
+                let init_flags = vec![ADRENO740_UBWC_UNCOMPRESSED_BYTE; u.flag_total_bytes as usize];
+                client.bo_write(rt_tok.id, 0, &init_flags).map_err(|e| rpc("init UBWC flags", e))?;
+            }
             let build = || {
                 build_bench_batch(
                     scene,
@@ -858,7 +1034,41 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
                     out.iter_us.push(t_iter.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
                 }
             }
-            let fb = client.bo_read(rt_tok.id, 0, rt_bytes).map_err(|e| rpc("read RT", e))?;
+            let fb = if scene.ubwc {
+                let (lin_tok, lin_addr) = client
+                    .bo_alloc(linear_bytes as u64, 4096, 0, nc)
+                    .map_err(|e| rpc("alloc UBWC readback", e))?;
+                let res = (|| -> Result<Vec<u8>, String> {
+                    let dec_batch = build_ubwc_decompress_batch(
+                        (n as u64 + 1) | (1u64 << 32),
+                        as_gen,
+                        rt_tok,
+                        rt_addr.va,
+                        lin_tok,
+                        lin_addr.va,
+                        scene.width,
+                        scene.height,
+                        chip_id,
+                    )?;
+                    let dec_ibs = emit_batch_to_ibs_limited(
+                        &dec_batch,
+                        as_gen,
+                        None,
+                        chip_id,
+                        EmitLimits::DESKTOP,
+                    )?;
+                    let dec_slices: Vec<&[u32]> = dec_ibs.segments.iter().map(Vec::as_slice).collect();
+                    let dec_refs = [rt_tok.id, lin_tok.id];
+                    client
+                        .submit_ibs(&dec_slices, &dec_refs, 10_000)
+                        .map_err(|e| rpc("submit UBWC decompress", e))?;
+                    client.bo_read(lin_tok.id, 0, linear_bytes).map_err(|e| rpc("read UBWC readback", e))
+                })();
+                let _ = client.bo_free(lin_tok.id);
+                res?
+            } else {
+                client.bo_read(rt_tok.id, 0, linear_bytes).map_err(|e| rpc("read RT", e))?
+            };
             out.fb_fnv1a = fnv1a_64(&fb);
             let want = scene.expected_image();
             let bad = fb.chunks_exact(4).zip(want.chunks_exact(4)).filter(|(a, b)| a != b).count();
@@ -885,18 +1095,26 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
 }
 
 /// Parses a scene spec as `turnip-runner --bench-ab` takes it: `<draws|fill> W H COUNT
-/// <sysmem|gmem>`, joined with `:`, optionally followed by `:sds` or `:inline` (the default),
-/// e.g. `draws:1024:1024:3000:gmem:sds`.
+/// <sysmem|gmem>`, joined with `:`, optionally followed by `:sds`/`:inline` and/or `:ubwc`/`:linear`
+/// in either order, e.g. `draws:1024:1024:3000:gmem:sds` or `fill:2048:2048:32:gmem:sds:ubwc`.
 pub fn parse_scene(spec: &str) -> Option<BenchScene> {
     let p: Vec<&str> = spec.split(':').collect();
-    let sds = match p.get(5).copied() {
-        None | Some("inline") => false,
-        Some("sds") => true,
-        Some(_) => return None,
-    };
-    if p.len() > 6 || p.len() < 5 {
+    if p.len() < 5 || p.len() > 7 {
         return None;
     }
+    let mut sds: Option<bool> = None;
+    let mut ubwc: Option<bool> = None;
+    for &opt in &p[5..] {
+        match opt {
+            "inline" if sds.is_none() => sds = Some(false),
+            "sds" if sds.is_none() => sds = Some(true),
+            "linear" if ubwc.is_none() => ubwc = Some(false),
+            "ubwc" if ubwc.is_none() => ubwc = Some(true),
+            _ => return None,
+        }
+    }
+    let sds = sds.unwrap_or(false);
+    let ubwc = ubwc.unwrap_or(false);
     let kind = match p[0] {
         "draws" => BenchKind::Draws,
         "fill" => BenchKind::Fill,
@@ -908,7 +1126,13 @@ pub fn parse_scene(spec: &str) -> Option<BenchScene> {
         _ => return None,
     };
     let (width, height, count) = (p[1].parse().ok()?, p[2].parse().ok()?, p[3].parse().ok()?);
-    (width > 0 && height > 0 && count > 0).then_some(BenchScene { kind, width, height, count, mode, sds })
+    if width == 0 || height == 0 || count == 0 {
+        return None;
+    }
+    if ubwc && compute_ubwc4_layout(width, height, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none() {
+        return None;
+    }
+    Some(BenchScene { kind, width, height, count, mode, sds, ubwc })
 }
 
 #[cfg(test)]
@@ -938,7 +1162,15 @@ mod tests {
         assert!(parse_scene("fill:4:4:0:sysmem").is_none());
         assert!(!f.sds && f.name() == "fill32_4x4_sysmem");
         let d = parse_scene("draws:256:256:1:gmem:sds").unwrap();
-        assert!(d.sds && d.name() == "draws1_256x256_gmem_sds");
+        assert!(d.sds && !d.ubwc && d.name() == "draws1_256x256_gmem_sds");
+        let du = parse_scene("fill:2048:2048:32:gmem:sds:ubwc").unwrap();
+        assert!(du.sds && du.ubwc && du.name() == "fill32_2048x2048_gmem_sds_ubwc");
+        let ud = parse_scene("fill:256:256:4:sysmem:ubwc:sds").unwrap();
+        assert!(ud.sds && ud.ubwc && ud.name() == "fill4_256x256_sysmem_sds_ubwc");
+        let u_only = parse_scene("fill:256:256:4:gmem:ubwc").unwrap();
+        assert!(!u_only.sds && u_only.ubwc && u_only.name() == "fill4_256x256_gmem_ubwc");
+        assert!(parse_scene("fill:8:8:1:gmem:ubwc").is_none()); // < 16 px min UBWC width
+        assert!(parse_scene("fill:256:256:1:gmem:ubwc:ubwc").is_none());
         assert!(!parse_scene("draws:256:256:1:gmem:inline").unwrap().sds);
         assert!(parse_scene("draws:256:256:1:gmem:x").is_none());
         assert!(parse_scene("draws:256:256:1:gmem:sds:1").is_none());
@@ -963,7 +1195,7 @@ mod tests {
             assert!(groups.iter().all(|&(off, n)| off % SDS_ALIGN as u64 == 0 && n > 0));
             for mode in [RenderMode::Sysmem, RenderMode::Gmem] {
                 let words = |use_sds: bool| {
-                    let scene = BenchScene { kind: BenchKind::Draws, width: 1024, height: 1024, count: 300, mode, sds: use_sds };
+                    let scene = BenchScene { kind: BenchKind::Draws, width: 1024, height: 1024, count: 300, mode, sds: use_sds, ubwc: false };
                     let batch = build_bench_batch(&scene, 1, 1, shader_tok, shader_va, rt_tok, rt_va, chip, Some(&sds))
                         .unwrap();
                     let ibs = emit_batch_to_ibs_limited(&batch, 1, None, chip, EmitLimits::DESKTOP).unwrap();
@@ -988,6 +1220,36 @@ mod tests {
                     "chip 0x{chip:08x} {mode:?}: no CP_SET_DRAW_STATE entry for pipeline 0"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ubwc_bench_scenes_and_decompress_emit_cleanly() {
+        use native_metal_schema::{ResourceKind, ADRENO740_CHIP_ID};
+        let tok = |id, kind: ResourceKind| NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 };
+        let (ubwc_tok, lin_tok) = (tok(10, ResourceKind::Texture2D), tok(11, ResourceKind::Texture2D));
+        #[allow(unused_mut)]
+        let mut chips = vec![ADRENO740_CHIP_ID];
+        #[cfg(nm_pm4_a8xx)]
+        chips.push(native_metal_schema::ADRENO830_CHIP_ID);
+        let scenes = [
+            parse_scene("fill:256:256:4:sysmem:sds:ubwc").unwrap(),
+            parse_scene("fill:256:256:4:gmem:sds:ubwc").unwrap(),
+        ];
+        for chip in chips {
+            let outcomes = run_cpu_bench(chip, 1, &scenes);
+            assert_eq!(outcomes.len(), 2);
+            for o in outcomes {
+                assert!(o.ok, "chip 0x{chip:08x} {}: {}", o.scene.name(), o.detail);
+                assert_eq!(o.ib_fnv1a, o.ib_fnv1a_reference);
+                assert!(o.ib_words > 0);
+            }
+            let dec = build_ubwc_decompress_batch(
+                99, 1, ubwc_tok, 0x1_0400_0000, lin_tok, 0x1_0800_0000, 256, 256, chip,
+            )
+            .unwrap();
+            let ibs = emit_batch_to_ibs_limited(&dec, 1, None, chip, EmitLimits::DESKTOP).unwrap();
+            assert!(ibs.total_words > 0);
         }
     }
 }
