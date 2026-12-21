@@ -544,6 +544,17 @@ mod tests {
             RenderModeDecision::Sysmem { .. }
         ));
 
+        // OnePlus Pad 2 Pro (erhai) 3392x2400 linear scanout (stride = 3392*4 = 13568, 64B-aligned)
+        let mut erhai_gop = tex;
+        erhai_gop.width = 3392;
+        erhai_gop.height = 2400;
+        erhai_gop.stride_bytes = 3392 * 4;
+        erhai_gop.gpu_addr.size_bytes = u64::from(3392u32 * 4u32) * 2400u64;
+        assert!(validate_gop_scanout_target(&erhai_gop).is_ok());
+        let mut bad_erhai = erhai_gop;
+        bad_erhai.stride_bytes = 3392 * 4 - 64;
+        assert!(validate_gop_scanout_target(&bad_erhai).is_err());
+
         // PipelineCacheKey rejects missing linked functions (Contract 7)
         let mut key = PipelineCacheKeyInput {
             chip_id: ADRENO740_CHIP_ID,

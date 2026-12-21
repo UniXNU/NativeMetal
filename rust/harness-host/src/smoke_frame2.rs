@@ -778,6 +778,7 @@ pub fn build_frame2_batch(
         reg_buf_rw(&mut reg, bos.rt_tok, bos.rt_va, 4096)?; // out_buf (64 u32)
 
         let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+        plan.set_chip_id(crate::smoke_3d::emit_chip(chip_id));
         let refl = ComputePipelineReflectionPayload {
             // 192 for the A7xx build (reflection); the gen8 build needs what its delay slots add.
             instrlen: crate::smoke_3d::ir3_instrlen(if gen8 { F2_CS_LONG_GT127_IR3_A830 } else { F2_CS_LONG_GT127_IR3 }),
@@ -893,6 +894,7 @@ pub fn build_frame2_batch(
         reg_buf_rw(&mut reg, bos.rt_tok, bos.rt_va, 4096)?; // dst (63B active + byte 63 sentinel)
 
         let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+        plan.set_chip_id(crate::smoke_3d::emit_chip(chip_id));
         let refl = ComputePipelineReflectionPayload {
             // 5 for the A7xx build (reflection).
             instrlen: crate::smoke_3d::ir3_instrlen(if gen8 { F2_V9_CS_SSBO8_IR3_A830 } else { F2_V9_CS_SSBO8_IR3 }),
@@ -1062,6 +1064,7 @@ pub fn build_frame2_batch(
         0
     };
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, bflags);
+    plan.set_chip_id(crate::smoke_3d::emit_chip(chip_id));
 
     let clear_blue = [
         0.0f32.to_bits(),

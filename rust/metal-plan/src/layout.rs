@@ -1717,16 +1717,17 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
     Ok(())
 }
 
-/// Rule 9: Validate `GopFramebuffer` scanout compatibility (supports sheng 3048x2032 and
-/// caihong 3000x2120 linear scanout surfaces at 120 Hz).
+/// Rule 9: Validate `GopFramebuffer` scanout compatibility (supports sheng 3048x2032,
+/// caihong 3000x2120, and erhai 3392x2400 linear scanout surfaces).
 pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'static str> {
     if (desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) == 0 {
         return Err("target missing SCANOUT_COMPATIBLE backend flag");
     }
     let is_sheng = desc.width == GOP_SCANOUT_WIDTH && desc.height == GOP_SCANOUT_HEIGHT;
     let is_caihong = desc.width == 3000 && desc.height == 2120;
-    if !is_sheng && !is_caihong {
-        return Err("scanout dimensions must match 3048x2032 or 3000x2120");
+    let is_erhai = desc.width == 3392 && desc.height == 2400;
+    if !is_sheng && !is_caihong && !is_erhai {
+        return Err("scanout dimensions must match 3048x2032, 3000x2120, or 3392x2400");
     }
     let ubwc4_scanout_ok = is_caihong
         && desc.layout == ImageLayout::Ubwc4 as u16
@@ -1746,7 +1747,13 @@ pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'
         return Err("unsupported GopFramebuffer scanout pixel format");
     }
     if desc.pixel_format == PixelFormat::Bgra8Unorm as u16 {
-        let min_stride = if is_caihong { 3000u32 * 4u32 } else { GOP_SCANOUT_STRIDE_BYTES };
+        let min_stride = if is_erhai {
+            3392u32 * 4u32
+        } else if is_caihong {
+            3000u32 * 4u32
+        } else {
+            GOP_SCANOUT_STRIDE_BYTES
+        };
         let min_bytes = u64::from(min_stride) * u64::from(desc.height);
         if desc.stride_bytes < min_stride || desc.gpu_addr.size_bytes < min_bytes {
             return Err("scanout stride or backing size smaller than linear BGRX8888 frame");

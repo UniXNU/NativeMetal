@@ -638,6 +638,7 @@ pub fn build_box_tri_batch(
         0
     };
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, bflags);
+    plan.set_chip_id(emit_chip(chip_id));
 
     // Clear Blue in canonical RGBA float32 bits -> BGRA8 memory [255, 0, 0, 255].
     let clear_blue = [
@@ -725,6 +726,7 @@ pub fn build_gmem_probe_batch(
         0,
         batch_flags::ALLOW_GMEM_BINNING,
     );
+    plan.set_chip_id(emit_chip(chip_id));
     let clear_blue = [
         0.0f32.to_bits(),
         0.0f32.to_bits(),
@@ -805,6 +807,7 @@ pub fn build_multidraw_3k_batch(
     )?;
     let mut cache = CacheOwnershipTracker::default();
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+    plan.set_chip_id(emit_chip(chip_id));
 
     // Clear Dark Blue (B=64/255, G=0, R=0, A=1) -> BGRA8 memory [64, 0, 0, 255].
     let clear_dark_blue = [
@@ -1795,6 +1798,7 @@ pub fn build_sysmem_probe_batch(
     )?;
     let mut cache = CacheOwnershipTracker::default();
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, 0);
+    plan.set_chip_id(emit_chip(chip_id));
     let clear_blue = [
         0.0f32.to_bits(),
         0.0f32.to_bits(),
