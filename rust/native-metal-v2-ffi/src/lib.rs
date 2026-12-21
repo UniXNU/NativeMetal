@@ -661,7 +661,7 @@ struct DeviceInner {
 }
 
 /// Plans kept by `BatchPools::plan_pool` (one per command buffer that can be encoding at once).
-const MAX_POOLED_PLANS: usize = 8;
+const MAX_POOLED_PLANS: usize = 16;
 const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 2 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.

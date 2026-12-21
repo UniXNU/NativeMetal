@@ -1698,6 +1698,9 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 
 static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
+static std::atomic<void *> sNMV2PrimaryDevicePtr{nullptr};
+static std::atomic<void *> sNMV2PrimaryStatePtr{nullptr};
+static std::atomic<uint32_t> sNMV2PrimaryChipId{0u};
 
 static NSError *nm_make_error(NSInteger code, NSString *msg) {
     nm_v2_note_error_once("driver", code, msg);
@@ -2274,12 +2277,12 @@ static inline BOOL nm_v2_is_replayd_proc(void) {
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
     return 64ULL * 1024ULL * 1024ULL;
 }
-// Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
-// with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
-// BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
-static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+// Dedicated bounded owned TEXTURE_2D BO reuse pool (perf17: 96 MiB single-RT / 192 MiB total / 64 count
+// with 1.5s TTL so QuartzCore 4x MSAA Memoryless path/color/stencil targets > 32 MiB stay pooled
+// without per-frame BoAlloc/BoDestroy churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 96ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
-    return 64ULL * 1024ULL * 1024ULL;
+    return 192ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
@@ -8497,6 +8500,9 @@ nmv2_ios_root_unlocked:
 }
 
 - (void)dealloc {
+    if ((__bridge void *)self == sNMV2PrimaryStatePtr.load(std::memory_order_relaxed)) {
+        sNMV2PrimaryDevicePtr.store(nullptr, std::memory_order_release);
+    }
     if (_rtCompletionExecutor) {
         _rtCompletionExecutor->stop();
         _rtCompletionExecutor.reset();
@@ -9017,11 +9023,18 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
 
 static inline NMV2DeviceState *nm_v2_state(id device) {
     if (!device) return nil;
+    if ((__bridge void *)device == sNMV2PrimaryDevicePtr.load(std::memory_order_acquire)) {
+        return (__bridge NMV2DeviceState *)sNMV2PrimaryStatePtr.load(std::memory_order_relaxed);
+    }
     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
 }
 
 // iceland NMUP7 (0053): the chip of a device (0 = unknown, answers as upstream's default chip).
 static inline uint32_t nm_v2_device_chip_id(id device) {
+    if (!device) return 0u;
+    if ((__bridge void *)device == sNMV2PrimaryDevicePtr.load(std::memory_order_acquire)) {
+        return sNMV2PrimaryChipId.load(std::memory_order_relaxed);
+    }
     NMV2DeviceState *st = nm_v2_state(device);
     return st ? st->_devInfo.chip_id : 0u;
 }
@@ -23100,7 +23113,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }();
         static const uint32_t sInlineMaxOps = []() -> uint32_t {
             const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
-            return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
+            return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 1u;
         }();
         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
         // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async.
@@ -27995,7 +28008,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     if (!_tier2HeapsBound) {
-        NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+        __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
@@ -28006,7 +28019,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
 
-    NMV2DeviceState *constDevSt = needCsBindless
+    __unsafe_unretained NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
     const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
     const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
@@ -29459,11 +29472,19 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         return NO;
     }
 
-    NmV2DrawBundle bnd{};
-    NmV2RenderPipelineDesc pipeDesc{};
-    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
-    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
-    uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+    NmV2DrawBundle bnd;
+    bnd.flags = 0u;
+    NmV2RenderPipelineDesc pipeDesc;
+    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
+    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
+    uint64_t vbSizes[kNMV2MaxVertexBindings];
+    struct NMV2BindlessRefHeap {
+        std::vector<uint64_t> ids;
+        std::vector<uint32_t> gens;
+        std::vector<uint16_t> kinds;
+        std::vector<uint16_t> flags;
+        std::vector<uint8_t> writes;
+    };
     struct NMV2BindlessRefStorage {
         uint64_t stackIds[64];
         uint32_t stackGens[64];
@@ -29471,11 +29492,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         uint16_t stackFlags[64];
         uint8_t stackWrites[64];
         uint32_t stackCount = 0u;
-        std::vector<uint64_t> heapIds;
-        std::vector<uint32_t> heapGens;
-        std::vector<uint16_t> heapKinds;
-        std::vector<uint16_t> heapFlags;
-        std::vector<uint8_t> heapWrites;
+        std::unique_ptr<NMV2BindlessRefHeap> heap;
     };
     NMV2BindlessRefStorage blRefs[2];
     uint32_t blCount = 0u;
@@ -29504,8 +29521,15 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         bnd.fs_pvt_gen = fsPvt.token_generation;
         bnd.fs_pvt_kind = fsPvt.token_kind;
         bnd.fs_pvt_flags = fsPvt.token_flags;
+        bnd.sds_va = 0ULL;
+        bnd.sds_dwords = 0u;
+        bnd.sds_bo_id = 0ULL;
+        bnd.sds_bo_gen = 0u;
+        bnd.sds_bo_kind = 0u;
+        bnd.sds_bo_flags = 0u;
         if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
-            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+            __unsafe_unretained NMV2DeviceState *sdsDevSt =
+                _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
             if (sdsDevSt != nil &&
                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
@@ -29716,7 +29740,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             };
             auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
                 if (r.token_id == 0) return;
-                if (rs.heapIds.empty() && rs.stackCount < 64u) {
+                if (!rs.heap && rs.stackCount < 64u) {
                     rs.stackIds[rs.stackCount] = r.token_id;
                     rs.stackGens[rs.stackCount] = r.token_generation;
                     rs.stackKinds[rs.stackCount] = r.token_kind;
@@ -29725,18 +29749,19 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                     ++rs.stackCount;
                     return;
                 }
-                if (rs.heapIds.empty()) {
-                    rs.heapIds.assign(rs.stackIds, rs.stackIds + rs.stackCount);
-                    rs.heapGens.assign(rs.stackGens, rs.stackGens + rs.stackCount);
-                    rs.heapKinds.assign(rs.stackKinds, rs.stackKinds + rs.stackCount);
-                    rs.heapFlags.assign(rs.stackFlags, rs.stackFlags + rs.stackCount);
-                    rs.heapWrites.assign(rs.stackWrites, rs.stackWrites + rs.stackCount);
+                if (!rs.heap) {
+                    rs.heap = std::make_unique<NMV2BindlessRefHeap>();
+                    rs.heap->ids.assign(rs.stackIds, rs.stackIds + rs.stackCount);
+                    rs.heap->gens.assign(rs.stackGens, rs.stackGens + rs.stackCount);
+                    rs.heap->kinds.assign(rs.stackKinds, rs.stackKinds + rs.stackCount);
+                    rs.heap->flags.assign(rs.stackFlags, rs.stackFlags + rs.stackCount);
+                    rs.heap->writes.assign(rs.stackWrites, rs.stackWrites + rs.stackCount);
                 }
-                rs.heapIds.push_back(r.token_id);
-                rs.heapGens.push_back(r.token_generation);
-                rs.heapKinds.push_back(r.token_kind);
-                rs.heapFlags.push_back(r.token_flags);
-                rs.heapWrites.push_back(isWrite);
+                rs.heap->ids.push_back(r.token_id);
+                rs.heap->gens.push_back(r.token_generation);
+                rs.heap->kinds.push_back(r.token_kind);
+                rs.heap->flags.push_back(r.token_flags);
+                rs.heap->writes.push_back(isWrite);
             };
             _scratchPhysAcc.clear();
             uint64_t slotVAs[32] = {};
@@ -29989,7 +30014,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 }
             }
 
-            const uint32_t finalRefCount = rs.heapIds.empty() ? rs.stackCount : (uint32_t)rs.heapIds.size();
+            const uint32_t finalRefCount = !rs.heap ? rs.stackCount : (uint32_t)rs.heap->ids.size();
             NmV2BindlessBundleSlot &bs = bnd.bindless[blCount];
             bs.slot = bindlessSlot;
             bs.ref_count = finalRefCount;
@@ -29999,11 +30024,11 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             bs.pool_flags = descPool->_res.token_flags;
             bs.pool_offset = descPoolOff;
             bs.pool_slice_bytes = (uint64_t)poolBytes;
-            bs.ref_ids = finalRefCount ? (rs.heapIds.empty() ? rs.stackIds : rs.heapIds.data()) : nullptr;
-            bs.ref_gens = finalRefCount ? (rs.heapIds.empty() ? rs.stackGens : rs.heapGens.data()) : nullptr;
-            bs.ref_kinds = finalRefCount ? (rs.heapIds.empty() ? rs.stackKinds : rs.heapKinds.data()) : nullptr;
-            bs.ref_flags = finalRefCount ? (rs.heapIds.empty() ? rs.stackFlags : rs.heapFlags.data()) : nullptr;
-            bs.ref_is_write = finalRefCount ? (rs.heapIds.empty() ? rs.stackWrites : rs.heapWrites.data()) : nullptr;
+            bs.ref_ids = finalRefCount ? (!rs.heap ? rs.stackIds : rs.heap->ids.data()) : nullptr;
+            bs.ref_gens = finalRefCount ? (!rs.heap ? rs.stackGens : rs.heap->gens.data()) : nullptr;
+            bs.ref_kinds = finalRefCount ? (!rs.heap ? rs.stackKinds : rs.heap->kinds.data()) : nullptr;
+            bs.ref_flags = finalRefCount ? (!rs.heap ? rs.stackFlags : rs.heap->flags.data()) : nullptr;
+            bs.ref_is_write = finalRefCount ? (!rs.heap ? rs.stackWrites : rs.heap->writes.data()) : nullptr;
             bnd.flags |= (blCount == 0u) ? NM_V2_DRAW_BUNDLE_BINDLESS_0 : NM_V2_DRAW_BUNDLE_BINDLESS_1;
             blCount += 1u;
             return YES;
@@ -30071,22 +30096,23 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     }
 
     BOOL tier2JustBound = NO;
+    __unsafe_unretained NMV2DeviceState *cachedDevSt =
+        _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
     if (!_tier2HeapsBound) {
-        NMV2DeviceState *devSt = nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+        if (cachedDevSt && [cachedDevSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
                                                     t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                     t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
-            _tier2HeapsBound = YES;
             tier2JustBound = YES;
         }
+        // On Tier-1 devices (Gen8), mark checked once per encoder so we never re-probe on every draw.
+        _tier2HeapsBound = YES;
     }
 
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
-    NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
-    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
+    const BOOL isA750 = emittedBindless && cachedDevSt && nm_v2_chip_has_a7xx_gen3_consts(cachedDevSt->_devInfo.chip_id);
     if (pipelineJustChanged || (isA750 && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
@@ -30211,27 +30237,31 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     // On Gen8, the first draw of a pass needs no framebuffer-fetch drain because nothing
     // in this pass has written the attachments yet (load/clear is synced by pass-begin).
     if (_pipeline->_fsFbFetchMask != 0u &&
-        (!(sGen8FbSkipFirst && nm_chip_is_gen8(nm_v2_device_chip_id(_cmdBuf ? _cmdBuf->_device : nil)) != 0) ||
+        (!(sGen8FbSkipFirst && cachedDevSt && nm_chip_is_gen8(cachedDevSt->_devInfo.chip_id) != 0) ||
          _hasDrawnInPass)) {
         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
     }
 
     if (drawTail && (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED))) {
-        bnd.flags |= (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED));
+        const uint32_t dflags = drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED);
+        bnd.flags |= dflags;
         bnd.draw_prim_type = drawTail->draw_prim_type;
-        bnd.draw_vertex_start = drawTail->draw_vertex_start;
         bnd.draw_count = drawTail->draw_count;
         bnd.draw_instance_count = drawTail->draw_instance_count;
         bnd.draw_base_instance = drawTail->draw_base_instance;
-        bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
-        bnd.draw_index_type = drawTail->draw_index_type;
-        bnd.draw_idx_id = drawTail->draw_idx_id;
-        bnd.draw_idx_gen = drawTail->draw_idx_gen;
-        bnd.draw_idx_kind = drawTail->draw_idx_kind;
-        bnd.draw_idx_flags = drawTail->draw_idx_flags;
-        bnd.draw_idx_offset = drawTail->draw_idx_offset;
-        bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
-        bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
+        if (dflags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) {
+            bnd.draw_vertex_start = drawTail->draw_vertex_start;
+        } else {
+            bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
+            bnd.draw_index_type = drawTail->draw_index_type;
+            bnd.draw_idx_id = drawTail->draw_idx_id;
+            bnd.draw_idx_gen = drawTail->draw_idx_gen;
+            bnd.draw_idx_kind = drawTail->draw_idx_kind;
+            bnd.draw_idx_flags = drawTail->draw_idx_flags;
+            bnd.draw_idx_offset = drawTail->draw_idx_offset;
+            bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
+            bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
+        }
     }
 
     if (bnd.flags != 0u) {
@@ -30333,7 +30363,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    NmV2DrawBundle drawTail{};
+    NmV2DrawBundle drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
     drawTail.draw_prim_type = pt;
     drawTail.draw_vertex_start = (uint32_t)vertexStart;
@@ -30477,7 +30507,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         }
     }
 
-    NmV2DrawBundle drawTail{};
+    NmV2DrawBundle drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
     drawTail.draw_prim_type = pt;
     drawTail.draw_count = (uint32_t)indexCount;
@@ -32040,7 +32070,21 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     return nm_v2_chip_identity(st ? st->_devInfo.chip_id : 0u).familyName;
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-    return (featureSet >= 10000 && featureSet <= 10005);
+    // Match Apple / Turnip feature-set mapping: iOS_GPUFamily1_v1 (0) .. iOS_GPUFamily5_v1 (16)
+    // delegate to supportsFamily:Apple1..5 so QuartzCore / CoreImage feature-set probes stay
+    // consistent with supportsFamily:MTLGPUFamilyApple1..3 on Gen8.
+    static const uint8_t kIosFamilies[17] = {1,2, 1,2,3, 1,2,3, 1,2,3,4, 1,2,3,4,5};
+    if (featureSet < sizeof(kIosFamilies)) {
+        return [self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + kIosFamilies[featureSet] - 1)];
+    }
+    switch (featureSet) {
+        case 10000: case 10001: case 10003: case 10004: case 10005:
+            return [self supportsFamily:MTLGPUFamilyMac2];
+        case 10002:
+            return [self readWriteTextureSupport] >= MTLReadWriteTextureTier2;
+        default:
+            return NO;
+    }
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
     return [self supportsFeatureSet:featureSet];
@@ -32206,7 +32250,20 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
 // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
 // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
-- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)supportsMemorylessRenderTargets {
+    // Keep NO by default (opt-in: NM_A830_MEMORYLESS_RT=1): returning YES causes SkyLight
+    // StartComposite to allocate 50 MiB RGBA16F MRT1 targets and causes QuartzCore to wrap all
+    // 2D Canvas / SVG layers in 4x MSAA (regressing Canvas Lines 4x and Suits 8.6x on Gen8).
+    // Explicit MTLStorageModeMemoryless textures remain fully supported when requested directly.
+    if (nm_v2_device_is_gen8(self)) {
+        static const BOOL sEnableMemless = []() {
+            const char *e = getenv("NM_A830_MEMORYLESS_RT");
+            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+        }();
+        return sEnableMemless;
+    }
+    return NO;
+}
 - (BOOL)supportsPlacementHeaps { return YES; }
 - (BOOL)isPlacementHeapSupported { return YES; }
 - (BOOL)supportsResourceHeaps { return YES; }
@@ -32224,7 +32281,20 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 // BGRA10_XR{,_sRGB} have no Turnip fd6 hw format (64-bit 10-bit), so the extended-XR10 answer
 // stays the superclass answer on gen8 rather than claiming both.
 - (BOOL)supportsExtendedXR10Formats {
-    return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
+    if (nm_v2_device_is_gen8(self)) {
+        // Match Turnip (NativeBridgeMetalFrontend.mm:7439): hide XR10 from WindowServer alone
+        // (8-bit BGRX scanout), but advertise YES to apps (e.g. WeatherUI CLKUIMetalQuadView)
+        // when Apple3 + NM_A840_XR10 are enabled so CAMetalLayer accepts BGR10_XR.
+        const char *prog = getprogname();
+        if (prog && strcmp(prog, "WindowServer") == 0) return NO;
+        NMV2DeviceState *st = nm_v2_state(self);
+        if (nm_v2_a840_xr10_enabled(st ? st->_devInfo.chip_id : 0u) &&
+            [self supportsFamily:MTLGPUFamilyApple3]) {
+            return YES;
+        }
+        return nm_v2_device_superclass_bool(self, _cmd);
+    }
+    return YES;
 }
 // iceland NMF3 (NM_A840_YUV): the biplanar path is live on every chip (IOSurface fourccs
 // '420v'/'420f' -> NM_FMT_YCBCR_420V/420F, 'x420'/'xf20' -> NM_FMT_YCBCR_P010 with R16/RG16
@@ -33120,16 +33190,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcEnabled) &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
+        desc.storageMode != MTLStorageModeMemoryless &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
           ubwcDepthOk &&
-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
-           isSharedRtUbwc)) ||
+          (desc.storageMode == MTLStorageModePrivate || isSharedRtUbwc)) ||
          (!isDepthStencil && sampleCount == 1 &&
           (ubwcTexOk ||
            (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
-           isSharedRtUbwc)));
+          (desc.storageMode == MTLStorageModePrivate || isSharedRtUbwc)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
@@ -33170,7 +33239,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                     const uint64_t riBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
                         ? info.size_bytes
                         : ubwc.total_bo_bytes;
-                    nm_v2_pool_reinit_clean_lines(info.cpu_ptr, riBytes);
+                    if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                        nm_v2_pool_reinit_clean_lines(info.cpu_ptr, riBytes);
+                    }
                     [st _notePoolTextureReuseBytes:riBytes ubwc:YES reinitialised:YES];
                 }
             } else {
@@ -33237,7 +33308,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
     }
 
-    const bool tiledColor = largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_TILED_COLOR);
+    const bool memorylessTiled =
+        (desc.storageMode == MTLStorageModeMemoryless) && is2dOrMsaa && mips == 1 && layers == 1;
+    const bool tiledColor = (largeA830Color && (st->_a830ColorLayouts & NM_V2_A830_TILED_COLOR)) ||
+                            memorylessTiled;
 
     if (isDepthStencil && mips > 1 && !is3D && sampleCount == 1) {
         NmV2LinearMipLayout mipLayout{};
@@ -33341,15 +33415,22 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             // scissor, reads what is there): with the pool re-init on (built in) every recycled BO is zeroed and its
             // lines cleaned, as ddfac71 does; NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
             const BOOL poolReinit = nm_v2_pool_reinit_enabled();
-            const BOOL skipPoolZero = !poolReinit &&
-                (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
-                ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+            // Memoryless render targets are transient per-pass attachments (LoadActionLoad is illegal
+            // in Metal and CPU access is impossible), so they NEVER need CPU memset(0) + dc cvac on
+            // pool reuse — skipping this avoids 15ms/frame churn in QuartzCore PathFiller.
+            const BOOL skipPoolZero =
+                (desc.storageMode == MTLStorageModeMemoryless) ||
+                (!poolReinit &&
+                 (desc.storageMode == MTLStorageModePrivate) &&
+                 ((desc.usage & MTLTextureUsageRenderTarget) != 0));
             const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
                 ? info.size_bytes
                 : tiled.total_bo_bytes;
             if (!skipPoolZero) {
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-                if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+                if (poolReinit && info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                    nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+                }
                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags);
             }
@@ -33592,15 +33673,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         // With the pool re-init on (built in) every recycled BO is zeroed and its lines cleaned, as ddfac71 does;
         // NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
         const BOOL poolReinit = nm_v2_pool_reinit_enabled();
-        const BOOL skipPoolZero = !poolReinit &&
-            (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
-            ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+        const BOOL skipPoolZero =
+            (desc.storageMode == MTLStorageModeMemoryless) ||
+            (!poolReinit &&
+             (desc.storageMode == MTLStorageModePrivate) &&
+             ((desc.usage & MTLTextureUsageRenderTarget) != 0));
         const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
             ? info.size_bytes
             : totalBytes;
         if (!skipPoolZero) {
             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+            if (poolReinit && info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+                nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+            }
             nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
                                             info.token_kind, info.token_flags);
         }
@@ -38737,6 +38822,13 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     }
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    void *expected = nullptr;
+    if (sNMV2PrimaryDevicePtr.load(std::memory_order_relaxed) == nullptr) {
+        sNMV2PrimaryStatePtr.store((__bridge void *)state, std::memory_order_relaxed);
+        sNMV2PrimaryChipId.store(state->_devInfo.chip_id, std::memory_order_relaxed);
+        (void)sNMV2PrimaryDevicePtr.compare_exchange_strong(
+            expected, (__bridge void *)deviceObj, std::memory_order_release, std::memory_order_relaxed);
+    }
     nm_v2_fill_base_limits(deviceObj);
     return deviceObj;
 }
