@@ -13,7 +13,7 @@
  *   - tile_align_w = 96 (192 for 1bpp), tile_align_h = 32
  *   - tile_max_w = 16416, tile_max_h = 16384
  *   - gmem_align_w = 16, gmem_align_h = 4 (CCU_RESOLVE fast-path granularity)
- *   - Phase 4A Contract 7: rejects NM_LAYOUT_UBWC_4 until Phase 4B (UBWC 5.0).
+ *   - Supports Linear, TILE6_3, and UBWC 5.0 direct surfaces.
  */
 #ifndef NATIVE_METAL_GMEM_A830_H
 #define NATIVE_METAL_GMEM_A830_H
@@ -78,8 +78,8 @@ int nm_a830_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
                                           uint32_t render_h);
 
 /* Compute deterministic Adreno 830 12 MiB (0x9CC000 usable) GMEM tile plan for 1..8 MRTs +
- * optional Depth/Stencil + optional separate stencil + optional MSAA resolve targets.
- * Rejects NM_LAYOUT_UBWC_4 with NM_EMIT_ERR_UNSUPPORTED_FEATURE until Phase 4B. */
+ * optional Depth/Stencil + optional separate stencil + optional MSAA resolve targets,
+ * supporting Linear, TILE6_3, and UBWC 5.0 surfaces. */
 NmEmitStatus nm_a830_plan_gmem_tiles_mrt_ex(const NmRenderPassBeginPayload *rp,
                                             const NmRenderPassAttachmentDesc *resolve_colors,
                                             uint32_t resolve_mask,

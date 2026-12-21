@@ -295,14 +295,16 @@ pub static ADRENO830_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_feature_flags::REEMIT_CS_CONSTS_ON_BINDLESS
         | gpu_feature_flags::DUAL_WAVE_DISPATCH
         | gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE,
-    // Contract 7 (Phase 3): AIR->IR3, Gen8 Compute/2D Blit + Sysmem 3D PM4, and Sm8750Gpu
-    // XNU submit verified via Mesa 6faf5977 cffdump and live OPD2413 SHA-256 hardware smoke;
-    // 12 MiB GMEM binning and UBWC 5.0 direct surfaces remain gated off for Phase 4.
+    // Contract 7 (Phase 4): AIR->IR3, Gen8 Compute/2D Blit, Sysmem 3D, 12 MiB GMEM binning,
+    // UBWC 5.0 direct surfaces, and Sm8750Gpu XNU submit verified via Mesa 6faf5977 cffdump
+    // and live OPD2413 SHA-256 hardware smoke. SCANOUT_UBWC_DIRECT stays OFF until Phase 6.
     support_flags: gpu_support_flags::PROFILE_KNOWN
         | gpu_support_flags::AIR_IR3
         | gpu_support_flags::PM4_EMIT
         | gpu_support_flags::PM4_COMPUTE_BLIT
-        | gpu_support_flags::XNU_SUBMIT,
+        | gpu_support_flags::XNU_SUBMIT
+        | gpu_support_flags::GMEM_PLAN
+        | gpu_support_flags::UBWC_DIRECT,
 };
 
 #[inline]

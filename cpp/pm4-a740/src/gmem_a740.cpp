@@ -5,6 +5,7 @@
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
 #include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/gmem_a830.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -1381,10 +1382,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
 
     const uint32_t eff_chip = chip_id ? chip_id : NM_ADRENO740_CHIP_ID;
     const NmGpuProfile *chip_profile = nm_gpu_profile_for_chip(eff_chip);
-    // Contract 7: reject unknown chips and chips whose GMEM planner/emitter is not yet implemented
-    // (e.g. Adreno 830 / Gen8 during Phase 0).
+    // Contract 7: reject unknown chips and chips whose GMEM planner/emitter is not supported.
     if (!chip_profile || !nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_GMEM_PLAN)) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    if (chip_profile->gpu_gen == NM_GPU_GEN_A8XX) {
+        return nm_a830_plan_gmem_tiles_mrt_ex(
+            rp, resolve_colors, resolve_mask, sep_stencil, out_plan);
     }
 
     if (rp->color_count > 8u) {
@@ -2254,6 +2258,9 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
     const NmGpuProfile *prof = nm_gpu_profile_for_chip(eff_chip);
     if (!prof || !nm_gpu_profile_supports(prof, NM_GPU_SUPPORT_GMEM_PLAN)) {
         return false;
+    }
+    if (prof->gpu_gen == NM_GPU_GEN_A8XX) {
+        return nm_a830_plan_vsc_pipes(&plan, vsc_bo_bytes, &out_vsc) != 0;
     }
     const bool fixed_large_vsc = nm_gpu_profile_has_feature(prof, NM_GPU_FEAT_HW_VSC_DEFAULT) != 0;
     const uint32_t min_bo_bytes = prof->vsc_min_bo_bytes;

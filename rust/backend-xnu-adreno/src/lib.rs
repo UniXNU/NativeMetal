@@ -7710,8 +7710,8 @@ mod tests {
         assert_eq!(b750.gpu_profile().chip_id, ADRENO750_CHIP_ID);
         assert_eq!(b750.gpu_profile().gmem_usable_bytes, 0x002A_C000);
 
-        // Phase 3: Adreno 830 (0x44050001) Compute/Blit + Sysmem 3D PM4 and XNU submit are
-        // verified on OPD2413; 12 MiB GMEM binning and UBWC 5.0 stay gated off for Phase 4.
+        // Phase 4: Adreno 830 (0x44050001) Compute/Blit, Sysmem 3D, 12 MiB GMEM binning,
+        // UBWC 5.0 direct surfaces, and Sm8750Gpu XNU submit are verified on OPD2413.
         let b830 = XnuAdrenoBackend::new(MockXnuTransport::new_sm8750_direct(), 1).unwrap();
         assert_eq!(b830.gpu_profile().chip_id, ADRENO830_CHIP_ID);
         assert_eq!(b830.gpu_profile().gpu_gen, GpuGen::A8xx as u32);
@@ -7719,7 +7719,8 @@ mod tests {
         assert!(b830.gpu_profile().supports_xnu_submit());
         assert!(b830.gpu_profile().supports_pm4_compute_blit());
         assert!(b830.gpu_profile().supports_pm4_emit());
-        assert!(!b830.gpu_profile().supports_gmem_plan());
+        assert!(b830.gpu_profile().supports_gmem_plan());
+        assert!(b830.gpu_profile().supports(native_metal_schema::gpu_support_flags::UBWC_DIRECT));
         assert!(b830.gpu_profile().is_execution_ready());
 
         let mut tr_unk = MockXnuTransport::default();

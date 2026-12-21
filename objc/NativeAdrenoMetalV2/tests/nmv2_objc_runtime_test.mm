@@ -5909,13 +5909,14 @@ static void test_phase0_adreno830_gpu_profile_and_device_metadata(id<MTLDevice> 
     assert(p830.support_flags ==
            (NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 |
             NM_GPU_SUPPORT_PM4_EMIT | NM_GPU_SUPPORT_PM4_COMPUTE_BLIT |
-            NM_GPU_SUPPORT_XNU_SUBMIT));
+            NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN |
+            NM_GPU_SUPPORT_UBWC_DIRECT));
     assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_AIR_IR3));
     assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT));
     assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_XNU_SUBMIT));
     assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_PM4_EMIT));
-    assert(!nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_GMEM_PLAN));
-    assert(!nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_UBWC_DIRECT));
+    assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_GMEM_PLAN));
+    assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_UBWC_DIRECT));
     assert(nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_EXECUTION_READY));
 
     // 2. Verify ObjC device metadata & profile-driven feature flags for Adreno 830 without affecting A740/A750.

@@ -6362,6 +6362,23 @@ mod tests {
                 true,
                 false,
             ),
+            RenderModeDecision::Gmem {
+                bin_width: 576,
+                bin_height: 512,
+                gmem_bytes_per_bin: 576 * 512 * 4,
+            }
+        );
+        assert_eq!(
+            decide_render_mode_for_pass_mrt_for_chip(
+                0xDEAD_BEEF,
+                &[(&att, true)],
+                &[],
+                512,
+                512,
+                1,
+                true,
+                false,
+            ),
             RenderModeDecision::Sysmem {
                 reason: "gmem_plan_not_implemented_for_chip",
             }
@@ -6608,11 +6625,26 @@ mod tests {
         assert_eq!(p830_s8.bin_width % 192, 0);
         assert_eq!(p830_s8.bin_height % 32, 0);
 
-        // 5. Phase 4A Contract 7: UBWC surfaces remain rejected on A830 until Phase 4B.
-        let mut c_ubwc = c_1080;
+        // 5. Phase 4B Contract 7: live ADRENO830_PROFILE enables GMEM_PLAN + UBWC_DIRECT;
+        //    valid UBWC 5.0 surfaces plan cleanly while a locked profile without UBWC_DIRECT fails closed.
+        let l_1080_ubwc =
+            crate::layout::compute_ubwc5_layout(1920, 1080, PixelFormat::Rgba8Unorm as u16, 1, 1, 1)
+                .expect("1080p UBWC 5.0 layout");
+        let mut c_ubwc = make_buffer_desc(
+            9105,
+            ADRENO740_VA_START,
+            l_1080_ubwc.total_bo_bytes,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
         c_ubwc.layout = ImageLayout::Ubwc4 as u16;
-        c_ubwc.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
-        assert!(!ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
+        c_ubwc.pixel_format = PixelFormat::Rgba8Unorm as u16;
+        c_ubwc.width = 1920;
+        c_ubwc.height = 1080;
+        c_ubwc.stride_bytes = l_1080_ubwc.pixel_pitch;
+        c_ubwc.visibility.capability_flags =
+            visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        assert!(ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
         let chk_ubwc = [GmemAttachmentCheck {
             desc: &c_ubwc,
             needs_load: false,
@@ -6622,9 +6654,25 @@ mod tests {
             stencil_plane_only: false,
             explicit_ubwc: None,
         }];
+        let p830_ubwc = plan_gmem_tiles_for_profile(
+            &ADRENO830_PROFILE,
+            &chk_ubwc,
+            &[],
+            1920,
+            1080,
+            1,
+            true,
+            false,
+            true,
+        )
+        .expect("live ADRENO830_PROFILE must plan GMEM + UBWC 5.0");
+        assert_eq!(p830_ubwc.total_tiles, 1);
+
+        let mut locked_a830 = ADRENO830_PROFILE;
+        locked_a830.support_flags &= !native_metal_schema::gpu_support_flags::UBWC_DIRECT;
         assert_eq!(
             plan_gmem_tiles_for_profile(
-                &ADRENO830_PROFILE,
+                &locked_a830,
                 &chk_ubwc,
                 &[],
                 1920,
@@ -6796,8 +6844,9 @@ mod tests {
         };
         assert!(validate_explicit_ubwc5_surface(&mip4_desc, 1, meta).is_some());
 
-        // 9. Contract 7: live ADRENO830_PROFILE keeps UBWC_DIRECT OFF until OPD2413 smoke passes;
-        //    an unlocked synthetic A830 profile plans GMEM + UBWC 5.0 cleanly.
+        // 9. Contract 7 (Phase 4): live ADRENO830_PROFILE enables GMEM_PLAN + UBWC_DIRECT;
+        //    both live eligibility and GMEM + UBWC 5.0 planning succeed, while a synthetic locked
+        //    profile with UBWC_DIRECT cleared still fails closed.
         let mut c_ubwc = make_buffer_desc(
             9202,
             ADRENO740_VA_START,
@@ -6815,12 +6864,9 @@ mod tests {
 
         assert!(validate_ubwc5_surface(&c_ubwc, 1).is_some());
         assert!(ubwc5_eligible(&c_ubwc, true));
-        assert!(!ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
-        assert!(!ubwc_eligible_for_profile(&ADRENO830_PROFILE, &c_ubwc, true, true));
+        assert!(ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
+        assert!(ubwc_eligible_for_profile(&ADRENO830_PROFILE, &c_ubwc, true, true));
 
-        let mut unlocked_a830 = ADRENO830_PROFILE;
-        unlocked_a830.support_flags |= gpu_support_flags::GMEM_PLAN | gpu_support_flags::UBWC_DIRECT;
-        assert!(ubwc_eligible_for_profile(&unlocked_a830, &c_ubwc, true, true));
         let chk = [GmemAttachmentCheck {
             desc: &c_ubwc,
             needs_load: false,
@@ -6831,7 +6877,7 @@ mod tests {
             explicit_ubwc: None,
         }];
         let plan = plan_gmem_tiles_for_profile(
-            &unlocked_a830,
+            &ADRENO830_PROFILE,
             &chk,
             &[],
             1920,
@@ -6841,8 +6887,24 @@ mod tests {
             false,
             true,
         )
-        .expect("unlocked A830 profile must plan GMEM + UBWC 5.0");
+        .expect("live ADRENO830_PROFILE must plan GMEM + UBWC 5.0");
         assert_eq!(plan.total_tiles, 1);
         assert_eq!((plan.bin_width, plan.bin_height), (1920, 1088));
+
+        let mut locked_a830 = ADRENO830_PROFILE;
+        locked_a830.support_flags &= !(gpu_support_flags::GMEM_PLAN | gpu_support_flags::UBWC_DIRECT);
+        assert!(!ubwc_eligible_for_profile(&locked_a830, &c_ubwc, true, true));
+        assert!(plan_gmem_tiles_for_profile(
+            &locked_a830,
+            &chk,
+            &[],
+            1920,
+            1080,
+            1,
+            true,
+            false,
+            true,
+        )
+        .is_err());
     }
 }

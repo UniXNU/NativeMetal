@@ -1919,9 +1919,9 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
     }
 
-    // Contract 7: Public dispatcher (nm_pm4_a740_emit_batch with chip_id=A830) still rejects
-    // GMEM + UBWC 5.0 until live OPD2413 verification enables GMEM_PLAN + UBWC_DIRECT;
-    // isolated A830 GMEM emitter rejects 8bpp STENCIL8 UBWC.
+    // Contract 7 (Phase 4): Public dispatcher (nm_pm4_a740_emit_batch with chip_id=A830)
+    // dispatches valid GMEM + UBWC 5.0 batches directly to the isolated Gen8 emitter,
+    // while ineligible 8bpp STENCIL8 UBWC remains rejected.
     {
         NmA830Ubwc5Layout u_lay{};
         assert(nm_a830_compute_ubwc5_layout(192u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
@@ -1956,10 +1956,11 @@ void test_contract7_and_negative_validation() {
         const auto batch = build_batch(kGen, {bp, ep}, {}, {}, {}, pl);
         NmPm4SegmentedResult pub_res{};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
-               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+               NM_EMIT_OK);
+        assert(pub_res.word_count > 0u && pub_res.segment_count == 1u);
         nm_pm4_a740_result_free(&pub_res);
 
-        // Isolated A830 GMEM emitter rejects 8bpp STENCIL8 UBWC.
+        // Both public and isolated A830 GMEM emitters reject 8bpp STENCIL8 UBWC.
         rp.has_depth_stencil = 1;
         rp.depth_stencil.va = 0x112000000ULL;
         rp.depth_stencil.size_bytes = 256u * 1024u;
@@ -1977,6 +1978,9 @@ void test_contract7_and_negative_validation() {
         const auto bad_batch = build_batch(kGen, {bad_bp, ep}, {}, {}, {}, bad_pl);
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a830_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&res);
+        assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }
@@ -2022,9 +2026,9 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
     }
 
-    // Contract 7: Public dispatcher (nm_pm4_a740_emit_command_batch_opts with chip_id=A830)
-    // MUST still reject UBWC 5.0 and GMEM on A830 until live OPD2413 verification enables
-    // NM_GPU_SUPPORT_GMEM_PLAN / NM_GPU_SUPPORT_UBWC_DIRECT.
+    // Contract 7 (Phase 4): Public dispatcher (nm_pm4_a740_emit_batch with chip_id=A830)
+    // dispatches valid Sysmem UBWC 5.0 batches cleanly now that UBWC_DIRECT is enabled,
+    // while ineligible UBWC 5.0 formats (8bpp R8_UNORM) remain rejected.
     {
         NmA830Ubwc5Layout u_lay{};
         assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
@@ -2054,13 +2058,13 @@ void test_contract7_and_negative_validation() {
         ep.inline_args[0] = 1;
         const auto batch = build_batch(kGen, {c, ep}, {}, {}, {}, pl);
 
-        // Public chip dispatcher blocks UBWC on A830 while NM_GPU_SUPPORT_UBWC_DIRECT == 0.
         NmPm4SegmentedResult pub_res{};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
-               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+               NM_EMIT_OK);
+        assert(pub_res.word_count > 0u && pub_res.segment_count == 1u);
         nm_pm4_a740_result_free(&pub_res);
 
-        // Isolated A830 emitter rejects ineligible UBWC 5.0 formats (8bpp R8_UNORM, width < 16).
+        // Both public and isolated A830 emitters reject ineligible UBWC 5.0 formats (8bpp R8_UNORM).
         rp.colors[0].pixel_format = NM_FMT_R8_UNORM;
         std::vector<uint8_t> bad_pl;
         NmCommandRecord bad_c{};
@@ -2070,6 +2074,9 @@ void test_contract7_and_negative_validation() {
         const auto bad_batch = build_batch(kGen, {bad_c, ep}, {}, {}, {}, bad_pl);
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a830_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&res);
+        assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }
@@ -2151,8 +2158,8 @@ void test_contract7_and_negative_validation() {
                                                   out_w, 256u, &out_n) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
     }
 
-    // Public dispatcher still gates UBWC 5.0 2D blits on A830 (Contract 7);
-    // isolated A830 emitter rejects 8bpp/narrow UBWC 5.0 blits.
+    // Contract 7 (Phase 4): Public dispatcher routes valid A830 UBWC 5.0 2D blits cleanly,
+    // while both isolated and public emitters reject narrow (< 16px) UBWC 5.0 blits.
     {
         NmA830Ubwc5Layout u_lay{};
         assert(nm_a830_compute_ubwc5_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &u_lay) ==
@@ -2167,14 +2174,18 @@ void test_contract7_and_negative_validation() {
         const auto batch = build_batch(kGen, {c}, {}, {}, {}, {});
         NmPm4SegmentedResult pub_res{};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &pub_res) ==
-               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+               NM_EMIT_OK);
+        assert(pub_res.word_count > 0u && pub_res.segment_count == 1u);
         nm_pm4_a740_result_free(&pub_res);
 
-        // Width < 16 UBWC rejected by isolated emitter.
+        // Width < 16 UBWC rejected by both isolated and public emitters.
         c.inline_args[1] = 8ULL | (64ULL << 32u);
         const auto narrow_batch = build_batch(kGen, {c}, {}, {}, {}, {});
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a830_emit_batch(narrow_batch.data(), narrow_batch.size(), kGen, &cfg, &res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a740_result_free(&res);
+        assert(nm_pm4_a740_emit_batch(narrow_batch.data(), narrow_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm_pm4_a740_result_free(&res);
     }

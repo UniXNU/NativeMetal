@@ -266,6 +266,15 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a830_compile_pso_draw_state_binning(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
@@ -4943,15 +4952,27 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state_binning(
-                    &pso_pl,
-                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
-                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
-                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
-                    out_dwords,
-                    max_dwords,
-                    out_written_dwords,
-                )
+                if d.profile.gpu_gen == native_metal_schema::GpuGen::A8xx as u32 {
+                    nm_pm4_a830_compile_pso_draw_state_binning(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                } else {
+                    nm_pm4_a740_compile_pso_draw_state_binning(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                }
             };
             if st == 0 {
                 NM_V2_OK
@@ -21168,11 +21189,14 @@ mod tests {
                 | gpu_support_flags::PM4_EMIT
                 | gpu_support_flags::PM4_COMPUTE_BLIT
                 | gpu_support_flags::XNU_SUBMIT
+                | gpu_support_flags::GMEM_PLAN
+                | gpu_support_flags::UBWC_DIRECT
         );
         assert!(prof.supports_pm4_compute_blit());
         assert!(prof.supports_xnu_submit());
         assert!(prof.supports_pm4_emit());
-        assert!(!prof.supports_gmem_plan());
+        assert!(prof.supports_gmem_plan());
+        assert!(prof.supports(gpu_support_flags::UBWC_DIRECT));
         assert!(prof.is_execution_ready());
 
         assert_eq!(

@@ -1897,7 +1897,15 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     allow_gmem_flag: bool,
     has_self_feedback: bool,
 ) -> RenderModeDecision {
-    let profile = gpu_profile_for_chip_or_default(chip_id);
+    let Some(profile) = (if chip_id == 0 {
+        Some(&native_metal_schema::ADRENO740_PROFILE)
+    } else {
+        native_metal_schema::gpu_profile_for_chip(chip_id)
+    }) else {
+        return RenderModeDecision::Sysmem {
+            reason: "gmem_plan_not_implemented_for_chip",
+        };
+    };
     match plan_gmem_tiles_for_profile(
         profile,
         attachments,
@@ -2031,7 +2039,13 @@ pub fn ubwc_eligible_for_chip(
     desc: &NmResourceDescriptor,
     allow_ubwc_flag: bool,
 ) -> bool {
-    let profile = gpu_profile_for_chip_or_default(chip_id);
+    let Some(profile) = (if chip_id == 0 {
+        Some(&native_metal_schema::ADRENO740_PROFILE)
+    } else {
+        native_metal_schema::gpu_profile_for_chip(chip_id)
+    }) else {
+        return false;
+    };
     ubwc_eligible_for_profile(profile, desc, allow_ubwc_flag, true)
 }
 

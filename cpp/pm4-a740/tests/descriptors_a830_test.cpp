@@ -263,9 +263,14 @@ void test_texture_descriptors_and_ubwc_gate() {
         u_r8.layout = NM_LAYOUT_UBWC_4;
         assert(nm_a830_pack_texture_descriptor(&u_r8, d) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
 
-        // Contract 7: Public chip dispatcher MUST still reject UBWC on A830 until
-        // NM_GPU_SUPPORT_UBWC_DIRECT is enabled after live silicon verification.
-        assert(nm_pack_texture_descriptor_for_chip(NM_ADRENO830_CHIP_ID, &ubwc, d) ==
+        // Contract 7 (Phase 4): Public chip dispatcher routes valid A830 UBWC 5.0 textures
+        // directly to nm_a830_pack_texture_descriptor_ex (word-for-word identical), while
+        // ineligible formats (8bpp R8_UNORM) remain rejected.
+        uint32_t d_ref[16] = {};
+        assert(nm_a830_pack_texture_descriptor(&ubwc, d_ref) == NM_EMIT_OK);
+        assert(nm_pack_texture_descriptor_for_chip(NM_ADRENO830_CHIP_ID, &ubwc, d) == NM_EMIT_OK);
+        assert(std::memcmp(d, d_ref, sizeof(d)) == 0);
+        assert(nm_pack_texture_descriptor_for_chip(NM_ADRENO830_CHIP_ID, &u_r8, d) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
