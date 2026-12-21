@@ -27,7 +27,7 @@ fn usage() {
          \x20 --rpc-smoke-frame2 <host:port>  Run live Adreno 740 Frame #2 (VFD/DMA/Bindless/Prefetch/LateZ/3K) proof\n\
          \x20 --rpc-bisect-gmem <host:port>   Run 3 isolated 256x256 GMEM probes (clear/draw/store)\n\
          \x20 --rpc-bisect-sysmem <host:port> Run 3 isolated Sysmem probes (2x-submit / vs_tri / 12-draws)\n\
-         \x20 --rpc-bench <host:port> [--freq HZ] [--iters N] [--scene KIND:W:H:COUNT:MODE]...\n\
+         \x20 --rpc-bench <host:port> [--freq HZ] [--iters N] [--scene KIND:W:H:COUNT:MODE[:sds]]...\n\
          \x20                                 GPU-time benchmark scenes (A/B with turnip-runner --bench-ab)"
     );
 }

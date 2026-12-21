@@ -13,16 +13,24 @@
 //! always-on counter in an IB ahead of the pass, and CP_WAIT_FOR_IDLE + CP_REG_TO_MEM after it.
 //! Both drivers' final images are hashed with FNV-1a 64 over the tightly packed rows, so the two
 //! sides can be checked against each other as well as against the CPU reference here.
+//!
+//! A scene binds its pipelines in one of two ways. `inline` re-emits the whole program state in
+//! the IB at every bind. `sds` binds each pipeline's immutable state as a prebuilt
+//! CP_SET_DRAW_STATE group 0, compiled once by `nm_pm4_a740_compile_pso_draw_state_for_chip` into
+//! a BO, which is what the macOS runtime does for every pipeline it creates (Turnip does the same
+//! with its pipeline draw states).
 
 use std::time::{Duration, Instant};
 
 use metal_plan::{
-    CacheOwnershipTracker, CommandPlan, RenderPassAttachment, RenderPassDescriptor, ScissorRect,
-    ViewportRect,
+    CacheOwnershipTracker, CommandPlan, RenderPassAttachment, RenderPassDescriptor,
+    RenderPipelineState, ResourceRegistry, ScissorRect, ViewportRect,
 };
 use native_metal_schema::{
-    adreno_chip_generation, batch_flags, BackendKind, CoherencyMode, LoadAction, NmResourceToken,
-    PrimitiveType, RenderMode, StoreAction, TestResultClass,
+    adreno_chip_generation, batch_flags, BackendKind, CoherencyMode, ImageLayout, LoadAction,
+    NmGpuAddress, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
+    NmRenderPipelineMrtExtPayload, NmRenderPipelinePayload, NmResourceDescriptor, NmResourceToken,
+    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, StoreAction, TestResultClass,
 };
 
 use crate::report::json_escape;
@@ -38,6 +46,8 @@ pub const DRAW_CELL: u32 = 64;
 /// Qualcomm's always-on counter ticks at 19.2 MHz (Turnip's timestampPeriod is 52.083 ns).
 pub const ALWAYS_ON_HZ: f64 = 19_200_000.0;
 const WARMUP_ITERS: usize = 3;
+/// Plan builds timed after the first one.
+const PLAN_REPEATS: usize = 7;
 
 const CP_WAIT_FOR_IDLE: u32 = 0x26;
 const CP_REG_TO_MEM: u32 = 0x3e;
@@ -68,12 +78,15 @@ pub struct BenchScene {
     pub height: u32,
     pub count: u32,
     pub mode: RenderMode,
+    /// Bind the pipelines as prebuilt draw-state groups instead of inline program state.
+    pub sds: bool,
 }
 
 impl BenchScene {
     pub fn name(&self) -> String {
         let mode = if self.mode == RenderMode::Gmem { "gmem" } else { "sysmem" };
-        format!("{}{}_{}x{}_{}", self.kind.as_str(), self.count, self.width, self.height, mode)
+        let bind = if self.sds { "_sds" } else { "" };
+        format!("{}{}_{}x{}_{}{}", self.kind.as_str(), self.count, self.width, self.height, mode, bind)
     }
 
     /// The rectangle draw `i` covers: `(x, y, w, h)`.
@@ -116,7 +129,7 @@ impl BenchScene {
     }
 }
 
-/// The scenes `--rpc-bench` runs, each in sysmem and in GMEM.
+/// The scenes `--rpc-bench` runs, each in sysmem and in GMEM, with inline and with SDS binds.
 pub fn default_scenes() -> Vec<BenchScene> {
     let mut out = Vec::new();
     for (kind, width, height, count) in [
@@ -124,11 +137,109 @@ pub fn default_scenes() -> Vec<BenchScene> {
         (BenchKind::Draws, 1024, 1024, 3000),
         (BenchKind::Fill, 2048, 2048, 32),
     ] {
-        for mode in [RenderMode::Sysmem, RenderMode::Gmem] {
-            out.push(BenchScene { kind, width, height, count, mode });
+        for sds in [false, true] {
+            for mode in [RenderMode::Sysmem, RenderMode::Gmem] {
+                out.push(BenchScene { kind, width, height, count, mode, sds });
+            }
         }
     }
     out
+}
+
+unsafe extern "C" {
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
+        pl: *const NmRenderPipelinePayload,
+        mrt_ext: *const NmRenderPipelineMrtExtPayload,
+        link_ext: *const NmRenderPipelineLinkageExtPayload,
+        ext2: *const NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
+}
+
+/// The three solid-colour pipelines every scene cycles through.
+fn bench_psos(shader_tok: NmResourceToken, chip_id: u32) -> [RenderPipelineState; 3] {
+    [OFF_FS_RED, OFF_FS_GREEN, OFF_FS_YELLOW]
+        .map(|fs| make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, fs, chip_id))
+}
+
+/// Byte alignment of each pipeline's state in the SDS BO (CP_SET_DRAW_STATE needs 16).
+const SDS_ALIGN: usize = 64;
+
+/// The bench pipelines' prebuilt draw state, packed into one BO.
+#[derive(Debug, Clone, Copy)]
+pub struct SdsTable {
+    pub tok: NmResourceToken,
+    pub va: u64,
+    pub size_bytes: u64,
+    /// Byte offset in the BO and dword count of each pipeline's state, in [`bench_psos`] order.
+    pub groups: [(u64, u32); 3],
+}
+
+/// Compiles the bench pipelines' immutable state for `chip_id` (the shaders at `shader_va`) the
+/// way the macOS runtime does at pipeline creation. Returns the BO image and the
+/// [`SdsTable::groups`].
+pub fn compile_sds_image(
+    shader_tok: NmResourceToken,
+    shader_va: u64,
+    chip_id: u32,
+) -> Result<(Vec<u8>, [(u64, u32); 3]), String> {
+    let mut img = Vec::new();
+    let mut groups = [(0u64, 0u32); 3];
+    for (i, pso) in bench_psos(shader_tok, chip_id).iter().enumerate() {
+        let pl = pso.to_payload(shader_va + pso.vs_offset, shader_va + pso.fs_offset);
+        let mut words = vec![0u32; 1024];
+        let mut n = 0u32;
+        let st = unsafe {
+            nm_pm4_a740_compile_pso_draw_state_for_chip(
+                emit_chip(chip_id),
+                &pl,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                words.as_mut_ptr(),
+                words.len() as u32,
+                &mut n,
+            )
+        };
+        if st != 0 || n == 0 {
+            return Err(format!("compile_pso_draw_state pipeline {i}: status {st}, {n} dwords"));
+        }
+        img.resize(img.len().next_multiple_of(SDS_ALIGN), 0);
+        groups[i] = (img.len() as u64, n);
+        img.extend_from_slice(&words_to_le_bytes(&words[..n as usize]));
+    }
+    img.resize(img.len().next_multiple_of(4096), 0);
+    Ok((img, groups))
+}
+
+fn register_sds_bo(reg: &mut ResourceRegistry, as_gen: u64, sds: &SdsTable) -> Result<(), String> {
+    let desc = NmResourceDescriptor {
+        token: sds.tok,
+        gpu_addr: NmGpuAddress {
+            va: sds.va,
+            address_space_generation: as_gen,
+            size_bytes: sds.size_bytes,
+            align_bytes: 4096,
+            flags: 0,
+        },
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::NonCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 1,
+            capability_flags: 0,
+        },
+        layout: ImageLayout::Linear as u16,
+        pixel_format: PixelFormat::None as u16,
+        width: sds.size_bytes as u32,
+        height: 1,
+        stride_bytes: sds.size_bytes as u32,
+    };
+    reg.register_resource(desc, None, None)
+        .map(|_| ())
+        .map_err(|e| format!("register SDS BO failed: {e:?}"))
 }
 
 pub fn fnv1a_64(data: &[u8]) -> u64 {
@@ -160,7 +271,8 @@ pub fn timestamp_ib(chip_id: u32, va: u64, wfi: bool) -> Vec<u32> {
     ib
 }
 
-/// Builds `scene` as a metal-plan batch drawing with the smoke-3d shaders.
+/// Builds `scene` as a metal-plan batch drawing with the smoke-3d shaders. An `sds` scene binds
+/// its pipelines from `sds`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_bench_batch(
     scene: &BenchScene,
@@ -171,11 +283,20 @@ pub fn build_bench_batch(
     rt_tok: NmResourceToken,
     rt_va: u64,
     chip_id: u32,
+    sds: Option<&SdsTable>,
 ) -> Result<Vec<u8>, String> {
     let gmem = scene.mode == RenderMode::Gmem;
-    let reg = register_smoke_resources(
+    let mut reg = register_smoke_resources(
         as_gen, shader_tok, shader_va, rt_tok, rt_va, scene.width, scene.height, gmem,
     )?;
+    let sds = match (scene.sds, sds) {
+        (false, _) => None,
+        (true, Some(t)) => {
+            register_sds_bo(&mut reg, as_gen, t)?;
+            Some(t)
+        }
+        (true, None) => return Err("an sds scene needs the compiled SDS table".into()),
+    };
     let mut cache = CacheOwnershipTracker::default();
     let flags = if gmem { batch_flags::ALLOW_GMEM_BINNING } else { 0 };
     let mut plan = CommandPlan::new(batch_id, BackendKind::LinuxMsm, 0, flags);
@@ -206,13 +327,26 @@ pub fn build_bench_batch(
     )
     .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
 
-    let psos = [OFF_FS_RED, OFF_FS_GREEN, OFF_FS_YELLOW]
-        .map(|fs| make_smoke_pso(shader_tok, OFF_VS_TRI, 0x0000_0f03, fs, chip_id));
+    let psos = bench_psos(shader_tok, chip_id);
     let imm = words_to_le_bytes(&SMOKE_VS_TRI_IMM);
     for i in 0..scene.count {
         let (x, y, w, h) = scene.rect(i);
-        plan.bind_render_pipeline(psos[(i % 3) as usize])
-            .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
+        let p = (i % 3) as usize;
+        match sds {
+            None => plan.bind_render_pipeline(psos[p]),
+            Some(t) => plan.bind_render_pipeline_sds_slice(
+                psos[p],
+                None,
+                None,
+                None,
+                &[],
+                0,
+                t.va + t.groups[p].0,
+                t.groups[p].1,
+                Some(t.tok),
+            ),
+        }
+        .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
         plan.set_viewport_and_scissor(
             ViewportRect {
                 origin_x: x as f32,
@@ -245,8 +379,11 @@ pub struct BenchOutcome {
     pub class: TestResultClass,
     pub ib_segments: usize,
     pub ib_words: usize,
-    /// Host CPU time to build + freeze the plan and to emit PM4 (the machine running nm-harness).
+    /// Host CPU time (the machine running nm-harness) to build + freeze the plan: the first build,
+    /// and the median of [`PLAN_REPEATS`] more.
+    pub host_plan_us_cold: u64,
     pub host_plan_us: u64,
+    /// Host CPU time of the one PM4 emit whose IBs run (`nm-emit-bench` times it properly).
     pub host_emit_us: u64,
     /// Always-on-counter time from before the pass to after it went idle, per timed submit.
     pub gpu_us: Vec<f64>,
@@ -279,6 +416,7 @@ impl BenchOutcome {
             class: TestResultClass::Fault,
             ib_segments: 0,
             ib_words: 0,
+            host_plan_us_cold: 0,
             host_plan_us: 0,
             host_emit_us: 0,
             gpu_us: Vec::new(),
@@ -296,20 +434,22 @@ impl BenchOutcome {
         let sw: Vec<f64> = self.submit_wait_us.iter().map(|&v| f64::from(v)).collect();
         let iters: Vec<f64> = self.iter_us.iter().map(|&v| f64::from(v)).collect();
         format!(
-            "{{\"name\":\"{}\",\"kind\":\"{}\",\"mode\":\"{}\",\"width\":{},\"height\":{},\"count\":{},\
-             \"result_class\":\"{}\",\"ib_segments\":{},\"ib_words\":{},\"host_plan_us\":{},\
+            "{{\"name\":\"{}\",\"kind\":\"{}\",\"mode\":\"{}\",\"bind\":\"{}\",\"width\":{},\"height\":{},\"count\":{},\
+             \"result_class\":\"{}\",\"ib_segments\":{},\"ib_words\":{},\"host_plan_us_cold\":{},\"host_plan_us\":{},\
              \"host_emit_us\":{},\"iters\":{},\"gpu_us_median\":{:.1},\"gpu_us_min\":{:.1},\
              \"gpu_us_max\":{:.1},\"submit_wait_us_median\":{:.0},\"iter_us_median\":{:.0},\"ib_fnv1a\":\"0x{:016x}\",\"fb_fnv1a\":\"0x{:016x}\",\
              \"detail\":\"{}\"}}",
             self.scene.name(),
             self.scene.kind.as_str(),
             if self.scene.mode == RenderMode::Gmem { "gmem" } else { "sysmem" },
+            if self.scene.sds { "sds" } else { "inline" },
             self.scene.width,
             self.scene.height,
             self.scene.count,
             self.class.as_str(),
             self.ib_segments,
             self.ib_words,
+            self.host_plan_us_cold,
             self.host_plan_us,
             self.host_emit_us,
             self.gpu_us.len(),
@@ -331,6 +471,8 @@ pub struct BenchReport {
     pub devfreq_hz: u64,
     pub all_passed: bool,
     pub setup_error: String,
+    /// Dwords of each pipeline's prebuilt draw state (zero when no sds scene ran).
+    pub sds_dwords: [u32; 3],
     pub outcomes: Vec<BenchOutcome>,
     pub counters_after: String,
 }
@@ -341,12 +483,16 @@ impl BenchReport {
         let counters = self.counters_after.trim();
         format!(
             "{{\"suite\":\"rpc-bench\",\"chip_id\":\"0x{:08x}\",\"devfreq_hz\":{},\"all_passed\":{},\
-             \"setup_error\":\"{}\",\"always_on_hz\":{},\"cases\":[{}],\"counters_after\":{}}}",
+             \"setup_error\":\"{}\",\"always_on_hz\":{},\"sds_dwords\":[{},{},{}],\"cases\":[{}],\
+             \"counters_after\":{}}}",
             self.chip_id,
             self.devfreq_hz,
             self.all_passed,
             json_escape(&self.setup_error),
             ALWAYS_ON_HZ,
+            self.sds_dwords[0],
+            self.sds_dwords[1],
+            self.sds_dwords[2],
             cases.join(","),
             if counters.starts_with('{') { counters } else { "null" }
         )
@@ -409,6 +555,29 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
     let ts_begin = timestamp_ib(chip_id, ts_addr.va, false);
     let ts_end = timestamp_ib(chip_id, ts_addr.va + 8, true);
 
+    // Pipeline state for the sds scenes, compiled once like the runtime does at pipeline creation.
+    let mut sds_table = None;
+    if opts.scenes.iter().any(|s| s.sds) {
+        let sds = (|| -> Result<SdsTable, String> {
+            let (img, groups) = compile_sds_image(shader_tok, shader_addr.va, chip_id)?;
+            let rpc = |what: &str, e| format!("{what}: {}", classify_rpc_err(&e).1);
+            let (tok, addr) =
+                client.bo_alloc(img.len() as u64, 4096, 0, nc).map_err(|e| rpc("alloc SDS BO", e))?;
+            client.bo_write(tok.id, 0, &img).map_err(|e| rpc("write SDS BO", e))?;
+            Ok(SdsTable { tok, va: addr.va, size_bytes: img.len() as u64, groups })
+        })();
+        match sds {
+            Ok(t) => {
+                rep.sds_dwords = t.groups.map(|g| g.1);
+                sds_table = Some(t);
+            }
+            Err(e) => {
+                rep.setup_error = e;
+                return rep;
+            }
+        }
+    }
+
     for (n, scene) in opts.scenes.iter().enumerate() {
         let mut out = BenchOutcome::new(*scene);
         let rt_bytes = scene.width as usize * scene.height as usize * 4;
@@ -421,11 +590,31 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
             }
         };
         let run = (|| -> Result<(), String> {
+            let build = || {
+                build_bench_batch(
+                    scene,
+                    n as u64 + 1,
+                    as_gen,
+                    shader_tok,
+                    shader_addr.va,
+                    rt_tok,
+                    rt_addr.va,
+                    chip_id,
+                    sds_table.as_ref(),
+                )
+            };
             let t0 = Instant::now();
-            let batch = build_bench_batch(
-                scene, n as u64 + 1, as_gen, shader_tok, shader_addr.va, rt_tok, rt_addr.va, chip_id,
-            )?;
-            out.host_plan_us = t0.elapsed().as_micros() as u64;
+            let batch = build()?;
+            out.host_plan_us_cold = t0.elapsed().as_micros() as u64;
+            let mut warm = Vec::with_capacity(PLAN_REPEATS);
+            for _ in 0..PLAN_REPEATS {
+                let t = Instant::now();
+                if build()? != batch {
+                    return Err("rebuilding the plan gave a different batch".into());
+                }
+                warm.push(t.elapsed().as_micros() as f64);
+            }
+            out.host_plan_us = median(&warm) as u64;
             if let Some(dir) = std::env::var_os("NM_BENCH_BATCH_DIR") {
                 let path = std::path::Path::new(&dir).join(format!("{}.nmbatch", scene.name()));
                 std::fs::write(&path, &batch).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -447,7 +636,10 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
             let mut slices: Vec<&[u32]> = vec![&ts_begin];
             slices.extend(ibs.segments.iter().map(Vec::as_slice));
             slices.push(&ts_end);
-            let refs = [shader_tok.id, rt_tok.id, ts_tok.id];
+            let mut refs = vec![shader_tok.id, rt_tok.id, ts_tok.id];
+            if let Some(t) = sds_table.as_ref().filter(|_| scene.sds) {
+                refs.push(t.tok.id);
+            }
             let rpc = |what: &str, e| format!("{what}: {}", classify_rpc_err(&e).1);
             for it in 0..WARMUP_ITERS + opts.iters {
                 let t_iter = Instant::now();
@@ -492,10 +684,16 @@ pub fn run_rpc_bench(addr: &str, timeout: Duration, opts: &BenchOptions) -> Benc
 }
 
 /// Parses a scene spec as `turnip-runner --bench-ab` takes it: `<draws|fill> W H COUNT
-/// <sysmem|gmem>`, joined with `:` (e.g. `draws:1024:1024:3000:gmem`).
+/// <sysmem|gmem>`, joined with `:`, optionally followed by `:sds` or `:inline` (the default),
+/// e.g. `draws:1024:1024:3000:gmem:sds`.
 pub fn parse_scene(spec: &str) -> Option<BenchScene> {
     let p: Vec<&str> = spec.split(':').collect();
-    if p.len() != 5 {
+    let sds = match p.get(5).copied() {
+        None | Some("inline") => false,
+        Some("sds") => true,
+        Some(_) => return None,
+    };
+    if p.len() > 6 || p.len() < 5 {
         return None;
     }
     let kind = match p[0] {
@@ -509,7 +707,7 @@ pub fn parse_scene(spec: &str) -> Option<BenchScene> {
         _ => return None,
     };
     let (width, height, count) = (p[1].parse().ok()?, p[2].parse().ok()?, p[3].parse().ok()?);
-    (width > 0 && height > 0 && count > 0).then_some(BenchScene { kind, width, height, count, mode })
+    (width > 0 && height > 0 && count > 0).then_some(BenchScene { kind, width, height, count, mode, sds })
 }
 
 #[cfg(test)]
@@ -537,5 +735,58 @@ mod tests {
         let f = parse_scene("fill:4:4:32:sysmem").unwrap();
         assert!(f.expected_image().chunks_exact(4).all(|p| p == BGRA_DRAW[31 % 3]));
         assert!(parse_scene("fill:4:4:0:sysmem").is_none());
+        assert!(!f.sds && f.name() == "fill32_4x4_sysmem");
+        let d = parse_scene("draws:256:256:1:gmem:sds").unwrap();
+        assert!(d.sds && d.name() == "draws1_256x256_gmem_sds");
+        assert!(!parse_scene("draws:256:256:1:gmem:inline").unwrap().sds);
+        assert!(parse_scene("draws:256:256:1:gmem:x").is_none());
+        assert!(parse_scene("draws:256:256:1:gmem:sds:1").is_none());
+    }
+
+    /// Binding prebuilt pipeline state (as the macOS runtime does) emits the same pass in far
+    /// fewer IB dwords, and the IB points CP_SET_DRAW_STATE at the SDS BO.
+    #[test]
+    fn sds_binds_shrink_the_ib() {
+        use native_metal_schema::{ResourceKind, ADRENO740_CHIP_ID};
+        let tok = |id, kind: ResourceKind| NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 };
+        let (shader_tok, rt_tok, sds_tok) =
+            (tok(1, ResourceKind::Buffer), tok(2, ResourceKind::Texture2D), tok(3, ResourceKind::Buffer));
+        let (shader_va, rt_va, sds_va) = (0x1_0010_0000u64, 0x1_0020_0000u64, 0x1_0800_0000u64);
+        #[allow(unused_mut)]
+        let mut chips = vec![ADRENO740_CHIP_ID];
+        #[cfg(nm_pm4_a8xx)]
+        chips.push(native_metal_schema::ADRENO830_CHIP_ID);
+        for chip in chips {
+            let (img, groups) = compile_sds_image(shader_tok, shader_va, chip).unwrap();
+            let sds = SdsTable { tok: sds_tok, va: sds_va, size_bytes: img.len() as u64, groups };
+            assert!(groups.iter().all(|&(off, n)| off % SDS_ALIGN as u64 == 0 && n > 0));
+            for mode in [RenderMode::Sysmem, RenderMode::Gmem] {
+                let words = |use_sds: bool| {
+                    let scene = BenchScene { kind: BenchKind::Draws, width: 1024, height: 1024, count: 300, mode, sds: use_sds };
+                    let batch = build_bench_batch(&scene, 1, 1, shader_tok, shader_va, rt_tok, rt_va, chip, Some(&sds))
+                        .unwrap();
+                    let ibs = emit_batch_to_ibs_limited(&batch, 1, None, chip, EmitLimits::DESKTOP).unwrap();
+                    ibs.segments.concat()
+                };
+                let (inline, with_sds) = (words(false), words(true));
+                assert!(
+                    with_sds.len() * 2 < inline.len(),
+                    "chip 0x{chip:08x} {mode:?}: sds {} vs inline {} dwords",
+                    with_sds.len(),
+                    inline.len()
+                );
+                // A CP_SET_DRAW_STATE entry for group 0 with pipeline 0's dword count and address.
+                let va = sds_va + groups[0].0;
+                assert!(
+                    with_sds.windows(3).any(|w| {
+                        w[0] & 0xffff == groups[0].1
+                            && (w[0] >> 24) & 0x1f == 0
+                            && w[1] == va as u32
+                            && w[2] == (va >> 32) as u32
+                    }),
+                    "chip 0x{chip:08x} {mode:?}: no CP_SET_DRAW_STATE entry for pipeline 0"
+                );
+            }
+        }
     }
 }
