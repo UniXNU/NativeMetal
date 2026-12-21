@@ -95,6 +95,11 @@ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 constexpr uint32_t NM_CS_REFLECT_USES_SUBGROUPS = 1u << 9;
 constexpr uint32_t NM_CS_REFLECT_WRITES_3D_IMG  = 1u << 10;
 
+// Largest SP_*_CNTL_0.BRANCHSTACK value ir3 emits: ir3_shader_branchstack_hw() is
+// align(MIN2(branchstack, compiler->max_branchstack = 64), 2), so 64 is valid (the field is 7 bits).
+// A shader whose divergence depth reaches the cap reports exactly 64.
+constexpr uint32_t NM_MAX_BRANCHSTACK_HW = 64u;
+
 struct PersistentComputeState {
     bool valid = false;
     uint64_t shader_va = 0;
