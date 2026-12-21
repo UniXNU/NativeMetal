@@ -16,5 +16,5 @@ edition = "2024"
 license = "BSD-2-Clause-Patent"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1

@@ -218,6 +218,8 @@ enum NmCommandFlags {
     NM_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
     NM_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
     NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
+    NM_CMD_FLAG_BLIT_ROTATE_SHIFT         = 8u,
+    NM_CMD_FLAG_BLIT_ROTATE_MASK          = 3u << 8u,
 };
 
 enum NmBatchFlags {
