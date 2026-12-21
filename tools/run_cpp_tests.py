@@ -114,6 +114,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/emitter_a830.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
@@ -715,6 +716,7 @@ def run_descriptors_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/emitter_a830.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
@@ -734,6 +736,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
         bin_path = td_path / "pm4_a830_test"
         full_rd = td_path / "a830_compute_blit.rd"
         split_rd = td_path / "a830_split.rd"
+        rd_3d = td_path / "a830_sysmem_3d.rd"
         cmd = [
             "g++",
             "-std=c++20",
@@ -750,6 +753,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/emitter.cpp"),
             str(pm4_dir / "src/emitter_a830.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
@@ -759,7 +763,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d)], check=True)
 
         if GOLDEN_CFFDUMP.is_file():
             env = os.environ.copy()
@@ -819,7 +823,53 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             assert "could not find" not in out_split.lower(), f"cffdump missing BO in a830_split.rd:\n{out_split}"
             assert out_split.count("cmdstream[") >= 2, f"Expected >=2 cmdstreams in a830_split.rd:\n{out_split}"
             assert out_split.count("SP_CS_BASE:") >= 2, f"Expected SP_CS_BASE restored in a830_split.rd:\n{out_split}"
-            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split .rd)")
+
+            p_3d = subprocess.run(
+                [str(GOLDEN_CFFDUMP), "--no-color", str(rd_3d)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            out_3d = p_3d.stdout + p_3d.stderr
+            assert "could not find" not in out_3d.lower(), f"cffdump missing BO in a830_sysmem_3d.rd:\n{out_3d}"
+            for token in (
+                "0x44050001",
+                "RM6_DIRECT_RENDER",
+                "RB_CCU_CACHE_CNTL",
+                "VPC_ATTR_BUF_GMEM_BASE",
+                "VPC_POS_BUF_GMEM_BASE",
+                "VPC_BV_POS_BUF_GMEM_BASE",
+                "RB_PS_CNTL",
+                "RB_LB_PARAM_LIMIT",
+                "SP_MRT_BLEND_CNTL",
+                "PC_VS_INPUT_CNTL",
+                "GRAS_RAST_CNTL",
+                "GRAS_SU_STEREO_CNTL",
+                "RB_VIEWPORT_ZCLAMP_MIN",
+                "RB_VIEWPORT_ZCLAMP_MAX",
+                "SP_GFX_BINDLESS_INVALIDATE",
+                "SP_VS_BASE",
+                "SP_PS_BASE",
+                "SP_VS_PVT_MEM_SIZE",
+                "SP_PS_PVT_MEM_SIZE",
+                "O_DEPTH_01_CLAMP_EN",
+                "CP_DRAW_INDX_OFFSET",
+                "CP_DRAW_INDIRECT_MULTI",
+                "CP_SET_DRAW_STATE",
+                "CP_BARRIER",
+                "BLIT_EVENT_CLEAR",
+                "CLEAR_MODE_SYSMEM",
+                "CCU_CLEAN_COLOR",
+                "CCU_CLEAN_DEPTH",
+                "CCU_RESOLVE_CLEAN",
+            ):
+                if token not in out_3d:
+                    raise SystemExit(f"cffdump a830_sysmem_3d.rd missing A830 3D token '{token}':\n{out_3d}")
+            for line in out_3d.splitlines():
+                if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
+                    raise SystemExit(f"#225.1 regression in a830_sysmem_3d.rd: {line.strip()}")
+            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d .rd)")
 
 
 def main() -> int:

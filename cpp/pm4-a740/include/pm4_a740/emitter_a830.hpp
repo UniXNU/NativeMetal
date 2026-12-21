@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Independent Adreno 830 (Gen8 / 0x44050001) Compute + 2D Blit PM4 Emitter.
+// Independent Adreno 830 (Gen8 / 0x44050001) Compute + 2D Blit + Sysmem 3D PM4 Emitter.
 // Zero shared mutable state with A740/A750 paths; strictly CP_PROTECT-clean against
 // the 48-entry Sm8750Gpu A830HwInitProtectRegs table.
 #pragma once
@@ -37,8 +37,8 @@ bool is_reg_read_protected(uint32_t reg);
 // even though A830 executes wave64, requiring 2x per_sp_size when per_wave == true.
 uint32_t min_pvtmem_per_sp_bytes(uint32_t per_fiber_bytes, bool per_wave);
 
-// Emit an Adreno 830 Compute + 2D Blit CommandBatch into a SegmentedBatch.
-// Rejects 3D render passes, GMEM, UBWC, and scanout present opcodes per Contract 7.
+// Emit an Adreno 830 Compute + 2D Blit + Sysmem 3D CommandBatch into a SegmentedBatch.
+// Rejects GMEM, UBWC 5.0, and scanout present opcodes per Contract 7 until Phases 4-5.
 NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 uint64_t expected_as_generation, const IbLimits &limits,
                                 int verify_checksum, SegmentedBatch &out);

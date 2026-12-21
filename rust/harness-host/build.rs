@@ -24,6 +24,7 @@ fn main() {
         "emitter.cpp",
         "emitter_a830.cpp",
         "sysmem_3d.cpp",
+        "sysmem_3d_a830.cpp",
         "gmem_a740.cpp",
         "ubwc_a740.cpp",
         "descriptors_a740.cpp",

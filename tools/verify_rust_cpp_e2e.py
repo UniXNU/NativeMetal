@@ -79,6 +79,7 @@ def main() -> int:
                 str(pm4_dir / "src/emitter.cpp"),
                 str(pm4_dir / "src/emitter_a830.cpp"),
                 str(pm4_dir / "src/sysmem_3d.cpp"),
+                str(pm4_dir / "src/sysmem_3d_a830.cpp"),
                 str(pm4_dir / "src/gmem_a740.cpp"),
                 str(pm4_dir / "src/ubwc_a740.cpp"),
                 str(pm4_dir / "src/descriptors_a740.cpp"),

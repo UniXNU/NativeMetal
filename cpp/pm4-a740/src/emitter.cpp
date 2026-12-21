@@ -1200,18 +1200,57 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     const uint32_t eff_chip_id = limits.chip_id ? limits.chip_id : NM_ADRENO740_CHIP_ID;
     const NmGpuProfile *chip_profile = nm_gpu_profile_for_chip(eff_chip_id);
-    // Gen8 (Adreno 830): dispatch Compute/2D Blit batches to the isolated Gen8 emitter;
-    // 3D/GMEM/UBWC/Present opcodes stay rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE
-    // until Phases 3-5 (Contract 7).
+    // Gen8 (Adreno 830): dispatch to the isolated Gen8 emitter, gating Sysmem 3D behind
+    // NM_GPU_SUPPORT_PM4_EMIT (Contract 7). GMEM, UBWC 5.0, and Present stay rejected in
+    // emitter_a830 until Phases 4-5.
     if (chip_profile && chip_profile->gpu_gen == NM_GPU_GEN_A8XX) {
         if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT)) {
             g_pm4_last_tag = "a8xx_pm4_not_implemented";
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
+        if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_PM4_EMIT)) {
+            NmCommandBatchHeader a8_hdr{};
+            std::memcpy(&a8_hdr, batch_bytes, sizeof(a8_hdr));
+            for (uint32_t ci = 0; ci < a8_hdr.command_count; ++ci) {
+                NmCommandRecord rec{};
+                std::memcpy(&rec, batch_bytes + a8_hdr.commands_offset + ci * sizeof(rec),
+                            sizeof(rec));
+                bool is_3d_op = false;
+                switch (rec.opcode) {
+                case NM_CMD_BEGIN_PASS:
+                case NM_CMD_END_PASS:
+                case NM_CMD_DRAW_PRIMITIVES:
+                case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                case NM_CMD_BIND_RENDER_PIPELINE:
+                case NM_CMD_SET_VIEWPORT_SCISSOR:
+                case NM_CMD_SET_VERTEX_BUFFERS:
+                case NM_CMD_SET_DEPTH_STENCIL_STATE:
+                case NM_CMD_SET_BLEND_COLOR:
+                case NM_CMD_SET_GRAPHICS_BINDLESS:
+                case NM_CMD_SET_FS_PREFETCH:
+                case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+                case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                case NM_CMD_SET_DEPTH_BIAS:
+                case NM_CMD_SET_VISIBILITY_RESULT:
+                    is_3d_op = true;
+                    break;
+                case NM_CMD_SET_GRAPHICS_CONSTANTS:
+                case NM_CMD_SET_SHADER_UBO:
+                    is_3d_op = ((rec.inline_args[0] & 0xFFFFFFFFu) != 5u);
+                    break;
+                default:
+                    break;
+                }
+                if (is_3d_op) {
+                    g_pm4_last_tag = "a8xx_3d_not_implemented";
+                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                }
+            }
+        }
         NmEmitStatus a830_st = nm::pm4::a830::emit_command_batch(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, out);
         if (a830_st == NM_EMIT_ERR_UNSUPPORTED_FEATURE) {
-            g_pm4_last_tag = "a8xx_3d_not_implemented";
+            g_pm4_last_tag = "a8xx_unsupported_feature";
         }
         return a830_st;
     }
