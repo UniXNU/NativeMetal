@@ -1483,7 +1483,9 @@ static os_log_t nm_v2_os_log(void) {
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
-    if (seq >= 96u || !fmt) return;
+    // The first 96 errors, then every 256th, so a failure that keeps happening stays visible with
+    // its running count (#seq) without flooding the log.
+    if ((seq >= 96u && (seq & 255u) != 0u) || !fmt) return;
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -8374,10 +8376,13 @@ nmv2_ios_root_unlocked:
                 rBud = self->_diagIoSurfaceRejBudget;
                 [self->_ioSurfaceRootCond unlock];
             }
+            uint64_t busyRetries = 0ULL, busyFailures = 0ULL;
+            nm_v2_submit_busy_stats(&busyRetries, &busyFailures);
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
-                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
+                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+                   "busy=%llu/%llu",
                    n,
                    (unsigned long long)ps.gmem_emitted,
                    (unsigned long long)ps.sysmem_emitted,
@@ -8400,7 +8405,9 @@ nmv2_ios_root_unlocked:
                    (unsigned long long)ncM,
                    (unsigned long long)transH,
                    (unsigned long long)transM,
-                   (unsigned long long)slabA);
+                   (unsigned long long)slabA,
+                   (unsigned long long)busyRetries,
+                   (unsigned long long)busyFailures);
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {

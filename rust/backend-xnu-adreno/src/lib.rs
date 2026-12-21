@@ -6158,6 +6158,52 @@ mod tests {
     }
 
     #[test]
+    fn direct_submit_busy_is_retried_with_backoff_then_reported() {
+        use crate::transport::{retry_direct_submit_busy, K_IORETURN_BUSY};
+        use std::time::Duration;
+        // Busy twice, then accepted: two retries, 50 us then 100 us of sleep.
+        let mut answers = vec![0, K_IORETURN_BUSY, K_IORETURN_BUSY];
+        let mut slept = Vec::new();
+        let (kr, n) = retry_direct_submit_busy(
+            method::SUBMIT,
+            Duration::from_secs(2),
+            || answers.pop().unwrap(),
+            |d| slept.push(d),
+        );
+        assert_eq!((kr, n), (0, 2));
+        assert_eq!(slept, vec![Duration::from_micros(50), Duration::from_micros(100)]);
+        // Always Busy: gives up once the sleep budget is spent, backoff capped at 2 ms.
+        let mut calls = 0u32;
+        let mut total = Duration::ZERO;
+        let mut max_step = Duration::ZERO;
+        let (kr, n) = retry_direct_submit_busy(
+            method::SUBMIT,
+            Duration::from_millis(20),
+            || {
+                calls += 1;
+                K_IORETURN_BUSY
+            },
+            |d| {
+                total += d;
+                max_step = max_step.max(d);
+            },
+        );
+        assert_eq!(kr, K_IORETURN_BUSY);
+        assert_eq!(n + 1, calls);
+        assert!(total >= Duration::from_millis(20) && total < Duration::from_millis(23));
+        assert_eq!(max_step, Duration::from_millis(2));
+        // Other methods and other errors are never retried.
+        let mut calls = 0u32;
+        let (kr, n) = retry_direct_submit_busy(method::BO_FREE, Duration::from_secs(2), || {
+            calls += 1;
+            K_IORETURN_BUSY
+        }, |_| panic!("no sleep"));
+        assert_eq!((kr, n, calls), (K_IORETURN_BUSY, 0, 1));
+        let (kr, n) = retry_direct_submit_busy(method::SUBMIT, Duration::from_secs(2), || -5, |_| panic!("no sleep"));
+        assert_eq!((kr, n), (-5, 0));
+    }
+
+    #[test]
     fn direct_abi_wire_table_policy_and_query_flag_translation() {
         use crate::abi::direct;
         use crate::transport::{

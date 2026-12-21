@@ -92,6 +92,8 @@ void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+/* Process-wide Adreno 830 Submit retries after kIOReturnBusy, and submissions still Busy after the bound. */
+void nm_v2_submit_busy_stats(uint64_t *out_retries, uint64_t *out_failures);
 int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_resource_wait_idle(NmV2Device *, uint64_t, uint32_t, uint16_t, uint16_t, uint64_t);

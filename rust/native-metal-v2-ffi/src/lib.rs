@@ -165,6 +165,75 @@ struct NmPm4OqConfig {
     scratch_token: NmResourceToken,
 }
 
+/// Diagnostics for a failed in-process emit: the instrumented check that failed (`site=file:line`,
+/// command index, opcode) and, for the first three failures of the process, a dump of everything
+/// the emit read, for `tools/nm-emit-replay` on a host. Dump layout (little endian): `NMEMITF3`,
+/// u64 address-space generation, i32 status, then three (u32 byte count, raw bytes) records: the
+/// `NmPm4EmitConfig` (its tracker pointer is replaced on replay), the `NmPm4OqConfig` (0 bytes when
+/// none) and the LRZ tracker as it was before the emit (0 bytes when none); then the linear
+/// framebuffer adaptation armed for the emit (u32 promote count, u32 cooldown count, u64 probe VA,
+/// 16 u64 promote and 16 u64 cooldown signatures); then the raw CommandBatch bytes to the end.
+/// The dump goes to the system cache directory WindowServer owns, else the process's temporary
+/// directory; a process that can write neither (a sandbox) gets the site only.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn emit_failure_detail(
+    rc: i32,
+    batch: &[u8],
+    as_gen: u64,
+    cfg: &NmPm4EmitConfig,
+    oq: Option<&NmPm4OqConfig>,
+    tracker_before: Option<&NmPm4LrzTracker>,
+    fb_adapt: &([u64; 16], u32, [u64; 16], u32, u64),
+) -> String {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DUMPS: AtomicU32 = AtomicU32::new(0);
+    fn raw<T>(v: &T) -> &[u8] {
+        unsafe { core::slice::from_raw_parts((v as *const T).cast::<u8>(), core::mem::size_of::<T>()) }
+    }
+    let mut site = [0 as core::ffi::c_char; 96];
+    let mut ci = u32::MAX;
+    let mut op = 0u32;
+    let got = unsafe { nm_pm4_a740_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op) };
+    let site_str = if got == 1 {
+        unsafe { core::ffi::CStr::from_ptr(site.as_ptr()) }.to_string_lossy().into_owned()
+    } else {
+        String::from("-")
+    };
+    let mut out = format!(" site={} fci={} fop={}", site_str, ci as i64, op);
+    let n = DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n >= 3 || batch.len() > (8 << 20) {
+        return out;
+    }
+    let mut d: Vec<u8> = Vec::with_capacity(batch.len() + 1024);
+    d.extend_from_slice(b"NMEMITF3");
+    d.extend_from_slice(&as_gen.to_le_bytes());
+    d.extend_from_slice(&rc.to_le_bytes());
+    let mut record = |bytes: &[u8]| {
+        d.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        d.extend_from_slice(bytes);
+    };
+    record(raw(cfg));
+    record(oq.map(raw).unwrap_or(&[]));
+    record(tracker_before.map(raw).unwrap_or(&[]));
+    d.extend_from_slice(&fb_adapt.1.to_le_bytes());
+    d.extend_from_slice(&fb_adapt.3.to_le_bytes());
+    d.extend_from_slice(&fb_adapt.4.to_le_bytes());
+    for s in fb_adapt.0.iter().chain(fb_adapt.2.iter()) {
+        d.extend_from_slice(&s.to_le_bytes());
+    }
+    d.extend_from_slice(batch);
+    let name = format!("emit-fail-{}-{}.bin", std::process::id(), n);
+    for dir in [std::path::PathBuf::from("/private/var/tmp/NativeAdrenoMetal.cache"), std::env::temp_dir()] {
+        let path = dir.join(&name);
+        if std::fs::File::create(&path).and_then(|mut f| f.write_all(&d)).is_ok() {
+            out.push_str(&format!(" dump={}", path.display()));
+            break;
+        }
+    }
+    out
+}
+
 #[inline]
 fn build_nm_pm4_oq_config(oq_scratch: Option<(NmResourceToken, u64, u32)>) -> Option<NmPm4OqConfig> {
     let (scratch_token, scratch_va, scratch_bytes) = oq_scratch?;
@@ -1988,6 +2057,21 @@ pub extern "C" fn nm_v2_device_get_info(
         }
         NM_V2_OK
     })
+}
+
+/// Process-wide direct-kernel (Adreno 830) Submit retries after kIOReturnBusy, and submissions
+/// that still answered Busy after the retry bound. Null outputs are skipped.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_submit_busy_stats(out_retries: *mut u64, out_failures: *mut u64) {
+    let (retries, failures) = backend_xnu_adreno::transport::direct_submit_busy_stats();
+    unsafe {
+        if !out_retries.is_null() {
+            *out_retries = retries;
+        }
+        if !out_failures.is_null() {
+            *out_failures = failures;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -11647,6 +11731,9 @@ fn batch_commit_impl(
                     if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
                 );
             }
+            // The tracker as the emit found it, for a failure dump (about 600 bytes).
+            let lrz_tracker_before: Option<NmPm4LrzTracker> =
+                if lrz_tracker_ptr.is_null() { None } else { Some(unsafe { *lrz_tracker_ptr }) };
             let rc = unsafe {
                 if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
@@ -11679,20 +11766,30 @@ fn batch_commit_impl(
                         core::ffi::CStr::from_ptr(p).to_str().unwrap_or("")
                     }
                 };
+                let fail_detail = emit_failure_detail(
+                    rc,
+                    &frozen.batch_bytes,
+                    as_gen,
+                    &cfg,
+                    oq_cfg.as_ref(),
+                    lrz_tracker_before.as_ref(),
+                    &fb_adapt_cfg,
+                );
                 if let Ok(mut g) = d.inner.lock() {
                     if pin_in_phase1 {
                         let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                         g.finish_retired_tokens(freed);
                     }
                     g.last_error = format!(
-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
                         rc,
                         pm4_detail,
                         frozen.batch_bytes.len(),
                         frozen.command_count,
                         frozen.leases.len(),
                         frozen.telemetry.gmem_pass_count,
-                        frozen.telemetry.sysmem_pass_count
+                        frozen.telemetry.sysmem_pass_count,
+                        fail_detail
                     );
                 }
                 d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));

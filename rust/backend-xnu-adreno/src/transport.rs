@@ -68,6 +68,59 @@ pub fn direct_wire_check(abi_method: u32, input_len: usize, output_len: usize) -
     }
 }
 
+/// `kIOReturnBusy`: the direct kernel's `Submit` answer when its one shared ring has no room and
+/// this connection still has a job in flight (`NativeAdrenoSubmit.cpp`, `QueueFull`). Nothing was
+/// queued, so the same request is sent again once the CP has consumed part of the ring, as
+/// Turnip's `darwin_submit_chunk` does after waiting for its oldest job.
+pub const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+
+/// How long a direct `Submit` may keep answering Busy before the error reaches the caller. The
+/// ring drains in order within a frame or two, so this bound only trips on a stalled GPU.
+pub const DIRECT_SUBMIT_BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+static DIRECT_SUBMIT_BUSY_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIRECT_SUBMIT_BUSY_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide (retries, submissions that still answered Busy after `DIRECT_SUBMIT_BUSY_LIMIT`).
+pub fn direct_submit_busy_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        DIRECT_SUBMIT_BUSY_RETRIES.load(Ordering::Relaxed),
+        DIRECT_SUBMIT_BUSY_FAILURES.load(Ordering::Relaxed),
+    )
+}
+
+/// Runs `call` and, for `Submit` only, runs it again while it answers `kIOReturnBusy`, sleeping
+/// 50 us doubling to 2 ms between tries until `limit` of sleep has passed. Returns the last
+/// status and the number of retries.
+pub fn retry_direct_submit_busy<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, mut sleep: S) -> (i32, u32)
+where
+    C: FnMut() -> i32,
+    S: FnMut(std::time::Duration),
+{
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let mut kr = call();
+    if abi_method != method::SUBMIT || kr != K_IORETURN_BUSY {
+        return (kr, 0);
+    }
+    let mut backoff = Duration::from_micros(50);
+    let mut slept = Duration::ZERO;
+    let mut retries = 0u32;
+    while kr == K_IORETURN_BUSY && slept < limit {
+        sleep(backoff);
+        slept += backoff;
+        backoff = (backoff * 2).min(Duration::from_millis(2));
+        retries += 1;
+        kr = call();
+    }
+    DIRECT_SUBMIT_BUSY_RETRIES.fetch_add(u64::from(retries), Ordering::Relaxed);
+    if kr == K_IORETURN_BUSY {
+        DIRECT_SUBMIT_BUSY_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    (kr, retries)
+}
+
 /// Rewrites a successful direct reply into the tunnel ABI's terms: the `Query` flags
 /// (`abi::direct::translate_params_flags`). Every other record is identical.
 pub fn direct_translate_reply(abi_method: u32, output: &mut [u8]) {
@@ -226,15 +279,24 @@ pub mod iokit {
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError> {
         direct_wire_check(abi_method, input.len(), output.len())?;
-        let mut out_len = output.len();
-        let (in_ptr, out_ptr, out_len_ptr) = (
-            if input.is_empty() { core::ptr::null() } else { input.as_ptr() },
-            if out_len == 0 { core::ptr::null_mut() } else { output.as_mut_ptr() },
-            if out_len == 0 { core::ptr::null_mut() } else { &mut out_len as *mut usize },
+        let cap = output.len();
+        let mut out_len = cap;
+        let in_ptr = if input.is_empty() { core::ptr::null() } else { input.as_ptr() };
+        let out_ptr = if cap == 0 { core::ptr::null_mut() } else { output.as_mut_ptr() };
+        // A Submit refused for a full ring (kIOReturnBusy) queued nothing: send it again.
+        let (kr, _) = retry_direct_submit_busy(
+            abi_method,
+            DIRECT_SUBMIT_BUSY_LIMIT,
+            || {
+                out_len = cap;
+                let out_len_ptr = if cap == 0 { core::ptr::null_mut() } else { &mut out_len as *mut usize };
+                let kr: IoReturn = unsafe {
+                    IOConnectCallStructMethod(connect, abi_method, in_ptr, input.len(), out_ptr, out_len_ptr)
+                };
+                kr
+            },
+            std::thread::sleep,
         );
-        let kr: IoReturn = unsafe {
-            IOConnectCallStructMethod(connect, abi_method, in_ptr, input.len(), out_ptr, out_len_ptr)
-        };
         if kr != KERN_SUCCESS {
             return Err(XnuAdrenoError::IoKitError {
                 method: abi_method,
