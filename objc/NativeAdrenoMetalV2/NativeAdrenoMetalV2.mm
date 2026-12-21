@@ -1023,6 +1023,14 @@ NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
 NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
 NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
 NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
+// Shared render-target (and depth/stencil) textures may take UBWC 4.0 on gen8 (A830/A840)
+// instead of being forced linear; replaceRegion:/getBytes: stage through GPU blit (iceland 0081).
+// NM_A840_SHARED_UBWC=0 or NM_A830_SHARED_UBWC=0 restores forced-linear creation gates.
+NM_V2_A840_FEATURE_ENV(shared_ubwc_40, "NM_A840_SHARED_UBWC")
+NM_V2_A840_FEATURE_ENV(shared_ubwc_30, "NM_A830_SHARED_UBWC")
+static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
+    return nm_v2_a840_shared_ubwc_40_enabled(chip_id) && nm_v2_a840_shared_ubwc_30_enabled(chip_id);
+}
 // iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
 NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
 // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
@@ -13183,6 +13191,11 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     if (_desc) {
         if (_desc.storageMode == MTLStorageModeMemoryless) return MTLStorageModeMemoryless;
         if (_desc.storageMode == MTLStorageModePrivate) return MTLStorageModePrivate;
+        // Shared texture keeps reporting Shared even in UBWC 4.0 (CPU staging paths key on this).
+        if (_desc.storageMode == MTLStorageModeShared &&
+            nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
+            return MTLStorageModeShared;
+        }
     }
     return (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1))
         ? MTLStorageModePrivate
@@ -13713,10 +13726,16 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+    if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
-    if (_layout == NM_LAYOUT_TILED_6_3) {
+    // UBWC 4.0 uploads stage through the GPU blit below, like TILED_6_3 (Private/Memoryless/purged
+    // /non-level-0 guards still refuse; switch off keeps early refusal and never touches CPU memcpy).
+    const BOOL sharedUbwc = nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device));
+    if (_layout == NM_LAYOUT_UBWC_4 && !sharedUbwc) {
+        return;
+    }
+    if (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) {
         BOOL purged = NO;
         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
         if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
@@ -13947,7 +13966,67 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
-    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
+    if ((_desc && _desc.sampleCount > 1) || _layout == NM_LAYOUT_TILED_6_3) {
+        return;
+    }
+    if (_layout == NM_LAYOUT_UBWC_4) {
+        // UBWC readback stages through a synchronous blit into a <=256MiB Shared staging buffer
+        // (level 0 / slice 0 only, non-compressed, never D32F+S8), so CPU never memcpys UBWC flags.
+        if (!nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
+            return;
+        }
+        BOOL purged = NO;
+        NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
+        if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
+            _desc.storageMode == MTLStorageModeMemoryless || !pixelBytes ||
+            level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
+            region.size.width == 0 || region.size.height == 0 ||
+            region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
+            region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
+            _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            return;
+        }
+        const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+        NMV2FormatBlockInfo tbi{};
+        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) return;
+        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
+        const uint64_t rowBytes = (uint64_t)region.size.width * (uint64_t)tbi.bytesPerBlock;
+        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
+        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
+        const NSUInteger dstBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
+        const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
+        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) return;
+        const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
+        id<MTLDevice> devObj = _device;
+        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
+        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
+        if (!stage || !stage.contents) return;
+        NMV2DeviceState *st = nm_v2_state(devObj);
+        id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
+                                   : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
+        id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+        if (!q || !cb || !blit) return;
+        [blit copyFromTexture:(id<MTLTexture>)self
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:region.origin
+                   sourceSize:region.size
+                     toBuffer:stage
+            destinationOffset:0
+       destinationBytesPerRow:(NSUInteger)stageBpr
+     destinationBytesPerImage:(NSUInteger)stageBytes
+                      options:MTLBlitOptionNone];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
+            const uint8_t *srcBytes = (const uint8_t *)stage.contents;
+            uint8_t *dstBytes = (uint8_t *)pixelBytes;
+            for (NSUInteger y = 0; y < region.size.height; ++y) {
+                memcpy(dstBytes + y * dstBpr, srcBytes + y * stageBpr, (size_t)rowBytes);
+            }
+        }
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
@@ -14981,11 +15060,16 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
+    const BOOL sharedRtAllowed =
+        nm_v2_a840_shared_ubwc_enabled(chip_id) &&
+        desc.storageMode == MTLStorageModeShared &&
+        (desc.usage & MTLTextureUsageRenderTarget) != 0;
     if ((desc.textureType != MTLTextureType2D &&
          desc.textureType != MTLTextureType2DMultisample &&
          !(desc.textureType == MTLTextureType2DArray && slices == 1) &&
          !(desc.textureType == MTLTextureType2DMultisampleArray && slices == 1)) ||
-        (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) ||
+        ((desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) &&
+         !sharedRtAllowed) ||
         desc.width < 16 || desc.height < 16 ||
         nm_v2_is_bc_format(fmt) != 0u) {
         return NM_LAYOUT_LINEAR;
@@ -33011,6 +33095,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.allowGPUOptimizedContents &&
         desc.width >= 64 && desc.height >= 64;
     const bool a830UbwcColor = a830UbwcEnabled && !isDepthStencil;
+    const BOOL isSharedRtUbwc =
+        nm_v2_a840_shared_ubwc_enabled(st->_devInfo.chip_id) &&
+        desc.storageMode == MTLStorageModeShared &&
+        (((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) || isDepthStencil);
     const BOOL ubwcEligible =
         !sDisableUbwc &&
         (nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) || a830UbwcEnabled) &&
@@ -33019,11 +33107,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
           ubwcDepthOk &&
-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
+           isSharedRtUbwc)) ||
          (!isDepthStencil && sampleCount == 1 &&
           (ubwcTexOk ||
            (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
+           isSharedRtUbwc)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
