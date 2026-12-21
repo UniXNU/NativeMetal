@@ -46,6 +46,25 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
 
+// VS-only A830 graphics pipeline state for HW VSC BINNING_PASS (FS disabled, fs_state=false).
+NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+
+NmEmitStatus emit_render_pipeline_state_binning_immutable(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+
+NmEmitStatus emit_render_pipeline_state_binning_dynamic(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+
 // Compute A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT from VS system-value VFD register IDs.
 uint32_t compute_vs_sideband_cnt(const NmRenderPipelinePayload &pl);
 

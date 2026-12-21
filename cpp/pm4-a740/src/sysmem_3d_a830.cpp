@@ -2345,6 +2345,363 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
 }
 
+namespace {
+
+NmEmitStatus emit_render_pipeline_state_binning_impl(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    bool emit_immutable,
+    bool emit_dynamic) {
+    if (pl.vs_va == 0ULL || (pl.vs_va & 0x7FULL) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (pl.vs_constlen_vec4s > 512u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+        pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
+    const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
+    const uint32_t min_sp_vpc_regs = (eff_vs_out_cnt_chk + 3u) / 4u;
+    if (link_ext) {
+        if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if ((link_ext->sp_out_reg_count != 0u && link_ext->sp_out_reg_count < min_sp_out_regs) ||
+            (link_ext->sp_vpc_dst_count != 0u && link_ext->sp_vpc_dst_count < min_sp_vpc_regs)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    } else if (pl.vs_out_count > 8u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (ext2) {
+        const uint64_t va = ext2->vs_pvtmem_va;
+        const uint32_t per_item = ext2->vs_pvtmem_size_per_item;
+        const uint32_t total_sp = ext2->vs_pvtmem_total_size;
+        if (va != 0ULL || per_item != 0u || total_sp != 0u) {
+            if (va == 0ULL || (va & 0x1FULL) != 0ULL || per_item == 0u || total_sp == 0u ||
+                (per_item & 0x1FFu) != 0u || (total_sp & 0xFFFu) != 0u ||
+                (per_item >> 9u) > 0xFFu || (total_sp >> 12u) > 0x3FFFFu ||
+                (total_sp >> 11u) > 0x7FFFFu) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const bool vs_pw = (ext2->ext2_flags & NM_EXT2_FLAG_VS_PVT_PER_WAVE) != 0u;
+            const uint32_t min_per_sp = min_pvtmem_per_sp_bytes(per_item, vs_pw);
+            if (min_per_sp == 0u || total_sp < min_per_sp) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+            }
+        }
+        if (ext2->clip_mask > 0xFFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (ext2->vs_driver_param_dwords > 0u && ext2->vs_driver_param_offset_vec4 >= 512u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    auto valid_regid = [](uint32_t r) -> bool { return r != 0xFCu && r <= 0xFFu; };
+    auto sanitize_out_regid = [](uint32_t r) -> uint32_t {
+        return (r <= 0x1FFu && (r & 0xFFu) != 0xFCu) ? (r & 0xFFu) : 0xFCu;
+    };
+    auto sanitize_loc = [](uint32_t loc) -> uint32_t { return (loc <= 0xFFu) ? loc : 255u; };
+
+    const uint32_t fs_depth_regid =
+        (mrt_ext && mrt_ext->fs_depth_regid <= 0xFFu) ? mrt_ext->fs_depth_regid : 0xFCu;
+    const uint32_t fs_smask_regid =
+        (mrt_ext && mrt_ext->fs_smask_regid <= 0xFFu) ? mrt_ext->fs_smask_regid : 0xFCu;
+    const uint32_t stencilref_regid =
+        link_ext ? sanitize_out_regid(link_ext->fs_stencilref_regid) : 0xFCu;
+    const uint32_t layer_loc = link_ext ? sanitize_loc(link_ext->layer_loc) : 255u;
+    const uint32_t viewport_loc = link_ext ? sanitize_loc(link_ext->viewport_loc) : 255u;
+
+    const auto sp_mode = A6XX_SP_MODE_CNTL(
+        .constant_demotion_enable = true, .isammode = ISAMMODE_GL, .shared_consts_enable = false);
+    const auto sp_upd = SP_UPDATE_CNTL(
+        A8XX, .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
+        .fs_state = false);
+
+    const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(
+        .threadmode = MULTI,
+        .halfregfootprint = pl.vs_half_regs,
+        .fullregfootprint = pl.vs_full_regs,
+        .branchstack = pl.vs_branchstack,
+        .mergedregs = true,
+        .earlypreamble = (pl.vs_flags & 1u) != 0u,
+    );
+    const auto vs_cfg = A6XX_SP_VS_CONFIG(
+        .bindless_tex = true, .bindless_samp = true, .bindless_uav = true,
+        .bindless_ubo = true, .enabled = true);
+    const uint32_t aligned_vs_cl = (pl.vs_constlen_vec4s + 3u) & ~3u;
+    const uint32_t eff_vs_constlen = (aligned_vs_cl < 8u) ? 8u : aligned_vs_cl;
+    const auto vs_ccfg = SP_VS_CONST_CONFIG(A8XX, .constlen = eff_vs_constlen, .enabled = true);
+    const auto vs_isz = A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = pl.vs_instrlen ? pl.vs_instrlen : 1u);
+    const auto vs_pc = A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0u);
+    const auto vs_base = pack_A6XX_SP_VS_BASE({.qword = pl.vs_va});
+    const auto vs_out_cntl = A6XX_SP_VS_OUTPUT_CNTL(.out = pl.vs_out_count ? pl.vs_out_count : 1u);
+    const uint64_t vs_pvt_va = ext2 ? ext2->vs_pvtmem_va : 0ULL;
+    const uint32_t vs_pvt_item = ext2 ? ext2->vs_pvtmem_size_per_item : 0u;
+    const uint32_t vs_pvt_sp = ext2 ? ext2->vs_pvtmem_total_size : 0u;
+    const bool vs_pvt_wave = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_VS_PVT_PER_WAVE) != 0u);
+    const auto vs_pvt_param = A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = vs_pvt_item, .hwstacksizeperthread = 0u);
+    const auto vs_pvt_base = pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = vs_pvt_va});
+    const auto vs_pvt_size = A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize = vs_pvt_sp, .perwavememlayout = vs_pvt_wave);
+    const auto vs_pvt_off = A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = vs_pvt_sp);
+    const auto vs_vgs = SP_VS_VGS_CNTL(A8XX, .dword = 0u);
+    const auto vs_hyst = SP_VS_HYSTERESIS(A8XX, .dword = 0u);
+
+    const auto hs_cfg = A6XX_SP_HS_CONFIG(.enabled = false);
+    const auto ds_cfg = A6XX_SP_DS_CONFIG(.enabled = false);
+    const auto gs_cfg = A6XX_SP_GS_CONFIG(.enabled = false);
+    const auto ps_cfg = A6XX_SP_PS_CONFIG(.enabled = false);
+    const auto hs_ccfg = SP_HS_CONST_CONFIG(A8XX, .dword = 0u);
+    const auto ds_ccfg = SP_DS_CONST_CONFIG(A8XX, .dword = 0u);
+    const auto gs_ccfg = SP_GS_CONST_CONFIG(A8XX, .dword = 0u);
+    const auto ps_ccfg = SP_PS_CONST_CONFIG(A8XX, .constlen = 4u, .enabled = false);
+
+    const uint32_t vpc_stride = pl.vpc_stride ? pl.vpc_stride : 4u;
+    const auto vpc_vs = VPC_VS_CNTL(
+        A8XX, .stride_in_vpc = vpc_stride, .positionloc = pl.pos_loc,
+        .psizeloc = pl.psize_loc, .extrapos = 0u);
+    const uint32_t clip_mask = ext2 ? (ext2->clip_mask & 0xFFu) : 0u;
+    const uint32_t clip0_loc = ext2 ? sanitize_loc(ext2->clip_dist_03_loc) : 255u;
+    const uint32_t clip1_loc = ext2 ? sanitize_loc(ext2->clip_dist_47_loc) : 255u;
+    const bool has_psize = ext2
+        ? (((ext2->ext2_flags & NM_EXT2_FLAG_HAS_PSIZE) != 0u) || pl.psize_loc != 255u)
+        : (link_ext ? (pl.psize_loc != 255u) : (pl.psize_loc != 255u && pl.psize_loc != 0u));
+    const enum a6xx_polygon_mode poly_mode =
+        (pl.fill_mode == 1u) ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
+    const bool rast_discard = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_RASTER_DISCARD) != 0u);
+    const auto vpc_clip = VPC_VS_CLIP_CULL_CNTL(
+        A8XX, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc);
+    const auto gras_clip = GRAS_CL_VS_CLIP_CULL_DISTANCE(
+        A8XX, .clip_mask = clip_mask, .cull_mask = 0u);
+    const auto vpc_siv = VPC_VS_SIV_CNTL(
+        A8XX, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255u);
+    const auto gras_siv = GRAS_SU_VS_SIV_CNTL(
+        A8XX, .writes_layer = (layer_loc != 255u), .writes_view = (viewport_loc != 255u));
+    const auto vpc_rast = VPC_RAST_CNTL(A8XX, .mode = poly_mode);
+    const auto vpc_ps_rast = VPC_PS_RAST_CNTL(A8XX, .mode = poly_mode);
+    const auto gras_rast = GRAS_RAST_CNTL(A8XX, .mode = poly_mode);
+    const auto pc_rast = PC_DGEN_RAST_CNTL(A8XX, .mode = poly_mode);
+    const auto vpc_rast_stream = VPC_RAST_STREAM_CNTL(A8XX, .discard = rast_discard);
+    const auto vpc_stereo = VPC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u);
+
+    const auto pc_vs = PC_VS_CNTL(
+        A8XX, .stride_in_vpc = vpc_stride, .psize = has_psize,
+        .layer = (layer_loc != 255u), .view = (viewport_loc != 255u), .clip_mask = clip_mask);
+    const auto pc_stereo = PC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u);
+    const uint32_t vs_sideband_cnt = compute_vs_sideband_cnt(pl);
+    const auto pc_vs_in = PC_VS_INPUT_CNTL(A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt);
+
+    const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0u, .decode_cnt = 0u);
+    const auto vfd1 = A6XX_VFD_CNTL_1(
+        .regid4vtx = pl.vfd_vertex_regid, .regid4inst = pl.vfd_instance_regid,
+        .regid4primid = 0xFCu, .regid4viewid = 0xFCu);
+    const auto vfd2 = A6XX_VFD_CNTL_2(.regid_hsrelpatchid = 0xFCu, .regid_invocationid = 0xFCu);
+    const auto vfd3 = A6XX_VFD_CNTL_3(
+        .regid_dsprimid = 0xFCu, .regid_dsrelpatchid = 0xFCu, .regid_tessx = 0xFCu, .regid_tessy = 0xFCu);
+    const auto vfd4 = A6XX_VFD_CNTL_4(.regid_dsviewid = 0xFCu);
+    const auto vfd5 = A6XX_VFD_CNTL_5(.regid_gsheader = 0xFCu, .regid_gsviewid = 0xFCu);
+    const auto vfd6 = A6XX_VFD_CNTL_6(.primid4psen = false);
+    const auto vfd_stereo = A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1u);
+
+    const auto gras_su = GRAS_SU_CNTL(
+        A8XX,
+        .cull_front = (pl.cull_mode == NM_CULL_FRONT),
+        .cull_back = (pl.cull_mode == NM_CULL_BACK),
+        .front_cw = (pl.front_facing_cw != 0u),
+        .linehalfwidth = 0.5f,
+        .line_mode = RECTANGULAR,
+    );
+    const auto gras_su_stereo = GRAS_SU_STEREO_CNTL(
+        A8XX, .rendertargetindexincr = false, .viewportindexincr = false);
+    const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A8XX, .min = 0.0625f, .max = 4092.0f);
+    const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A8XX, .gras_su_point_size = 1.0f);
+    const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+    const auto gras_cl = GRAS_CL_CNTL(
+        A8XX, .z_clamp_enable = true, .zero_gb_scale_z = !neg1_to_1, .vp_clip_code_ignore = true);
+    const bool force_late_z =
+        (link_ext && (link_ext->flags & (NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL)) != 0u) ||
+        valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid) ||
+        (ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
+    const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(
+        .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
+    const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(
+        A8XX, .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
+
+    NmEmitStatus st = NM_EMIT_OK;
+    if (emit_dynamic) {
+        const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
+            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
+            {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
+            {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
+            {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
+            {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
+            {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
+            {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
+            {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
+            {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
+            {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
+            {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
+            {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
+        };
+        st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
+        if (st != NM_EMIT_OK) return st;
+
+        const struct fd_reg_pair bin_pkt4[] = {
+            vpc_rast,
+            vpc_ps_rast,
+            gras_rast,
+            pc_rast,
+            vpc_rast_stream,
+            vpc_stereo,
+            pc_stereo,
+            vfd_stereo,
+            gras_su,
+            gras_su_stereo,
+            gras_cl,
+            gras_pt_mm,
+            gras_pt_sz,
+            rb_z_plane,
+            gras_z_plane,
+        };
+        for (const auto &r : bin_pkt4) {
+            st = writer.emit_reg32(r);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (!emit_immutable) {
+            st = writer.emit_reg32(vfd0);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_reg32(pc_vs_in);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
+    if (!emit_immutable) {
+        return NM_EMIT_OK;
+    }
+
+    const std::pair<uint32_t, uint32_t> xs_vs_crb[] = {
+        {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
+        {vs_isz.reg, static_cast<uint32_t>(vs_isz.value)},
+        {vs_pc.reg, static_cast<uint32_t>(vs_pc.value)},
+        {vs_base.reg, static_cast<uint32_t>(vs_base.value & 0xFFFFFFFFu)},
+        {vs_base.reg + 1u, static_cast<uint32_t>((vs_base.value >> 32u) & 0xFFFFFFFFu)},
+        {vs_pvt_param.reg, static_cast<uint32_t>(vs_pvt_param.value)},
+        {vs_pvt_base.reg, static_cast<uint32_t>(vs_pvt_base.value & 0xFFFFFFFFu)},
+        {vs_pvt_base.reg + 1u, static_cast<uint32_t>((vs_pvt_base.value >> 32u) & 0xFFFFFFFFu)},
+        {vs_pvt_size.reg, static_cast<uint32_t>(vs_pvt_size.value)},
+        {vs_pvt_off.reg, static_cast<uint32_t>(vs_pvt_off.value)},
+        {vs_vgs.reg, static_cast<uint32_t>(vs_vgs.value)},
+        {vs_hyst.reg, static_cast<uint32_t>(vs_hyst.value)},
+    };
+    st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
+    if (st != NM_EMIT_OK) return st;
+
+    std::pair<uint32_t, uint32_t> vpc_crb[36];
+    size_t vpc_crb_n = 0u;
+    vpc_crb[vpc_crb_n++] = {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)};
+    vpc_crb[vpc_crb_n++] = {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)};
+    vpc_crb[vpc_crb_n++] = {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)};
+    vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
+    vpc_crb[vpc_crb_n++] = {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)};
+    if (link_ext) {
+        const uint32_t eff_vs_out_cnt = pl.vs_out_count ? pl.vs_out_count : 1u;
+        const uint32_t sp_out_cnt = link_ext->sp_out_reg_count
+            ? link_ext->sp_out_reg_count
+            : ((eff_vs_out_cnt + 1u) / 2u);
+        const uint32_t sp_vpc_cnt = link_ext->sp_vpc_dst_count
+            ? link_ext->sp_vpc_dst_count
+            : ((eff_vs_out_cnt + 3u) / 4u);
+        for (uint32_t i = 0u; i < sp_out_cnt; ++i) {
+            const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
+            vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
+        }
+        for (uint32_t i = 0u; i < sp_vpc_cnt; ++i) {
+            const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
+            vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
+        }
+    } else {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (pl.vs_out_reg[i] != 0u || i == 0u) {
+                const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
+                vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
+            }
+            if (pl.vs_vpc_dst[i] != 0u || i == 0u) {
+                const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
+                vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
+            }
+        }
+    }
+    st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto prog0 = SP_REG_PROG_ID_0(
+        A8XX, .faceregid = 0xFCu, .sampleid = 0xFCu, .samplemask = 0xFCu, .centerrhw = 0xFCu);
+    const auto prog1 = SP_REG_PROG_ID_1(
+        A8XX, .ij_persp_pixel = 0xFCu, .ij_linear_pixel = 0xFCu,
+        .ij_persp_centroid = 0xFCu, .ij_linear_centroid = 0xFCu);
+    const auto prog2 = SP_REG_PROG_ID_2(
+        A8XX, .ij_persp_sample = 0xFCu, .ij_linear_sample = 0xFCu,
+        .xycoordregid = 0xFCu, .zwcoordregid = 0xFCu);
+    const auto prog3 = SP_REG_PROG_ID_3(
+        A8XX, .linelengthregid = 0xFCu, .foveationqualityregid = 0xFCu);
+    const uint32_t prog_ids[4] = {
+        static_cast<uint32_t>(prog0.value),
+        static_cast<uint32_t>(prog1.value),
+        static_cast<uint32_t>(prog2.value),
+        static_cast<uint32_t>(prog3.value),
+    };
+    st = writer.emit_pkt4(prog0.reg, prog_ids, 4u);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t vfd_cntls[7] = {
+        static_cast<uint32_t>(vfd0.value),
+        static_cast<uint32_t>(vfd1.value),
+        static_cast<uint32_t>(vfd2.value),
+        static_cast<uint32_t>(vfd3.value),
+        static_cast<uint32_t>(vfd4.value),
+        static_cast<uint32_t>(vfd5.value),
+        static_cast<uint32_t>(vfd6.value),
+    };
+    if (emit_dynamic) {
+        st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7u);
+        if (st != NM_EMIT_OK) return st;
+        return writer.emit_reg32(pc_vs_in);
+    }
+    return writer.emit_pkt4(vfd1.reg, vfd_cntls + 1u, 6u);
+}
+
+} // namespace
+
+NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, true, true);
+}
+
+NmEmitStatus emit_render_pipeline_state_binning_immutable(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, true, false);
+}
+
+NmEmitStatus emit_render_pipeline_state_binning_dynamic(
+    Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+}
+
 NmEmitStatus emit_viewports_scissors_state(Gen8IbWriter &writer,
                                            const NmViewportScissorPayload *pls,
                                            uint32_t count,

@@ -1247,6 +1247,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
             }
         }
+        if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_GMEM_PLAN)) {
+            NmCommandBatchHeader a8_hdr{};
+            std::memcpy(&a8_hdr, batch_bytes, sizeof(a8_hdr));
+            for (uint32_t ci = 0; ci < a8_hdr.command_count; ++ci) {
+                NmCommandRecord rec{};
+                std::memcpy(&rec, batch_bytes + a8_hdr.commands_offset + ci * sizeof(rec),
+                            sizeof(rec));
+                if (rec.opcode == NM_CMD_BEGIN_PASS &&
+                    rec.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
+                    NmRenderPassBeginPayload rp_chk{};
+                    std::memcpy(&rp_chk,
+                                batch_bytes + a8_hdr.payload_offset + rec.payload_offset,
+                                sizeof(rp_chk));
+                    if (rp_chk.render_mode == NM_RENDER_MODE_GMEM) {
+                        g_pm4_last_tag = "a8xx_unsupported_feature";
+                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    }
+                }
+            }
+        }
         NmEmitStatus a830_st = nm::pm4::a830::emit_command_batch(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, out);
         if (a830_st == NM_EMIT_ERR_UNSUPPORTED_FEATURE) {

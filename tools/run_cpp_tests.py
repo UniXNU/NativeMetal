@@ -116,6 +116,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
@@ -718,6 +719,7 @@ def run_descriptors_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
@@ -737,6 +739,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
         full_rd = td_path / "a830_compute_blit.rd"
         split_rd = td_path / "a830_split.rd"
         rd_3d = td_path / "a830_sysmem_3d.rd"
+        rd_gmem = td_path / "a830_gmem_vsc_lrz.rd"
         cmd = [
             "g++",
             "-std=c++20",
@@ -755,6 +758,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/sysmem_3d_a830.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/gmem_a830.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
             str(pm4_dir / "src/descriptors_a740.cpp"),
             str(pm4_dir / "src/descriptors_a830.cpp"),
@@ -763,7 +767,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem)], check=True)
 
         if GOLDEN_CFFDUMP.is_file():
             env = os.environ.copy()
@@ -869,7 +873,53 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             for line in out_3d.splitlines():
                 if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
                     raise SystemExit(f"#225.1 regression in a830_sysmem_3d.rd: {line.strip()}")
-            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d .rd)")
+
+            p_gmem = subprocess.run(
+                [str(GOLDEN_CFFDUMP), "--no-color", str(rd_gmem)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            out_gmem = p_gmem.stdout + p_gmem.stderr
+            assert "could not find" not in out_gmem.lower(), f"cffdump missing BO in a830_gmem_vsc_lrz.rd:\n{out_gmem}"
+            for token in (
+                "0x44050001",
+                "RB_CCU_CACHE_CNTL",
+                "VPC_ATTR_BUF_GMEM_BASE",
+                "VPC_POS_BUF_GMEM_BASE",
+                "VPC_BV_POS_BUF_GMEM_BASE",
+                "TPL1_BIN_SIZE",
+                "TPL1_A2D_BIN_SIZE",
+                "SP_BIN_SIZE",
+                "RB_MRT_GMEM_DIMENSION",
+                "RB_DEPTH_GMEM_DIMENSION",
+                "RB_STENCIL_GMEM_DIMENSION",
+                "GRAS_LRZ_BUFFER_SLICE_PITCH",
+                "LRZ_CLEAR",
+                "LRZ_CACHE_INVALIDATE",
+                "VSC_BIN_SIZE",
+                "VSC_BINNING_START",
+                "VSC_BINNING_END",
+                "CP_SET_PSEUDO_REG",
+                "CP_SET_BIN_DATA5_OFFSET",
+                "CP_REG_TO_MEM",
+                "CP_MEM_TO_OC_MEM",
+                "RM6_BIN_VISIBILITY",
+                "RM6_BIN_RENDER_START",
+                "RM6_BIN_END_OF_DRAWS",
+                "RM6_BIN_RESOLVE",
+                "RM6_BIN_RENDER_END",
+                "BLIT_EVENT_CLEAR",
+                "BLIT_EVENT_STORE",
+                "CP_INDIRECT_BUFFER",
+            ):
+                if token not in out_gmem:
+                    raise SystemExit(f"cffdump a830_gmem_vsc_lrz.rd missing A830 GMEM token '{token}':\n{out_gmem}")
+            for line in out_gmem.splitlines():
+                if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
+                    raise SystemExit(f"#225.1 regression in a830_gmem_vsc_lrz.rd: {line.strip()}")
+            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d + gmem_vsc_lrz .rd)")
 
 
 def main() -> int:

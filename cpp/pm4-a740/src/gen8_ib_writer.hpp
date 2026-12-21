@@ -35,8 +35,9 @@ inline constexpr uint32_t kA830PreambleDwords = 64u;
 inline constexpr uint32_t kA830PostBarrierReserveDwords = 28u;
 inline constexpr uint32_t kA8303dStaticInitDwords = 140u;
 
-inline uint32_t pack_a830_set_marker(enum a6xx_marker mode) {
-    return A8XX_CP_SET_MARKER_0_MODE(mode);
+inline uint32_t pack_a830_set_marker(enum a6xx_marker mode, bool uses_gmem = false) {
+    return A8XX_CP_SET_MARKER_0_MODE(mode) |
+           (uses_gmem ? A8XX_CP_SET_MARKER_0_USES_GMEM : 0u);
 }
 
 inline enum a6xx_format map_a830_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
@@ -230,6 +231,15 @@ public:
 
     [[nodiscard]] uint32_t segment_count() const {
         return static_cast<uint32_t>(batch_.segments.size());
+    }
+    [[nodiscard]] uint32_t word_count() const {
+        return static_cast<uint32_t>(batch_.words.size());
+    }
+    [[nodiscard]] const IbLimits &limits() const { return limits_; }
+    void patch_word(uint32_t word_index, uint32_t value) {
+        if (word_index < batch_.words.size()) {
+            batch_.words[word_index] = value;
+        }
     }
     [[nodiscard]] bool in_pass() const { return active_pass_id_ != 0u; }
     [[nodiscard]] bool in_unsplittable_pass() const {
@@ -673,7 +683,61 @@ public:
         return emit_context_reg_bunch(init_3d, sizeof(init_3d) / sizeof(init_3d[0]));
     }
 
-    NmEmitStatus emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords) {
+    NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
+        if (count == 0u) return NM_EMIT_OK;
+        if (!words) return NM_EMIT_ERR_INVALID_ARGUMENT;
+        NmEmitStatus st = claim_words(count);
+        if (st != NM_EMIT_OK) return st;
+        batch_.words.insert(batch_.words.end(), words, words + count);
+        dirty_ccu_ = true;
+        dirty_ccu_depth_ = true;
+        dirty_uche_ = true;
+        return NM_EMIT_OK;
+    }
+
+    NmEmitStatus append_ib2_words(const uint32_t *words, uint32_t count,
+                                  uint32_t *out_ib2_word_offset) {
+        if (!words || count == 0u || !out_ib2_word_offset) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (batch_.ib2_words.size() > UINT32_MAX - count) {
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        // Align each IB2 stream to 16 dwords (64 bytes) for clean CP prefetch.
+        while ((batch_.ib2_words.size() & 0xFu) != 0u) {
+            batch_.ib2_words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_NOP), 0u));
+        }
+        *out_ib2_word_offset = static_cast<uint32_t>(batch_.ib2_words.size());
+        batch_.ib2_words.insert(batch_.ib2_words.end(), words, words + count);
+        return NM_EMIT_OK;
+    }
+
+    NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count) {
+        if (!segment_open_ || batch_.segments.empty() || ib2_word_count == 0u ||
+            ib2_word_count > 0xFFFFFu ||
+            static_cast<uint64_t>(ib2_word_offset) + ib2_word_count > batch_.ib2_words.size()) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint32_t seg_idx = static_cast<uint32_t>(batch_.segments.size() - 1u);
+        const uint32_t ib1_payload_off = batch_.segments.back().word_count + 1u;
+        const uint32_t payload[3] = {0u, 0u, ib2_word_count};
+        NmEmitStatus st = emit_pkt7(CP_INDIRECT_BUFFER, payload, 3u);
+        if (st != NM_EMIT_OK) return st;
+        NmPm4Ib2Patch patch{};
+        patch.segment_index = seg_idx;
+        patch.ib1_word_offset = ib1_payload_off;
+        patch.ib2_word_offset = ib2_word_offset;
+        patch.ib2_word_count = ib2_word_count;
+        batch_.ib2_patches.push_back(patch);
+        dirty_ccu_ = true;
+        dirty_ccu_depth_ = true;
+        dirty_uche_ = true;
+        return NM_EMIT_OK;
+    }
+
+    NmEmitStatus emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords,
+                                       bool binning = true, bool gmem = true,
+                                       bool sysmem = true) {
         if (group_id >= 32u || va == 0ULL || (va & 0xFULL) != 0ULL ||
             dwords == 0u || dwords > 0xFFFFu) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -682,7 +746,9 @@ public:
             0,
             .count = dwords,
             .dirty = true,
-            .sysmem = true,
+            .binning = binning,
+            .gmem = gmem,
+            .sysmem = sysmem,
             .group_id = group_id,
         ).value);
         const uint32_t pkt[3] = {

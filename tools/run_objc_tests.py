@@ -35,6 +35,7 @@ PM4_SOURCES = (
     "src/sysmem_3d.cpp",
     "src/sysmem_3d_a830.cpp",
     "src/gmem_a740.cpp",
+    "src/gmem_a830.cpp",
     "src/ubwc_a740.cpp",
     "src/descriptors_a740.cpp",
     "src/descriptors_a830.cpp",
