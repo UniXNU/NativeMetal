@@ -245,8 +245,13 @@ NmCompilerStatus compile_lowered_nir_to_ir3(NmCompilerContext *ctx, nir_shader *
     run_mesa_nir_lowering_for_ir3(ctx->ir3, nir);
 
     struct ir3_shader_options sh_opts{};
-    sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
-    sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+    if (ctx->ir3->info->props.supports_double_threadsize) {
+        sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
+        sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+    } else {
+        sh_opts.api_wavesize = IR3_SINGLE_ONLY;
+        sh_opts.real_wavesize = IR3_SINGLE_ONLY;
+    }
     struct ir3_shader *shader = ir3_shader_from_nir(ctx->ir3, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
@@ -296,6 +301,12 @@ NmCompilerStatus compile_lowered_nir_to_ir3(NmCompilerContext *ctx, nir_shader *
     refl.flags = 0;
     if (v->info.max_half_reg >= 0) refl.flags |= NM_IR3_REFL_USES_FP16;
     if (v->info.double_threadsize) refl.flags |= NM_IR3_REFL_DOUBLE_THREADSIZE;
+    if (v->pvtmem_per_wave) {
+        refl.flags |= NM_IR3_REFL_PVTMEM_PER_WAVE;
+        if (v->pvtmem_size > 0u && FD_QUIRK(ctx->ir3->info, QCTDD10982019_double_pvtmem_size)) {
+            refl.flags |= NM_IR3_REFL_PVTMEM_DOUBLE_PER_WAVE;
+        }
+    }
     sha256_compute(out_shader->ir3_bytes, out_shader->ir3_byte_count, refl.binary_sha256);
 
     ir3_shader_destroy(shader);
@@ -333,6 +344,8 @@ NmCompilerStatus nm_compiler_create(uint32_t chip_id, NmCompilerContext **out_ct
     opts.disable_cache = true;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
+    opts.storage_16bit = info->props.storage_16bit;
+    opts.uche_trap_base = profile->uche_trap_base;
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);

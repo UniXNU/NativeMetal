@@ -501,11 +501,12 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
         NM_ADRENO830_SCANOUT_ROW_ALIGN,
         (uint32_t)(NM_GPU_FEAT_GMEM_VPC_ATTR_BUF | NM_GPU_FEAT_GMEM_VPC_POS_BUF |
                    NM_GPU_FEAT_CONCURRENT_BINNING | NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV |
+                   NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT | NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT |
                    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
                    NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
                    NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
-        /* Contract 7 (Phase 0): profile parameters frozen; IR3/PM4/XNU/GMEM execution gated off. */
-        (uint32_t)NM_GPU_SUPPORT_PROFILE_KNOWN,
+        /* Contract 7 (Phase 1): AIR->IR3 compilation enabled on Mesa 6faf5977; PM4/XNU/GMEM/UBWC remain gated off. */
+        (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3),
     };
     switch (chip_id) {
         case NM_ADRENO740_CHIP_ID:

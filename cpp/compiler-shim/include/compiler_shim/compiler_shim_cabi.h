@@ -42,9 +42,11 @@ enum NmCompileFlags {
 };
 
 enum NmIr3ReflectionFlags {
-    NM_IR3_REFL_USES_FP16         = 1u << 0,
-    NM_IR3_REFL_USES_BINDLESS     = 1u << 1,
-    NM_IR3_REFL_DOUBLE_THREADSIZE = 1u << 2,
+    NM_IR3_REFL_USES_FP16              = 1u << 0,
+    NM_IR3_REFL_USES_BINDLESS          = 1u << 1,
+    NM_IR3_REFL_DOUBLE_THREADSIZE      = 1u << 2,
+    NM_IR3_REFL_PVTMEM_PER_WAVE        = 1u << 3,
+    NM_IR3_REFL_PVTMEM_DOUBLE_PER_WAVE = 1u << 4,
 };
 
 typedef struct NmSpecConstant {

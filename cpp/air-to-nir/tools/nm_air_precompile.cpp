@@ -374,7 +374,7 @@ std::string json_esc(const std::string &s) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|0x...]"
+                     "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|a830|0x...]"
                      " [--fc-manifest <json>]...\n",
                      argv[0]);
         return 2;

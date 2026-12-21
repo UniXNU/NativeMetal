@@ -280,13 +280,15 @@ pub static ADRENO830_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_feature_flags::GMEM_VPC_POS_BUF
         | gpu_feature_flags::CONCURRENT_BINNING
         | gpu_feature_flags::STRICT_UCHE_CLEAN_BEFORE_INV
+        | gpu_feature_flags::EARLY_PREAMBLE_DEFAULT
+        | gpu_feature_flags::PREAMBLE_CONSTS_DEFAULT
         | gpu_feature_flags::NATIVE_MSAA_DEFAULT
         | gpu_feature_flags::SCHEDULED_PRESENT_DEFAULT
         | gpu_feature_flags::REEMIT_CS_CONSTS_ON_BINDLESS
         | gpu_feature_flags::DUAL_WAVE_DISPATCH
         | gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE,
-    // Contract 7 (Phase 0): profile parameters frozen; IR3/PM4/XNU/GMEM execution gated off.
-    support_flags: gpu_support_flags::PROFILE_KNOWN,
+    // Contract 7 (Phase 1): AIR->IR3 compilation enabled on Mesa 6faf5977; PM4/XNU/GMEM/UBWC remain gated off.
+    support_flags: gpu_support_flags::PROFILE_KNOWN | gpu_support_flags::AIR_IR3,
 };
 
 #[inline]

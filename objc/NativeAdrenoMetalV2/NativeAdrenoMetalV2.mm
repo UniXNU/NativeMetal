@@ -1531,18 +1531,24 @@ static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen
     return buf;
 }
 
-// Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
-// PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
-static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
-                                                    uint32_t *outPerItem,
-                                                    uint32_t *outPerSp,
-                                                    uint64_t *outTotalBo) {
+// Mesa tu_shader.cc:3178-3187 / freedreno_devices.py exact PVT_MEM sizing driven by NmGpuProfile:
+// 6 SP cores (num_ccu=6), 4096 fibers/SP (A7xx: 128*2*16, A8xx: 64*2*32), plus QCTDD10982019
+// per-wave pvtmem doubling on Adreno 830 (a8xx_gen1) when perWave is enabled.
+static inline BOOL nm_v2_compute_pvtmem_layout_for_chip(uint32_t chipId,
+                                                        uint32_t rawBytes,
+                                                        BOOL perWave,
+                                                        uint32_t *outPerItem,
+                                                        uint32_t *outPerSp,
+                                                        uint64_t *outTotalBo) {
     if (rawBytes == 0u) {
         if (outPerItem) *outPerItem = 0u;
         if (outPerSp) *outPerSp = 0u;
         if (outTotalBo) *outTotalBo = 0ULL;
         return YES;
     }
+    const NmGpuProfile *prof = nm_v2_gpu_profile(chipId);
+    const uint64_t numSpCores = (prof && prof->num_ccu > 0u) ? (uint64_t)prof->num_ccu : 6ULL;
+    const BOOL doublePerWave = (perWave && nm_gpu_profile_has_feature(prof, NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE)) ? YES : NO;
     uint32_t aligned = (rawBytes + 511u) & ~511u;
     // Round up to power-of-two per Mesa `util_next_power_of_two(ALIGN(sz, 512))`.
     uint32_t perItem = 512u;
@@ -1552,13 +1558,16 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     if (perItem < aligned || (perItem & 0x1FFu) != 0u || (perItem >> 9u) > 0xFFu) {
         return NO;
     }
-    const uint64_t perSp64 = (((uint64_t)perItem * 4096ULL) + 4095ULL) & ~4095ULL;
+    uint64_t perSp64 = (((uint64_t)perItem * 4096ULL) + 4095ULL) & ~4095ULL;
+    if (doublePerWave) {
+        perSp64 <<= 1u;
+    }
     if (perSp64 == 0ULL || perSp64 > UINT32_MAX ||
         (perSp64 >> 12u) > 0x3FFFFULL || (perSp64 >> 11u) > 0x7FFFFULL) {
         return NO;
     }
     const uint32_t perSp = (uint32_t)perSp64;
-    const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
+    const uint64_t totalBo = numSpCores * (uint64_t)perSp;
     // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
     // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
     // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
@@ -45803,7 +45812,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
     if (fn->_pvtmemSizeBytes > 0u) {
         uint64_t pvtTotalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
+        if (!nm_v2_compute_pvtmem_layout_for_chip(st->_devInfo.chip_id, fn->_pvtmemSizeBytes, fn->_pvtmemPerWave, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
             return nil;
         }
@@ -46757,7 +46766,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (vsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_pvtmem_layout_for_chip(st->_devInfo.chip_id, vsFn->_pvtmemSizeBytes, vsFn->_pvtmemPerWave, &perItem, &perSp, &totalBo) ||
             !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
@@ -46772,7 +46781,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (fsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_pvtmem_layout_for_chip(st->_devInfo.chip_id, fsFn->_pvtmemSizeBytes, fsFn->_pvtmemPerWave, &perItem, &perSp, &totalBo) ||
             !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);

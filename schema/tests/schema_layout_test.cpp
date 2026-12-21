@@ -327,17 +327,20 @@ static void test_gpu_profiles() {
     assert(p830->min_access_length == 32u);
     assert(p830->scanout_width == 3392u && p830->scanout_height == 2400u);
     assert(p830->scanout_refresh_hz == 120u && p830->scanout_row_align == 64u);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT) == 1);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_DUAL_WAVE_DISPATCH) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) == 0);
-    /* Contract 7: A830 profile is known, but execution bits remain gated off in Phase 0. */
+    /* Contract 7 (Phase 1): A830 AIR->IR3 compilation is enabled, while PM4/XNU/GMEM/UBWC remain gated off. */
     assert(nm_is_known_adreno_chip(NM_ADRENO830_CHIP_ID) == 1);
     assert(nm_is_supported_adreno_chip(NM_ADRENO830_CHIP_ID) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PROFILE_KNOWN) == 1);
-    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_AIR_IR3) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_AIR_IR3) == 1);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_EMIT) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_XNU_SUBMIT) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_GMEM_PLAN) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_UBWC_DIRECT) == 0);
 }
 
 int main() {

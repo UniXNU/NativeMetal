@@ -194,7 +194,7 @@ void mark_readonly_global_loads(nir_shader *nir) {
                         }
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_store_global_offset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         has_global_write = true;
@@ -1535,10 +1535,11 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
                 decompose_addr64(&b, addr, base64, off32, imm64);
                 if (!base64) continue;
 
-                // Determine (eff_base64, eff_off32, eff_imm_base) for gen7 ldg/stg(.a):
-                // - off32 == nullptr && -4096 <= imm64 <= 0x7fffffff -> src1 = imm32(imm64), base = 0
-                //   (ir3_a6xx emits single `ldg/stg g[base+imm]` for [-4096,4095], `ldg.a` for larger,
-                //    and `ir3_nir_lower_const_global_loads` emits `ldg.k` when aligned!)
+                // Determine (eff_base64, eff_off32, eff_imm_base) for gen7/gen8 ldg/stg(.a):
+                // - off32 == nullptr && 0 <= imm64 <= 0x7fffffff -> src1 = imm32(imm64), base = 0
+                //   (Mesa 6faf5977 ir3_ldg_stg.h treats load/store_global_offset as unsigned 32-bit,
+                //    emitting single `ldg/stg g[base+imm]` for [0,4095] and `ldg.a` for larger;
+                //    negative offsets fall through to eff_base = addr with offset 0!)
                 // - off32 != nullptr -> split imm64 = hi + rem (0 <= rem <= 255),
                 //   eff_base64 = (hi == 0) ? base64 : base64 + hi, src1 = off32, base = rem
                 //   (ir3_a6xx emits single `ldg.a/stg.a g[eff_base + off32 + rem]`!)
@@ -1547,7 +1548,7 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
                 int32_t eff_base_imm = 0;
 
                 if (!off32) {
-                    if (imm64 >= -4096LL && imm64 <= 0x7fffffffLL) {
+                    if (imm64 >= 0LL && imm64 <= 0x7fffffffLL) {
                         eff_off = nir_imm_int(&b, static_cast<int32_t>(imm64));
                         eff_base_imm = 0;
                     } else {
@@ -1574,7 +1575,7 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
                 }
 
                 if (is_load) {
-                    struct _nir_load_global_ir3_indices idx{};
+                    struct _nir_load_global_offset_indices idx{};
                     idx.access = acc;
                     // Cap align_mul <= 8 so Mesa's ir3_nir_lower_const_global_loads never
                     // emits hardware ldg.k (which requires strict 16B base+offset alignment
@@ -1584,17 +1585,17 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
                     idx.align_offset = 0u;
                     idx.offset_shift = 0u;
                     idx.base = eff_base_imm;
-                    nir_def *rep = _nir_build_load_global_ir3(&b, nc, bs, eff_base, eff_off, idx);
+                    nir_def *rep = _nir_build_load_global_offset(&b, nc, bs, eff_base, eff_off, idx);
                     nir_def_rewrite_uses(&intr->def, rep);
                     nir_instr_remove(instr);
                 } else {
-                    struct _nir_store_global_ir3_indices idx{};
+                    struct _nir_store_global_offset_indices idx{};
                     idx.access = acc;
                     idx.align_mul = orig_align;
                     idx.align_offset = 0u;
                     idx.offset_shift = 0u;
                     idx.base = eff_base_imm;
-                    _nir_build_store_global_ir3(&b, intr->src[0].ssa, eff_base, eff_off, idx);
+                    _nir_build_store_global_offset(&b, intr->src[0].ssa, eff_base, eff_off, idx);
                     nir_instr_remove(instr);
                 }
                 impl_progress = true;
@@ -2487,7 +2488,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                         }
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_store_global_offset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         has_any_write = true;
@@ -4744,7 +4745,7 @@ void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &met
                         written_slots_by_set[va_set] |= (1ULL << va_slot);
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_store_global_offset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         return;
@@ -4857,7 +4858,7 @@ void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta 
                         if (va_set == 0u && va_slot < 31u) disqualified_slots |= (1ULL << va_slot);
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case nir_intrinsic_store_global_offset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         return;
@@ -6062,7 +6063,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                         switch (intr->intrinsic) {
                             case nir_intrinsic_store_ssbo:
                             case nir_intrinsic_store_global:
-                            case nir_intrinsic_store_global_ir3:
+                            case nir_intrinsic_store_global_offset:
                             case nir_intrinsic_store_shared:
                             case nir_intrinsic_image_store:
                             case nir_intrinsic_image_deref_store:
@@ -11557,12 +11558,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
         return 0ULL;
     }();
+    const bool hw_supports_double_wave = compiler->info->props.supports_double_threadsize;
     struct ir3_shader_options sh_opts{};
-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+    if (!hw_supports_double_wave ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
-        // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
-        // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
-        // compute dispatches (doubles workgroup occupancy per SP and halves subgroup steps).
+        // Force single wavesize (64) on Gen8 GPUs without double-threadsize waves (e.g. Adreno 830
+        // dual-wave dispatch, matching Mesa tu_shader.cc:4113-4115), for FS subgroup shaders so
+        // nir_load_subgroup_size folds to immediate 64 and 64-bit ballots never truncate lanes, and
+        // for <=64-thread compute dispatches.
         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
         sh_opts.real_wavesize = IR3_SINGLE_ONLY;
     } else {
@@ -11649,7 +11653,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader *w128_retry_nir =
         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
-        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+        (safe_compiler && safe_compiler != compiler && compiler->gen == 7u && nir_uses_fp16)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 
@@ -11685,7 +11689,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
         return res;
     }
 
@@ -11797,7 +11801,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         const bool check_cons =
             (v->pvtmem_size > 0u) ||
             (v->info.max_reg >= 28) ||
-            (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+            (hw_supports_double_wave && entry.stage == AirStage::Fragment &&
+             !v->info.double_threadsize && v->info.max_reg <= 16);
         if (check_cons) {
             // Try progressively tighter mid-budget aggressive hoists (160, then 80 scalars)
             // when aggressive hoisting spilled or blew up register footprint (e.g. SNL FS228
@@ -11862,7 +11867,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             const bool still_check_cons =
                 (v->pvtmem_size > 0u) ||
                 (v->info.max_reg >= 28) ||
-                (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+                (hw_supports_double_wave && entry.stage == AirStage::Fragment &&
+                 !v->info.double_threadsize && v->info.max_reg <= 16);
             if (!still_check_cons) {
                 ralloc_free(pre_hoist_nir);
                 pre_hoist_nir = nullptr;
@@ -11952,7 +11958,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (pre_licm_nir) {
         auto needs_licm_fb = [&]() -> bool {
             return (v->pvtmem_size > 0u) ||
-                   (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16) ||
+                   (hw_supports_double_wave && entry.stage == AirStage::Fragment &&
+                    !v->info.double_threadsize && v->info.max_reg <= 16) ||
                    (v->info.max_waves <= 4);
         };
         if (needs_licm_fb()) {
@@ -12040,7 +12047,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // v338: Zero-spill / zero-occupancy-drop guard for promote_f2f32_loop_phis.
     if (pre_f2f32_phi_nir) {
         const bool already_max_occ =
-            (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
+            v->pvtmem_size == 0u &&
+            (hw_supports_double_wave
+                 ? (v->info.double_threadsize && v->info.max_waves >= 8)
+                 : (static_cast<uint32_t>(std::max<int>(0, v->info.max_waves)) >= compiler->info->max_waves));
         if (!already_max_occ) {
             nir_shader *fb_nir = pre_f2f32_phi_nir;
             pre_f2f32_phi_nir = nullptr;
@@ -12099,7 +12109,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // or dropped wavesize/occupancy, recompile from pre_lsr_unroll_nir and adopt when better.
     if (pre_lsr_unroll_nir) {
         const bool already_max_occ =
-            (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
+            v->pvtmem_size == 0u &&
+            (hw_supports_double_wave
+                 ? (v->info.double_threadsize && v->info.max_waves >= 8)
+                 : (static_cast<uint32_t>(std::max<int>(0, v->info.max_waves)) >= compiler->info->max_waves));
         if (!already_max_occ) {
             nir_shader *fb_nir = pre_lsr_unroll_nir;
             pre_lsr_unroll_nir = nullptr;
@@ -12711,7 +12724,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
     if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
     if (v->writes_psize)           refl.flags |= NM_AIR_REFL_WRITES_PSIZE;
-    if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+    if (v->pvtmem_per_wave) {
+        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+        if (v->pvtmem_size > 0u && FD_QUIRK(compiler->info, QCTDD10982019_double_pvtmem_size)) {
+            refl.flags |= NM_AIR_REFL_PVTMEM_DOUBLE_PER_WAVE;
+        }
+    }
     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;

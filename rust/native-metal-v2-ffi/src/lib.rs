@@ -21117,7 +21117,11 @@ mod tests {
         assert_eq!(prof.macrotile_mode, 1);
         assert_eq!(prof.scanout_width, 3392);
         assert_eq!(prof.scanout_height, 2400);
-        assert_eq!(prof.support_flags, gpu_support_flags::PROFILE_KNOWN);
+        assert_eq!(
+            prof.support_flags,
+            gpu_support_flags::PROFILE_KNOWN | gpu_support_flags::AIR_IR3
+        );
+        assert!(!prof.is_execution_ready());
 
         assert_eq!(
             nm_v2_gpu_profile_for_chip(ADRENO750_CHIP_ID, &mut prof),

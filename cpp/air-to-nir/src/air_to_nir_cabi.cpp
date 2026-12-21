@@ -267,8 +267,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
     const NmAirChipProfile *profile = nm_air_chip_profile_for_chip(chip_id);
-    // Contract 7: reject unknown chips and chips whose AIR->IR3 backend is not yet implemented
-    // (e.g. Adreno 830 / Gen8 during Phase 0).
+    // Contract 7: reject unknown chips and any chip without an enabled AIR->IR3 backend.
     if (!profile || !profile->air_ir3_supported) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -366,13 +365,16 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    if (ctx->ir3->gen >= 7) {
+    if (ctx->ir3->gen == 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
         // mismatched-size full->half forwarding into mad.f16 src2 after relative GPR loads
         // (`mov.u32u32 rX, r<a0.x+k>`, e.g. VideoToolbox VTMTSComputeFunction). Keep native
         // Gen7 delay_slots in `ir3` for 99%+ of shaders and selectively recompile FP16+relgpr
         // shaders with `ir3_safe` (non_alu=6, cat3_src2_read=0).
+        // Note: Gen8 (Adreno 830) natively uses conservative delay_slots (alu_to_alu=3,
+        // non_alu=6, cat3_src2_read=2) in Mesa ir3_compiler.c, so this selective retry is
+        // scoped to Gen7.
         ctx->ir3_safe->delay_slots.non_alu = 6;
         ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
         if (ctx->ir3_gfx_safe) {
@@ -383,6 +385,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             ctx->ir3_nosalu_safe->delay_slots.non_alu = 6;
             ctx->ir3_nosalu_safe->delay_slots.cat3_src2_read = 0;
         }
+    }
+    if (ctx->ir3->gen >= 7) {
         const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
         if (force_safe && force_safe[0] != '\0' && force_safe[0] != '0') {
             ctx->ir3->delay_slots.non_alu = 6;
@@ -396,9 +400,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
             }
         }
-        // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
+        // Keep hardware predt/predf predication disabled by default on Gen7+ (v276 verified
+        // 0% FPS gain on 3DMark WLE/SNL plus corruption & hang on SNL, and avoids A830
+        // QCTDD11183148_alias_pred risk during bringup); allow opt-in via NM_AIR_ENABLE_PREDICATION=1.
         const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
         if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
             ctx->ir3->has_predication = false;
@@ -410,8 +414,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         }
         // NativeMetal compiles VS and FS independently at MTLFunction time without
         // Turnip's link-time safe_constlen recompile fallback. Mesa defaults both
-        // max_const_geom and max_const_frag to 512, allowing greedy preamble/UBO
-        // promotion in large fragment shaders (e.g. QuartzCore fixed_frag_lph_cpf)
+        // max_const_geom and max_const_frag to 512 on Gen7 and Gen8, allowing greedy
+        // preamble/UBO promotion in large fragment shaders (e.g. QuartzCore fixed_frag_lph_cpf)
         // to consume all 512 vec4s and fail nm_air_link_vs_fs (eff_vs_cl + eff_fs_cl <= 512).
         // Partition the 512-vec4 shared graphics constant file statically (128 + 384 = 512).
         auto apply_gfx_const_partition = [](struct ir3_compiler *c) {

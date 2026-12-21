@@ -29,10 +29,11 @@ typedef struct NmAirChipProfile {
     uint32_t reg_size_vec4;              /* 96 vec4s per SP */
     uint32_t cs_shared_mem_bytes;        /* 32768 (32 KiB) */
     uint32_t fibers_per_sp;              /* A7xx: 128*2*16 = 4096, A8xx: 64*2*32 = 4096 */
+    uint32_t num_sp_cores;               /* 6 on A740 / A750 / A830 */
     uint32_t wave_granularity;           /* 2 */
-    uint8_t  air_ir3_supported;          /* 1 = A740/A750, 0 = A830 (Phase 0 Contract 7 gate) */
-    uint8_t  early_preamble_default;     /* 0 = A740, 1 = A750, 0 = A830 */
-    uint8_t  preamble_consts_default;    /* 0 = A740, 1 = A750, 0 = A830 */
+    uint8_t  air_ir3_supported;          /* 1 = A740/A750/A830 (Phase 1 Mesa 6faf5977) */
+    uint8_t  early_preamble_default;     /* 0 = A740, 1 = A750, 1 = A830 */
+    uint8_t  preamble_consts_default;    /* 0 = A740, 1 = A750, 1 = A830 */
     uint8_t  native_msaa_default;        /* 0 = A740, 1 = A750, 1 = A830 */
     uint8_t  supports_double_threadsize; /* 1 = A740/A750, 0 = A830 (dual-wave dispatch) */
     uint8_t  has_dual_wave_dispatch;     /* 0 = A740/A750, 1 = A830 */
@@ -47,6 +48,7 @@ static inline const NmAirChipProfile *nm_air_chip_profile_for_chip(uint32_t chip
         UINT32_C(96),
         UINT32_C(32768),
         UINT32_C(4096),
+        UINT32_C(6),
         UINT32_C(2),
         1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u,
     };
@@ -56,6 +58,7 @@ static inline const NmAirChipProfile *nm_air_chip_profile_for_chip(uint32_t chip
         UINT32_C(96),
         UINT32_C(32768),
         UINT32_C(4096),
+        UINT32_C(6),
         UINT32_C(2),
         1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u,
     };
@@ -65,8 +68,9 @@ static inline const NmAirChipProfile *nm_air_chip_profile_for_chip(uint32_t chip
         UINT32_C(96),
         UINT32_C(32768),
         UINT32_C(4096),
+        UINT32_C(6),
         UINT32_C(2),
-        0u, 0u, 0u, 1u, 0u, 1u, 1u, 0u,
+        1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u,
     };
     switch (chip_id) {
         case NM_AIR_CHIP_ADRENO_740:
@@ -78,6 +82,49 @@ static inline const NmAirChipProfile *nm_air_chip_profile_for_chip(uint32_t chip
         default:
             return NULL;
     }
+}
+
+/* Compute exact Mesa 6faf5977 per-fiber, per-SP, and total private-memory layout for chip_id
+ * (tu_shader.cc:3178-3187 / ir3_gallium.c:623-631), including QCTDD10982019 per-wave doubling
+ * on Adreno 830 (a8xx_gen1). Returns 1 on success, 0 on unknown chip or hardware bitfield overflow. */
+static inline int nm_air_compute_pvtmem_layout(uint32_t chip_id,
+                                               uint32_t raw_pvtmem_bytes,
+                                               uint32_t pvtmem_per_wave,
+                                               uint32_t *out_per_fiber_bytes,
+                                               uint32_t *out_per_sp_bytes,
+                                               uint64_t *out_total_bytes) {
+    const NmAirChipProfile *prof = nm_air_chip_profile_for_chip(chip_id);
+    if (!prof) return 0;
+    if (raw_pvtmem_bytes == 0u) {
+        if (out_per_fiber_bytes) *out_per_fiber_bytes = 0u;
+        if (out_per_sp_bytes) *out_per_sp_bytes = 0u;
+        if (out_total_bytes) *out_total_bytes = 0u;
+        return 1;
+    }
+    if (raw_pvtmem_bytes > (UINT32_C(0xFF) << 9u)) return 0;
+    const uint32_t aligned = (raw_pvtmem_bytes + UINT32_C(511)) & ~UINT32_C(511);
+    uint32_t per_fiber = UINT32_C(512);
+    while (per_fiber < aligned && per_fiber < (UINT32_C(0xFF) << 9u)) {
+        per_fiber <<= 1u;
+    }
+    if (per_fiber < aligned || (per_fiber & UINT32_C(511)) != 0u || (per_fiber >> 9u) > UINT32_C(0xFF)) {
+        return 0;
+    }
+    uint64_t per_sp64 = (((uint64_t)per_fiber * (uint64_t)prof->fibers_per_sp) + UINT64_C(4095)) &
+                        ~UINT64_C(4095);
+    if (pvtmem_per_wave && prof->pvtmem_double_per_wave) {
+        per_sp64 <<= 1u;
+    }
+    if (per_sp64 == 0u || per_sp64 > UINT32_MAX ||
+        (per_sp64 >> 12u) > UINT64_C(0x3FFFF) || (per_sp64 >> 11u) > UINT64_C(0x7FFFF)) {
+        return 0;
+    }
+    const uint32_t per_sp = (uint32_t)per_sp64;
+    const uint64_t total = (uint64_t)per_sp * (uint64_t)prof->num_sp_cores;
+    if (out_per_fiber_bytes) *out_per_fiber_bytes = per_fiber;
+    if (out_per_sp_bytes) *out_per_sp_bytes = per_sp;
+    if (out_total_bytes) *out_total_bytes = total;
+    return 1;
 }
 
 typedef struct NmAirCompiler NmAirCompiler;
@@ -154,6 +201,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_PVTMEM_DOUBLE_PER_WAVE = 1u << 29, /* QCTDD10982019 (a8xx_gen1): double per-SP pvtmem in per-wave layout */
 };
 
 typedef enum NmAirBindingKind {

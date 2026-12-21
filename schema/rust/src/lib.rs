@@ -101,15 +101,18 @@ mod tests {
         assert_eq!(p830.scanout_height, 2400);
         assert_eq!(p830.scanout_refresh_hz, 120);
         assert_eq!(p830.scanout_row_align, 64);
+        assert!(p830.has_feature(gpu_feature_flags::EARLY_PREAMBLE_DEFAULT));
+        assert!(p830.has_feature(gpu_feature_flags::PREAMBLE_CONSTS_DEFAULT));
         assert!(p830.has_feature(gpu_feature_flags::DUAL_WAVE_DISPATCH));
         assert!(p830.has_feature(gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE));
         assert!(!p830.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT));
-        // Contract 7: A830 profile is known, but execution bits remain gated off in Phase 0.
+        // Contract 7 (Phase 1): A830 AIR->IR3 compilation is enabled, while PM4/XNU/GMEM/UBWC remain gated off.
         assert!(is_known_adreno_chip(ADRENO830_CHIP_ID));
         assert!(!is_supported_adreno_chip(ADRENO830_CHIP_ID));
-        assert!(!p830.supports_air_ir3());
+        assert!(p830.supports_air_ir3());
         assert!(!p830.supports_pm4_emit());
         assert!(!p830.supports_xnu_submit());
         assert!(!p830.supports_gmem_plan());
+        assert!(!p830.supports(gpu_support_flags::UBWC_DIRECT));
     }
 }
