@@ -12,20 +12,21 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
+    access_flags, as_bytes, device_flags, direct, manifest_flags, method, params_flags, status_page,
     NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
-    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
-    NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitAccessLegacy,
-    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
-    NativeAdrenoAbiSurfaceGenQuery,
-    NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
-    NativeAdrenoSharedStatus, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
-    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
-    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
-    NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_VERSION,
-    NATIVE_ADRENO_HANDOFF_BASE, NGP_BGRX8888, NGP_METHOD_MODE, NGP_VERSION,
+    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiFencePage, NativeAdrenoAbiParams,
+    NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
+    NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitManifest,
+    NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+    NativeAdrenoAbiSurfaceGenQuery, NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp,
+    NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES,
+    NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES, NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES,
+    NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE, NGP_BGRX8888, NGP_METHOD_MODE,
+    NGP_VERSION,
 };
 use crate::XnuAdrenoError;
 
@@ -137,6 +138,15 @@ pub trait XnuAdrenoTransport: Send {
 
     /// Unmaps a previously mapped shared status page.
     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
+
+    /// Maps the read-only `'FNC1'` retired-fence page (`0x464E`, ABI v2) served by the direct
+    /// `Sm8750Gpu` kext. Returns `None` on tunnel kernels or when unsupported.
+    fn map_fence_page(&mut self) -> Option<*const NativeAdrenoAbiFencePage> {
+        None
+    }
+
+    /// Unmaps a previously mapped `'FNC1'` retired-fence page.
+    fn unmap_fence_page(&mut self, _ptr: *const NativeAdrenoAbiFencePage) {}
 }
 
 // ============================================================================
@@ -164,6 +174,7 @@ pub mod iokit {
 
     const KERN_SUCCESS: KernReturn = 0;
     const K_IO_MAP_ANYWHERE: u32 = 1;
+    const K_IO_MAP_READ_ONLY: u32 = 0x1000;
 
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
@@ -796,6 +807,71 @@ pub mod iokit {
                 }
             }
         }
+
+        fn map_fence_page(&mut self) -> Option<*const NativeAdrenoAbiFencePage> {
+            if !matches!(self.channel, TransportChannel::Direct) || self.connect == 0 {
+                return None;
+            }
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    self.connect,
+                    direct::fence_page::MEMORY_TYPE,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE | K_IO_MAP_READ_ONLY,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 {
+                return None;
+            }
+            if (size as usize) < size_of::<NativeAdrenoAbiFencePage>() {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        direct::fence_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            let ptr = addr as *const NativeAdrenoAbiFencePage;
+            let (magic, version) = unsafe {
+                let magic = (&*(&(*ptr).magic as *const u32 as *const core::sync::atomic::AtomicU32))
+                    .load(Ordering::Acquire);
+                let version = (&*(&(*ptr).version as *const u32 as *const core::sync::atomic::AtomicU32))
+                    .load(Ordering::Acquire);
+                (magic, version)
+            };
+            if magic != direct::fence_page::MAGIC || version != direct::fence_page::VERSION {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        direct::fence_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            Some(ptr)
+        }
+
+        fn unmap_fence_page(&mut self, ptr: *const NativeAdrenoAbiFencePage) {
+            if !ptr.is_null() && self.connect != 0 {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        direct::fence_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        ptr as MachVmAddress,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -865,6 +941,8 @@ pub struct MockXnuTransport {
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
+    pub fence_page_box: Box<NativeAdrenoAbiFencePage>,
+    pub enable_mock_fence_page: bool,
 }
 
 impl Default for MockXnuTransport {
@@ -881,6 +959,14 @@ impl Default for MockXnuTransport {
             suspends: 0,
             recovery_epoch: 0,
             reserved: [0; 5],
+        });
+        let fp = Box::new(NativeAdrenoAbiFencePage {
+            magic: direct::fence_page::MAGIC,
+            version: direct::fence_page::VERSION,
+            retired: 0,
+            flags: 0,
+            epoch: 1,
+            reserved: 0,
         });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
@@ -920,6 +1006,8 @@ impl Default for MockXnuTransport {
             last_submitted_buffers: Vec::new(),
             status_page_box: sp,
             auto_retire_status_page: true,
+            fence_page_box: fp,
+            enable_mock_fence_page: true,
         }
     }
 }
@@ -956,6 +1044,12 @@ impl MockXnuTransport {
 
     pub fn bo_bytes(&self, handle: u64) -> Option<&[u8]> {
         self.bos.get(&handle).map(|b| b.backing.as_slice())
+    }
+
+    pub fn publish_mock_fence_page(&mut self, retired: u32, flags: u32, epoch: u32) {
+        self.fence_page_box.retired = retired;
+        self.fence_page_box.flags = flags;
+        self.fence_page_box.epoch = epoch;
     }
 
     pub fn publish_mock_status_page(
@@ -1327,6 +1421,7 @@ impl MockXnuTransport {
                     let su = self.status_page_box.suspends;
                     if self.auto_retire_status_page {
                         self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                        self.fence_page_box.retired = f32v;
                     } else {
                         let gr = self.status_page_box.global_retired;
                         let rr = self.status_page_box.ring_retired;
@@ -1429,6 +1524,7 @@ impl MockXnuTransport {
                     let su = self.status_page_box.suspends;
                     if self.auto_retire_status_page {
                         self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                        self.fence_page_box.retired = f32v;
                     } else {
                         let gr = self.status_page_box.global_retired;
                         let rr = self.status_page_box.ring_retired;
@@ -1533,6 +1629,7 @@ impl MockXnuTransport {
                     let su = self.status_page_box.suspends;
                     if self.auto_retire_status_page {
                         self.publish_mock_status_page(flags, f32v, f32v, [f32v, 0], fe, su);
+                        self.fence_page_box.retired = f32v;
                     } else {
                         let gr = self.status_page_box.global_retired;
                         let rr = self.status_page_box.ring_retired;
@@ -1650,6 +1747,14 @@ impl XnuAdrenoTransport for MockXnuTransport {
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
         if !self.direct_abi && (self.params_flags & params_flags::STATUS_PAGE) != 0 {
             Some(&*self.status_page_box as *const NativeAdrenoSharedStatus)
+        } else {
+            None
+        }
+    }
+
+    fn map_fence_page(&mut self) -> Option<*const NativeAdrenoAbiFencePage> {
+        if self.direct_abi && self.enable_mock_fence_page {
+            Some(&*self.fence_page_box as *const NativeAdrenoAbiFencePage)
         } else {
             None
         }
