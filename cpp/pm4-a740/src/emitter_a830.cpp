@@ -1679,7 +1679,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         const auto &ds = rp.depth_stencil;
                         const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
                         NmA830LrzLayout lrz_lay{};
-                        if (nm_a830_compute_lrz_layout(rp.render_width, rp.render_height, samples, 1u, &lrz_lay) == NM_EMIT_OK &&
+                        // Binning-pass LRZ populates depth from all draws in the pass (including draws
+                        // after an occlusion-query draw), which would early-reject earlier OQ draws during
+                        // tile replay and under-count ZPASS_DONE. Disable LRZ whenever OQ is active in the pass.
+                        if (pass_oq.slots.empty() &&
+                            nm_a830_compute_lrz_layout(rp.render_width, rp.render_height, samples, 1u, &lrz_lay) == NM_EMIT_OK &&
                             lrz_lay.fc_fully_covered != 0u) {
                             if (limits.lrz_tracker != nullptr &&
                                 limits.lrz_tracker->slot_bytes >= lrz_lay.lrz_total_size) {

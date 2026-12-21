@@ -2819,6 +2819,201 @@ void test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(const char *rd_gmem_path) {
                 total.cp_cond_reg_exec_count, total.cp_blit_count);
 }
 
+void test_gmem_a830_oq_disables_lrz() {
+    // Regression test for live Adreno 830 silicon behavior:
+    // In GMEM binning mode, the binning pass writes depth for all draws in the pass into LRZ,
+    // which would early-reject fragments of an earlier OQ-counted draw during tile replay and
+    // under-count ZPASS_DONE. Verify LRZ is disabled (and any cached tracker slot invalidated)
+    // whenever a GMEM pass has active occlusion queries, while remaining enabled without OQ.
+    constexpr uint64_t kGen = 41ULL;
+    NmA740Tiled63Layout d_lay{};
+    assert(nm_a740_compute_tiled63_layout(1056u, 768u, NM_FMT_DEPTH32_FLOAT, 4u, 1u, &d_lay) == NM_EMIT_OK);
+    NmA740Tiled63Layout c_lay{};
+    assert(nm_a740_compute_tiled63_layout(1056u, 768u, NM_FMT_RGBA8_UNORM, 4u, 1u, &c_lay) == NM_EMIT_OK);
+
+    NmRenderPassBeginPayload rp{};
+    rp.color_count = 1u;
+    rp.has_depth_stencil = 1u;
+    rp.render_width = 1056u;
+    rp.render_height = 768u;
+    rp.sample_count = 4u;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.colors[0].va = 0x160000000ULL;
+    rp.colors[0].width = 1056u;
+    rp.colors[0].height = 768u;
+    rp.colors[0].stride_bytes = c_lay.pixel_pitch;
+    rp.colors[0].size_bytes = c_lay.layer_size;
+    rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+    rp.colors[0].sample_count = 4u;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_DONT_CARE;
+    rp.depth_stencil.va = 0x164000000ULL;
+    rp.depth_stencil.width = 1056u;
+    rp.depth_stencil.height = 768u;
+    rp.depth_stencil.stride_bytes = d_lay.pixel_pitch;
+    rp.depth_stencil.size_bytes = d_lay.layer_size;
+    rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+    rp.depth_stencil.sample_count = 4u;
+    rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = 0x168000000ULL;
+    pso.vs_instrlen = 2u;
+    pso.vs_constlen_vec4s = 4u;
+    pso.vs_full_regs = 2u;
+    pso.vs_branchstack = 1u;
+    pso.fs_va = 0x168010000ULL;
+    pso.fs_instrlen = 2u;
+    pso.fs_constlen_vec4s = 4u;
+    pso.fs_full_regs = 2u;
+    pso.fs_branchstack = 1u;
+    pso.vfd_vertex_regid = 0x00u;
+    pso.vfd_instance_regid = 0xFCu;
+    pso.pos_loc = 0u;
+    pso.psize_loc = 255u;
+    pso.vs_out_count = 1u;
+    pso.vpc_stride = 4u;
+    pso.ps_ij_persp_pixel_regid = 0xFCu;
+    pso.ps_output_regid = 0x00u;
+    pso.mrt0_format = NM_FMT_RGBA8_UNORM;
+    pso.sample_count = 4u;
+    pso.color_write_mask = 0xFu;
+
+    NmViewportScissorPayload vp{};
+    vp.width = 1056.0f;
+    vp.height = 768.0f;
+    vp.znear = 0.0f;
+    vp.zfar = 1.0f;
+    vp.scissor_w = 1056u;
+    vp.scissor_h = 768u;
+    vp.viewport_count = 1u;
+
+    NmDepthStencilPayload ds{};
+    ds.depth_test_enable = 1u;
+    ds.depth_write_enable = 1u;
+    ds.depth_compare_func = NM_COMPARE_LESS;
+
+    auto run_case = [&](bool with_oq, bool *out_saw_lrz, uint8_t *out_slot_valid) {
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.inline_args[1] = 1u;
+        if (with_oq) {
+            bp.inline_args[3] = 0x16C000000ULL;
+            bp.inline_args[4] = 64ULL;
+        }
+        append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+        cmds.push_back(bp);
+
+        NmCommandRecord sp{};
+        sp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        sp.pass_id = 1u;
+        append_payload(pl, &pso, sizeof(pso), &sp.payload_offset, &sp.payload_bytes);
+        cmds.push_back(sp);
+
+        NmCommandRecord sv{};
+        sv.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        sv.pass_id = 1u;
+        append_payload(pl, &vp, sizeof(vp), &sv.payload_offset, &sv.payload_bytes);
+        cmds.push_back(sv);
+
+        NmCommandRecord sd{};
+        sd.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+        sd.pass_id = 1u;
+        append_payload(pl, &ds, sizeof(ds), &sd.payload_offset, &sd.payload_bytes);
+        cmds.push_back(sd);
+
+        if (with_oq) {
+            NmCommandRecord oq_on{};
+            oq_on.opcode = NM_CMD_SET_VISIBILITY_RESULT;
+            oq_on.pass_id = 1u;
+            oq_on.inline_args[0] = NM_VISIBILITY_RESULT_COUNTING;
+            oq_on.inline_args[1] = 0ULL;
+            cmds.push_back(oq_on);
+        }
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.pass_id = 1u;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = 6ULL << 32u;
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+        if (with_oq) {
+            NmCommandRecord oq_off{};
+            oq_off.opcode = NM_CMD_SET_VISIBILITY_RESULT;
+            oq_off.pass_id = 1u;
+            oq_off.inline_args[0] = NM_VISIBILITY_RESULT_DISABLED;
+            cmds.push_back(oq_off);
+            cmds.push_back(dr);
+        }
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+
+        NmPm4LrzTracker tracker{};
+        tracker.slot_bytes = 512u * 1024u;
+        // Pre-seed slot 0 with depth_stencil.va to verify OQ invalidates stale cross-pass LRZ.
+        tracker.slots[0].valid = 1u;
+        tracker.slots[0].depth_va = rp.depth_stencil.va;
+        tracker.slots[0].lrz_buf_va = 0x170000000ULL;
+        tracker.slots[0].width = rp.render_width;
+        tracker.slots[0].height = rp.render_height;
+        tracker.slots[0].pixel_format = rp.depth_stencil.pixel_format;
+
+        NmPm4EmitConfig cfg{};
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.max_dwords_per_ib = 32768u;
+        cfg.lrz_scratch_va = 0x170000000ULL;
+        cfg.lrz_scratch_bytes = 4u * 1024u * 1024u;
+        cfg.lrz_tracker = &tracker;
+        cfg.vsc_bo_va = 0x180000000ULL;
+        cfg.vsc_bo_bytes = NM_A830_VSC_MIN_BO_BYTES;
+
+        NmPm4OqConfig oq_cfg{};
+        oq_cfg.scratch_va = 0x190000000ULL;
+        oq_cfg.scratch_bytes = 1024u;
+
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch_with_oq(batch.data(), batch.size(), kGen, &cfg, &oq_cfg, &res) ==
+               NM_EMIT_OK);
+        bool saw_lrz = false;
+        for (uint32_t s = 0u; s < res.segment_count; ++s) {
+            const ScanStats ss =
+                scan_a830_ib_stream(res.words + res.segments[s].word_offset, res.segments[s].word_count);
+            assert(!ss.saw_a7xx_v2_reg_bug);
+            saw_lrz |= ss.saw_gras_lrz_slice_pitch;
+        }
+        *out_saw_lrz = saw_lrz;
+        *out_slot_valid = tracker.slots[0].valid;
+        nm_pm4_a740_result_free(&res);
+    };
+
+    bool saw_lrz_with_oq = true;
+    uint8_t slot_valid_with_oq = 1u;
+    run_case(true, &saw_lrz_with_oq, &slot_valid_with_oq);
+    assert(!saw_lrz_with_oq);
+    assert(slot_valid_with_oq == 0u);
+
+    bool saw_lrz_no_oq = false;
+    uint8_t slot_valid_no_oq = 0u;
+    run_case(false, &saw_lrz_no_oq, &slot_valid_no_oq);
+    assert(saw_lrz_no_oq);
+    assert(slot_valid_no_oq == 1u);
+
+    std::printf("PASS: test_gmem_a830_oq_disables_lrz (OQ disables GMEM binning LRZ & invalidates tracker; non-OQ enables LRZ)\n");
+}
+
 void test_ubwc5_a830_layout_matrix() {
     NmA830Ubwc5Config cfg{};
     nm_a830_ubwc5_default_config(&cfg);
@@ -3507,6 +3702,7 @@ int main(int argc, char **argv) {
     test_contract7_and_negative_validation();
     test_gmem_a830_planner_vsc_and_lrz();
     test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(rd_gmem);
+    test_gmem_a830_oq_disables_lrz();
     test_ubwc5_a830_layout_matrix();
     test_ubwc5_a830_full_and_export_rd(rd_ubwc);
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B Gen8 assertions passed)\n");
