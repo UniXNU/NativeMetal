@@ -5892,6 +5892,55 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+static void test_phase0_adreno830_gpu_profile_and_device_metadata(id<MTLDevice> dev) {
+    // 1. Verify Rust FFI nm_v2_gpu_profile_for_chip bridge returns exact frozen A740/A750/A830 tables.
+    NmGpuProfile p740{}, p750{}, p830{}, pBad{};
+    assert(nm_v2_gpu_profile_for_chip(NM_ADRENO740_CHIP_ID, &p740) == NM_V2_OK);
+    assert(nm_v2_gpu_profile_for_chip(NM_ADRENO750_CHIP_ID, &p750) == NM_V2_OK);
+    assert(nm_v2_gpu_profile_for_chip(NM_ADRENO830_CHIP_ID, &p830) == NM_V2_OK);
+    assert(nm_v2_gpu_profile_for_chip(0xDEADBEEFu, &pBad) == NM_V2_ERR_UNSUPPORTED);
+    assert(p740.gpu_gen == NM_GPU_GEN_A7XX && p740.gmem_usable_bytes == NM_ADRENO740_GMEM_USABLE_BYTES);
+    assert(p750.gpu_gen == NM_GPU_GEN_A7XX && p750.gmem_usable_bytes == NM_ADRENO750_GMEM_USABLE_BYTES);
+    assert(p830.chip_id == NM_ADRENO830_CHIP_ID && p830.gpu_gen == NM_GPU_GEN_A8XX);
+    assert(p830.gmem_base == NM_ADRENO830_GMEM_BASE && p830.gmem_total_bytes == NM_ADRENO830_GMEM_BYTES);
+    assert(p830.gmem_usable_bytes == NM_ADRENO830_GMEM_USABLE_BYTES);
+    assert(p830.ubwc_version == 5u && p830.highest_bank_bit == 16u && p830.num_slices == 3u && p830.num_ccu == 6u);
+    assert(p830.scanout_width == NM_ADRENO830_SCANOUT_WIDTH && p830.scanout_height == NM_ADRENO830_SCANOUT_HEIGHT);
+    assert(p830.support_flags == NM_GPU_SUPPORT_PROFILE_KNOWN);
+    assert(!nm_gpu_profile_supports(&p830, NM_GPU_SUPPORT_EXECUTION_READY));
+
+    // 2. Verify ObjC device metadata & profile-driven feature flags for Adreno 830 without affecting A740/A750.
+    const char *origSS = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    const std::string savedSS = origSS ? std::string(origSS) : std::string();
+    const bool hadSS = (origSS != nullptr);
+    const char *origSP = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
+    const std::string savedSP = origSP ? std::string(origSP) : std::string();
+    const bool hadSP = (origSP != nullptr);
+    const uint32_t origChip = nm_v2_host_test_set_chip_id(dev, NM_ADRENO830_CHIP_ID);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+
+    SEL prodSel = sel_registerName("productName");
+    SEL famSel = sel_registerName("familyName");
+    NSString *prod = ((NSString *(*)(id, SEL))objc_msgSend)(dev, prodSel);
+    NSString *fam = ((NSString *(*)(id, SEL))objc_msgSend)(dev, famSel);
+    assert([dev.name isEqualToString:@"Qualcomm Adreno 830 (NativeMetal V2)"]);
+    assert([prod isEqualToString:@"Qualcomm Adreno 830"]);
+    assert([fam isEqualToString:@"Adreno830"]);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == YES);
+    const uint32_t a830VsFlags = nm_v2_host_test_air_compile_flags(dev, NO, 1u);
+    assert((a830VsFlags & NM_AIR_FLAG_SINGLE_SAMPLE) == 0u);
+    assert((a830VsFlags & NM_AIR_FLAG_ALLOW_FP16) != 0u);
+
+    // Restore original chip_id & env vars so subsequent tests observe default A740 state.
+    (void)nm_v2_host_test_set_chip_id(dev, origChip);
+    if (hadSS) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedSS.c_str(), 1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    if (hadSP) setenv("NATIVE_METAL_SCHEDULED_PRESENT", savedSP.c_str(), 1);
+    else unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+    printf("PASS: Phase 0 Adreno 830 FFI profile bridge + ObjC device metadata and profile flags\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5911,6 +5960,7 @@ int main() {
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);
+        NMV2_RUN_TEST(test_phase0_adreno830_gpu_profile_and_device_metadata, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);

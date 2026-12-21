@@ -1129,16 +1129,22 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
     return sDisabled;
 }
 
+static inline const NmGpuProfile *nm_v2_gpu_profile(uint32_t chipId) {
+    return nm_gpu_profile_for_chip_or_default(chipId ? chipId : NM_ADRENO740_CHIP_ID);
+}
+static inline BOOL nm_v2_chip_has_feature(uint32_t chipId, uint32_t flag) {
+    return nm_gpu_profile_has_feature(nm_v2_gpu_profile(chipId), flag) ? YES : NO;
+}
+
 // R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
-// where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
+// Otherwise driven by NM_GPU_FEAT_NATIVE_MSAA_DEFAULT in NmGpuProfile (A740: YES, A750/A830: NO).
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     if (env != nullptr && env[0] != '\0') {
         return (strcmp(env, "0") != 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
+    return nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_NATIVE_MSAA_DEFAULT) ? NO : YES;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
@@ -1152,7 +1158,8 @@ static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
                                                          uint32_t chipId,
                                                          uint32_t *outFg,
                                                          uint32_t *outBg) {
-    if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
+    const BOOL lowClientDefault = nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_CLIENT_LOW_PRIORITY_DEFAULT);
+    if (outFg) *outFg = isCompositor ? 0u : (lowClientDefault ? 2u : 1u);
     if (outBg) *outBg = isCompositor ? 0u : 3u;
 }
 static inline void nm_v2_default_gpu_priorities(bool isCompositor,
@@ -1199,7 +1206,7 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
         return NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT);
 }
 static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
     return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
@@ -1208,8 +1215,7 @@ static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
 // Explicit NATIVE_METAL_DISABLE_IOS_FEATURE_SETS ("0" -> YES, non-"0" -> NO) or
 // NATIVE_METAL_ENABLE_IOS_FEATURE_SETS ("0" -> NO, non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 750 (v155 validated baseline) and on iOS/iPadOS (TARGET_OS_IOS),
-// and default NO on macOS Adreno 740 (matching API_UNAVAILABLE(macos) on real macOS GPUs).
+// Otherwise driven by NM_GPU_FEAT_IOS_FEATURE_SETS_DEFAULT in NmGpuProfile (and TARGET_OS_IOS).
 static inline BOOL nm_v2_ios_feature_sets_enabled(uint32_t chipId) {
     const char *dis = getenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
     if (dis != nullptr && dis[0] != '\0') {
@@ -1219,7 +1225,7 @@ static inline BOOL nm_v2_ios_feature_sets_enabled(uint32_t chipId) {
     if (en != nullptr && en[0] != '\0') {
         return (strcmp(en, "0") != 0) ? YES : NO;
     }
-    if (chipId == NM_ADRENO750_CHIP_ID) {
+    if (nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_IOS_FEATURE_SETS_DEFAULT)) {
         return YES;
     }
 #if defined(TARGET_OS_IOS) && TARGET_OS_IOS
@@ -1238,15 +1244,13 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 
 // Chip-aware Shared-RT UBWC 4.0 policy:
 // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
-// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
-// use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
-// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+// Otherwise driven by NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT in NmGpuProfile.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
 }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
@@ -17891,7 +17895,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)
+                       : nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_TILED63_MIPS_DEFAULT);
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -17936,7 +17941,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") != 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)
+                       : nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SMALL_CS_TILE63_DEFAULT);
 }
 
 static inline uint32_t nm_v2_compute_use_res_flag(void) {
@@ -17998,10 +18004,13 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
     const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
     const BOOL isCpuAccessibleMode = nm_v2_cpu_accessible_storage(desc.storageMode);
+    const BOOL allowSharedStorageUbwc =
+        nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
     const BOOL sharedRtAllowed =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
-         ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage) : isRt));
-    if (mips == 1 && slices == 1 &&
+         (allowSharedStorageUbwc ? (isRt || isStorage) : isRt));
+    if (nm_gpu_profile_supports(nm_v2_gpu_profile(chipId), NM_GPU_SUPPORT_UBWC_DIRECT) &&
+        mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||
          desc.textureType == MTLTextureType2DArray ||
@@ -30562,8 +30571,10 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0)
         // on Adreno 740; avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1.
         // Keep Adreno 750 on validated flush=1, inv=1.
-        const BOOL isA750Sync = (nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_ADRENO750_CHIP_ID);
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, (isA750Sync || sDisableSyncResNoInv) ? 1u : 0u);
+        const BOOL strictSyncInv = nm_v2_chip_has_feature(
+            nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)),
+            NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV);
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, (strictSyncInv || sDisableSyncResNoInv) ? 1u : 0u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
@@ -35076,8 +35087,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
-    const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
+    const BOOL reemitConstsOnBindless =
+        constDevSt && nm_v2_chip_has_feature(nm_v2_state_chip_id(constDevSt),
+                                             NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS);
+    const BOOL needConstsUpload =
+        nm_v2_disable_bindless_skip() || pipelineJustChanged || (reemitConstsOnBindless && needCsBindless);
 
     uint32_t dpWords[16] = {};
     uint32_t dpVec4 = 0u;
@@ -37637,8 +37651,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }();
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
     NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
-    if (pipelineJustChanged || (sReemitConstsOnBindless && isA750 && emittedBindless)) {
+    const BOOL reemitConstsChip =
+        constDevSt && nm_v2_chip_has_feature(nm_v2_state_chip_id(constDevSt),
+                                             NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS);
+    if (pipelineJustChanged || (sReemitConstsOnBindless && reemitConstsChip && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
             bnd.vs_ubo_idx = (uint32_t)_pipeline->_vsConstsUboIdx;
@@ -39526,10 +39542,11 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (NSString *)name {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
-        ? @"Qualcomm Adreno 750 (NativeMetal V2)"
-        : @"Qualcomm Adreno 740 (NativeMetal V2)";
+    switch (nm_v2_state_chip_id(nm_v2_state(self))) {
+        case NM_ADRENO750_CHIP_ID: return @"Qualcomm Adreno 750 (NativeMetal V2)";
+        case NM_ADRENO830_CHIP_ID: return @"Qualcomm Adreno 830 (NativeMetal V2)";
+        default:                   return @"Qualcomm Adreno 740 (NativeMetal V2)";
+    }
 }
 - (uint64_t)registryID {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -39574,10 +39591,11 @@ static inline Class nm_v2_device_superclass(void) {
 // MTLCompilerService XPC compiles live MSL -> AIR bitcode cleanly without m2v (#197).
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
-        ? @"Qualcomm Adreno 750"
-        : @"Qualcomm Adreno 740";
+    switch (nm_v2_state_chip_id(nm_v2_state(self))) {
+        case NM_ADRENO750_CHIP_ID: return @"Qualcomm Adreno 750";
+        case NM_ADRENO830_CHIP_ID: return @"Qualcomm Adreno 830";
+        default:                   return @"Qualcomm Adreno 740";
+    }
 }
 - (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
 - (id)newGLDrawable {
@@ -39601,8 +39619,11 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
-    NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
+    switch (nm_v2_state_chip_id(nm_v2_state(self))) {
+        case NM_ADRENO750_CHIP_ID: return @"Adreno750";
+        case NM_ADRENO830_CHIP_ID: return @"Adreno830";
+        default:                   return @"Adreno740";
+    }
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
 #if TARGET_OS_OSX
@@ -39895,7 +39916,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)gpuCoreCount {
     NMV2DeviceState *st = nm_v2_state(self);
     if (st && st->_devInfo.gpu_core_count) return st->_devInfo.gpu_core_count;
-    if (st && st->_devInfo.chip_id == 0x43050C01u) return 12; // Adreno X1-85 (6 SPs / 12 Apple-equivalent GPU cores)
+    const uint32_t chipId = nm_v2_state_chip_id(st);
+    if (chipId == 0x43050C01u) return 12; // Adreno X1-85 (6 SPs / 12 Apple-equivalent GPU cores)
+    if (nm_v2_gpu_profile(chipId)->gpu_gen >= NM_GPU_GEN_A8XX) return 12; // Adreno 830 (3 slices / 6 SPs / 12 cores)
     return 8;
 }
 - (uint64_t)recommendedMaxWorkingSetSize {
@@ -40661,7 +40684,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         return nil;
     }
     const uint32_t chipId = nm_v2_state_chip_id(st);
-    const BOOL isA750 = (chipId == NM_ADRENO750_CHIP_ID);
+    const NmGpuProfile *chipProf = nm_v2_gpu_profile(chipId);
+    const BOOL sharedRtUbwcDefault = nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
+    const BOOL ubwcDirectSupported = nm_gpu_profile_supports(chipProf, NM_GPU_SUPPORT_UBWC_DIRECT) != 0;
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
 
     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
@@ -40819,7 +40844,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
     const BOOL isSharedSrTiled =
-        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        (sharedRtUbwcDefault && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
@@ -40848,6 +40873,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
+        ubwcDirectSupported &&
         !sDisableUbwc &&
         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
@@ -40855,7 +40881,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
          is3dUbwc ||
          (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
-          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
+          (sharedRtUbwcDefault || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
           !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
@@ -41662,7 +41688,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // Mark large shared render-target IOSurfaces write-combined on Adreno 740 (matching GL
     // drawables and iPadOS 27 sheng display surfaces) so GPU writes skip per-frame Submit/Complete
     // dc civac. Keep Adreno 750 on default cache mode (DPU UBWC4 companions request WC explicitly).
-    if (nm_v2_state_chip_id(nm_v2_state(self)) != NM_ADRENO750_CHIP_ID &&
+    if (nm_v2_chip_has_feature(nm_v2_state_chip_id(nm_v2_state(self)),
+                               NM_GPU_FEAT_SHARED_RT_IOSURFACE_WC) &&
         (desc.usage & MTLTextureUsageRenderTarget) != 0 &&
         (uint64_t)desc.width * (uint64_t)desc.height >= 262144ULL) {
         props[(id)kIOSurfaceCacheMode] = @(kIOMapWriteCombineCache);
@@ -47095,7 +47122,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_SDS");
         sDisableSds = (env != nullptr && env[0] == '1');
     });
-    const BOOL isA750Pso = (nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID);
+    const BOOL binningVsDefault =
+        nm_v2_chip_has_feature(nm_v2_state_chip_id(st), NM_GPU_FEAT_BINNING_VS_DEFAULT);
     uint32_t sdsWords[1024];
     uint32_t sdsWritten = 0u;
     if (!sDisableSds) {
@@ -47118,7 +47146,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_BINNING_VS");
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
-    if (isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    if (binningVsDefault && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -47342,7 +47370,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
-    if (isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+    if (binningVsDefault && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
         binTpl.fs_flags = 0u;
         binTpl.ps_sysval_regs = 0u;
