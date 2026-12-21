@@ -508,11 +508,12 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
                    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
                    NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
                    NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
-        /* Contract 7 (Phase 2): AIR->IR3, Gen8 Compute/2D Blit PM4, and Sm8750Gpu XNU submit
-         * verified via Mesa 6faf5977 cffdump and live OPD2413 SHA-256 hardware smoke; 3D PM4,
-         * GMEM, UBWC 5.0 direct, and full desktop execution remain gated off for Phases 3-5. */
+        /* Contract 7 (Phase 3): AIR->IR3, Gen8 Compute/2D Blit + Sysmem 3D PM4, and Sm8750Gpu
+         * XNU submit verified via Mesa 6faf5977 cffdump and live OPD2413 SHA-256 hardware smoke;
+         * 12 MiB GMEM binning and UBWC 5.0 direct surfaces remain gated off for Phase 4. */
         (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 |
-                   NM_GPU_SUPPORT_PM4_COMPUTE_BLIT | NM_GPU_SUPPORT_XNU_SUBMIT),
+                   NM_GPU_SUPPORT_PM4_EMIT | NM_GPU_SUPPORT_PM4_COMPUTE_BLIT |
+                   NM_GPU_SUPPORT_XNU_SUBMIT),
     };
     switch (chip_id) {
         case NM_ADRENO740_CHIP_ID:

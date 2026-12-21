@@ -7710,17 +7710,17 @@ mod tests {
         assert_eq!(b750.gpu_profile().chip_id, ADRENO750_CHIP_ID);
         assert_eq!(b750.gpu_profile().gmem_usable_bytes, 0x002A_C000);
 
-        // Phase 2: Adreno 830 (0x44050001) XNU submit gate is open via Sm8750Gpu direct ABI,
-        // while 3D PM4 / GMEM / UBWC 5.0 / execution_ready stay gated off for Phases 3-5.
+        // Phase 3: Adreno 830 (0x44050001) Compute/Blit + Sysmem 3D PM4 and XNU submit are
+        // verified on OPD2413; 12 MiB GMEM binning and UBWC 5.0 stay gated off for Phase 4.
         let b830 = XnuAdrenoBackend::new(MockXnuTransport::new_sm8750_direct(), 1).unwrap();
         assert_eq!(b830.gpu_profile().chip_id, ADRENO830_CHIP_ID);
         assert_eq!(b830.gpu_profile().gpu_gen, GpuGen::A8xx as u32);
         assert!(b830.is_direct_abi());
         assert!(b830.gpu_profile().supports_xnu_submit());
         assert!(b830.gpu_profile().supports_pm4_compute_blit());
-        assert!(!b830.gpu_profile().supports_pm4_emit());
+        assert!(b830.gpu_profile().supports_pm4_emit());
         assert!(!b830.gpu_profile().supports_gmem_plan());
-        assert!(!b830.gpu_profile().is_execution_ready());
+        assert!(b830.gpu_profile().is_execution_ready());
 
         let mut tr_unk = MockXnuTransport::default();
         tr_unk.chip_id_override = Some(0xDEAD_BEEF);

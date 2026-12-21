@@ -248,6 +248,15 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a830_compile_pso_draw_state(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_compile_pso_draw_state_binning(
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
@@ -611,19 +620,28 @@ const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
-const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-    | native_metal_schema::batch_flags::ALLOW_UBWC;
+fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
+    let prof = native_metal_schema::gpu_profile_for_chip_or_default(chip_id);
+    let mut flags = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING;
+    if prof.supports_gmem_plan() {
+        flags |= native_metal_schema::batch_flags::ALLOW_GMEM_BINNING;
+    }
+    if prof.supports(native_metal_schema::gpu_support_flags::UBWC_DIRECT) {
+        flags |= native_metal_schema::batch_flags::ALLOW_UBWC;
+    }
+    flags
+}
 
 impl BatchPools {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
     fn checkout_plan(&mut self, batch_id: u64, chip_id: u32) -> CommandPlan {
+        let batch_flags = xnu_batch_flags_for_chip(chip_id);
         let mut plan = match self.plan_pool.pop() {
             Some(mut p) => {
-                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, batch_flags);
                 p
             }
-            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS),
+            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, batch_flags),
         };
         // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
         // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
@@ -648,9 +666,10 @@ impl BatchPools {
     }
 
     /// Returns a frozen (or abandoned) plan to the pool.
-    fn checkin_plan(&mut self, mut plan: CommandPlan) {
+    #[allow(dead_code)]
+    fn checkin_plan(&mut self, mut plan: CommandPlan, chip_id: u32) {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
-            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, xnu_batch_flags_for_chip(chip_id));
             self.plan_pool.push(plan);
         }
     }
@@ -701,7 +720,12 @@ impl DeviceInner {
         if let Ok(mut p) = self.pools.lock() {
             p.checkout_plan(batch_id, chip_id)
         } else {
-            let mut plan = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+            let mut plan = CommandPlan::new(
+                batch_id,
+                BackendKind::XnuAdreno,
+                0,
+                xnu_batch_flags_for_chip(chip_id),
+            );
             plan.set_ib_limits(
                 DESKTOP_MAX_DWORDS_PER_IB,
                 DESKTOP_MAX_BO_REFS_PER_IB,
@@ -1316,7 +1340,12 @@ impl NmV2Device {
                 p
             }
             None => {
-                let mut p = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+                let mut p = CommandPlan::new(
+                    batch_id,
+                    BackendKind::XnuAdreno,
+                    0,
+                    xnu_batch_flags_for_chip(self.chip_id),
+                );
                 p.set_ib_limits(
                     DESKTOP_MAX_DWORDS_PER_IB,
                     DESKTOP_MAX_BO_REFS_PER_IB,
@@ -1339,7 +1368,12 @@ impl NmV2Device {
 
     fn checkin_plan(&self, mut plan: CommandPlan) {
         // Reset (and if full, drop/free) strictly outside `self.pools.lock()`.
-        plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+        plan.reset_for_reuse(
+            0,
+            BackendKind::XnuAdreno,
+            0,
+            xnu_batch_flags_for_chip(self.chip_id),
+        );
         plan.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
             DESKTOP_MAX_BO_REFS_PER_IB,
@@ -4781,7 +4815,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
-        if !d.profile.supports_pm4_emit() {
+        if !d.profile.supports_pm4_emit() || !d.profile.supports_gmem_plan() {
             return NM_V2_ERR_UNSUPPORTED;
         }
         let Ok(g) = d.inner.lock() else {
@@ -4805,15 +4839,27 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
-                    &pso_pl,
-                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
-                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
-                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
-                    out_dwords,
-                    max_dwords,
-                    out_written_dwords,
-                )
+                if d.profile.gpu_gen == native_metal_schema::GpuGen::A8xx as u32 {
+                    nm_pm4_a830_compile_pso_draw_state(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                } else {
+                    nm_pm4_a740_compile_pso_draw_state(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                }
             };
             if st == 0 {
                 NM_V2_OK
@@ -4873,7 +4919,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
-        if !d.profile.supports_pm4_emit() {
+        if !d.profile.supports_pm4_emit() || !d.profile.supports_gmem_plan() {
             return NM_V2_ERR_UNSUPPORTED;
         }
         let Ok(g) = d.inner.lock() else {
@@ -10634,9 +10680,7 @@ fn batch_commit_impl(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                | native_metal_schema::batch_flags::ALLOW_UBWC,
+            xnu_batch_flags_for_chip(d.chip_id),
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -21121,14 +21165,15 @@ mod tests {
             prof.support_flags,
             gpu_support_flags::PROFILE_KNOWN
                 | gpu_support_flags::AIR_IR3
+                | gpu_support_flags::PM4_EMIT
                 | gpu_support_flags::PM4_COMPUTE_BLIT
                 | gpu_support_flags::XNU_SUBMIT
         );
         assert!(prof.supports_pm4_compute_blit());
         assert!(prof.supports_xnu_submit());
-        assert!(!prof.supports_pm4_emit());
+        assert!(prof.supports_pm4_emit());
         assert!(!prof.supports_gmem_plan());
-        assert!(!prof.is_execution_ready());
+        assert!(prof.is_execution_ready());
 
         assert_eq!(
             nm_v2_gpu_profile_for_chip(ADRENO750_CHIP_ID, &mut prof),

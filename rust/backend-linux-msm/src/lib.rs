@@ -90,10 +90,10 @@ pub fn validate_msm_chip_support(chip_id: u32) -> Result<&'static NmGpuProfile, 
         chip_id,
         reason: "unknown Adreno chip_id",
     })?;
-    if !profile.supports_pm4_emit() {
+    if !profile.supports_pm4_emit() || profile.gpu_gen != native_metal_schema::GpuGen::A7xx as u32 {
         return Err(LinuxMsmError::UnsupportedChip {
             chip_id,
-            reason: "GPU profile known, but Linux MSM PM4 execution is not yet implemented for this generation",
+            reason: "GPU profile known, but Linux MSM PM4 execution is not yet verified for this generation",
         });
     }
     Ok(profile)
@@ -965,7 +965,9 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
         let profile = chip_id.and_then(|v| gpu_profile_for_chip(v as u32));
         let chip_gen = profile.map(|p| u64::from(p.gpu_gen));
         let chip_known = profile.is_some();
-        let chip_ready = profile.is_some_and(|p| p.supports_pm4_emit());
+        let chip_ready = profile.is_some_and(|p| {
+            p.supports_pm4_emit() && p.gpu_gen == native_metal_schema::GpuGen::A7xx as u32
+        });
         let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let fmt_hex32 = |v: Option<u64>| {
             v.map(|x| format!("\"0x{:08x}\"", x))
