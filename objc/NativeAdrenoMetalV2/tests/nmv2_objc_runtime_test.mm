@@ -66,6 +66,9 @@ extern "C" uint64_t nm_v2_host_test_texture_iosurface_root_token(id<MTLTexture> 
 extern "C" uint32_t nm_v2_host_test_texture_iosurface_root_access_mask(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
+extern "C" void nm_v2_host_test_dispatch_async_compile(dispatch_block_t block);
+extern "C" uint32_t nm_v2_host_test_air_compiler_active_count(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_with_air_compiler_lease(id<MTLDevice> device, void (^body)(void));
 extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
 #include <CommonCrypto/CommonDigest.h>
 extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
@@ -1897,6 +1900,46 @@ static void test_async_compile_runs_at_caller_qos(id<MTLDevice> dev) {
     printf("PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED\n");
 }
 
+// Asynchronous shader/PSO compilation dispatches directly onto GCD without an ad-hoc semaphore cap,
+// so concurrent compiles scale naturally across active CPU cores (aligned with Apple Metal).
+static void test_async_compile_runs_concurrently_without_hardcoded_cap(id<MTLDevice> dev) {
+    (void)dev;
+    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    const uint32_t workers = (ncpu >= 6) ? 6u : (ncpu >= 4 ? 4u : 2u);
+    struct AsyncBarrier {
+        std::mutex mu;
+        std::condition_variable cv;
+        uint32_t arrived = 0u;
+        uint32_t peak = 0u;
+        bool timedOut = false;
+    };
+    auto state = std::make_shared<AsyncBarrier>();
+    dispatch_group_t grp = dispatch_group_create();
+    for (uint32_t i = 0; i < workers; ++i) {
+        dispatch_group_enter(grp);
+        nm_v2_host_test_dispatch_async_compile(^{
+            {
+                std::unique_lock<std::mutex> lk(state->mu);
+                state->arrived += 1u;
+                if (state->arrived > state->peak) state->peak = state->arrived;
+                if (state->arrived == workers) {
+                    state->cv.notify_all();
+                } else {
+                    if (!state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->arrived == workers; })) {
+                        state->timedOut = true;
+                    }
+                }
+            }
+            dispatch_group_leave(grp);
+        });
+    }
+    const long waitRc = dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10ULL * NSEC_PER_SEC)));
+    assert(waitRc == 0);
+    assert(!state->timedOut);
+    assert(state->peak == workers);
+    printf("PASS: async compiles execute concurrently across %u workers (ncpu=%ld)\n", workers, ncpu);
+}
+
 
 // A device whose submit, completion and handler work runs on real-time executor threads, as in WindowServer.
 static id<MTLDevice> realtime_executor_device(void) {
@@ -3574,6 +3617,76 @@ static void test_r9_air_compiler_idle_teardown(void) {
     if (hadOrigEnv) setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", savedEnv.c_str(), 1);
     else unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
     printf("PASS: test_r9_air_compiler_idle_teardown\n");
+}
+
+static void test_concurrent_air_compiler_leases_and_teardown_deferral(void) {
+    const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    const bool hadOrigEnv = (origEnv != nullptr);
+    setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", "40", 1);
+    @autoreleasepool {
+        id<MTLDevice> isoDev = nm_v2_create_host_test_device();
+        assert(isoDev != nil);
+        constexpr uint32_t kWorkers = 6u;
+        struct LeaseBarrier {
+            std::mutex mu;
+            std::condition_variable cv;
+            uint32_t inLease = 0u;
+            bool releaseNow = false;
+            bool timedOut = false;
+        };
+        auto state = std::make_shared<LeaseBarrier>();
+        dispatch_group_t grp = dispatch_group_create();
+        for (uint32_t i = 0; i < kWorkers; ++i) {
+            dispatch_group_enter(grp);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                const BOOL ok = nm_v2_host_test_with_air_compiler_lease(isoDev, ^{
+                    std::unique_lock<std::mutex> lk(state->mu);
+                    state->inLease += 1u;
+                    if (state->inLease == kWorkers) state->cv.notify_all();
+                    if (!state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->releaseNow; })) {
+                        state->timedOut = true;
+                    }
+                });
+                assert(ok);
+                dispatch_group_leave(grp);
+            });
+        }
+        // Wait until all 6 worker threads concurrently hold compiler leases (zero serialization).
+        {
+            std::unique_lock<std::mutex> lk(state->mu);
+            const bool allEntered = state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->inLease == kWorkers; });
+            assert(allEntered);
+        }
+        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == kWorkers);
+        // Arm the 40 ms idle teardown timer via a quick 7th acquire+release while 6 leases remain active.
+        assert(nm_v2_host_test_touch_air_compiler(isoDev));
+        // Hold active leases for 120 ms (> 3x idle timeout); teardown must defer and keep compiler alive.
+        usleep(120000);
+        assert(nm_v2_host_test_has_air_compiler(isoDev));
+        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == kWorkers);
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->releaseNow = true;
+        }
+        state->cv.notify_all();
+        assert(dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10ULL * NSEC_PER_SEC))) == 0);
+        assert(!state->timedOut);
+        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == 0u);
+        // Once all active leases drain, idle teardown must reclaim the compiler cleanly.
+        BOOL tornDown = NO;
+        for (int i = 0; i < 40; ++i) {
+            usleep(20000);
+            if (!nm_v2_host_test_has_air_compiler(isoDev)) {
+                tornDown = YES;
+                break;
+            }
+        }
+        assert(tornDown);
+    }
+    if (hadOrigEnv) setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", savedEnv.c_str(), 1);
+    else unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    printf("PASS: test_concurrent_air_compiler_leases_and_teardown_deferral\n");
 }
 #endif
 
@@ -5816,6 +5929,7 @@ int main() {
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
+        NMV2_RUN_TEST(test_async_compile_runs_concurrently_without_hardcoded_cap, dev);
         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
@@ -5827,6 +5941,7 @@ int main() {
         NMV2_RUN_TEST(test_chip_aware_single_sample_and_air_flags, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+        NMV2_RUN_TEST(test_concurrent_air_compiler_leases_and_teardown_deferral);
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);

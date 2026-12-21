@@ -2700,6 +2700,83 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     return NM_AIR_OK;
 }
 
+NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
+                                NmAirCompiledShader *dst) {
+    if (!src || !dst) return NM_AIR_ERR_INVALID_ARGUMENT;
+    if (src == dst) return NM_AIR_OK;
+    std::memset(dst, 0, sizeof(*dst));
+
+    auto dup_raw_array = [](const void *ptr, size_t elem_size, size_t count, bool &oom) -> void * {
+        if (!ptr || count == 0) return nullptr;
+        void *p = std::malloc(elem_size * count);
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        std::memcpy(p, ptr, elem_size * count);
+        return p;
+    };
+    auto dup_cstr = [](const char *s, size_t len, bool &oom) -> char * {
+        if (!s) return nullptr;
+        const size_t n = (len > 0) ? len : std::strlen(s);
+        char *p = static_cast<char *>(std::malloc(n + 1));
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        if (n > 0) std::memcpy(p, s, n);
+        p[n] = '\0';
+        return p;
+    };
+
+    bool oom = false;
+    if (src->ir3_bytes && src->ir3_byte_count > 0) {
+        dst->ir3_bytes = static_cast<uint8_t *>(dup_raw_array(src->ir3_bytes, 1, src->ir3_byte_count, oom));
+        dst->ir3_byte_count = dst->ir3_bytes ? src->ir3_byte_count : 0;
+    }
+    if (src->disasm_utf8) {
+        dst->disasm_utf8 = dup_cstr(src->disasm_utf8, src->disasm_bytes, oom);
+        dst->disasm_bytes = dst->disasm_utf8 ? src->disasm_bytes : 0;
+    }
+    if (src->nir_utf8) {
+        dst->nir_utf8 = dup_cstr(src->nir_utf8, src->nir_bytes, oom);
+        dst->nir_bytes = dst->nir_utf8 ? src->nir_bytes : 0;
+    }
+    if (src->error_detail_utf8) {
+        dst->error_detail_utf8 = dup_cstr(src->error_detail_utf8, 0, oom);
+    }
+
+    dst->reflection = src->reflection;
+    dst->reflection.bindings = nullptr;
+    dst->reflection.inputs = nullptr;
+    dst->reflection.outputs = nullptr;
+    dst->reflection.func_constants = nullptr;
+    dst->reflection.ubo_ranges = nullptr;
+    dst->reflection.inline_samplers = nullptr;
+    dst->reflection.imm_words = nullptr;
+
+    dst->reflection.bindings = static_cast<NmAirBinding *>(
+        dup_raw_array(src->reflection.bindings, sizeof(NmAirBinding), src->reflection.binding_count, oom));
+    dst->reflection.inputs = static_cast<NmAirIoSlot *>(
+        dup_raw_array(src->reflection.inputs, sizeof(NmAirIoSlot), src->reflection.input_count, oom));
+    dst->reflection.outputs = static_cast<NmAirIoSlot *>(
+        dup_raw_array(src->reflection.outputs, sizeof(NmAirIoSlot), src->reflection.output_count, oom));
+    dst->reflection.func_constants = static_cast<NmAirFuncConstInfo *>(
+        dup_raw_array(src->reflection.func_constants, sizeof(NmAirFuncConstInfo), src->reflection.func_constant_count, oom));
+    dst->reflection.ubo_ranges = static_cast<NmAirUboRange *>(
+        dup_raw_array(src->reflection.ubo_ranges, sizeof(NmAirUboRange), src->reflection.ubo_range_count, oom));
+    dst->reflection.inline_samplers = static_cast<NmAirInlineSamplerInfo *>(
+        dup_raw_array(src->reflection.inline_samplers, sizeof(NmAirInlineSamplerInfo), src->reflection.inline_sampler_count, oom));
+    dst->reflection.imm_words = static_cast<uint32_t *>(
+        dup_raw_array(src->reflection.imm_words, sizeof(uint32_t), src->reflection.imm_word_count, oom));
+
+    if (oom) {
+        nm_air_shader_free(dst);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
 void nm_air_shader_free(NmAirCompiledShader *shader) {
     if (!shader) return;
     std::free(shader->ir3_bytes);
