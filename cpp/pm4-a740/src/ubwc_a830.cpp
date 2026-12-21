@@ -577,4 +577,117 @@ NmEmitStatus nm_a830_compute_d32s8_stencil_plane_ubwc5(uint32_t width,
     return NM_EMIT_OK;
 }
 
+static void copy_ubwc5_to_common_layout(const NmA830Ubwc5Layout &src, NmA740Ubwc4Layout *dst) {
+    dst->block_width = src.block_width;
+    dst->block_height = src.block_height;
+    dst->cpp = src.cpp;
+    dst->pitchalign_rel = src.pitchalign_rel;
+    dst->pixel_pitch = src.pixel_pitch;
+    dst->pixel_height_aligned = src.pixel_height_aligned;
+    dst->pixel_layer_size = src.pixel_layer_size;
+    dst->pixel_offset = src.pixel_offset;
+    dst->flag_pitch = src.flag_pitch;
+    dst->flag_height_aligned = src.flag_height_aligned;
+    dst->flag_layer_size = src.flag_layer_size;
+    dst->flag_total_bytes = src.flag_total_bytes;
+    dst->flag_logw = src.flag_logw;
+    dst->flag_logh = src.flag_logh;
+    dst->flag_pitch_reg_val = src.flag_pitch_reg_val;
+    dst->total_bo_bytes = src.total_bo_bytes;
+}
+
+NmEmitStatus nm_compute_ubwc_mip_layout_for_chip(uint32_t chip_id,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint16_t pixel_format,
+                                                 uint32_t sample_count,
+                                                 uint32_t mip_levels,
+                                                 uint32_t layers,
+                                                 NmA740Ubwc4MipLayout *out_mip_layout) {
+    if (!out_mip_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t eff_chip = chip_id ? chip_id : NM_ADRENO740_CHIP_ID;
+    const NmGpuProfile *prof = nm_gpu_profile_for_chip(eff_chip);
+    if (!prof || !nm_gpu_profile_supports(prof, NM_GPU_SUPPORT_UBWC_DIRECT)) {
+        std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    if (prof->gpu_gen == NM_GPU_GEN_A8XX) {
+        NmA830Ubwc5MipLayout m5{};
+        NmEmitStatus st = nm_a830_compute_ubwc5_mip_layout(
+            width, height, pixel_format, sample_count, mip_levels, layers, &m5);
+        if (st != NM_EMIT_OK) {
+            std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
+            return st;
+        }
+        std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
+        copy_ubwc5_to_common_layout(m5.base, &out_mip_layout->base);
+        out_mip_layout->width0 = m5.width0;
+        out_mip_layout->height0 = m5.height0;
+        out_mip_layout->mip_levels = m5.mip_levels;
+        out_mip_layout->layers = m5.layers;
+        static_assert(NM_A830_UBWC_MAX_MIP_LEVELS == NM_A740_UBWC_MAX_MIP_LEVELS,
+                      "UBWC max mip levels must match");
+        std::memcpy(out_mip_layout->pixel_level_offset, m5.pixel_level_offset,
+                    sizeof(out_mip_layout->pixel_level_offset));
+        std::memcpy(out_mip_layout->pixel_level_pitch, m5.pixel_level_pitch,
+                    sizeof(out_mip_layout->pixel_level_pitch));
+        std::memcpy(out_mip_layout->pixel_level_size, m5.pixel_level_size,
+                    sizeof(out_mip_layout->pixel_level_size));
+        std::memcpy(out_mip_layout->pixel_level_height_aligned, m5.pixel_level_height_aligned,
+                    sizeof(out_mip_layout->pixel_level_height_aligned));
+        std::memcpy(out_mip_layout->flag_level_offset, m5.flag_level_offset,
+                    sizeof(out_mip_layout->flag_level_offset));
+        std::memcpy(out_mip_layout->flag_level_pitch, m5.flag_level_pitch,
+                    sizeof(out_mip_layout->flag_level_pitch));
+        std::memcpy(out_mip_layout->flag_level_size, m5.flag_level_size,
+                    sizeof(out_mip_layout->flag_level_size));
+        return NM_EMIT_OK;
+    }
+    return nm_a740_compute_ubwc4_mip_layout(
+        width, height, pixel_format, sample_count, mip_levels, layers, out_mip_layout);
+}
+
+NmEmitStatus nm_compute_ubwc_layout_for_chip(uint32_t chip_id,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint16_t pixel_format,
+                                             uint32_t sample_count,
+                                             uint32_t mip_levels,
+                                             uint32_t layers,
+                                             NmA740Ubwc4Layout *out_layout) {
+    if (!out_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmA740Ubwc4MipLayout mip{};
+    NmEmitStatus st = nm_compute_ubwc_mip_layout_for_chip(
+        chip_id, width, height, pixel_format, sample_count, mip_levels, layers, &mip);
+    if (st != NM_EMIT_OK) {
+        std::memset(out_layout, 0, sizeof(*out_layout));
+        return st;
+    }
+    *out_layout = mip.base;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_compute_d32s8_stencil_plane_ubwc_for_chip(uint32_t chip_id,
+                                                          uint32_t width,
+                                                          uint32_t height,
+                                                          uint32_t sample_count,
+                                                          uint64_t *out_stencil_offset,
+                                                          NmA740Tiled63Layout *out_stencil_layout) {
+    const uint32_t eff_chip = chip_id ? chip_id : NM_ADRENO740_CHIP_ID;
+    const NmGpuProfile *prof = nm_gpu_profile_for_chip(eff_chip);
+    if (!prof || !nm_gpu_profile_supports(prof, NM_GPU_SUPPORT_UBWC_DIRECT)) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    if (prof->gpu_gen == NM_GPU_GEN_A8XX) {
+        return nm_a830_compute_d32s8_stencil_plane_ubwc5(
+            width, height, sample_count, out_stencil_offset, out_stencil_layout);
+    }
+    return nm_a740_compute_d32s8_stencil_plane_ubwc(
+        width, height, sample_count, out_stencil_offset, out_stencil_layout);
+}
+
 } // extern "C"

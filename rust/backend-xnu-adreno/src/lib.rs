@@ -1775,7 +1775,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ));
         }
         let eff_samples = if sample_count == 0 { 1 } else { sample_count };
-        let Some(u) = metal_plan::compute_ubwc4_layout(
+        let Some(u) = metal_plan::compute_ubwc_layout_for_chip(
+            self.gpu_profile.chip_id,
             width,
             height,
             pixel_format,
@@ -1840,7 +1841,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ));
         }
         let eff_samples = if sample_count == 0 { 1 } else { sample_count };
-        let Some(u) = metal_plan::compute_ubwc4_layout(
+        let Some(u) = metal_plan::compute_ubwc_layout_for_chip(
+            self.gpu_profile.chip_id,
             width,
             height,
             pixel_format,
@@ -2100,7 +2102,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
         let ubwc_flag_bytes = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
             let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
-                metal_plan::compute_ubwc4_layout(
+                metal_plan::compute_ubwc_layout_for_chip(
+                    self.gpu_profile.chip_id,
                     req.width,
                     req.height,
                     req.pixel_format,
@@ -2111,7 +2114,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
             }) else {
                 return Err(XnuAdrenoError::InvalidArgument(
-                    "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
+                    "UBWC surface dimensions/stride/size do not match chip macrotile layout",
                 ));
             };
             (u.flag_total_bytes as usize).min(aligned_sz as usize)
@@ -2302,12 +2305,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
         let mut import_ubwc_layout: Option<metal_plan::Ubwc4Layout> = None;
         if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+            let scanout_ubwc_ok = self
+                .gpu_profile
+                .has_feature(native_metal_schema::gpu_feature_flags::SCANOUT_UBWC_DIRECT);
             let is_bgra8 = req.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
                 || req.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
-            let Some(u) = (is_bgra8
+            let Some(u) = (scanout_ubwc_ok
+                && is_bgra8
                 && req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16)
                 .then(|| {
-                    metal_plan::compute_ubwc4_layout(
+                    metal_plan::compute_ubwc_layout_for_chip(
+                        self.gpu_profile.chip_id,
                         req.width,
                         req.height,
                         req.pixel_format,
@@ -2320,7 +2328,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
             else {
                 return Err(XnuAdrenoError::InvalidArgument(
-                    "UBWC 4.0 external import requires validated BGRA8 IOSurface scanout layout",
+                    "UBWC external import requires scanout-UBWC-capable chip and validated BGRA8 IOSurface layout",
                 ));
             };
             import_ubwc_layout = Some(u);
@@ -5431,12 +5439,17 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
             if let Some(host_addr) = req.external_handle {
                 if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    let scanout_ubwc_ok = self
+                        .gpu_profile
+                        .has_feature(native_metal_schema::gpu_feature_flags::SCANOUT_UBWC_DIRECT);
                     let is_bgra8 = req.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
                         || req.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
-                    let Some(u) = (is_bgra8
+                    let Some(u) = (scanout_ubwc_ok
+                        && is_bgra8
                         && req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16)
                         .then(|| {
-                            metal_plan::compute_ubwc4_layout(
+                            metal_plan::compute_ubwc_layout_for_chip(
+                                self.gpu_profile.chip_id,
                                 req.width,
                                 req.height,
                                 req.pixel_format,
@@ -5449,7 +5462,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                         .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
                     else {
                         return Err(XnuAdrenoError::InvalidArgument(
-                            "UBWC 4.0 external import requires validated BGRA8 IOSurface scanout layout",
+                            "UBWC external import requires scanout-UBWC-capable chip and validated BGRA8 IOSurface layout",
                         ));
                     };
                     import_ubwc_layout = Some(u);
@@ -5511,7 +5524,8 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 // BEFORE allocating kernel BO (#228.2).
                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                     let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
-                        metal_plan::compute_ubwc4_layout(
+                        metal_plan::compute_ubwc_layout_for_chip(
+                            self.gpu_profile.chip_id,
                             req.width,
                             req.height,
                             req.pixel_format,
@@ -5522,7 +5536,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                         .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
                     }) else {
                         return Err(XnuAdrenoError::InvalidArgument(
-                            "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
+                            "UBWC surface dimensions/stride/size do not match chip macrotile layout",
                         ));
                     };
                     Some(u)

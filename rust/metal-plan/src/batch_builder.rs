@@ -4860,7 +4860,8 @@ impl CommandPlan {
                                                     && att.load_action == LoadAction::DontCare);
                                             let full_rect = rw == rdesc.width && rh == rdesc.height;
                                             let block_aligned = full_rect
-                                                && crate::layout::compute_ubwc4_layout(
+                                                && crate::layout::compute_ubwc_layout_for_chip(
+                                                    self.chip_id,
                                                     rdesc.width,
                                                     rdesc.height,
                                                     rdesc.pixel_format,
@@ -4940,7 +4941,8 @@ impl CommandPlan {
                                                         && ds.load_action == LoadAction::DontCare));
                                             let full_rect = rw == rdesc.width && rh == rdesc.height;
                                             let block_aligned = full_rect
-                                                && crate::layout::compute_ubwc4_layout(
+                                                && crate::layout::compute_ubwc_layout_for_chip(
+                                                    self.chip_id,
                                                     rdesc.width,
                                                     rdesc.height,
                                                     rdesc.pixel_format,
@@ -8800,7 +8802,8 @@ impl CommandPlan {
                     }
                     let (req_total_bo_bytes, mp_pitch0, mp_layer_sz, mp_pitchalign_shift) =
                         if is_ubwc {
-                            let Some(u) = crate::layout::compute_ubwc4_layout(
+                            let Some(u) = crate::layout::compute_ubwc_layout_for_chip(
+                                self.chip_id,
                                 desc.width,
                                 desc.height,
                                 desc.pixel_format,

@@ -145,6 +145,34 @@ NmEmitStatus nm_a830_compute_d32s8_stencil_plane_ubwc5(uint32_t width,
                                                        uint64_t *out_stencil_offset,
                                                        NmA740Tiled63Layout *out_stencil_layout);
 
+/* Chip-dispatched UBWC layout calculators (A7xx -> UBWC 4.0, A830/Gen8 -> UBWC 5.0).
+ * Projects UBWC 5.0 geometry into NmA740Ubwc4Layout/NmA740Ubwc4MipLayout for unified callers.
+ * Rejects unknown chips with NM_EMIT_ERR_UNSUPPORTED_FEATURE. */
+NmEmitStatus nm_compute_ubwc_layout_for_chip(uint32_t chip_id,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint16_t pixel_format,
+                                             uint32_t sample_count,
+                                             uint32_t mip_levels,
+                                             uint32_t layers,
+                                             NmA740Ubwc4Layout *out_layout);
+
+NmEmitStatus nm_compute_ubwc_mip_layout_for_chip(uint32_t chip_id,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint16_t pixel_format,
+                                                 uint32_t sample_count,
+                                                 uint32_t mip_levels,
+                                                 uint32_t layers,
+                                                 NmA740Ubwc4MipLayout *out_mip_layout);
+
+NmEmitStatus nm_compute_d32s8_stencil_plane_ubwc_for_chip(uint32_t chip_id,
+                                                          uint32_t width,
+                                                          uint32_t height,
+                                                          uint32_t sample_count,
+                                                          uint64_t *out_stencil_offset,
+                                                          NmA740Tiled63Layout *out_stencil_layout);
+
 #ifdef __cplusplus
 }
 #endif

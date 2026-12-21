@@ -3098,6 +3098,28 @@ void test_ubwc5_a830_layout_matrix() {
     assert(st_off == d32s8.pixel_offset + d32s8.pixel_layer_size);
     assert(d32s8.total_bo_bytes == st_off + st_lay.layer_size);
 
+    // 5. Chip-dispatched UBWC wrappers route A830 -> UBWC 5.0 (SNORM/RGB565 OK), A740 -> UBWC 4.0,
+    //    and reject unknown chips.
+    {
+        NmA740Ubwc4Layout u_chip830{}, u_chip740{};
+        assert(nm_compute_ubwc_layout_for_chip(NM_ADRENO830_CHIP_ID, 128u, 128u, NM_FMT_RGBA8_SNORM,
+                                               1u, 1u, 1u, &u_chip830) == NM_EMIT_OK);
+        assert(u_chip830.pixel_pitch > 0u && u_chip830.total_bo_bytes > 0u);
+        assert(nm_compute_ubwc_layout_for_chip(NM_ADRENO740_CHIP_ID, 128u, 128u, NM_FMT_RGBA8_SNORM,
+                                               1u, 1u, 1u, &u_chip740) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_compute_ubwc_layout_for_chip(0xDEADBEEFu, 128u, 128u, NM_FMT_BGRA8_UNORM,
+                                               1u, 1u, 1u, &u_chip740) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        NmA740Ubwc4MipLayout m_chip830{};
+        assert(nm_compute_ubwc_mip_layout_for_chip(NM_ADRENO830_CHIP_ID, 300u, 200u, NM_FMT_RGBA8_UNORM,
+                                                   1u, 5u, 2u, &m_chip830) == NM_EMIT_OK);
+        assert(m_chip830.base.total_bo_bytes == mip.base.total_bo_bytes);
+        uint64_t st_off830 = 0ULL;
+        NmA740Tiled63Layout st_lay830{};
+        assert(nm_compute_d32s8_stencil_plane_ubwc_for_chip(NM_ADRENO830_CHIP_ID, 256u, 256u, 1u,
+                                                            &st_off830, &st_lay830) == NM_EMIT_OK);
+        assert(st_off830 > 0ULL && st_lay830.layer_size > 0u);
+    }
+
     std::printf("PASS: test_ubwc5_a830_layout_matrix\n");
 }
 

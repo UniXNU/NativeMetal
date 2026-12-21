@@ -368,6 +368,35 @@ pub mod iokit {
         Ok(st)
     }
 
+    /// Executes `Sm8750Gpu` selector 17 `DisplayHold` directly without holding any device mutex,
+    /// eliminating lock inversion between WindowServer's frame-commit thread (`TAKE`) and the
+    /// async RT submit thread (`END`). Strictly rejects non-Direct ABI transports so A740/A750
+    /// selector 17 (`SET_PRIORITY`) can never be invoked through this path.
+    pub fn display_hold_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+        op: u32,
+        ticket: u64,
+    ) -> Result<u64, XnuAdrenoError> {
+        if selector != DIRECT_ABI_SELECTOR {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::DISPLAY_HOLD));
+        }
+        let req = crate::abi::NativeAdrenoAbiDisplayHold {
+            ticket,
+            op,
+            reserved: 0,
+        };
+        let mut rep = crate::abi::NativeAdrenoAbiDisplayHoldReply::default();
+        call_tunnel_raw(
+            connect,
+            DIRECT_ABI_SELECTOR,
+            method::DISPLAY_HOLD,
+            as_bytes(&req),
+            crate::abi::as_bytes_mut(&mut rep),
+        )?;
+        Ok(rep.ticket)
+    }
+
     impl IoKitAdrenoTransport {
         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,

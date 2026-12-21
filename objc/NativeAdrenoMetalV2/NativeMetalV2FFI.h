@@ -101,6 +101,13 @@ int32_t nm_v2_resource_wait_idle(NmV2Device *, uint64_t, uint32_t, uint16_t, uin
 uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+enum {
+    NM_V2_DISPLAY_HOLD_TAKE_OR_END = 0,
+    NM_V2_DISPLAY_HOLD_ABANDON     = 1,
+    NM_V2_DISPLAY_HOLD_NOTE_SYNC   = 2,
+};
+/* Lock-free Sm8750Gpu selector 17 DisplayHold (returns NM_V2_ERR_UNSUPPORTED on A740/A750). */
+int32_t nm_v2_device_display_hold(NmV2Device *dev, uint32_t op, uint64_t ticket, uint64_t *out_ticket);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);

@@ -1800,7 +1800,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let queue_id = backend.queue_id() as u32;
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
-    let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+    let mut registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+    registry.set_chip_id(chip_id);
     let gpu_dirty_filter = Arc::new(AtomicBloom128K::new());
     let gpu_dirty_mirror = Arc::new(RwLock::new(metal_plan::FxHashSet::default()));
     let view_alias_filter = Arc::new(AtomicBloom128K::new());
@@ -2292,7 +2293,77 @@ pub extern "C" fn nm_v2_device_set_priority(
         };
         match g.backend.set_priority(foreground, background) {
             Ok(()) => NM_V2_OK,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
             Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
+/// Lock-free `Sm8750Gpu` selector 17 `DisplayHold` FFI entry (`op`: `0` TAKE/END, `1` ABANDON,
+/// `2` NOTE_SYNC). Invokes the Direct ABI IOKit selector without acquiring `DeviceInner`,
+/// preventing lock inversion between WindowServer's display thread and the RT submit executor.
+/// Returns `NM_V2_ERR_UNSUPPORTED` on A740/A750 tunnel/mailbox transports.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_display_hold(
+    dev: *mut NmV2Device,
+    op: u32,
+    ticket: u64,
+    out_ticket: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || op > backend_xnu_adreno::abi::display_hold_op::NOTE_SYNC {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if !out_ticket.is_null() {
+            unsafe {
+                *out_ticket = 0;
+            }
+        }
+        let d = unsafe { &*dev };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        {
+            let Some((connect, selector)) = d.wait_fence_handle else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            if selector != backend_xnu_adreno::transport::iokit::DIRECT_ABI_SELECTOR {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            match backend_xnu_adreno::transport::iokit::display_hold_tunnel_raw(
+                connect, selector, op, ticket,
+            ) {
+                Ok(t) => {
+                    if !out_ticket.is_null() {
+                        unsafe {
+                            *out_ticket = t;
+                        }
+                    }
+                    NM_V2_OK
+                }
+                Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => {
+                    NM_V2_ERR_UNSUPPORTED
+                }
+                Err(_) => NM_V2_ERR_BACKEND,
+            }
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
+        {
+            let Ok(mut g) = d.inner.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            match g.backend.display_hold(op, ticket) {
+                Ok(t) => {
+                    if !out_ticket.is_null() {
+                        unsafe {
+                            *out_ticket = t;
+                        }
+                    }
+                    NM_V2_OK
+                }
+                Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => {
+                    NM_V2_ERR_UNSUPPORTED
+                }
+                Err(_) => NM_V2_ERR_BACKEND,
+            }
         }
     })
 }
@@ -3390,7 +3461,8 @@ fn resource_create_view_impl(
                     && ((pixel_format == PixelFormat::Depth32Float as u16
                         && view_layout == ImageLayout::Ubwc4 as u16
                         && byte_offset == 0
-                        && metal_plan::compute_ubwc4_layout(
+                        && metal_plan::compute_ubwc_layout_for_chip(
+                            d.chip_id,
                             width,
                             height,
                             PixelFormat::Depth32Float as u16,
@@ -3403,7 +3475,8 @@ fn resource_create_view_impl(
                         }))
                         || (pixel_format == PixelFormat::Stencil8 as u16
                             && view_layout == ImageLayout::Tiled6_3 as u16
-                            && metal_plan::compute_ubwc4_layout(
+                            && metal_plan::compute_ubwc_layout_for_chip(
+                                d.chip_id,
                                 width,
                                 height,
                                 PixelFormat::Depth32Float as u16,
@@ -3751,8 +3824,10 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             }
         }
 
+        let d = unsafe { &*dev };
         if img_layout == ImageLayout::Ubwc4 {
-            let Some(ubwc) = metal_plan::compute_ubwc4_layout(
+            let Some(ubwc) = metal_plan::compute_ubwc_layout_for_chip(
+                d.chip_id,
                 width,
                 height,
                 pixel_format,
@@ -3770,7 +3845,6 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             return NM_V2_ERR_INVALID_ARG;
         };
 
-        let d = unsafe { &*dev };
         let heap_tok = token_from_raw(heap_id, heap_gen, heap_kind, heap_flags);
         let eff_res_kind = if res_kind == 0 {
             ResourceKind::Buffer as u16
@@ -21214,6 +21288,173 @@ mod tests {
             nm_v2_gpu_profile_for_chip(ADRENO830_CHIP_ID, core::ptr::null_mut()),
             NM_V2_ERR_INVALID_ARG
         );
+    }
+
+    #[test]
+    fn ffi_adreno830_display_hold_ubwc5_heap_and_scanout_isolation() {
+        use backend_xnu_adreno::abi::display_hold_op;
+        use native_metal_schema::ADRENO830_CHIP_ID;
+
+        // 1. A740 Tunnel device rejects DisplayHold (selector 17 is SET_PRIORITY) and accepts set_priority.
+        let mut dev740 = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev740), NM_V2_OK);
+        let mut ticket = 99u64;
+        assert_eq!(
+            nm_v2_device_display_hold(dev740, display_hold_op::TAKE_OR_END, 0, &mut ticket),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(ticket, 0);
+        nm_v2_device_destroy(dev740);
+
+        // 2. A830 Direct ABI device supports DisplayHold TAKE->END, TAKE->ABANDON, NOTE_SYNC,
+        //    and returns NM_V2_ERR_UNSUPPORTED for legacy set_priority.
+        let tr830 = backend_xnu_adreno::transport::MockXnuTransport::new_sm8750_direct();
+        let b830 = XnuAdrenoBackend::new(tr830, 1).expect("A830 Direct ABI mock");
+        let dev830 = device_create_with_backend(b830);
+        assert_eq!(nm_v2_device_set_priority(dev830, 1, 2), NM_V2_ERR_UNSUPPORTED);
+
+        let mut t1 = 0u64;
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, display_hold_op::TAKE_OR_END, 0, &mut t1),
+            NM_V2_OK
+        );
+        assert_eq!(t1, 1);
+        let mut t1_end = 0u64;
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, display_hold_op::TAKE_OR_END, t1, &mut t1_end),
+            NM_V2_OK
+        );
+        assert_eq!(t1_end, t1);
+
+        let mut t2 = 0u64;
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, display_hold_op::TAKE_OR_END, 0, &mut t2),
+            NM_V2_OK
+        );
+        assert_eq!(t2, 2);
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, display_hold_op::ABANDON, t2, core::ptr::null_mut()),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, display_hold_op::NOTE_SYNC, 0, core::ptr::null_mut()),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_device_display_hold(dev830, 99, 0, core::ptr::null_mut()),
+            NM_V2_ERR_INVALID_ARG
+        );
+
+        // 3. A830 UBWC 5.0 supports RGBA8_SNORM and B5G6R5_UNORM owned BO + MTLHeap suballocations
+        //    (rejected on A740 UBWC 4.0) while rejecting external UBWC IOSurface scanout imports.
+        let u5_snorm = metal_plan::compute_ubwc_layout_for_chip(
+            ADRENO830_CHIP_ID,
+            128,
+            128,
+            PixelFormat::Rgba8Snorm as u16,
+            1,
+            1,
+            1,
+        )
+        .expect("A830 UBWC 5.0 supports RGBA8_SNORM");
+        assert!(metal_plan::compute_ubwc_layout_for_chip(
+            ADRENO740_CHIP_ID,
+            128,
+            128,
+            PixelFormat::Rgba8Snorm as u16,
+            1,
+            1,
+            1,
+        )
+        .is_none());
+
+        let mut snorm_res = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::Texture2D as u16,
+                u5_snorm.total_bo_bytes,
+                4096,
+                PixelFormat::Rgba8Snorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                128,
+                128,
+                u5_snorm.pixel_pitch,
+                0,
+                &mut snorm_res,
+            ),
+            NM_V2_OK
+        );
+
+        let mut heap_res = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev830,
+                ResourceKind::Heap as u16,
+                1024 * 1024,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut heap_res,
+            ),
+            NM_V2_OK
+        );
+        let mut heap_snorm = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev830,
+                heap_res.token_id,
+                heap_res.token_generation,
+                heap_res.token_kind,
+                heap_res.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                u5_snorm.total_bo_bytes,
+                4096,
+                PixelFormat::Rgba8Snorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                128,
+                128,
+                u5_snorm.pixel_pitch,
+                &mut heap_snorm,
+            ),
+            NM_V2_OK
+        );
+
+        // External UBWC IOSurface import MUST be rejected on A830 (SCANOUT_UBWC_DIRECT == OFF).
+        let u5_bgra = metal_plan::compute_ubwc_layout_for_chip(
+            ADRENO830_CHIP_ID,
+            256,
+            256,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut backing = vec![0u8; u5_bgra.total_bo_bytes as usize];
+        let mut bad_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_ne!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                u5_bgra.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                256,
+                256,
+                u5_bgra.pixel_pitch,
+                backing.as_mut_ptr() as u64,
+                &mut bad_imp,
+            ),
+            NM_V2_OK
+        );
+
+        nm_v2_device_destroy(dev830);
     }
 }
 

@@ -712,6 +712,7 @@ static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct ResourceRegistry {
     registry_id: u64,
+    chip_id: u32,
     domain_epoch: u64,
     address_space_generation: u64,
     limits: MemoryLimits,
@@ -730,6 +731,7 @@ impl ResourceRegistry {
         let registry_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             registry_id,
+            chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             domain_epoch: 0,
             address_space_generation,
             limits,
@@ -762,6 +764,20 @@ impl ResourceRegistry {
     #[inline]
     pub const fn registry_id(&self) -> u64 {
         self.registry_id
+    }
+
+    #[inline]
+    pub fn set_chip_id(&mut self, chip_id: u32) {
+        self.chip_id = if chip_id == 0 {
+            native_metal_schema::ADRENO740_CHIP_ID
+        } else {
+            chip_id
+        };
+    }
+
+    #[inline]
+    pub const fn chip_id(&self) -> u32 {
+        self.chip_id
     }
 
     #[inline]
@@ -1007,7 +1023,8 @@ impl ResourceRegistry {
         } else {
             let mut matched: Option<(u32, crate::layout::Ubwc4Layout)> = None;
             for s in [1u32, 2u32, 4u32] {
-                if let Some(u) = crate::layout::compute_ubwc4_layout(
+                if let Some(u) = crate::layout::compute_ubwc_layout_for_chip(
+                    self.chip_id,
                     desc.width,
                     desc.height,
                     desc.pixel_format,
@@ -1208,7 +1225,8 @@ impl ResourceRegistry {
             if (vis.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
                 return Err(ResourceError::RangeOutOfBounds);
             }
-            let Some(ubwc) = crate::layout::compute_ubwc4_layout(
+            let Some(ubwc) = crate::layout::compute_ubwc_layout_for_chip(
+                self.chip_id,
                 width,
                 height,
                 pixel_format,

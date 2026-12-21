@@ -646,6 +646,51 @@ pub fn compute_ubwc5_layout(
         .map(|m| m.base)
 }
 
+/// Chip-dispatched UBWC layout calculator projecting UBWC 4.0 (A7xx) and UBWC 5.0 (A830/Gen8)
+/// into the shared `Ubwc4Layout` geometry structure. Returns `None` for unknown chips or
+/// chips whose `UBWC_DIRECT` support gate is disabled.
+pub fn compute_ubwc_layout_for_chip(
+    chip_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    mip_levels: u32,
+    layers: u32,
+) -> Option<Ubwc4Layout> {
+    let profile = if chip_id == 0 {
+        &native_metal_schema::ADRENO740_PROFILE
+    } else {
+        native_metal_schema::gpu_profile_for_chip(chip_id)?
+    };
+    if !profile.supports(native_metal_schema::gpu_support_flags::UBWC_DIRECT) {
+        return None;
+    }
+    if profile.ubwc_version >= ADRENO830_UBWC_VERSION {
+        let u5 = compute_ubwc5_layout(width, height, pixel_format, sample_count, mip_levels, layers)?;
+        Some(Ubwc4Layout {
+            block_width: u5.block_width,
+            block_height: u5.block_height,
+            cpp: u5.cpp,
+            pitchalign_rel: u5.pitchalign_rel,
+            pixel_pitch: u5.pixel_pitch,
+            pixel_height_aligned: u5.pixel_height_aligned,
+            pixel_layer_size: u5.pixel_layer_size,
+            pixel_offset: u5.pixel_offset,
+            flag_pitch: u5.flag_pitch,
+            flag_height_aligned: u5.flag_height_aligned,
+            flag_layer_size: u5.flag_layer_size,
+            flag_total_bytes: u5.flag_total_bytes,
+            flag_logw: u5.flag_logw,
+            flag_logh: u5.flag_logh,
+            flag_pitch_reg_val: u5.flag_pitch_reg_val,
+            total_bo_bytes: u5.total_bo_bytes,
+        })
+    } else {
+        compute_ubwc4_layout(width, height, pixel_format, sample_count, mip_levels, layers)
+    }
+}
+
 /// Validates an allocated Adreno 830 UBWC 5.0 surface descriptor (4 KiB base VA, exact
 /// macrotile pitch, and sufficient backing BO size).
 pub fn validate_ubwc5_surface(
