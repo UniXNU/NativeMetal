@@ -92,6 +92,7 @@ pub mod gpu_support_flags {
     pub const XNU_SUBMIT: u32 = 1 << 3;
     pub const GMEM_PLAN: u32 = 1 << 4;
     pub const UBWC_DIRECT: u32 = 1 << 5;
+    pub const PM4_COMPUTE_BLIT: u32 = 1 << 6;
     pub const EXECUTION_READY: u32 = AIR_IR3 | PM4_EMIT | XNU_SUBMIT;
 }
 
@@ -148,6 +149,11 @@ impl NmGpuProfile {
     }
 
     #[inline]
+    pub const fn supports_pm4_compute_blit(&self) -> bool {
+        self.supports(gpu_support_flags::PM4_COMPUTE_BLIT)
+    }
+
+    #[inline]
     pub const fn supports_xnu_submit(&self) -> bool {
         self.supports(gpu_support_flags::XNU_SUBMIT)
     }
@@ -195,7 +201,8 @@ pub static ADRENO740_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_support_flags::PM4_EMIT
         | gpu_support_flags::XNU_SUBMIT
         | gpu_support_flags::GMEM_PLAN
-        | gpu_support_flags::UBWC_DIRECT,
+        | gpu_support_flags::UBWC_DIRECT
+        | gpu_support_flags::PM4_COMPUTE_BLIT,
 };
 
 pub static ADRENO750_PROFILE: NmGpuProfile = NmGpuProfile {
@@ -248,7 +255,8 @@ pub static ADRENO750_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_support_flags::PM4_EMIT
         | gpu_support_flags::XNU_SUBMIT
         | gpu_support_flags::GMEM_PLAN
-        | gpu_support_flags::UBWC_DIRECT,
+        | gpu_support_flags::UBWC_DIRECT
+        | gpu_support_flags::PM4_COMPUTE_BLIT,
 };
 
 pub static ADRENO830_PROFILE: NmGpuProfile = NmGpuProfile {
@@ -287,8 +295,13 @@ pub static ADRENO830_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_feature_flags::REEMIT_CS_CONSTS_ON_BINDLESS
         | gpu_feature_flags::DUAL_WAVE_DISPATCH
         | gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE,
-    // Contract 7 (Phase 1): AIR->IR3 compilation enabled on Mesa 6faf5977; PM4/XNU/GMEM/UBWC remain gated off.
-    support_flags: gpu_support_flags::PROFILE_KNOWN | gpu_support_flags::AIR_IR3,
+    // Contract 7 (Phase 2): AIR->IR3, Gen8 Compute/2D Blit PM4, and Sm8750Gpu XNU submit
+    // verified via Mesa 6faf5977 cffdump and live OPD2413 SHA-256 hardware smoke; 3D PM4,
+    // GMEM, UBWC 5.0 direct, and full desktop execution remain gated off for Phases 3-5.
+    support_flags: gpu_support_flags::PROFILE_KNOWN
+        | gpu_support_flags::AIR_IR3
+        | gpu_support_flags::PM4_COMPUTE_BLIT
+        | gpu_support_flags::XNU_SUBMIT,
 };
 
 #[inline]

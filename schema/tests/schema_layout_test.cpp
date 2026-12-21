@@ -332,15 +332,18 @@ static void test_gpu_profiles() {
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_DUAL_WAVE_DISPATCH) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) == 0);
-    /* Contract 7 (Phase 1): A830 AIR->IR3 compilation is enabled, while PM4/XNU/GMEM/UBWC remain gated off. */
+    /* Contract 7 (Phase 2): A830 AIR->IR3, Compute/Blit PM4, and XNU submit are verified;
+     * 3D PM4, GMEM, UBWC 5.0 direct, and full execution_ready remain gated off for Phases 3-5. */
     assert(nm_is_known_adreno_chip(NM_ADRENO830_CHIP_ID) == 1);
     assert(nm_is_supported_adreno_chip(NM_ADRENO830_CHIP_ID) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PROFILE_KNOWN) == 1);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_AIR_IR3) == 1);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT) == 1);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_XNU_SUBMIT) == 1);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_EMIT) == 0);
-    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_XNU_SUBMIT) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_GMEM_PLAN) == 0);
     assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_UBWC_DIRECT) == 0);
+    assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_EXECUTION_READY) == 0);
 }
 
 int main() {

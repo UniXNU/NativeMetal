@@ -664,22 +664,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
-    pub fn new(transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
-        Self::new_inner(transport, address_space_generation, true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_allow_unverified_chip(
-        transport: T,
-        address_space_generation: u64,
-    ) -> Result<Self, XnuAdrenoError> {
-        Self::new_inner(transport, address_space_generation, false)
-    }
-
-    fn new_inner(
+    pub fn new(
         mut transport: T,
         address_space_generation: u64,
-        enforce_chip_gate: bool,
     ) -> Result<Self, XnuAdrenoError> {
         // C2-P0.1: Reject single-page 0xC0DE mailbox at open time — NativeAdrenoAbiSubmit is
         // 3104 B > 0x700 (1792 B) mailbox limit, so every mailbox submit would fail.
@@ -699,7 +686,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
         let gpu_profile = gpu_profile_for_chip(dev_info.chip_id)
             .ok_or(XnuAdrenoError::UnsupportedChip(dev_info.chip_id))?;
-        if enforce_chip_gate && !gpu_profile.supports_xnu_submit() {
+        if !gpu_profile.supports_xnu_submit() {
             return Err(XnuAdrenoError::UnimplementedChip {
                 chip_id: dev_info.chip_id,
                 gpu_gen: gpu_profile.gpu_gen,
@@ -7710,7 +7697,7 @@ mod tests {
     }
 
     #[test]
-    fn xnu_backend_resolves_gpu_profile_and_rejects_a830_until_phase2() {
+    fn xnu_backend_resolves_gpu_profile_and_opens_a830_direct_abi() {
         use native_metal_schema::{GpuGen, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
 
         let b740 = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
@@ -7723,22 +7710,17 @@ mod tests {
         assert_eq!(b750.gpu_profile().chip_id, ADRENO750_CHIP_ID);
         assert_eq!(b750.gpu_profile().gmem_usable_bytes, 0x002A_C000);
 
-        // Contract 7: Adreno 830 (0x44050001) is recognized in the profile table, but XNU submit
-        // must fail explicitly until Sm8750Gpu transport/submit is implemented in Phase 2.
-        let mut tr830 = MockXnuTransport::default();
-        tr830.chip_id_override = Some(ADRENO830_CHIP_ID);
-        let err830 = match XnuAdrenoBackend::new(tr830, 1) {
-            Ok(_) => panic!("Adreno 830 must be rejected in Phase 0"),
-            Err(e) => e,
-        };
-        assert!(matches!(
-            err830,
-            XnuAdrenoError::UnimplementedChip {
-                chip_id: ADRENO830_CHIP_ID,
-                gpu_gen: 8,
-                ..
-            }
-        ));
+        // Phase 2: Adreno 830 (0x44050001) XNU submit gate is open via Sm8750Gpu direct ABI,
+        // while 3D PM4 / GMEM / UBWC 5.0 / execution_ready stay gated off for Phases 3-5.
+        let b830 = XnuAdrenoBackend::new(MockXnuTransport::new_sm8750_direct(), 1).unwrap();
+        assert_eq!(b830.gpu_profile().chip_id, ADRENO830_CHIP_ID);
+        assert_eq!(b830.gpu_profile().gpu_gen, GpuGen::A8xx as u32);
+        assert!(b830.is_direct_abi());
+        assert!(b830.gpu_profile().supports_xnu_submit());
+        assert!(b830.gpu_profile().supports_pm4_compute_blit());
+        assert!(!b830.gpu_profile().supports_pm4_emit());
+        assert!(!b830.gpu_profile().supports_gmem_plan());
+        assert!(!b830.gpu_profile().is_execution_ready());
 
         let mut tr_unk = MockXnuTransport::default();
         tr_unk.chip_id_override = Some(0xDEAD_BEEF);
@@ -7763,12 +7745,10 @@ mod tests {
             Err(XnuAdrenoError::UnsupportedMethod(method::DISPLAY_HOLD))
         );
 
-        // 2. Sm8750Gpu Direct ABI backend (0x44050001): Contract 7 gate stays closed on public
-        //    `new()` until live hardware smoke passes, while internal constructor exercises full
-        //    Direct ABI transport semantics end-to-end.
+        // 2. Sm8750Gpu Direct ABI backend (0x44050001) opens directly via public `new()`.
         let mut tr = MockXnuTransport::new_sm8750_direct();
         tr.auto_retire_fence_page = false;
-        let mut b830 = XnuAdrenoBackend::new_allow_unverified_chip(tr, 1).unwrap();
+        let mut b830 = XnuAdrenoBackend::new(tr, 1).unwrap();
         assert_eq!(b830.gpu_profile().chip_id, ADRENO830_CHIP_ID);
         assert_eq!(b830.gpu_profile().gpu_gen, GpuGen::A8xx as u32);
         assert!(b830.is_direct_abi());

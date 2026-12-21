@@ -104,7 +104,8 @@
         "PM4_EMIT": 4,
         "XNU_SUBMIT": 8,
         "GMEM_PLAN": 16,
-        "UBWC_DIRECT": 32
+        "UBWC_DIRECT": 32,
+        "PM4_COMPUTE_BLIT": 64
       }
     },
     "NmBackendKind": {

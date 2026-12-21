@@ -18889,10 +18889,14 @@ int main(int argc, char **argv) {
         assert(p830->gmem_base == NM_ADRENO830_GMEM_BASE);
         assert(p830->gmem_total_bytes == NM_A830_GMEM_TOTAL_BYTES);
         assert(p830->gmem_usable_bytes == NM_A830_GMEM_USABLE_BYTES);
+        assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT));
+        assert(nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_XNU_SUBMIT));
         assert(!nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_PM4_EMIT));
         assert(!nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_GMEM_PLAN));
+        assert(!nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_UBWC_DIRECT));
+        assert(!nm_gpu_profile_supports(p830, NM_GPU_SUPPORT_EXECUTION_READY));
 
-        // 1. GMEM tile planner & VSC pipe planner MUST fail closed for A830 during Phase 0.
+        // 1. GMEM tile planner & VSC pipe planner MUST fail closed for A830 until Phase 4.
         NmRenderPassBeginPayload rp830{};
         rp830.render_mode = NM_RENDER_MODE_GMEM;
         rp830.color_count = 1u;
@@ -18920,13 +18924,26 @@ int main(int argc, char **argv) {
         NmA740VscPlan vsc830{};
         assert(!nm::pm4::plan_gmem_vsc_pipes(dummy_plan, vsc830, NM_A750_VSC_MIN_BO_BYTES, NM_ADRENO830_CHIP_ID));
 
-        // 2. Top-level PM4 batch emission MUST fail closed with NM_EMIT_ERR_UNSUPPORTED_FEATURE
-        //    and diagnostic site tag for A830 (Contract 7).
+        // 2. Top-level PM4 batch emission dispatches Compute/Blit/Timestamp batches for A830
+        //    to the isolated Gen8 emitter, while keeping 3D render passes rejected (Contract 7).
         const uint64_t as_gen830 = 830u;
-        NmCommandRecord nop_cmd{};
-        nop_cmd.opcode = NM_CMD_NOP;
-        nop_cmd.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
-        auto batch830 = build_batch(as_gen830, {nop_cmd}, {}, {}, {}, {});
+        NmCommandRecord ts_cmd{};
+        ts_cmd.opcode = NM_CMD_WRITE_TIMESTAMP;
+        ts_cmd.resource_start = 0u;
+        ts_cmd.resource_count = 1u;
+        ts_cmd.inline_args[0] = 0x00000004b0000000ULL;
+        NmResourceDescriptor ts_res{};
+        ts_res.token.id = 8301u;
+        ts_res.token.generation = 1u;
+        ts_res.token.kind = NM_RES_BUFFER;
+        ts_res.gpu_addr.va = 0x00000004b0000000ULL;
+        ts_res.gpu_addr.address_space_generation = as_gen830;
+        ts_res.gpu_addr.size_bytes = 4096u;
+        ts_res.gpu_addr.align_bytes = 4096u;
+        ts_res.visibility.coherency_mode = NM_COHERENCY_OWNED_COHERENT;
+        ts_res.visibility.cpu_access_mask = 3u;
+        ts_res.visibility.gpu_access_mask = 3u;
+        auto batch830_ok = build_batch(as_gen830, {ts_cmd}, {ts_res}, {}, {}, {});
         NmPm4EmitConfig cfg830{};
         cfg830.max_dwords_per_ib = 16384u;
         cfg830.max_bo_refs_per_ib = 256u;
@@ -18934,10 +18951,25 @@ int main(int argc, char **argv) {
         cfg830.max_segments = 64u;
         cfg830.chip_id = NM_ADRENO830_CHIP_ID;
         NmPm4SegmentedResult res830{};
-        assert(nm_pm4_a740_emit_batch(batch830.data(), batch830.size(), as_gen830, &cfg830, &res830) ==
+        assert(nm_pm4_a740_emit_batch(batch830_ok.data(), batch830_ok.size(), as_gen830, &cfg830, &res830) ==
+               NM_EMIT_OK);
+        assert(res830.word_count > 0u && res830.segment_count == 1u);
+        nm_pm4_a740_result_free(&res830);
+
+        NmCommandRecord pass3d_cmd{};
+        pass3d_cmd.opcode = NM_CMD_BEGIN_PASS;
+        auto batch830_3d = build_batch(as_gen830, {pass3d_cmd}, {}, {}, {}, {});
+        assert(nm_pm4_a740_emit_batch(batch830_3d.data(), batch830_3d.size(), as_gen830, &cfg830, &res830) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         assert(res830.word_count == 0u);
-        assert(std::strstr(nm_pm4_a740_last_error_detail(), "a8xx_pm4_not_implemented") != nullptr);
+        assert(std::strstr(nm_pm4_a740_last_error_detail(), "a8xx_3d_not_implemented") != nullptr);
+        nm_pm4_a740_result_free(&res830);
+
+        // Unknown chips remain rejected with "unsupported_chip".
+        cfg830.chip_id = 0xDEADBEEFu;
+        assert(nm_pm4_a740_emit_batch(batch830_ok.data(), batch830_ok.size(), as_gen830, &cfg830, &res830) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(std::strstr(nm_pm4_a740_last_error_detail(), "unsupported_chip") != nullptr);
         nm_pm4_a740_result_free(&res830);
 
         // 3. IbWriter profile reflection works cleanly for A830 without emitting packets.
@@ -18951,8 +18983,9 @@ int main(int argc, char **argv) {
         assert(w830.has_concurrent_binning());
         assert(w830.has_gmem_vpc_attr_buf());
         assert(!w830.is_a7xx_gen3());
+        assert(w830.supports(NM_GPU_SUPPORT_PM4_COMPUTE_BLIT));
         assert(!w830.supports(NM_GPU_SUPPORT_PM4_EMIT));
-        std::printf("PASS: Phase 0 Adreno 830 NmGpuProfile resolution + Contract 7 PM4/GMEM gates\n");
+        std::printf("PASS: Phase 2 Adreno 830 NmGpuProfile dispatch + Contract 7 3D/GMEM gates\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

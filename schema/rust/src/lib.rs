@@ -106,13 +106,16 @@ mod tests {
         assert!(p830.has_feature(gpu_feature_flags::DUAL_WAVE_DISPATCH));
         assert!(p830.has_feature(gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE));
         assert!(!p830.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT));
-        // Contract 7 (Phase 1): A830 AIR->IR3 compilation is enabled, while PM4/XNU/GMEM/UBWC remain gated off.
+        // Contract 7 (Phase 2): A830 AIR->IR3, Compute/Blit PM4, and XNU submit are verified;
+        // 3D PM4, GMEM, UBWC 5.0 direct, and full execution_ready remain gated off for Phases 3-5.
         assert!(is_known_adreno_chip(ADRENO830_CHIP_ID));
         assert!(!is_supported_adreno_chip(ADRENO830_CHIP_ID));
         assert!(p830.supports_air_ir3());
+        assert!(p830.supports_pm4_compute_blit());
+        assert!(p830.supports_xnu_submit());
         assert!(!p830.supports_pm4_emit());
-        assert!(!p830.supports_xnu_submit());
         assert!(!p830.supports_gmem_plan());
         assert!(!p830.supports(gpu_support_flags::UBWC_DIRECT));
+        assert!(!p830.is_execution_ready());
     }
 }

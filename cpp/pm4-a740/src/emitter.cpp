@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/emitter_a830.hpp"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -1199,12 +1200,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     const uint32_t eff_chip_id = limits.chip_id ? limits.chip_id : NM_ADRENO740_CHIP_ID;
     const NmGpuProfile *chip_profile = nm_gpu_profile_for_chip(eff_chip_id);
-    // Contract 7: reject unknown chips and chips whose PM4 emitter is not yet implemented
-    // (e.g. Adreno 830 / Gen8 during Phase 0).
+    // Gen8 (Adreno 830): dispatch Compute/2D Blit batches to the isolated Gen8 emitter;
+    // 3D/GMEM/UBWC/Present opcodes stay rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE
+    // until Phases 3-5 (Contract 7).
+    if (chip_profile && chip_profile->gpu_gen == NM_GPU_GEN_A8XX) {
+        if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT)) {
+            g_pm4_last_tag = "a8xx_pm4_not_implemented";
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        NmEmitStatus a830_st = nm::pm4::a830::emit_command_batch(
+            batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, out);
+        if (a830_st == NM_EMIT_ERR_UNSUPPORTED_FEATURE) {
+            g_pm4_last_tag = "a8xx_3d_not_implemented";
+        }
+        return a830_st;
+    }
+    // Contract 7: reject unknown chips and chips whose PM4 emitter is not yet implemented.
     if (!chip_profile || !nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_PM4_EMIT)) {
-        g_pm4_last_tag = (chip_profile && chip_profile->gpu_gen == NM_GPU_GEN_A8XX)
-                             ? "a8xx_pm4_not_implemented"
-                             : "unsupported_chip";
+        g_pm4_last_tag = "unsupported_chip";
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     const bool chip_strict_uche =

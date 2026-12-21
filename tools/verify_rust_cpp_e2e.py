@@ -22,7 +22,7 @@ def _find_cffdump() -> Path:
     repo_root = Path(__file__).resolve().parents[1]
     candidates = [
         parent / "sheng-gpu-golden-capture/tools/cffdump"
-        for parent in repo_root.parents[:4]
+        for parent in list(repo_root.parents)[:4]
     ]
     return next((p for p in candidates if p.is_file()), Path("cffdump"))
 

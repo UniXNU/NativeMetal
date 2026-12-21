@@ -21119,8 +21119,15 @@ mod tests {
         assert_eq!(prof.scanout_height, 2400);
         assert_eq!(
             prof.support_flags,
-            gpu_support_flags::PROFILE_KNOWN | gpu_support_flags::AIR_IR3
+            gpu_support_flags::PROFILE_KNOWN
+                | gpu_support_flags::AIR_IR3
+                | gpu_support_flags::PM4_COMPUTE_BLIT
+                | gpu_support_flags::XNU_SUBMIT
         );
+        assert!(prof.supports_pm4_compute_blit());
+        assert!(prof.supports_xnu_submit());
+        assert!(!prof.supports_pm4_emit());
+        assert!(!prof.supports_gmem_plan());
         assert!(!prof.is_execution_ready());
 
         assert_eq!(

@@ -93,13 +93,14 @@ enum NmGpuFeatureFlags {
 };
 
 enum NmGpuSupportFlags {
-    NM_GPU_SUPPORT_PROFILE_KNOWN   = 1u << 0,
-    NM_GPU_SUPPORT_AIR_IR3         = 1u << 1,
-    NM_GPU_SUPPORT_PM4_EMIT        = 1u << 2,
-    NM_GPU_SUPPORT_XNU_SUBMIT      = 1u << 3,
-    NM_GPU_SUPPORT_GMEM_PLAN       = 1u << 4,
-    NM_GPU_SUPPORT_UBWC_DIRECT     = 1u << 5,
-    NM_GPU_SUPPORT_EXECUTION_READY =
+    NM_GPU_SUPPORT_PROFILE_KNOWN    = 1u << 0,
+    NM_GPU_SUPPORT_AIR_IR3          = 1u << 1,
+    NM_GPU_SUPPORT_PM4_EMIT         = 1u << 2,
+    NM_GPU_SUPPORT_XNU_SUBMIT       = 1u << 3,
+    NM_GPU_SUPPORT_GMEM_PLAN        = 1u << 4,
+    NM_GPU_SUPPORT_UBWC_DIRECT      = 1u << 5,
+    NM_GPU_SUPPORT_PM4_COMPUTE_BLIT = 1u << 6,
+    NM_GPU_SUPPORT_EXECUTION_READY  =
         NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT | NM_GPU_SUPPORT_XNU_SUBMIT,
 };
 
@@ -434,7 +435,8 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
         NM_ADRENO740_LINEAR_ALIGN_BGRA8,
         (uint32_t)(NM_GPU_FEAT_SCANOUT_UBWC_DIRECT | NM_GPU_FEAT_SHARED_RT_IOSURFACE_WC),
         (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT |
-                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT),
+                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT |
+                   NM_GPU_SUPPORT_PM4_COMPUTE_BLIT),
     };
     static const NmGpuProfile kA750 = {
         NM_ADRENO750_CHIP_ID,
@@ -472,7 +474,8 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
                    NM_GPU_FEAT_BINNING_VS_DEFAULT | NM_GPU_FEAT_SHORT_PRESENT_IB |
                    NM_GPU_FEAT_SCANOUT_UBWC_DIRECT | NM_GPU_FEAT_CLIENT_LOW_PRIORITY_DEFAULT),
         (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 | NM_GPU_SUPPORT_PM4_EMIT |
-                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT),
+                   NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN | NM_GPU_SUPPORT_UBWC_DIRECT |
+                   NM_GPU_SUPPORT_PM4_COMPUTE_BLIT),
     };
     static const NmGpuProfile kA830 = {
         NM_ADRENO830_CHIP_ID,
@@ -505,8 +508,11 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
                    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
                    NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
                    NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
-        /* Contract 7 (Phase 1): AIR->IR3 compilation enabled on Mesa 6faf5977; PM4/XNU/GMEM/UBWC remain gated off. */
-        (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3),
+        /* Contract 7 (Phase 2): AIR->IR3, Gen8 Compute/2D Blit PM4, and Sm8750Gpu XNU submit
+         * verified via Mesa 6faf5977 cffdump and live OPD2413 SHA-256 hardware smoke; 3D PM4,
+         * GMEM, UBWC 5.0 direct, and full desktop execution remain gated off for Phases 3-5. */
+        (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 |
+                   NM_GPU_SUPPORT_PM4_COMPUTE_BLIT | NM_GPU_SUPPORT_XNU_SUBMIT),
     };
     switch (chip_id) {
         case NM_ADRENO740_CHIP_ID:
