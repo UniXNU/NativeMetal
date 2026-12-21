@@ -9458,7 +9458,24 @@ pub extern "C" fn nm_v2_wait_fence(
                 if poll_err {
                     g.sync_registry_generation();
                     d.retired_fence.store(0, Ordering::Release);
-                    return NM_V2_ERR_FAULT;
+                    // If the kernel already retired this client's fence (e.g. replayed cleanly
+                    // after ANOTHER process triggered GPU recovery) and THIS client was NOT
+                    // poisoned (`FLAG_POISONED == 0`), do NOT return `NM_V2_ERR_FAULT`: doing so
+                    // would permanently quarantine innocent WindowServer display IOSurfaces in
+                    // `_faultedDirectRanges` and freeze desktop compositing until restart.
+                    let client_poisoned = d
+                        .status_page_ptr
+                        .and_then(|p| {
+                            XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(p)
+                        })
+                        .map(|(flags, _, _, _)| {
+                            (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) != 0
+                        })
+                        .unwrap_or(true);
+                    if client_poisoned {
+                        return NM_V2_ERR_FAULT;
+                    }
+                    return NM_V2_OK;
                 }
                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);

@@ -32493,6 +32493,22 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple3: {
+            // Match Turnip's TARGET_FAMILIES on A830 (Apple1/2/3 — pre-imageblock/tile-shader,
+            // which are Apple4+): Core Image requires Apple2 (CIMetalDeviceIsSupported) and
+            // QuartzCore requires Apple3 to avoid 128-draw flushes and CPU software path fallback
+            // (CA::OGL::Shape::FillRenderer::render_lines). Opt-out: NM_A830_DISABLE_APPLE3=1.
+            if (nm_v2_device_is_gen8(self)) {
+                static const BOOL sEnableApple3 = []() {
+                    const char *dis = getenv("NM_A830_DISABLE_APPLE3");
+                    return (dis && dis[0] != '\0' && dis[0] != '0') ? NO : YES;
+                }();
+                return sEnableApple3;
+            }
+            return NO;
+        }
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
