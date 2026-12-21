@@ -14740,10 +14740,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
         }
 
-        // 1q-a732. A732 SYSMEM clear sync matches emit_a740_barrier(true, true, true) on all
-        //          cache domains (including dirty CCU_DEPTH, CCU_INVALIDATE_DEPTH, CACHE_FLUSH7
-        //          only when CP_MEM_WRITE is dirty, and CP_WAIT_FOR_ME) while keeping FastClearSync
-        //          dirty-gating intact and eliding the redundant next invalidate.
+        // 1q-a732. A732 SYSMEM clear sync matches dirty cache domains (including dirty CCU_DEPTH,
+        //          CACHE_INVALIDATE7 for UBWC4 UCHE coherency, and eliding redundant next
+        //          invalidate) while keeping CP_WAIT_FOR_ME / CACHE_FLUSH7 strictly gated on
+        //          NM_DIRTY_CP_MEM_WRITE so concurrent GPU queues never suffer frontend stalls.
         {
             auto lim732 = lim;
             lim732.chip_id = NM_ADRENO732_CHIP_ID;
@@ -14772,18 +14772,19 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
             assert(count_pkt7(clr, CP_WAIT_MEM_WRITES) == 1u);
             assert(count_pkt7(clr, CP_WAIT_FOR_IDLE) == 2u);
-            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 1u);
+            assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 0u);
             auto next_b = slice_words(b.words, next_start);
             assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
             assert(count_events(next_b, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
         }
-        // 1q-a732-cp. A732 SYSMEM clear sync emits CACHE_FLUSH7 when CP_MEM_WRITE is dirty
-        //             alongside UCHE, and clears CP_MEM_WRITE afterward.
+        // 1q-a732-cp. A732 SYSMEM clear sync emits CACHE_FLUSH7 + CP_WAIT_FOR_ME when
+        //             CP_MEM_WRITE is dirty, and skips unneeded CCU_INVALIDATE_DEPTH/COLOR when clean.
         {
             auto lim732 = lim;
             lim732.chip_id = NM_ADRENO732_CHIP_ID;
             nm::pm4::IbWriter w(lim732);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
             w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
                          nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
             const size_t clr_start = w.word_count();
@@ -14797,8 +14798,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_events(clr, static_cast<uint32_t>(CACHE_FLUSH7)) == 1u);
             assert(count_events(clr, static_cast<uint32_t>(CACHE_CLEAN)) == 0u);
             assert(count_events(clr, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
-            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
-            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 0u);
+            assert(count_events(clr, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 0u);
             assert(count_pkt7(clr, CP_WAIT_FOR_ME) == 1u);
             auto next_b = slice_words(b.words, next_start);
             assert(count_events(next_b, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);

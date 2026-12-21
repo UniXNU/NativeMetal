@@ -1256,10 +1256,11 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
     const bool a732_inv_uche = (chip_id() == NM_ADRENO732_CHIP_ID);
     const bool clean_depth = ds_cleared || (a732_inv_uche && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+    const bool dirty_color = (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u;
     const bool cp_mem_dirty = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
     const bool clean_uche = a732_inv_uche && has_dirty_uche();
-    const bool inv_depth = ds_cleared || a732_inv_uche;
-    const bool inv_color = color_cleared || a732_inv_uche;
+    const bool inv_depth = clean_depth;
+    const bool inv_color = color_cleared || (a732_inv_uche && dirty_color);
     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
     if (clean_depth) {
@@ -1307,7 +1308,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    if (a732_inv_uche) {
+    if (a732_inv_uche && cp_mem_dirty) {
         st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
