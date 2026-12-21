@@ -6637,4 +6637,212 @@ mod tests {
             Err("ubwc_not_implemented_for_chip")
         );
     }
+
+    #[test]
+    fn adreno830_ubwc5_layout_calculator_and_profile_gate() {
+        use crate::layout::{
+            compute_ubwc4_layout, compute_ubwc5_layout, compute_ubwc5_mip_layout,
+            plan_gmem_tiles_for_profile, ubwc5_eligible, ubwc_eligible_for_chip,
+            ubwc_eligible_for_profile, validate_explicit_ubwc5_surface, validate_ubwc5_surface,
+            GmemAttachmentCheck, Ubwc5Config, ADRENO830_UBWC_HIGHEST_BANK_BIT,
+            ADRENO830_UBWC_MACROTILE_MODE, ADRENO830_UBWC_MIN_ACCESS_LENGTH,
+            ADRENO830_UBWC_SWIZZLE, ADRENO830_UBWC_UNCOMPRESSED_BYTE, ADRENO830_UBWC_VERSION,
+        };
+        use crate::resource::ExplicitUbwcMeta;
+        use native_metal_schema::{gpu_support_flags, ADRENO830_CHIP_ID, ADRENO830_PROFILE};
+
+        // 1. Locked Sm8750Gpu / Mesa 6faf5977 UBWC 5.0 hardware parameters.
+        let cfg = Ubwc5Config::adreno830();
+        assert_eq!(cfg.ubwc_version, ADRENO830_UBWC_VERSION);
+        assert_eq!(cfg.highest_bank_bit, ADRENO830_UBWC_HIGHEST_BANK_BIT);
+        assert_eq!(cfg.ubwc_swizzle, ADRENO830_UBWC_SWIZZLE);
+        assert_eq!(cfg.macrotile_mode, ADRENO830_UBWC_MACROTILE_MODE);
+        assert_eq!(cfg.min_access_length, ADRENO830_UBWC_MIN_ACCESS_LENGTH);
+        assert_eq!(ADRENO830_PROFILE.ubwc_version, 5);
+        assert_eq!(ADRENO830_PROFILE.highest_bank_bit, 16);
+        assert_eq!(ADRENO830_PROFILE.ubwc_swizzle, 6);
+        assert_eq!(ADRENO830_PROFILE.macrotile_mode, 1);
+        assert_eq!(ADRENO830_PROFILE.min_access_length, 32);
+        assert_eq!(ADRENO830_UBWC_UNCOMPRESSED_BYTE, 0x1F);
+
+        // 2. Exact Mesa 6faf5977 fd6_layout.c geometry for standard 1x/2x/4x formats.
+        let l_1080 =
+            compute_ubwc5_layout(1920, 1080, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let l4_1080 =
+            compute_ubwc4_layout(1920, 1080, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(l_1080.block_width, 16);
+        assert_eq!(l_1080.block_height, 4);
+        assert_eq!(l_1080.pixel_pitch, l4_1080.pixel_pitch);
+        assert_eq!(l_1080.pixel_height_aligned, l4_1080.pixel_height_aligned);
+        assert_eq!(l_1080.pixel_offset, l4_1080.pixel_offset);
+        assert_eq!(l_1080.flag_pitch, l4_1080.flag_pitch);
+        assert_eq!(l_1080.flag_layer_size, l4_1080.flag_layer_size);
+        assert_eq!(l_1080.total_bo_bytes, l4_1080.total_bo_bytes);
+        assert_eq!(l_1080.tpl_flag_pitch_reg_val, l_1080.flag_pitch >> 6);
+        assert_eq!(l_1080.tpl_flag_pitch_reg_val & !0xFFu32, 0);
+
+        // 3. OPD2413 native 3392x2400 BGRA8 & RGBA16F layouts.
+        let l_panel =
+            compute_ubwc5_layout(3392, 2400, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(l_panel.pixel_pitch, 13568);
+        assert_eq!(l_panel.pixel_height_aligned, 2400);
+        assert_eq!(l_panel.flag_pitch, 256); // align(ceil(3392/16)=212, 64)
+        assert_eq!(l_panel.flag_height_aligned, 608); // align(ceil(2400/4)=600, 16)
+        assert_eq!(l_panel.flag_layer_size, 155_648); // align(256*608, 4096)
+        assert_eq!(l_panel.flag_logw, 8);
+        assert_eq!(l_panel.flag_logh, 10);
+
+        let l_hdr =
+            compute_ubwc5_layout(1024, 768, PixelFormat::Rgba16Float as u16, 4, 1, 1).unwrap();
+        assert_eq!(l_hdr.cpp, 32);
+        assert_eq!((l_hdr.block_width, l_hdr.block_height), (4, 2));
+        assert_eq!(l_hdr.pitchalign_rel, 5);
+        assert_eq!(l_hdr.pixel_pitch, 32768);
+
+        // 4. RG8 1x uses 16x8 block / height_align=32 / pitchalign_rel=1; MSAA 2x/4x switches to 8x4 / 4x4.
+        let l_rg8 =
+            compute_ubwc5_layout(256, 100, PixelFormat::Rg8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!((l_rg8.block_width, l_rg8.block_height), (16, 8));
+        assert_eq!(l_rg8.pitchalign_rel, 1);
+        assert_eq!(l_rg8.pixel_height_aligned, 128);
+        let l_rg8_ms4 =
+            compute_ubwc5_layout(256, 100, PixelFormat::Rg8Unorm as u16, 4, 1, 1).unwrap();
+        assert_eq!((l_rg8_ms4.block_width, l_rg8_ms4.block_height), (4, 4));
+        assert_eq!(l_rg8_ms4.cpp, 8);
+
+        // 5. UBWC 5.0 supports SNORM & RGB565 (`ubwc_unorm_snorm_int_compatible=true`, `rgb565=1`).
+        for fmt in [
+            PixelFormat::R16Snorm,
+            PixelFormat::Rg8Snorm,
+            PixelFormat::Rg16Snorm,
+            PixelFormat::Rgba8Snorm,
+            PixelFormat::Rgba16Snorm,
+            PixelFormat::B5G6R5Unorm,
+            PixelFormat::A1Bgr5Unorm,
+            PixelFormat::Abgr4Unorm,
+            PixelFormat::Bgr5A1Unorm,
+        ] {
+            assert!(
+                compute_ubwc5_layout(256, 128, fmt as u16, 1, 1, 1).is_some(),
+                "expected UBWC 5.0 support for {fmt:?}"
+            );
+        }
+
+        // 6. Strict hardware rejections: 8bpp 1-plane, RGB9E5, Stencil8, compressed, width < 16, cpp > 32.
+        for bad in [
+            PixelFormat::A8Unorm,
+            PixelFormat::R8Unorm,
+            PixelFormat::R8UnormSrgb,
+            PixelFormat::R8Snorm,
+            PixelFormat::R8Uint,
+            PixelFormat::R8Sint,
+            PixelFormat::Rgb9E5Float,
+            PixelFormat::Stencil8,
+            PixelFormat::Bc1Rgba,
+            PixelFormat::Bc7RgbaUnorm,
+            PixelFormat::Astc4x4Ldr,
+            PixelFormat::Gbgr422,
+        ] {
+            assert!(
+                compute_ubwc5_layout(256, 256, bad as u16, 1, 1, 1).is_none(),
+                "expected UBWC 5.0 rejection for {bad:?}"
+            );
+        }
+        assert!(compute_ubwc5_layout(8, 256, PixelFormat::Rgba8Unorm as u16, 1, 1, 1).is_none());
+        assert!(compute_ubwc5_layout(256, 256, PixelFormat::Rgba32Float as u16, 4, 1, 1).is_none());
+        assert!(compute_ubwc5_layout(256, 256, PixelFormat::Rgba32Float as u16, 2, 1, 1).is_some());
+
+        // 7. Multi-mip TILE_ALL UBWC 5.0 & D32F_S8 dual-plane UBWC 5.0.
+        let mip =
+            compute_ubwc5_mip_layout(300, 200, PixelFormat::Rgba8Unorm as u16, 1, 5, 2).unwrap();
+        assert_eq!(mip.mip_levels, 5);
+        assert_eq!(mip.layers, 2);
+        assert_eq!(mip.base.flag_height_aligned, 64); // mip_levels > 1 -> align(..., 64)
+        for lvl in 0..5 {
+            assert_eq!(mip.pixel_level_offset[lvl] % 4096, 0);
+            assert_eq!(mip.flag_level_offset[lvl] % 4096, 0);
+            assert_eq!(mip.flag_level_pitch[lvl] % 64, 0);
+        }
+        let d32s8 = compute_ubwc5_layout(
+            512,
+            512,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let d32 = compute_ubwc5_layout(512, 512, PixelFormat::Depth32Float as u16, 1, 1, 1).unwrap();
+        assert!(d32s8.total_bo_bytes > d32.total_bo_bytes);
+
+        // 8. Explicit per-mip validation works even for mip width < 16 under TILE_ALL.
+        let mut mip4_desc = make_buffer_desc(
+            9201,
+            ADRENO740_VA_START + mip.base.pixel_offset + u64::from(mip.pixel_level_offset[4]),
+            u64::from(mip.pixel_level_size[4]),
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        mip4_desc.layout = ImageLayout::Ubwc4 as u16;
+        mip4_desc.pixel_format = PixelFormat::Rgba8Unorm as u16;
+        mip4_desc.width = 300 >> 4;
+        mip4_desc.height = 200 >> 4;
+        mip4_desc.stride_bytes = mip.pixel_level_pitch[4];
+        let meta = ExplicitUbwcMeta {
+            pixel_va: mip4_desc.gpu_addr.va,
+            flag_va: ADRENO740_VA_START + u64::from(mip.flag_level_offset[4]),
+            flag_pitch: mip.flag_level_pitch[4],
+            flag_layer_size: mip.base.flag_layer_size,
+        };
+        assert!(validate_explicit_ubwc5_surface(&mip4_desc, 1, meta).is_some());
+
+        // 9. Contract 7: live ADRENO830_PROFILE keeps UBWC_DIRECT OFF until OPD2413 smoke passes;
+        //    an unlocked synthetic A830 profile plans GMEM + UBWC 5.0 cleanly.
+        let mut c_ubwc = make_buffer_desc(
+            9202,
+            ADRENO740_VA_START,
+            l_1080.total_bo_bytes,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        c_ubwc.layout = ImageLayout::Ubwc4 as u16;
+        c_ubwc.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        c_ubwc.width = 1920;
+        c_ubwc.height = 1080;
+        c_ubwc.stride_bytes = l_1080.pixel_pitch;
+        c_ubwc.visibility.capability_flags =
+            visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND;
+
+        assert!(validate_ubwc5_surface(&c_ubwc, 1).is_some());
+        assert!(ubwc5_eligible(&c_ubwc, true));
+        assert!(!ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
+        assert!(!ubwc_eligible_for_profile(&ADRENO830_PROFILE, &c_ubwc, true, true));
+
+        let mut unlocked_a830 = ADRENO830_PROFILE;
+        unlocked_a830.support_flags |= gpu_support_flags::GMEM_PLAN | gpu_support_flags::UBWC_DIRECT;
+        assert!(ubwc_eligible_for_profile(&unlocked_a830, &c_ubwc, true, true));
+        let chk = [GmemAttachmentCheck {
+            desc: &c_ubwc,
+            needs_load: false,
+            needs_store: true,
+            is_color: true,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
+            explicit_ubwc: None,
+        }];
+        let plan = plan_gmem_tiles_for_profile(
+            &unlocked_a830,
+            &chk,
+            &[],
+            1920,
+            1080,
+            1,
+            true,
+            false,
+            true,
+        )
+        .expect("unlocked A830 profile must plan GMEM + UBWC 5.0");
+        assert_eq!(plan.total_tiles, 1);
+        assert_eq!((plan.bin_width, plan.bin_height), (1920, 1088));
+    }
 }
