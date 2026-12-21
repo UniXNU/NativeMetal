@@ -6414,4 +6414,227 @@ mod tests {
         key.chip_id = 0xDEAD_BEEF;
         assert_eq!(key.compute_digest(), Err(PipelineKeyError::WrongChipId(0xDEAD_BEEF)));
     }
+
+    #[test]
+    fn adreno830_12mib_gmem_tile_planner_and_phase4a_ubwc_gate() {
+        use crate::layout::{
+            compute_tiled63_layout, plan_gmem_tiles_for_profile, ubwc_eligible_for_chip,
+            GmemAttachmentCheck, ADRENO830_GMEM_COLOR_CCU_OFFSET, ADRENO830_GMEM_DEPTH_CCU_OFFSET,
+            ADRENO830_GMEM_VPC_ATTR_OFFSET, ADRENO830_GMEM_VPC_BV_POS_OFFSET,
+            ADRENO830_GMEM_VPC_POS_OFFSET, ADRENO830_NUM_CCU, ADRENO830_NUM_SLICES,
+            ADRENO830_TILE_ALIGN_H, ADRENO830_TILE_ALIGN_W, ADRENO830_TILE_MAX_H,
+            ADRENO830_TILE_MAX_W,
+        };
+        use native_metal_schema::{
+            ADRENO740_PROFILE, ADRENO830_CHIP_ID, ADRENO830_GMEM_BYTES,
+            ADRENO830_GMEM_USABLE_BYTES, ADRENO830_PROFILE,
+        };
+
+        // 1. Exact 12 MiB GMEM carveout budget from Mesa 6faf5977 fd6_gmem_cache.h.
+        assert_eq!(ADRENO830_PROFILE.num_slices, ADRENO830_NUM_SLICES);
+        assert_eq!(ADRENO830_PROFILE.num_ccu, ADRENO830_NUM_CCU);
+        assert_eq!(ADRENO830_PROFILE.tile_align_w, ADRENO830_TILE_ALIGN_W);
+        assert_eq!(ADRENO830_PROFILE.tile_align_h, ADRENO830_TILE_ALIGN_H);
+        assert_eq!(ADRENO830_PROFILE.tile_max_w, ADRENO830_TILE_MAX_W);
+        assert_eq!(ADRENO830_PROFILE.tile_max_h, ADRENO830_TILE_MAX_H);
+        assert_eq!(ADRENO830_GMEM_DEPTH_CCU_OFFSET, ADRENO830_GMEM_USABLE_BYTES);
+        assert_eq!(ADRENO830_GMEM_COLOR_CCU_OFFSET - ADRENO830_GMEM_DEPTH_CCU_OFFSET, 6 * 256 * 1024);
+        assert_eq!(ADRENO830_GMEM_VPC_POS_OFFSET - ADRENO830_GMEM_COLOR_CCU_OFFSET, 6 * 16 * 1024);
+        assert_eq!(ADRENO830_GMEM_VPC_ATTR_OFFSET - ADRENO830_GMEM_VPC_POS_OFFSET, 6 * 24 * 1024);
+        assert_eq!(ADRENO830_GMEM_VPC_BV_POS_OFFSET - ADRENO830_GMEM_VPC_ATTR_OFFSET, 6 * 48 * 1024);
+        assert_eq!(ADRENO830_GMEM_BYTES - ADRENO830_GMEM_VPC_BV_POS_OFFSET, 6 * 32 * 1024);
+
+        // 2. 1920x1080 RGBA8 1x fits in a SINGLE tile on A830 12 MiB (whereas A740 3 MiB splits into 4 tiles).
+        let mut c_1080 = make_buffer_desc(
+            9101,
+            ADRENO740_VA_START,
+            1920 * 1088 * 4,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        c_1080.layout = ImageLayout::Linear as u16;
+        c_1080.pixel_format = PixelFormat::Rgba8Unorm as u16;
+        c_1080.width = 1920;
+        c_1080.height = 1080;
+        c_1080.stride_bytes = 1920 * 4;
+        c_1080.visibility.capability_flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+
+        let chk_1080 = [GmemAttachmentCheck {
+            desc: &c_1080,
+            needs_load: false,
+            needs_store: true,
+            is_color: true,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
+            explicit_ubwc: None,
+        }];
+        let p830_1080 = plan_gmem_tiles_for_profile(
+            &ADRENO830_PROFILE,
+            &chk_1080,
+            &[],
+            1920,
+            1080,
+            1,
+            true,
+            false,
+            false,
+        )
+        .expect("1080p must fit in A830 12 MiB GMEM");
+        let p740_1080 = plan_gmem_tiles_for_profile(
+            &ADRENO740_PROFILE,
+            &chk_1080,
+            &[],
+            1920,
+            1080,
+            1,
+            true,
+            false,
+            false,
+        )
+        .expect("1080p must fit in A740 3 MiB GMEM");
+        assert_eq!(p830_1080.total_tiles, 1);
+        assert_eq!(p830_1080.bin_width, 1920);
+        assert_eq!(p830_1080.bin_height, 1088);
+        assert!(p830_1080.gmem_bytes_used <= ADRENO830_GMEM_USABLE_BYTES);
+        assert!(p740_1080.total_tiles >= 3);
+
+        // 3. Native OPD2413 3392x2400 RGBA8 + D32F (TILE6_3) splits cleanly into <= 9 tiles on A830.
+        let mut c_panel = make_buffer_desc(
+            9102,
+            ADRENO740_VA_START,
+            3392 * 2400 * 4,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        c_panel.layout = ImageLayout::Linear as u16;
+        c_panel.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        c_panel.width = 3392;
+        c_panel.height = 2400;
+        c_panel.stride_bytes = 3392 * 4;
+        c_panel.visibility.capability_flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+
+        let ds_t63 = compute_tiled63_layout(3392, 2400, PixelFormat::Depth32Float as u16, 1, 1)
+            .expect("D32F TILE6_3 layout");
+        let mut ds_panel = make_buffer_desc(
+            9103,
+            ADRENO740_VA_START + 0x0400_0000,
+            ds_t63.total_bo_bytes,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        ds_panel.layout = ImageLayout::Tiled6_3 as u16;
+        ds_panel.pixel_format = PixelFormat::Depth32Float as u16;
+        ds_panel.width = 3392;
+        ds_panel.height = 2400;
+        ds_panel.stride_bytes = ds_t63.pixel_pitch;
+        ds_panel.visibility.capability_flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+
+        let chk_panel = [
+            GmemAttachmentCheck {
+                desc: &c_panel,
+                needs_load: false,
+                needs_store: true,
+                is_color: true,
+                skip_stencil_plane: false,
+                stencil_plane_only: false,
+                explicit_ubwc: None,
+            },
+            GmemAttachmentCheck {
+                desc: &ds_panel,
+                needs_load: false,
+                needs_store: true,
+                is_color: false,
+                skip_stencil_plane: false,
+                stencil_plane_only: false,
+                explicit_ubwc: None,
+            },
+        ];
+        let p830_panel = plan_gmem_tiles_for_profile(
+            &ADRENO830_PROFILE,
+            &chk_panel,
+            &[],
+            3392,
+            2400,
+            1,
+            true,
+            false,
+            false,
+        )
+        .expect("3392x2400 RGBA8+D32F must fit in A830 12 MiB GMEM");
+        assert_eq!(p830_panel.bin_width % ADRENO830_TILE_ALIGN_W, 0);
+        assert_eq!(p830_panel.bin_height % ADRENO830_TILE_ALIGN_H, 0);
+        assert!(p830_panel.total_tiles >= 4 && p830_panel.total_tiles <= 9);
+        assert_eq!(p830_panel.alloc_offsets.len(), 2);
+        assert_eq!(p830_panel.alloc_offsets[0], 0);
+        assert!(p830_panel.alloc_offsets[1] > 0);
+        assert!(p830_panel.gmem_bytes_used <= ADRENO830_GMEM_USABLE_BYTES);
+
+        // 4. 1bpp Stencil8 doubles tile_align_w from 96 -> 192 (Mesa tu_pass.cc:824).
+        let s8_t63 = compute_tiled63_layout(512, 512, PixelFormat::Stencil8 as u16, 1, 1).unwrap();
+        let mut s8 = make_buffer_desc(
+            9104,
+            ADRENO740_VA_START + 0x0800_0000,
+            s8_t63.total_bo_bytes,
+            1,
+            CoherencyMode::OwnedCoherent,
+        );
+        s8.layout = ImageLayout::Tiled6_3 as u16;
+        s8.pixel_format = PixelFormat::Stencil8 as u16;
+        s8.width = 512;
+        s8.height = 512;
+        s8.stride_bytes = s8_t63.pixel_pitch;
+        s8.visibility.capability_flags = visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        let chk_s8 = [GmemAttachmentCheck {
+            desc: &s8,
+            needs_load: true,
+            needs_store: true,
+            is_color: false,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
+            explicit_ubwc: None,
+        }];
+        let p830_s8 = plan_gmem_tiles_for_profile(
+            &ADRENO830_PROFILE,
+            &chk_s8,
+            &[],
+            512,
+            512,
+            1,
+            true,
+            false,
+            false,
+        )
+        .expect("S8 must plan on A830");
+        assert_eq!(p830_s8.bin_width % 192, 0);
+        assert_eq!(p830_s8.bin_height % 32, 0);
+
+        // 5. Phase 4A Contract 7: UBWC surfaces remain rejected on A830 until Phase 4B.
+        let mut c_ubwc = c_1080;
+        c_ubwc.layout = ImageLayout::Ubwc4 as u16;
+        c_ubwc.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        assert!(!ubwc_eligible_for_chip(ADRENO830_CHIP_ID, &c_ubwc, true));
+        let chk_ubwc = [GmemAttachmentCheck {
+            desc: &c_ubwc,
+            needs_load: false,
+            needs_store: true,
+            is_color: true,
+            skip_stencil_plane: false,
+            stencil_plane_only: false,
+            explicit_ubwc: None,
+        }];
+        assert_eq!(
+            plan_gmem_tiles_for_profile(
+                &ADRENO830_PROFILE,
+                &chk_ubwc,
+                &[],
+                1920,
+                1080,
+                1,
+                true,
+                false,
+                false,
+            ),
+            Err("ubwc_not_implemented_for_chip")
+        );
+    }
 }

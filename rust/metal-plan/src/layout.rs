@@ -29,6 +29,24 @@ pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
 pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
 pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;
 
+/// Adreno 830 (`0x44050001`, Gen8 / `a8xx_gen1`, 3 slices / 6 CCUs, 12 MiB GMEM @ `0x04000000`)
+/// hardware GMEM partition constants locked to Mesa `6faf5977` (`freedreno_devices.py`,
+/// `fd6_gmem_cache.h`, `tu_pass.cc`).
+pub const ADRENO830_NUM_SLICES: u32 = 3;
+pub const ADRENO830_NUM_CCU: u32 = 6;
+pub const ADRENO830_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO830_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO830_TILE_MAX_W: u32 = 16416;
+pub const ADRENO830_TILE_MAX_H: u32 = 16384;
+pub const ADRENO830_GMEM_ALIGN_W: u32 = 16;
+pub const ADRENO830_GMEM_ALIGN_H: u32 = 4;
+pub const ADRENO830_GMEM_MAX_TILES: u32 = 256;
+pub const ADRENO830_GMEM_DEPTH_CCU_OFFSET: u32 = 0x009C_C000;
+pub const ADRENO830_GMEM_COLOR_CCU_OFFSET: u32 = 0x00B4_C000;
+pub const ADRENO830_GMEM_VPC_POS_OFFSET: u32 = 0x00B6_4000;
+pub const ADRENO830_GMEM_VPC_ATTR_OFFSET: u32 = 0x00B8_8000;
+pub const ADRENO830_GMEM_VPC_BV_POS_OFFSET: u32 = 0x00BD_0000;
+
 /// Adreno 740 (`0x43050a01`) UBWC 4.0 hardware layout constants locked to Mesa `85fda3b36405`
 /// (`fd6_layout.c`, `fd6_view.cc`) and `cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`.
 pub const ADRENO740_UBWC_MIN_WIDTH: u32 = 16;
@@ -781,6 +799,21 @@ pub enum RenderModeDecision {
     },
 }
 
+/// Detailed GMEM tile & per-allocation layout computed by the profile-driven planner
+/// (matching `nm_a740_plan_gmem_tiles_mrt_for_chip_ex` and `nm_a830_plan_gmem_tiles_mrt_ex`
+/// bit-for-bit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmemTilePlan {
+    pub bin_width: u32,
+    pub bin_height: u32,
+    pub tile_count_x: u32,
+    pub tile_count_y: u32,
+    pub total_tiles: u32,
+    pub gmem_bytes_used: u32,
+    pub gmem_bytes_per_bin: u32,
+    pub alloc_offsets: Vec<u32>,
+}
+
 #[inline]
 const fn align_up_u32(v: u32, a: u32) -> u32 {
     (v + a - 1) / a * a
@@ -1160,8 +1193,14 @@ pub fn decide_render_mode_for_pass_mrt_checked(
     )
 }
 
-pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
-    chip_id: u32,
+/// Pure profile-driven GMEM tile layout planner shared by A740, A750, and A830 (12 MiB GMEM).
+/// Enforces `profile.supports_ubwc_direct()` so chips without UBWC enabled (e.g. A830 in Phase 4A)
+/// cleanly decline UBWC surfaces while planning Linear + `TILE6_3` passes.
+/// When `enforce_support_gate` is `true`, returns `Err("gmem_plan_not_implemented_for_chip")`
+/// if `!profile.supports_gmem_plan()`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_gmem_tiles_for_profile(
+    profile: &native_metal_schema::NmGpuProfile,
     attachments: &[GmemAttachmentCheck<'_>],
     resolves: &[&NmResourceDescriptor],
     render_w: u32,
@@ -1169,50 +1208,44 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     sample_count: u32,
     allow_gmem_flag: bool,
     has_self_feedback: bool,
-) -> RenderModeDecision {
+    enforce_support_gate: bool,
+) -> Result<GmemTilePlan, &'static str> {
     if !allow_gmem_flag {
-        return RenderModeDecision::Sysmem {
-            reason: "gmem_disabled_by_batch_flag",
-        };
+        return Err("gmem_disabled_by_batch_flag");
     }
-    let profile = gpu_profile_for_chip_or_default(chip_id);
-    if !profile.supports_gmem_plan() {
-        return RenderModeDecision::Sysmem {
-            reason: "gmem_plan_not_implemented_for_chip",
-        };
+    if enforce_support_gate && !profile.supports_gmem_plan() {
+        return Err("gmem_plan_not_implemented_for_chip");
     }
     if has_self_feedback {
-        return RenderModeDecision::Sysmem {
-            reason: "real_self_feedback_loop",
-        };
+        return Err("real_self_feedback_loop");
     }
-    if attachments.is_empty() || render_w == 0 || render_h == 0 || render_w > 16384 || render_h > 16384 {
-        return RenderModeDecision::Sysmem {
-            reason: "invalid_render_area_or_no_attachments",
-        };
+    if attachments.is_empty()
+        || render_w == 0
+        || render_h == 0
+        || render_w > 16384
+        || render_h > 16384
+    {
+        return Err("invalid_render_area_or_no_attachments");
     }
     let samples = sample_count.max(1);
     if !matches!(samples, 1 | 2 | 4) {
-        return RenderModeDecision::Sysmem {
-            reason: "unsupported_sample_count",
-        };
+        return Err("unsupported_sample_count");
     }
+    let allow_ubwc = profile.supports(native_metal_schema::gpu_support_flags::UBWC_DIRECT);
     for &res_desc in resolves {
         if samples <= 1 {
-            return RenderModeDecision::Sysmem {
-                reason: "resolve_requires_msaa",
-            };
+            return Err("resolve_requires_msaa");
         }
-        // Formats with blit_can_resolve and padded dimensions use fast BLIT_EVENT_STORE resolve;
-        // other formats or unpadded / imported IOSurface 1x targets stay in GMEM via Mesa
-        // store_cp_blit (TILE6_2 -> 1x with GRAS_A2D_SCISSOR clamped to render_w x render_h, #228.1)
-        // so MSAA CLEAR uses BLIT_EVENT_CLEAR and A2D never writes dst.samples > 1.
-        // Linear targets also take store_cp_blit (exact render rectangle) when they are not padded to the 16x4 fast
-        // store grid, e.g. a 300x150 WebGL canvas IOSurface; the backend's GMEM approval only covers that padding.
-        let approved = (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
+        if !allow_ubwc && res_desc.layout == ImageLayout::Ubwc4 as u16 {
+            return Err("ubwc_not_implemented_for_chip");
+        }
+        let approved =
+            (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
         let resolve_ok = if res_desc.width < render_w || res_desc.height < render_h {
             false
-        } else if approved && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true) {
+        } else if approved
+            && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
+        {
             true
         } else if res_desc.layout == ImageLayout::Linear as u16 {
             let cpp = bytes_per_pixel_gmem(res_desc.pixel_format);
@@ -1235,9 +1268,7 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             false
         };
         if !resolve_ok {
-            return RenderModeDecision::Sysmem {
-                reason: "resolve_target_unsafe_for_gmem",
-            };
+            return Err("resolve_target_unsafe_for_gmem");
         }
     }
 
@@ -1246,12 +1277,18 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     let mut cpp_total = 0u32;
     for check in attachments {
         let att = check.desc;
+        if !allow_ubwc && (att.layout == ImageLayout::Ubwc4 as u16 || check.explicit_ubwc.is_some())
+        {
+            return Err("ubwc_not_implemented_for_chip");
+        }
         let needs_mem_io = check.needs_load || check.needs_store;
-        let approved = (att.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
+        let approved =
+            (att.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
         let fast_gmem_ok = if let Some(meta) = check.explicit_ubwc {
             approved
                 && att.layout == ImageLayout::Ubwc4 as u16
-                && (att.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) != 0
+                && (att.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND)
+                    != 0
                 && ubwc_external_scanout_ok(att)
                 && validate_explicit_ubwc4_surface(att, samples, meta).is_some_and(
                     |(pitch, h_al, cpp, _)| {
@@ -1262,18 +1299,21 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
                     },
                 )
         } else {
-            approved && attachment_safe_for_fast_gmem_resolve_msaa(att, render_w, render_h, samples, needs_mem_io)
+            approved
+                && attachment_safe_for_fast_gmem_resolve_msaa(
+                    att,
+                    render_w,
+                    render_h,
+                    samples,
+                    needs_mem_io,
+                )
         };
-        if !fast_gmem_ok
-            && !exact_rect_color_store_ok(check, samples, render_w, render_h)
-        {
-            return RenderModeDecision::Sysmem {
-                reason: if approved {
-                    "attachment_unsafe_for_fast_gmem_resolve"
-                } else {
-                    "attachment_not_gmem_approved_by_backend"
-                },
-            };
+        if !fast_gmem_ok && !exact_rect_color_store_ok(check, samples, render_w, render_h) {
+            return Err(if approved {
+                "attachment_unsafe_for_fast_gmem_resolve"
+            } else {
+                "attachment_not_gmem_approved_by_backend"
+            });
         }
         let cpp = if check.stencil_plane_only {
             samples
@@ -1281,9 +1321,7 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             bytes_per_pixel_gmem(att.pixel_format).saturating_mul(samples)
         };
         if cpp == 0 {
-            return RenderModeDecision::Sysmem {
-                reason: "zero_bpp_attachment",
-            };
+            return Err("zero_bpp_attachment");
         }
         min_cpp = min_cpp.min(cpp);
         cpp_total = cpp_total.saturating_add(cpp);
@@ -1292,7 +1330,7 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             && !check.stencil_plane_only
             && att.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
         {
-            // Allocate separate 1B/px * samples stencil plane in GMEM (#214.3, Mesa tu_pass.cc).
+            // Allocate separate 1B/px * samples stencil plane in GMEM (Mesa tu_pass.cc).
             let stencil_cpp = samples;
             min_cpp = min_cpp.min(stencil_cpp);
             cpp_total = cpp_total.saturating_add(stencil_cpp);
@@ -1300,7 +1338,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         }
     }
 
-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 GMEM block layout math driven by NmGpuProfile.
+    // Exact Mesa 6faf5977 tu_pass.cc:792-880 GMEM block layout math driven by NmGpuProfile:
+    // A740/A750/A830: tile_align_w = 96 (192 if min_cpp == 1), tile_align_h = 32,
+    // gmem_align = (1 << block_align_shift) * tile_align_w * tile_align_h = 24576 B (0x6000).
     let mut tile_align_w = profile.tile_align_w;
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
@@ -1311,17 +1351,19 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
     let mut gmem_blocks = profile.gmem_usable_bytes / gmem_align;
     let mut rem_cpp = cpp_total;
+    let mut offset = 0u32;
     let mut max_pixels = u32::MAX;
+    let mut alloc_offsets = Vec::with_capacity(cpps.len());
 
     for cpp in cpps {
         let align = (cpp >> block_align_shift).max(1);
         let raw_blocks = (gmem_blocks * cpp) / rem_cpp;
         let nblocks = (raw_blocks & !(align - 1)).max(align);
         if nblocks > gmem_blocks {
-            return RenderModeDecision::Sysmem {
-                reason: "exceeds_a740_gmem_block_budget",
-            };
+            return Err("exceeds_a740_gmem_block_budget");
         }
+        alloc_offsets.push(offset);
+        offset = offset.saturating_add(nblocks.saturating_mul(gmem_align));
         gmem_blocks -= nblocks;
         rem_cpp -= cpp;
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
@@ -1354,17 +1396,58 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         bw += tile_align_w;
     }
 
-    if best_w == 0 || best_h == 0 || best_tiles == 0 || best_tiles > ADRENO740_GMEM_MAX_TILES {
-        return RenderModeDecision::Sysmem {
-            reason: "exceeds_a740_gmem_tile_limits",
-        };
+    let max_tiles = if profile.gpu_gen == native_metal_schema::GpuGen::A8xx as u32 {
+        ADRENO830_GMEM_MAX_TILES
+    } else {
+        ADRENO740_GMEM_MAX_TILES
+    };
+    if best_w == 0 || best_h == 0 || best_tiles == 0 || best_tiles > max_tiles {
+        return Err("exceeds_a740_gmem_tile_limits");
     }
 
-    let bytes = best_w.saturating_mul(best_h).saturating_mul(cpp_total);
-    RenderModeDecision::Gmem {
+    let tile_count_x = (render_w + best_w - 1) / best_w;
+    let tile_count_y = (render_h + best_h - 1) / best_h;
+    let bytes_per_bin = best_w.saturating_mul(best_h).saturating_mul(cpp_total);
+    Ok(GmemTilePlan {
         bin_width: best_w,
         bin_height: best_h,
-        gmem_bytes_per_bin: bytes,
+        tile_count_x,
+        tile_count_y,
+        total_tiles: best_tiles,
+        gmem_bytes_used: offset,
+        gmem_bytes_per_bin: bytes_per_bin,
+        alloc_offsets,
+    })
+}
+
+pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+    chip_id: u32,
+    attachments: &[GmemAttachmentCheck<'_>],
+    resolves: &[&NmResourceDescriptor],
+    render_w: u32,
+    render_h: u32,
+    sample_count: u32,
+    allow_gmem_flag: bool,
+    has_self_feedback: bool,
+) -> RenderModeDecision {
+    let profile = gpu_profile_for_chip_or_default(chip_id);
+    match plan_gmem_tiles_for_profile(
+        profile,
+        attachments,
+        resolves,
+        render_w,
+        render_h,
+        sample_count,
+        allow_gmem_flag,
+        has_self_feedback,
+        true,
+    ) {
+        Ok(plan) => RenderModeDecision::Gmem {
+            bin_width: plan.bin_width,
+            bin_height: plan.bin_height,
+            gmem_bytes_per_bin: plan.gmem_bytes_per_bin,
+        },
+        Err(reason) => RenderModeDecision::Sysmem { reason },
     }
 }
 
@@ -1444,6 +1527,20 @@ pub fn ubwc_external_scanout_ok(desc: &NmResourceDescriptor) -> bool {
         || ((desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) != 0
             && (desc.pixel_format == PixelFormat::Bgra8Unorm as u16
                 || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16))
+}
+
+/// Checks whether UBWC layout is valid, supported on `chip_id`, AND approved by the backend.
+pub fn ubwc_eligible_for_chip(
+    chip_id: u32,
+    desc: &NmResourceDescriptor,
+    allow_ubwc_flag: bool,
+) -> bool {
+    if !gpu_profile_for_chip_or_default(chip_id)
+        .supports(native_metal_schema::gpu_support_flags::UBWC_DIRECT)
+    {
+        return false;
+    }
+    ubwc_eligible(desc, allow_ubwc_flag)
 }
 
 /// Checks whether UBWC 4.0 layout is valid AND approved by the platform backend.
