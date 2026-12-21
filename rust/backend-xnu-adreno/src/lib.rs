@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
-    is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
-    NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
+    is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, ImageLayout,
+    NmFenceToken, NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     ADRENO740_PAGE_BYTES,
 };
 
@@ -2133,12 +2133,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             imports_all_valid = false;
                             break;
                         }
-                        let needs_manifest = bo.is_imported
-                            && (bo.descriptor.visibility.coherency_mode
-                                != CoherencyMode::OwnedCoherent as u32
-                                || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE)
-                                    != 0
-                                || entry.is_write);
+                        let is_ws_ubwc_scanout = bo.descriptor.layout == ImageLayout::Ubwc4 as u16
+                            && bo.descriptor.width == 3392
+                            && bo.descriptor.height == 2400
+                            && bo.descriptor.stride_bytes == 13568
+                            && bo.size_bytes == 32_718_848
+                            && entry.is_write;
+                        let needs_manifest = is_ws_ubwc_scanout
+                            || (bo.is_imported
+                                && (bo.descriptor.visibility.coherency_mode
+                                    != CoherencyMode::OwnedCoherent as u32
+                                    || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE)
+                                        != 0
+                                    || entry.is_write));
                         if needs_manifest {
                             let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
                             if pages_u64 == 0
