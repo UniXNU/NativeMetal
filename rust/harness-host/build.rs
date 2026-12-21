@@ -22,6 +22,7 @@ fn main() {
     let sources = [
         "ib_writer.cpp",
         "emitter.cpp",
+        "emitter_a830.cpp",
         "sysmem_3d.cpp",
         "gmem_a740.cpp",
         "ubwc_a740.cpp",

@@ -3,12 +3,26 @@
 """Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+
+def _find_cffdump() -> Path:
+    for key in ("NM_CFFDUMP", "CFFDUMP"):
+        val = os.environ.get(key)
+        if val:
+            return Path(val)
+    on_path = shutil.which("cffdump")
+    if on_path:
+        return Path(on_path)
+    return Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+
+
+GOLDEN_CFFDUMP = _find_cffdump()
 GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
 
 
@@ -37,11 +51,12 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
             run_args.append(str(GOLDEN_IR3_DIR))
         subprocess.run(run_args, check=True)
 
-        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, descriptors_a740.h, descriptors_a830.h, gmem_a740.h, and ubwc_a740.h
+        # Also verify pure C11 inclusion of compiler_shim_cabi.h, pm4_a740_cabi.h, pm4_a830_cabi.h, descriptors_a740.h, descriptors_a830.h, gmem_a740.h, and ubwc_a740.h
         c_check = Path(td) / "c11_cabi_check.c"
         c_check.write_text(
             '#include "compiler_shim/compiler_shim_cabi.h"\n'
             '#include "pm4_a740/pm4_a740_cabi.h"\n'
+            '#include "pm4_a740/pm4_a830_cabi.h"\n'
             '#include "pm4_a740/descriptors_a740.h"\n'
             '#include "pm4_a740/descriptors_a830.h"\n'
             '#include "pm4_a740/gmem_a740.h"\n'
@@ -97,6 +112,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             str(pm4_dir / "src/ib_writer.cpp"),
             str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/emitter_a830.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
@@ -697,6 +713,7 @@ def run_descriptors_a830_tests(repo_root: Path) -> None:
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             str(pm4_dir / "src/ib_writer.cpp"),
             str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/emitter_a830.cpp"),
             str(pm4_dir / "src/sysmem_3d.cpp"),
             str(pm4_dir / "src/gmem_a740.cpp"),
             str(pm4_dir / "src/ubwc_a740.cpp"),
@@ -710,9 +727,105 @@ def run_descriptors_a830_tests(repo_root: Path) -> None:
         subprocess.run([str(bin_path)], check=True)
 
 
+def run_pm4_a830_tests(repo_root: Path) -> None:
+    pm4_dir = repo_root / "cpp/pm4-a740"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        bin_path = td_path / "pm4_a830_test"
+        full_rd = td_path / "a830_compute_blit.rd"
+        split_rd = td_path / "a830_split.rd"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-missing-field-initializers",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            f"-I{pm4_dir / 'include'}",
+            f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+            str(pm4_dir / "src/ib_writer.cpp"),
+            str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/emitter_a830.cpp"),
+            str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a830.cpp"),
+            str(pm4_dir / "tests/pm4_a830_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd)], check=True)
+
+        if GOLDEN_CFFDUMP.is_file():
+            env = os.environ.copy()
+            env.setdefault("RNN_PATH", str(pm4_dir / "third_party/mesa-registers/xml"))
+            p_full = subprocess.run(
+                [str(GOLDEN_CFFDUMP), "--no-color", str(full_rd)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            out_full = p_full.stdout + p_full.stderr
+            assert "could not find" not in out_full.lower(), f"cffdump missing BO in a830_compute_blit.rd:\n{out_full}"
+            for token in (
+                "0x44050001",
+                "CP_SET_MODE",
+                "CP_THREAD_CONTROL",
+                "RB_CCU_CACHE_CNTL",
+                "SP_UPDATE_CNTL",
+                "SP_CS_BINDLESS_INVALIDATE",
+                "SP_CS_BASE",
+                "SP_CS_CNTL_0",
+                "THREAD128",
+                "SP_PS_WAVE_CNTL",
+                "SP_CS_HYSTERESIS",
+                "SP_CS_PVT_MEM_SIZE",
+                "PERWAVEMEMLAYOUT",
+                "CP_LOAD_STATE6_FRAG",
+                "SS6_INDIRECT",
+                "CP_EXEC_CS",
+                "CP_EXEC_CS_INDIRECT",
+                "CACHE_CLEAN",
+                "CACHE_INVALIDATE7",
+                "GRAS_A2D_BLT_CNTL",
+                "TPL1_A2D_BLT_CNTL",
+                "RB_A2D_BLT_CNTL",
+                "CP_BLIT",
+                "CP_MEM_TO_MEM",
+                "CP_WAIT_REG_MEM",
+                "CP_REG_TO_MEM",
+                "CP_ALWAYS_ON_COUNTER",
+            ):
+                if token not in out_full:
+                    raise SystemExit(f"cffdump a830_compute_blit.rd missing A830 token '{token}':\n{out_full}")
+            for line in out_full.splitlines():
+                if "TILE6_3" in line and "COLOR_SWAP = WXYZ" in line:
+                    raise SystemExit(f"#225.1 regression in a830_compute_blit.rd: {line.strip()}")
+
+            p_split = subprocess.run(
+                [str(GOLDEN_CFFDUMP), "--no-color", str(split_rd)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            out_split = p_split.stdout + p_split.stderr
+            assert "could not find" not in out_split.lower(), f"cffdump missing BO in a830_split.rd:\n{out_split}"
+            assert out_split.count("cmdstream[") >= 2, f"Expected >=2 cmdstreams in a830_split.rd:\n{out_split}"
+            assert out_split.count("SP_CS_BASE:") >= 2, f"Expected SP_CS_BASE restored in a830_split.rd:\n{out_split}"
+            print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split .rd)")
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     run_descriptors_a830_tests(repo_root)
+    run_pm4_a830_tests(repo_root)
     run_pm4_a740_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0

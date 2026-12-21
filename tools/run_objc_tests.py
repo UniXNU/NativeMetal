@@ -31,6 +31,7 @@ from pathlib import Path
 PM4_SOURCES = (
     "src/ib_writer.cpp",
     "src/emitter.cpp",
+    "src/emitter_a830.cpp",
     "src/sysmem_3d.cpp",
     "src/gmem_a740.cpp",
     "src/ubwc_a740.cpp",

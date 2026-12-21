@@ -77,6 +77,7 @@ def main() -> int:
                 f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
                 str(pm4_dir / "src/ib_writer.cpp"),
                 str(pm4_dir / "src/emitter.cpp"),
+                str(pm4_dir / "src/emitter_a830.cpp"),
                 str(pm4_dir / "src/sysmem_3d.cpp"),
                 str(pm4_dir / "src/gmem_a740.cpp"),
                 str(pm4_dir / "src/ubwc_a740.cpp"),
