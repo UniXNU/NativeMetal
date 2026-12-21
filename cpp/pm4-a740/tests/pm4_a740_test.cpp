@@ -1087,18 +1087,24 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     }
 
     // A pass whose fragment shaders read its own attachments (framebuffer fetch) must serialize overlapping
-    // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE (1) in sysmem, NO_FLUSH otherwise.
-    for (const bool fb : {false, true}) {
-        nm::pm4::IbWriter fw(nm::pm4::IbLimits{4096, 64, 128, 16});
-        assert(fw.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
-        NmRenderPassBeginPayload sys_rp = rp;
-        sys_rp.render_mode = NM_RENDER_MODE_SYSMEM;
-        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(fw, sys_rp, nullptr, 0u, fb) == NM_EMIT_OK);
-        nm::pm4::SegmentedBatch fsb{};
-        assert(fw.finish(fsb) == NM_EMIT_OK);
-        uint32_t sc = 0;
-        assert(last_reg_value(fsb.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
-        assert(((sc >> 3u) & 3u) == (fb ? 1u : 0u));
+    // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP (3) on A740 (Mesa Turnip a7xx
+    // has_coherent_ubwc_flag_caches), FLUSH_PER_OVERLAP_AND_OVERWRITE (1) on A750, NO_FLUSH (0) otherwise.
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        for (const bool fb : {false, true}) {
+            nm::pm4::IbLimits lim{4096, 64, 128, 16};
+            lim.chip_id = chip;
+            nm::pm4::IbWriter fw(lim);
+            assert(fw.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            NmRenderPassBeginPayload sys_rp = rp;
+            sys_rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(fw, sys_rp, nullptr, 0u, fb) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch fsb{};
+            assert(fw.finish(fsb) == NM_EMIT_OK);
+            uint32_t sc = 0;
+            assert(last_reg_value(fsb.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
+            const uint32_t want = fb ? (chip == NM_ADRENO750_CHIP_ID ? 1u : 3u) : 0u;
+            assert(((sc >> 3u) & 3u) == want);
+        }
     }
 
     NmRenderPipelinePayload pso{};
@@ -19618,7 +19624,11 @@ int main(int argc, char **argv) {
             A7XX, .single_prim_mode = NO_FLUSH, .raster_mode = TYPE_TILED,
             .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
             .ccusinglecachelinesize = 2).value);
-        const uint32_t expected_gras_rof = static_cast<uint32_t>(GRAS_SC_CNTL(
+        const uint32_t expected_gras_rof_a740 = static_cast<uint32_t>(GRAS_SC_CNTL(
+            A7XX, .single_prim_mode = FLUSH_PER_OVERLAP, .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
+            .ccusinglecachelinesize = 2).value);
+        const uint32_t expected_gras_rof_a750 = static_cast<uint32_t>(GRAS_SC_CNTL(
             A7XX, .single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE, .raster_mode = TYPE_TILED,
             .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
             .ccusinglecachelinesize = 2).value);
@@ -19748,7 +19758,7 @@ int main(int argc, char **argv) {
             uint32_t g3 = 0u, g4 = 0u;
             assert(count_pkt7(sb.words, p3_s, p3_e, CP_SET_MARKER) == (fc_off ? 1u : 0u));
             assert(find_reg_in_slice(sb.words, p3_s, p3_e, gras_sc_reg, &g3) == 1u);
-            assert(g3 == expected_gras_rof);
+            assert(g3 == (chip_id == NM_ADRENO750_CHIP_ID ? expected_gras_rof_a750 : expected_gras_rof_a740));
             assert(count_pkt7(sb.words, p4_s, p4_e, CP_SET_MARKER) == (fc_off ? 1u : 0u));
             assert(find_reg_in_slice(sb.words, p4_s, p4_e, gras_sc_reg, &g4) == 1u);
             assert(g4 == expected_gras_no_flush);
@@ -19879,10 +19889,10 @@ int main(int argc, char **argv) {
                 i += 1u + cnt;
             }
             assert(draws_found == 2u && draw0_end < draw1_start);
-            // Before Draw #0, emitter.cpp:2464 must have written GRAS_SC_CNTL = FLUSH_PER_OVERLAP_AND_OVERWRITE.
+            // Before Draw #0, emitter.cpp must have written chip-appropriate ROF single_prim_mode (A740 FLUSH_PER_OVERLAP).
             uint32_t pre_d0_gras = 0u;
             assert(find_reg_in_slice(sb.words, 0u, draw0_end, gras_sc_reg, &pre_d0_gras) >= 2u);
-            assert(pre_d0_gras == expected_gras_rof);
+            assert(pre_d0_gras == expected_gras_rof_a740);
             // Between Draw #0 and Draw #1, Pass 2 must restore GRAS_SC_CNTL = NO_FLUSH even while fast-chaining!
             uint32_t between_gras = 0u;
             assert(find_reg_in_slice(sb.words, draw0_end, draw1_start, gras_sc_reg, &between_gras) == 1u);
@@ -19891,7 +19901,86 @@ int main(int argc, char **argv) {
         }
         std::printf("PASS: sysmem_fast_chain_ fast-chains 1x 1-MRT non-layered SYSMEM passes with all 6 safety guards\n");
     }
+    // NM-2 & NM-3 regression tests: valid Mesa Turnip null texture descriptor + SP_GFX_BINDLESS_BASE[0..7]
+    // restoration across continuation segment splits.
+    {
+        uint32_t null_desc[16]{};
+        assert(nm_a740_pack_null_texture_descriptor(nullptr) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(nm_a740_pack_null_texture_descriptor(null_desc) == NM_EMIT_OK);
+        assert(null_desc[0] ==
+               (A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+                A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+                A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+                A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO)));
+        assert(null_desc[1] == 0u);
+        assert(null_desc[2] == A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER));
+        for (uint32_t k = 3u; k < 16u; ++k) {
+            assert(null_desc[k] == 0u);
+        }
 
+        nm::pm4::IbLimits lim{};
+        lim.max_dwords_per_ib = 768u;
+        lim.max_bo_refs_per_ib = 32u;
+        lim.max_relocs_per_ib = 64u;
+        lim.max_segments = 4u;
+        lim.chip_id = NM_ADRENO740_CHIP_ID;
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(64u, 2u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        const uint64_t t2_tex_va = 0x10004000ULL;
+        const uint64_t t2_smp_va = 0x10008000ULL;
+        const NmResourceToken tok_tex{901u, 1u, NM_RES_DESCRIPTOR_POOL, 0u};
+        const NmResourceToken tok_smp{902u, 1u, NM_RES_DESCRIPTOR_POOL, 0u};
+        assert(w.add_bo_ref(tok_tex) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok_smp) == NM_EMIT_OK);
+        assert(nm::pm4::emit_graphics_bindless(w, 2u, t2_tex_va, true) == NM_EMIT_OK);
+        assert(nm::pm4::emit_graphics_bindless(w, 3u, t2_smp_va, true) == NM_EMIT_OK);
+        w.set_graphics_bindless(2u, t2_tex_va, tok_tex);
+        w.set_graphics_bindless(3u, t2_smp_va, tok_smp);
+        // Force a legal pass-boundary split into segment 1 (is_continuation = true).
+        assert(w.prepare_segment_for_pass(700u, 2u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.segment_count() == 2u);
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        assert(sb.segments.size() == 2u);
+        assert((sb.segments[1].flags & NM_IB_SEG_REQUIRES_STATE_RESTORE) != 0u);
+        const std::vector<uint32_t> seg1(
+            sb.words.begin() + sb.segments[1].word_offset,
+            sb.words.begin() + sb.segments[1].word_offset + sb.segments[1].word_count);
+        const auto exp2 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            2u, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = t2_tex_va});
+        const auto exp3 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            3u, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = t2_smp_va});
+        auto findLastReg = [](const std::vector<uint32_t> &words, uint32_t target, uint32_t *out) -> bool {
+            bool found = false;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t hdr = words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    for (uint32_t k = 0; k < cnt && i + 1u + k < words.size(); ++k) {
+                        if (reg + k == target) { *out = words[i + 1u + k]; found = true; }
+                    }
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    i += 1u + (hdr & 0x7FFFu);
+                } else {
+                    break;
+                }
+            }
+            return found;
+        };
+        uint32_t lo2 = 0u, hi2 = 0u, lo3 = 0u, hi3 = 0u;
+        assert(findLastReg(seg1, exp2.reg, &lo2) && findLastReg(seg1, exp2.reg + 1u, &hi2));
+        assert(findLastReg(seg1, exp3.reg, &lo3) && findLastReg(seg1, exp3.reg + 1u, &hi3));
+        assert((static_cast<uint64_t>(lo2) | (static_cast<uint64_t>(hi2) << 32u)) == exp2.value);
+        assert((static_cast<uint64_t>(lo3) | (static_cast<uint64_t>(hi3) << 32u)) == exp3.value);
+        std::printf("PASS: NM-1 A740 FLUSH_PER_OVERLAP + NM-2 null texture descriptor + NM-3 SP_GFX_BINDLESS_BASE segment-split restore\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

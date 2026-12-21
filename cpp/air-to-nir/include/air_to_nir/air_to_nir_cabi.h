@@ -107,6 +107,7 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
     NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231); metal_index=B, type_size=field_off */
+    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {
@@ -458,7 +459,7 @@ typedef struct NmAirCompiledShader {
 } NmAirCompiledShader;
 
 typedef struct NmAirFunctionDesc {
-    char     name[256];
+    const char *name;       /* NUL-terminated UTF-8 name owned by the array (freed by nm_air_metallib_free_functions) */
     uint32_t stage;         /* NmAirShaderStage */
     uint32_t air_major;
     uint32_t air_minor;

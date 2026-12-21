@@ -51,10 +51,13 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         args[1].ptr.address_space!=4 || !vec2(3) || !vec2(5) || !args[6].ssa ||
         !zero(7))
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock operation "+name);
-    const unsigned count=contains(name,".v4f16") ? 4 : contains(name,".v2f16") ? 2 :
-                         contains(name,".f16") ? 1 : 0;
+    const bool is_f32 = contains(name, ".v4f32") || contains(name, ".v2f32") || contains(name, ".f32");
+    const unsigned count = (contains(name, ".v4f16") || contains(name, ".v4f32")) ? 4u :
+                           (contains(name, ".v2f16") || contains(name, ".v2f32")) ? 2u :
+                           (contains(name, ".f16")   || contains(name, ".f32"))   ? 1u : 0u;
+    const unsigned elem_bytes = is_f32 ? 4u : 2u;
     uint64_t region=0;
-    if (!count || count*2>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
+    if (!count || count*elem_bytes>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
         (region && !vec2(4)))
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid imageblock copy type or extent");
     nir_def *w=imageblock_parameter(0);
@@ -67,7 +70,9 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *lod=nir_u2u32(&b_,args[6].ssa);
     const auto &ptr=args[1].ptr;
     nir_def *base=threadgroup_offset(ptr,ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_,0));
-    nir_def *texture=make_tex_bindless_handle(args[0].ptr);
+    nir_def *texture=make_tex_mip_write_bindless_handle(args[0].ptr,lod);
+    if (!texture) return false;
+    meta_.has_imageblock_write = true;
     auto begin_axis = [&](unsigned axis) {
         auto *var=create_temp_var(glsl_uint_type(),"imageblock_index");
         nir_store_var(&b_,var,nir_imm_int(&b_,0),1);
@@ -86,15 +91,15 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *index=nir_iadd(&b_,nir_channel(&b_,src,0),nir_imul(&b_,nir_channel(&b_,src,1),w));
     nir_def *address=nir_iadd(&b_,base,nir_imul_imm(&b_,index,imageblock_stride_));
     struct _nir_load_shared_indices load{};
-    load.align_mul=2;
-    nir_def *v=_nir_build_load_shared(&b_,count,16,address,load);
-    nir_def *color=resize_vec(nir_f2f32(&b_,v),4);
+    load.align_mul=elem_bytes;
+    nir_def *v=_nir_build_load_shared(&b_,count,elem_bytes*8u,address,load);
+    nir_def *color=resize_vec(is_f32 ? v : nir_f2f32(&b_,v),4);
     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim=GLSL_SAMPLER_DIM_2D;
     write.format=PIPE_FORMAT_NONE;
     write.src_type=nir_type_float32;
-    _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,lod,write);
+    _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,nir_imm_int(&b_,0),write);
     nir_pop_loop(&b_,x.first);
     nir_pop_loop(&b_,y.first);
     return true;

@@ -394,6 +394,21 @@ pub mod iokit {
         Ok(())
     }
 
+    pub fn poll_status_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+    ) -> Result<crate::abi::NativeAdrenoAbiStatus, XnuAdrenoError> {
+        let mut st = crate::abi::NativeAdrenoAbiStatus::default();
+        let out_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut st as *mut crate::abi::NativeAdrenoAbiStatus).cast::<u8>(),
+                core::mem::size_of::<crate::abi::NativeAdrenoAbiStatus>(),
+            )
+        };
+        call_tunnel_raw(connect, selector, method::GET_STATUS, &[], out_bytes)?;
+        Ok(st)
+    }
+
     impl IoKitAdrenoTransport {
         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,

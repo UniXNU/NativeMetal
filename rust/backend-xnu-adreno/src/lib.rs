@@ -2103,6 +2103,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         });
         let bo_coherent = self.owned_is_coherent()
             && !(private_noncoh && req.visibility.cpu_access_mask == 0 && aligned_sz >= 65536);
+        let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
         Ok(PreparedOwnedBoAlloc {
             req: *req,
             iova,
@@ -2111,6 +2112,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             as_generation: self.address_space_generation,
             owned_is_coherent: bo_coherent,
             is_ubwc: req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16,
+            no_cpu_map,
             ubwc_flag_bytes,
         })
     }
@@ -2149,8 +2151,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.cleanup_or_quarantine_alloc_bo(
                 prep.req.kind,
                 mapped.handle,
-                Some(mapped.cpu_token),
-                Some(mapped.cpu_ptr),
+                if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
+                if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
                 None,
             );
             return Err(XnuAdrenoError::InvalidArgument(
@@ -2221,9 +2223,248 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 iova: mapped.mapped_iova,
                 size_bytes: prep.aligned_sz,
                 as_generation: self.address_space_generation,
-                cpu_ptr: Some(mapped.cpu_ptr),
-                cpu_token: Some(mapped.cpu_token),
+                cpu_ptr: if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
+                cpu_token: if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
                 is_imported: false,
+                descriptor,
+            },
+        );
+        Ok(descriptor)
+    }
+
+    /// Step 1 of unlocked host/IOSurface import (macOS Tunnel mode): validates layout/alignment
+    /// and reserves an IOVA range under short `DeviceInner` lock so kernel `BO_IMPORT`, `BO_MAP`
+    /// (plus any RO->RW / uncached fallback probes), and `SET_METADATA` execute outside `DeviceInner`.
+    pub fn prepare_host_import(
+        &mut self,
+        req: &ResourceAllocRequest,
+    ) -> Result<PreparedHostImport, XnuAdrenoError> {
+        self.last_failed_rollback_token = None;
+        let Some(host_addr) = req.external_handle else {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "prepare_host_import requires external_handle",
+            ));
+        };
+        let page_sz = u64::from(ADRENO740_PAGE_BYTES);
+        let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
+        if !align.is_power_of_two() {
+            return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
+        }
+        let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
+        let mut import_ubwc_layout: Option<metal_plan::Ubwc4Layout> = None;
+        if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+            let is_bgra8 = req.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
+                || req.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
+            let Some(u) = (is_bgra8
+                && req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16)
+                .then(|| {
+                    metal_plan::compute_ubwc4_layout(
+                        req.width,
+                        req.height,
+                        req.pixel_format,
+                        1,
+                        1,
+                        1,
+                    )
+                })
+                .flatten()
+                .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+            else {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "UBWC 4.0 external import requires validated BGRA8 IOSurface scanout layout",
+                ));
+            };
+            import_ubwc_layout = Some(u);
+        }
+        if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+        }
+        let iova = self.alloc_iova(aligned_sz, align)?;
+        let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+        let mut imp_flags = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
+            | visibility_flags::EXTERNAL_SHARED;
+        if !is_compressed {
+            imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+        }
+        if import_ubwc_layout.is_some() {
+            imp_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND
+                | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        }
+        let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
+        if req.width > 0
+            && req.height > 0
+            && bpp > 0
+            && req.stride_bytes > 0
+            && (req.stride_bytes & 63) == 0
+        {
+            let aligned_w = ((req.width + 15) / 16) * 16;
+            let aligned_h = ((req.height + 3) / 4) * 4;
+            let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+            let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
+            if u64::from(req.stride_bytes) >= req_row && aligned_sz >= req_bytes {
+                imp_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            }
+        }
+        let want_gpu_ro = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+        let allow_coherent_iosurface = req.kind
+            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
+            && self.import_rw_coherent_supported();
+        let want_rw_coherent_import = !want_gpu_ro
+            && self.owned_is_coherent()
+            && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
+                || allow_coherent_iosurface);
+        Ok(PreparedHostImport {
+            req: *req,
+            host_addr,
+            iova,
+            aligned_sz,
+            align,
+            as_generation: self.address_space_generation,
+            owned_is_coherent: self.owned_is_coherent(),
+            want_gpu_ro,
+            want_rw_coherent_import,
+            import_uncached_probe: self.import_uncached_probe_supported(),
+            base_vis_flags: imp_flags,
+            import_ubwc_layout,
+        })
+    }
+
+    /// Step 3 of unlocked host/IOSurface import: commits the kernel-mapped imported BO into
+    /// `self.bos` & `self.imported_ids` (or recycles/quarantines IOVA & handle on error).
+    pub fn finish_prepared_host_import(
+        &mut self,
+        prep: PreparedHostImport,
+        outcome: PreparedHostImportOutcome,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.last_failed_rollback_token = None;
+        let mapped = match outcome.result {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(handle) = outcome.failed_cleanup_handle {
+                    let iova_rng = if self.address_space_generation == prep.as_generation {
+                        Some((prep.iova, prep.aligned_sz))
+                    } else {
+                        None
+                    };
+                    self.cleanup_or_quarantine_alloc_bo(
+                        prep.req.kind,
+                        handle,
+                        None,
+                        Some(prep.host_addr as *mut u8),
+                        iova_rng,
+                    );
+                } else if self.address_space_generation == prep.as_generation {
+                    self.iova_alloc.free(prep.iova, prep.aligned_sz);
+                }
+                return Err(e);
+            }
+        };
+        if self.address_space_generation != prep.as_generation {
+            self.cleanup_or_quarantine_alloc_bo(
+                prep.req.kind,
+                mapped.handle,
+                None,
+                Some(prep.host_addr as *mut u8),
+                None,
+            );
+            return Err(XnuAdrenoError::InvalidArgument(
+                "address_space_generation changed during unlocked host import",
+            ));
+        }
+        let ro_scanout_flag = if metal_plan::is_compressed_format(prep.req.pixel_format) {
+            0
+        } else {
+            visibility_flags::SCANOUT_COMPATIBLE
+        };
+        let import_ubwc_flag = if prep.import_ubwc_layout.is_some() {
+            visibility_flags::UBWC_APPROVED_BY_BACKEND
+        } else {
+            0
+        };
+        let effective_gpu_ro = (mapped.mapped_permissions & map_perm::WRITE) == 0;
+        let (eff_coherency, eff_vis_flags, eff_gpu_access_mask) = if effective_gpu_ro {
+            if self.owned_is_coherent() {
+                (
+                    CoherencyMode::OwnedCoherent,
+                    visibility_flags::EXTERNAL_SHARED | ro_scanout_flag | import_ubwc_flag,
+                    map_perm::READ,
+                )
+            } else {
+                (
+                    CoherencyMode::HostImportExplicitMaint,
+                    visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::EXTERNAL_SHARED
+                        | ro_scanout_flag
+                        | import_ubwc_flag,
+                    map_perm::READ,
+                )
+            }
+        } else if mapped.effective_rw_coherent_import || mapped.effective_uncached_import {
+            (
+                CoherencyMode::OwnedCoherent,
+                (prep.base_vis_flags
+                    & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU))
+                    | visibility_flags::EXTERNAL_SHARED
+                    | import_ubwc_flag,
+                map_perm::READ | map_perm::WRITE,
+            )
+        } else {
+            (
+                CoherencyMode::HostImportExplicitMaint,
+                prep.base_vis_flags | import_ubwc_flag,
+                map_perm::READ | map_perm::WRITE,
+            )
+        };
+        let id = self.next_token_id;
+        self.next_token_id += 1;
+        let token = NmResourceToken {
+            id,
+            generation: self.address_space_generation as u32,
+            kind: prep.req.kind,
+            flags: 0,
+        };
+        let descriptor = NmResourceDescriptor {
+            token,
+            gpu_addr: NmGpuAddress {
+                va: mapped.mapped_iova,
+                address_space_generation: self.address_space_generation,
+                size_bytes: prep.aligned_sz,
+                align_bytes: prep.align as u32,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: eff_coherency as u32,
+                cpu_access_mask: prep.req.visibility.cpu_access_mask,
+                gpu_access_mask: eff_gpu_access_mask,
+                capability_flags: if eff_coherency == CoherencyMode::OwnedCoherent {
+                    (prep.req.visibility.capability_flags | eff_vis_flags)
+                        & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
+                } else {
+                    prep.req.visibility.capability_flags | eff_vis_flags
+                },
+            },
+            layout: prep.req.layout,
+            pixel_format: prep.req.pixel_format,
+            width: prep.req.width,
+            height: prep.req.height,
+            stride_bytes: prep.req.stride_bytes,
+        };
+        self.imported_ids.insert(id);
+        self.refresh_imported_inline();
+        self.bos.insert(
+            id,
+            XnuBo {
+                token,
+                handle: mapped.handle,
+                iova: mapped.mapped_iova,
+                size_bytes: prep.aligned_sz,
+                as_generation: self.address_space_generation,
+                cpu_ptr: Some(prep.host_addr as *mut u8),
+                cpu_token: None,
+                is_imported: true,
                 descriptor,
             },
         );
@@ -2283,6 +2524,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 self.status_epoch_valid = true;
             }
         }
+        self.apply_polled_status(st)
+    }
+
+    /// Applies a `NativeAdrenoAbiStatus` fetched outside `DeviceInner`'s mutex (`poll_status_tunnel_raw`)
+    /// so completion/wait threads never hold the device lock across an IOKit `GET_STATUS` syscall.
+    pub fn apply_polled_status(
+        &mut self,
+        st: NativeAdrenoAbiStatus,
+    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
         if st.faults != self.last_faults {
             let before = self.last_faults;
             self.last_faults = st.faults;
@@ -4149,6 +4399,7 @@ pub struct PreparedOwnedBoAlloc {
     pub as_generation: u64,
     pub owned_is_coherent: bool,
     pub is_ubwc: bool,
+    pub no_cpu_map: bool,
     pub ubwc_flag_bytes: usize,
 }
 
@@ -4245,52 +4496,58 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     }
     let handle = alloc_rep.handle;
 
-    let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
-    let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
-    if let Err(e) = crate::transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::BO_CPU_MAP,
-        as_bytes(&cmap_req),
-        as_bytes_mut(&mut cmap_rep),
-    ) {
-        let failed_cleanup = cleanup_raw(handle, 0, core::ptr::null_mut());
-        return PreparedOwnedBoAllocOutcome {
-            result: Err(e),
-            failed_cleanup,
-        };
-    }
-    let cpu_token = cmap_rep.token;
-
-    let (cpu_ptr, mapped_len) = match crate::transport::iokit::map_cpu_view_raw(connect, cpu_token) {
-        Ok(v) => v,
-        Err(e) => {
-            let failed_cleanup = cleanup_raw(handle, cpu_token, core::ptr::null_mut());
+    let (cpu_token, cpu_ptr) = if prep.no_cpu_map {
+        (0u32, core::ptr::null_mut())
+    } else {
+        let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
+        let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+        if let Err(e) = crate::transport::iokit::call_tunnel_raw(
+            connect,
+            selector,
+            method::BO_CPU_MAP,
+            as_bytes(&cmap_req),
+            as_bytes_mut(&mut cmap_rep),
+        ) {
+            let failed_cleanup = cleanup_raw(handle, 0, core::ptr::null_mut());
             return PreparedOwnedBoAllocOutcome {
                 result: Err(e),
                 failed_cleanup,
             };
         }
-    };
-    if cpu_ptr.is_null() || (mapped_len as u64) < prep.aligned_sz {
-        let failed_cleanup = cleanup_raw(handle, cpu_token, cpu_ptr);
-        return PreparedOwnedBoAllocOutcome {
-            result: Err(XnuAdrenoError::InvalidArgument(
-                "map_cpu_view returned mapping smaller than BO size",
-            )),
-            failed_cleanup,
-        };
-    }
+        let cpu_token = cmap_rep.token;
 
-    if prep.ubwc_flag_bytes > 0 {
-        unsafe {
-            core::ptr::write_bytes(
-                cpu_ptr,
-                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
-                prep.ubwc_flag_bytes,
-            );
+        let (cpu_ptr, mapped_len) =
+            match crate::transport::iokit::map_cpu_view_raw(connect, cpu_token) {
+                Ok(v) => v,
+                Err(e) => {
+                    let failed_cleanup = cleanup_raw(handle, cpu_token, core::ptr::null_mut());
+                    return PreparedOwnedBoAllocOutcome {
+                        result: Err(e),
+                        failed_cleanup,
+                    };
+                }
+            };
+        if cpu_ptr.is_null() || (mapped_len as u64) < prep.aligned_sz {
+            let failed_cleanup = cleanup_raw(handle, cpu_token, cpu_ptr);
+            return PreparedOwnedBoAllocOutcome {
+                result: Err(XnuAdrenoError::InvalidArgument(
+                    "map_cpu_view returned mapping smaller than BO size",
+                )),
+                failed_cleanup,
+            };
         }
-    }
+
+        if prep.ubwc_flag_bytes > 0 {
+            unsafe {
+                core::ptr::write_bytes(
+                    cpu_ptr,
+                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    prep.ubwc_flag_bytes,
+                );
+            }
+        }
+        (cpu_token, cpu_ptr)
+    };
 
     let writeback = u32::from(prep.owned_is_coherent);
     let shareability = if writeback != 0 {
@@ -4329,6 +4586,290 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
             mapped_iova: map_rep.iova,
         }),
         failed_cleanup: None,
+    }
+}
+
+/// Prepared state for Step 2 of unlocked host/IOSurface import (`BO_IMPORT` + `BO_MAP` outside `DeviceInner`).
+pub struct PreparedHostImport {
+    pub req: ResourceAllocRequest,
+    pub host_addr: u64,
+    pub iova: u64,
+    pub aligned_sz: u64,
+    pub align: u64,
+    pub as_generation: u64,
+    pub owned_is_coherent: bool,
+    pub want_gpu_ro: bool,
+    pub want_rw_coherent_import: bool,
+    pub import_uncached_probe: bool,
+    pub base_vis_flags: u32,
+    pub import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
+}
+
+unsafe impl Send for PreparedHostImport {}
+
+pub struct PreparedHostImportMapped {
+    pub handle: u64,
+    pub mapped_iova: u64,
+    pub mapped_permissions: u32,
+    pub effective_rw_coherent_import: bool,
+    pub effective_uncached_import: bool,
+}
+
+unsafe impl Send for PreparedHostImportMapped {}
+
+pub struct PreparedHostImportOutcome {
+    pub result: Result<PreparedHostImportMapped, XnuAdrenoError>,
+    pub failed_cleanup_handle: Option<u64>,
+}
+
+unsafe impl Send for PreparedHostImportOutcome {}
+
+/// Step 2 of unlocked host/IOSurface import (macOS Tunnel mode): executes `BO_IMPORT`, `BO_MAP`
+/// (with RO->RW and REQUIRE_UNCACHED fallbacks), and `SET_METADATA` (UBW4) directly on
+/// `(connect, selector)` WITHOUT holding `DeviceInner`, preventing WindowServer IOSurface imports
+/// from blocking `rt-submit` and `nm_v2_resource_alloc_in_heap` on `d.inner.lock()`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn execute_prepared_host_import_tunnel_raw(
+    connect: u32,
+    selector: u32,
+    prep: &PreparedHostImport,
+) -> PreparedHostImportOutcome {
+    let cleanup_raw = |handle: u64| -> Option<u64> {
+        let free_req = NativeAdrenoAbiBoFree { handle };
+        if crate::transport::iokit::call_tunnel_raw(
+            connect,
+            selector,
+            method::BO_FREE,
+            as_bytes(&free_req),
+            &mut [],
+        )
+        .is_err()
+        {
+            return Some(handle);
+        }
+        None
+    };
+
+    let imp_req = NativeAdrenoAbiBoImport {
+        address: prep.host_addr,
+        bytes: prep.aligned_sz,
+    };
+    let mut imp_rep = NativeAdrenoAbiBoAllocReply::default();
+    if let Err(e) = crate::transport::iokit::call_tunnel_raw(
+        connect,
+        selector,
+        method::BO_IMPORT,
+        as_bytes(&imp_req),
+        as_bytes_mut(&mut imp_rep),
+    ) {
+        return PreparedHostImportOutcome {
+            result: Err(e),
+            failed_cleanup_handle: None,
+        };
+    }
+    let handle = imp_rep.handle;
+
+    let writeback = u32::from(prep.want_rw_coherent_import);
+    let shareability = if writeback != 0 {
+        map_perm::SHARE_INNER
+    } else {
+        map_perm::SHARE_OUTER
+    };
+    let mut mapped_permissions = if prep.want_gpu_ro {
+        map_perm::READ
+    } else {
+        map_perm::READ | map_perm::WRITE
+    };
+    let probe_uncached_first =
+        !prep.want_gpu_ro && !prep.want_rw_coherent_import && prep.import_uncached_probe;
+    let mut map_req = NativeAdrenoAbiBoMap {
+        handle,
+        iova: prep.iova,
+        permissions: mapped_permissions,
+        writeback,
+        shareability,
+        reserved: if probe_uncached_first {
+            map_flag::REQUIRE_UNCACHED
+        } else {
+            0
+        },
+    };
+    let mut map_rep = NativeAdrenoAbiBoMapReply::default();
+    const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+    const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+    let mut map_res = crate::transport::iokit::call_tunnel_raw(
+        connect,
+        selector,
+        method::BO_MAP,
+        as_bytes(&map_req),
+        as_bytes_mut(&mut map_rep),
+    );
+    let mut effective_rw_coherent_import = prep.want_rw_coherent_import && map_res.is_ok();
+    let mut effective_uncached_import = probe_uncached_first && map_res.is_ok();
+    if matches!(
+        map_res,
+        Err(XnuAdrenoError::IoKitError {
+            method: method::BO_MAP,
+            status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
+        })
+    ) && probe_uncached_first
+    {
+        effective_uncached_import = false;
+        map_req.reserved = 0;
+        map_res = crate::transport::iokit::call_tunnel_raw(
+            connect,
+            selector,
+            method::BO_MAP,
+            as_bytes(&map_req),
+            as_bytes_mut(&mut map_rep),
+        );
+    } else if matches!(
+        map_res,
+        Err(XnuAdrenoError::IoKitError {
+            method: method::BO_MAP,
+            status: K_IORETURN_BAD_ARGUMENT,
+        })
+    ) && prep.want_rw_coherent_import
+    {
+        effective_rw_coherent_import = false;
+        map_req.writeback = 0;
+        map_req.shareability = map_perm::SHARE_OUTER;
+        if prep.import_uncached_probe {
+            map_req.reserved = map_flag::REQUIRE_UNCACHED;
+            map_res = crate::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::BO_MAP,
+                as_bytes(&map_req),
+                as_bytes_mut(&mut map_rep),
+            );
+            if map_res.is_ok() {
+                effective_uncached_import = true;
+            } else if matches!(
+                map_res,
+                Err(XnuAdrenoError::IoKitError {
+                    method: method::BO_MAP,
+                    status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
+                })
+            ) {
+                map_req.reserved = 0;
+                map_res = crate::transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::BO_MAP,
+                    as_bytes(&map_req),
+                    as_bytes_mut(&mut map_rep),
+                );
+            }
+        } else {
+            map_req.reserved = 0;
+            map_res = crate::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::BO_MAP,
+                as_bytes(&map_req),
+                as_bytes_mut(&mut map_rep),
+            );
+        }
+    } else if matches!(
+        map_res,
+        Err(XnuAdrenoError::IoKitError {
+            method: method::BO_MAP,
+            status: K_IORETURN_BAD_ARGUMENT,
+        })
+    ) && prep.want_gpu_ro
+    {
+        mapped_permissions = map_perm::READ | map_perm::WRITE;
+        map_req.permissions = mapped_permissions;
+        map_req.writeback = 0;
+        map_req.shareability = map_perm::SHARE_OUTER;
+        if prep.import_uncached_probe {
+            map_req.reserved = map_flag::REQUIRE_UNCACHED;
+            map_res = crate::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::BO_MAP,
+                as_bytes(&map_req),
+                as_bytes_mut(&mut map_rep),
+            );
+            if map_res.is_ok() {
+                effective_uncached_import = true;
+            } else if matches!(
+                map_res,
+                Err(XnuAdrenoError::IoKitError {
+                    method: method::BO_MAP,
+                    status: K_IORETURN_UNSUPPORTED | K_IORETURN_BAD_ARGUMENT,
+                })
+            ) {
+                map_req.reserved = 0;
+                map_res = crate::transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::BO_MAP,
+                    as_bytes(&map_req),
+                    as_bytes_mut(&mut map_rep),
+                );
+            }
+        } else {
+            map_req.reserved = 0;
+            map_res = crate::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::BO_MAP,
+                as_bytes(&map_req),
+                as_bytes_mut(&mut map_rep),
+            );
+        }
+    }
+
+    if let Err(e) = map_res {
+        let failed_cleanup_handle = cleanup_raw(handle);
+        return PreparedHostImportOutcome {
+            result: Err(e),
+            failed_cleanup_handle,
+        };
+    }
+
+    let effective_gpu_ro = (mapped_permissions & map_perm::WRITE) == 0;
+    if let Some(u) = prep.import_ubwc_layout {
+        if !effective_gpu_ro {
+            let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+            text[0..4].copy_from_slice(b"UBW4");
+            text[4..8].copy_from_slice(&(u.pixel_offset as u32).to_le_bytes());
+            text[8..12].copy_from_slice(&u.pixel_pitch.to_le_bytes());
+            text[12..16].copy_from_slice(&u.flag_pitch.to_le_bytes());
+            text[16..20].copy_from_slice(&(u.total_bo_bytes as u32).to_le_bytes());
+            let meta_req = NativeAdrenoAbiMetadata {
+                handle,
+                bytes: 20,
+                reserved: 0,
+                text,
+            };
+            if let Err(e) = crate::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::SET_METADATA,
+                as_bytes(&meta_req),
+                &mut [],
+            ) {
+                let failed_cleanup_handle = cleanup_raw(handle);
+                return PreparedHostImportOutcome {
+                    result: Err(e),
+                    failed_cleanup_handle,
+                };
+            }
+        }
+    }
+
+    PreparedHostImportOutcome {
+        result: Ok(PreparedHostImportMapped {
+            handle,
+            mapped_iova: map_rep.iova,
+            mapped_permissions,
+            effective_rw_coherent_import,
+            effective_uncached_import,
+        }),
+        failed_cleanup_handle: None,
     }
 }
 
@@ -4970,57 +5511,69 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     as_bytes(&alloc_req),
                     as_bytes_mut(&mut alloc_rep),
                 )?;
-                let cmap_req = NativeAdrenoAbiBoCpuMap {
-                    handle: alloc_rep.handle,
-                };
-                let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
-                if let Err(e) = self.transport.call_tunnel(
-                    method::BO_CPU_MAP,
-                    as_bytes(&cmap_req),
-                    as_bytes_mut(&mut cmap_rep),
-                ) {
-                    self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
-                    return Err(e);
-                }
-                let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
-                    Ok(v) => v,
-                    Err(e) => {
+                let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
+                let (opt_ptr, opt_tok) = if no_cpu_map {
+                    (None, None)
+                } else {
+                    let cmap_req = NativeAdrenoAbiBoCpuMap {
+                        handle: alloc_rep.handle,
+                    };
+                    let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+                    if let Err(e) = self.transport.call_tunnel(
+                        method::BO_CPU_MAP,
+                        as_bytes(&cmap_req),
+                        as_bytes_mut(&mut cmap_rep),
+                    ) {
                         self.cleanup_or_quarantine_alloc_bo(
                             req.kind,
                             alloc_rep.handle,
-                            Some(cmap_rep.token),
+                            None,
                             None,
                             None,
                         );
                         return Err(e);
                     }
-                };
-                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
-                    self.cleanup_or_quarantine_alloc_bo(
-                        req.kind,
-                        alloc_rep.handle,
-                        Some(cmap_rep.token),
-                        if ptr.is_null() { None } else { Some(ptr) },
-                        None,
-                    );
-                    return Err(XnuAdrenoError::InvalidArgument(
-                        "map_cpu_view returned mapping smaller than BO size",
-                    ));
-                }
-                if let Some(u) = ubwc_layout {
-                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
-                    // uncleared texture never decodes stale metadata garbage.
-                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
-                    if !ptr.is_null() && flag_len > 0 {
-                        unsafe {
-                            core::ptr::write_bytes(
-                                ptr,
-                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
-                                flag_len,
+                    let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.cleanup_or_quarantine_alloc_bo(
+                                req.kind,
+                                alloc_rep.handle,
+                                Some(cmap_rep.token),
+                                None,
+                                None,
                             );
+                            return Err(e);
+                        }
+                    };
+                    if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+                        self.cleanup_or_quarantine_alloc_bo(
+                            req.kind,
+                            alloc_rep.handle,
+                            Some(cmap_rep.token),
+                            if ptr.is_null() { None } else { Some(ptr) },
+                            None,
+                        );
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "map_cpu_view returned mapping smaller than BO size",
+                        ));
+                    }
+                    if let Some(u) = ubwc_layout {
+                        // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
+                        // uncleared texture never decodes stale metadata garbage.
+                        let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                        if !ptr.is_null() && flag_len > 0 {
+                            unsafe {
+                                core::ptr::write_bytes(
+                                    ptr,
+                                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                                    flag_len,
+                                );
+                            }
                         }
                     }
-                }
+                    (Some(ptr), Some(cmap_rep.token))
+                };
                 static PRIVATE_NONCOH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let private_noncoh = *PRIVATE_NONCOH.get_or_init(|| {
                     matches!(
@@ -5053,7 +5606,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
                 }
-                (alloc_rep.handle, Some(ptr), Some(cmap_rep.token), false, mode, flags)
+                (alloc_rep.handle, opt_ptr, opt_tok, false, mode, flags)
             };
 
         let iova = match self.alloc_iova(aligned_sz, align) {
@@ -6898,8 +7451,12 @@ mod tests {
             .unwrap();
         let first_flag = unsafe { *ptr };
         let last_flag = unsafe { *ptr.add(4095) };
-        assert_eq!(first_flag, 0xFF, "UBWC4 flag plane must reset to 0xFF uncompressed sentinel");
-        assert_eq!(last_flag, 0xFF);
+        assert_eq!(
+            first_flag,
+            metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+            "UBWC4 flag plane must reset to 0x1F uncompressed sentinel"
+        );
+        assert_eq!(last_flag, metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE);
         backend.free_bo(bo.token).unwrap();
     }
 
@@ -6940,7 +7497,12 @@ mod tests {
             .reset_ubwc_flag_plane(bo.token, 256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4)
             .unwrap();
         let bytes = unsafe { core::slice::from_raw_parts(ptr, total) };
-        assert!(bytes[..flag_len].iter().all(|&b| b == 0xFF), "flag plane must be 0xFF");
+        assert!(
+            bytes[..flag_len]
+                .iter()
+                .all(|&b| b == metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE),
+            "flag plane must be 0x1F"
+        );
         assert!(
             bytes[flag_len..].iter().all(|&b| b == 0),
             "compressed pixel area must be zeroed like a fresh owned BO"
@@ -6995,8 +7557,10 @@ mod tests {
         let flag_len = u.flag_total_bytes as usize;
         assert!(bytes[..off].iter().all(|&b| b == 0x3C), "bytes before slice untouched");
         assert!(
-            bytes[off..off + flag_len].iter().all(|&b| b == 0xFF),
-            "subrange UBWC flag plane must be 0xFF"
+            bytes[off..off + flag_len]
+                .iter()
+                .all(|&b| b == metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE),
+            "subrange UBWC flag plane must be 0x1F"
         );
         assert!(
             bytes[off + flag_len..].iter().all(|&b| b == 0x3C),

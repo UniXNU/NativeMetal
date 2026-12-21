@@ -1690,6 +1690,29 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
     return nm::pm4::pack_sampler_descriptor<A7XX>(params, out_dwords);
 }
 
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    if (!out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa Turnip tu_null_descriptor for A6xx/A7xx: legal FMT6_8_8_8_8_UNORM +
+    // TILE6_LINEAR + A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle
+    // so sam/isam/resinfo on nil/unbound Tier-2 texture slots returns (0,0,0,0) with
+    // zero memory accesses and never feeds FMT6_NONE (0) into TPL1.
+    // A6XX/A7XX layout only; A8XX callers keep their own null slots.
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus nm_a740_pack_buffer_descriptor_for_chip(uint32_t chip_id, uint64_t gpu_va,
                                                      uint64_t size_bytes, uint32_t out_dwords[16]) {
     return NM_DESC_FOR_CHIP(chip_id, pack_buffer_descriptor, gpu_va, size_bytes, out_dwords);

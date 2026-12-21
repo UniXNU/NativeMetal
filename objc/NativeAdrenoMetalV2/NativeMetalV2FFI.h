@@ -791,7 +791,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full_ext2_sds(NmV2CommandBatch *batch,
                                                        uint64_t sds_bo_id, uint32_t sds_bo_gen,
                                                        uint16_t sds_bo_kind, uint16_t sds_bo_flags);
 
-/* nm04a: Re-init UBWC 4.0 flag plane (0xFF uncompressed) on pooled UBWC texture reuse. */
+/* nm04a: Re-init UBWC 4.0 flag plane (0x1F uncompressed) on pooled UBWC texture reuse. */
 int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
                                         uint64_t token_id, uint32_t token_gen,
                                         uint16_t token_kind, uint16_t token_flags,
@@ -858,6 +858,8 @@ typedef struct NmV2BindlessBundleSlot {
     const uint16_t *ref_flags;
     const uint8_t *ref_is_write;
 } NmV2BindlessBundleSlot;
+
+typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;
 
 typedef struct NmV2DrawBundle {
     uint32_t flags;
@@ -976,7 +978,14 @@ typedef struct NmV2DrawBundle {
     const NmV2ShaderUboBinding *extra_ubos;
     uint32_t extra_ubo_count;
     uint32_t _pad_extra_ubos;
+    /* v448: Optional pre-built immutable Rust PSO handle */
+    const NmV2CachedRenderPipeline *cached_pso;
+    uint32_t cached_cull_mode;
+    uint32_t cached_front_facing_cw;
 } NmV2DrawBundle;
+
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
+void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso);
 
 int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
                                       const NmV2ShaderUboPatch *patches,

@@ -103,6 +103,7 @@ pub mod visibility_flags {
     pub const SCANOUT_COMPATIBLE: u32 = 1 << 4;
     pub const EXTERNAL_SHARED: u32 = 1 << 5;
     pub const ALIASED_IN_HEAP: u32 = 1 << 6;
+    pub const NO_CPU_MAP: u32 = 1 << 7;
 }
 
 #[repr(u16)]

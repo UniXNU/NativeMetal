@@ -1738,25 +1738,47 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
     if (!skip_ccu_setup) {
         // 1. Clean & invalidate CCU (+ blit/resolve cache if dirty) on BR before switching
         //    RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740, 3541).
-        st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-        if (st != NM_EMIT_OK) return st;
-        if (!writer.has_concurrent_resolve()) {
-            st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+        //    v455: On Adreno 750, SYSMEM CCU Color (0x180000..0x2FFFFF) overlaps GMEM tile RAM
+        //    (0x000000..0x2ABFFF); always drain CCU_CLEAN_* with CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE
+        //    BEFORE CCU_INVALIDATE_* and wait for CCU_INVALIDATE_* before reprogramming RB_CCU_CACHE_CNTL
+        //    so dirty 16x4 SYSMEM CCU lines can never be discarded/clobbered before reaching DDR.
+        //    A8XX keeps the sequence validated on Adreno 830: clean colour and depth, resolve-clean only
+        //    when the blit cache is dirty, no waits (concurrent resolve).
+        const bool a750_ccu_dirty =
+            !writer.is_a750() ||
+            ((writer.dirty_domains() &
+              (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
+        if (writer.is_a8xx()) {
+            st = emit_event_write7(writer, CCU_CLEAN_COLOR);
             if (st != NM_EMIT_OK) return st;
+            st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+            if ((writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+                st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else if (a750_ccu_dirty) {
+            st = emit_event_write7(writer, CCU_CLEAN_COLOR);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+            if (!writer.is_a750() || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+                st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+            }
             st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        } else if ((writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
-            st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         }
         st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
+        if (writer.is_a750()) {
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
 
     bool msaa_disable = true;
@@ -1832,9 +1854,12 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
     );
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(CHIP, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(CHIP, .fs_disable = false);
+    // A830 keeps FLUSH_PER_OVERLAP_AND_OVERWRITE, as validated on hardware.
+    const auto fb_prim_mode = (writer.is_a750() || writer.is_a8xx()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                                                     : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         CHIP,
-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,

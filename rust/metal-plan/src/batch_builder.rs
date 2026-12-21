@@ -3,7 +3,7 @@
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[inline]
 fn disable_indirect_clean_only() -> bool {
@@ -197,6 +197,22 @@ fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(), 
     Ok(())
 }
 
+/// Immutable pre-built render pipeline shared via `Arc` across draws and command buffers.
+/// Eliminates per-draw pipeline descriptor validation and ~720-byte struct copies on PSO binds.
+#[derive(Debug)]
+pub struct PrebuiltRenderPipeline {
+    pub pso: RenderPipelineState,
+    pub mrt_ext: Option<RenderPipelineMrtExt>,
+    pub linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+    pub ext2: Option<NmRenderPipelineExt2Payload>,
+    pub binning_ext: Option<NmRenderPipelineBinningExtPayload>,
+    pub ext2_bos: Vec<NmResourceToken>,
+    pub sds_va: u64,
+    pub sds_dwords: u32,
+    pub bin_sds_dwords: u32,
+    pub sds_bo: Option<NmResourceToken>,
+}
+
 /// Render-pipeline bind payload, kept out of line so `PlannedOp` stays small and `Copy`.
 #[derive(Debug, Clone, Copy)]
 struct PlannedRenderPipeline {
@@ -248,9 +264,10 @@ impl PlannedRenderPipeline {
 /// How many recently recorded render pipelines a bind is matched against.
 const RECENT_RENDER_PIPELINES: usize = 8;
 
-/// `PlanArenas::render_pipelines` indices of the last few pipelines recorded, newest last in ring
-/// order. A pass that keeps switching between a few pipelines then stores each of them once,
-/// instead of a ~0.8 KB copy per bind that the next `reset_for_reuse` may have to free again.
+/// `PlanArenas::inline_render_pipelines` indices of the last few pipelines recorded, newest last in
+/// ring order. A pass that keeps switching between a few pipelines then stores each of them once
+/// (each bind adds only an `Inline` entry), instead of a ~0.8 KB copy per bind that the next
+/// `reset_for_reuse` may have to free again.
 #[derive(Debug, Default, Clone, Copy)]
 struct RecentRenderPipelines {
     idx: [u32; RECENT_RENDER_PIPELINES],
@@ -286,6 +303,19 @@ impl RecentRenderPipelines {
     }
 }
 
+/// Compact 24-byte arena entry: fast `Cached` path clones only an `Arc` + 3 dynamic scalars,
+/// and `Inline` indexes `PlanArenas::inline_render_pipelines` with zero heap allocations.
+#[derive(Debug)]
+enum PlannedRenderPipelineEntry {
+    Inline(u32),
+    Cached {
+        prebuilt: Arc<PrebuiltRenderPipeline>,
+        cull_mode: u32,
+        front_facing_cw: bool,
+        fill_mode: u32,
+    },
+}
+
 /// Compute-pipeline bind payload, kept out of line for the same reason.
 #[derive(Debug, Clone, Copy)]
 struct PlannedComputePipeline {
@@ -307,7 +337,8 @@ struct PlanArenas {
     pass_descs: Vec<RenderPassDescriptor>,
     /// Color-attachment vectors of reset pass descriptors, reused by `begin_render_pass_from_parts`.
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
-    render_pipelines: Vec<PlannedRenderPipeline>,
+    render_pipelines: Vec<PlannedRenderPipelineEntry>,
+    inline_render_pipelines: Vec<PlannedRenderPipeline>,
     compute_pipelines: Vec<PlannedComputePipeline>,
     viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
     vb_bindings: Vec<VertexBufferBindingSpec>,
@@ -327,6 +358,7 @@ struct PlanArenas {
 struct ArenaMark {
     pass_descs: usize,
     render_pipelines: usize,
+    inline_render_pipelines: usize,
     compute_pipelines: usize,
     viewports: usize,
     vb_bindings: usize,
@@ -356,6 +388,7 @@ impl PlanArenas {
         ArenaMark {
             pass_descs: self.pass_descs.len(),
             render_pipelines: self.render_pipelines.len(),
+            inline_render_pipelines: self.inline_render_pipelines.len(),
             compute_pipelines: self.compute_pipelines.len(),
             viewports: self.viewports.len(),
             vb_bindings: self.vb_bindings.len(),
@@ -370,6 +403,7 @@ impl PlanArenas {
     fn truncate_to(&mut self, m: ArenaMark) {
         self.pass_descs.truncate(m.pass_descs);
         self.render_pipelines.truncate(m.render_pipelines);
+        self.inline_render_pipelines.truncate(m.inline_render_pipelines);
         self.compute_pipelines.truncate(m.compute_pipelines);
         self.viewports.truncate(m.viewports);
         self.vb_bindings.truncate(m.vb_bindings);
@@ -389,6 +423,7 @@ impl PlanArenas {
         }
         clear_and_cap(&mut self.pass_descs);
         clear_and_cap(&mut self.render_pipelines);
+        clear_and_cap(&mut self.inline_render_pipelines);
         self.recent_render_pipelines = RecentRenderPipelines::default();
         clear_and_cap(&mut self.compute_pipelines);
         clear_and_cap(&mut self.viewports);
@@ -832,6 +867,11 @@ impl CommandPlan {
         self.ops.capacity()
     }
 
+    #[inline]
+    pub fn active_pass_id(&self) -> u32 {
+        self.active_pass_id
+    }
+
     /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
     /// capacity of its op list and side arenas so a pooled plan records without allocating.
     /// Chip ID and IB limits are kept; everything recorded is dropped.
@@ -1033,6 +1073,7 @@ impl CommandPlan {
         };
         check_u32(mark.pass_descs, other.arenas.pass_descs.len())?;
         check_u32(mark.render_pipelines, other.arenas.render_pipelines.len())?;
+        check_u32(mark.inline_render_pipelines, other.arenas.inline_render_pipelines.len())?;
         check_u32(mark.compute_pipelines, other.arenas.compute_pipelines.len())?;
         check_u32(mark.viewports, other.arenas.viewports.len())?;
         check_u32(mark.vb_bindings, other.arenas.vb_bindings.len())?;
@@ -1070,9 +1111,16 @@ impl CommandPlan {
 
         // Merge side arenas using bulk slice copies (`memcpy`) for all `Copy` arenas.
         self.arenas.pass_descs.extend(other.arenas.pass_descs.drain(..));
+        self.arenas.inline_render_pipelines.reserve(other.arenas.inline_render_pipelines.len());
+        for mut inner in other.arenas.inline_render_pipelines.drain(..) {
+            inner.ext2_bos = shift_range(inner.ext2_bos, mark.tokens);
+            self.arenas.inline_render_pipelines.push(inner);
+        }
         self.arenas.render_pipelines.reserve(other.arenas.render_pipelines.len());
         for mut rp in other.arenas.render_pipelines.drain(..) {
-            rp.ext2_bos = shift_range(rp.ext2_bos, mark.tokens);
+            if let PlannedRenderPipelineEntry::Inline(ref mut idx) = rp {
+                *idx += mark.inline_render_pipelines as u32;
+            }
             self.arenas.render_pipelines.push(rp);
         }
         self.arenas
@@ -1902,9 +1950,9 @@ impl CommandPlan {
         let arenas = &mut self.arenas;
         let recent = arenas
             .recent_render_pipelines
-            .find(&arenas.render_pipelines, &arenas.tokens, &rp, ext2_bos);
-        let pipeline = match recent {
-            Some(pipeline) => pipeline,
+            .find(&arenas.inline_render_pipelines, &arenas.tokens, &rp, ext2_bos);
+        let inline_idx = match recent {
+            Some(inline_idx) => inline_idx,
             None => {
                 // Only add explicit leases when recording a new pipeline entry; a hit in
                 // `recent_render_pipelines` guarantees its shaders/ext2_bos/sds_bo are already
@@ -1922,12 +1970,49 @@ impl CommandPlan {
                     }
                 }
                 rp.ext2_bos = push_range(&mut arenas.tokens, ext2_bos);
-                let pipeline = arenas.render_pipelines.len() as u32;
-                arenas.render_pipelines.push(rp);
-                arenas.recent_render_pipelines.note(pipeline);
-                pipeline
+                let inline_idx = arenas.inline_render_pipelines.len() as u32;
+                arenas.inline_render_pipelines.push(rp);
+                arenas.recent_render_pipelines.note(inline_idx);
+                inline_idx
             }
         };
+        let pipeline = arenas.render_pipelines.len() as u32;
+        arenas.render_pipelines.push(PlannedRenderPipelineEntry::Inline(inline_idx));
+        self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
+        Ok(())
+    }
+
+    /// Fast-path bind of a pre-validated immutable `PrebuiltRenderPipeline` (`Arc` clone, 24 B entry).
+    #[inline]
+    pub fn bind_cached_render_pipeline(
+        &mut self,
+        prebuilt: &Arc<PrebuiltRenderPipeline>,
+        cull_mode: u32,
+        front_facing_cw: bool,
+        fill_mode: u32,
+    ) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        self.explicit_leases.add(prebuilt.pso.vs_shader, ACCESS_EXEC);
+        self.explicit_leases.add(prebuilt.pso.fs_shader, ACCESS_EXEC);
+        for &tok in &prebuilt.ext2_bos {
+            if tok.id != 0 {
+                self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
+            }
+        }
+        if let Some(tok) = prebuilt.sds_bo {
+            if tok.id != 0 {
+                self.explicit_leases.add(tok, ACCESS_READ);
+            }
+        }
+        let pipeline = self.arenas.render_pipelines.len() as u32;
+        self.arenas.render_pipelines.push(PlannedRenderPipelineEntry::Cached {
+            prebuilt: Arc::clone(prebuilt),
+            cull_mode,
+            front_facing_cw,
+            fill_mode,
+        });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
         Ok(())
     }
@@ -4387,8 +4472,13 @@ impl CommandPlan {
                         }
                     }
                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
-                        let pso = &arenas.render_pipelines[*pipeline as usize].pso;
-                        if ((pso.fs_flags >> 8) & 0xFF) != 0 {
+                        let fs_flags = match &arenas.render_pipelines[*pipeline as usize] {
+                            PlannedRenderPipelineEntry::Inline(idx) => {
+                                arenas.inline_render_pipelines[*idx as usize].pso.fs_flags
+                            }
+                            PlannedRenderPipelineEntry::Cached { prebuilt, .. } => prebuilt.pso.fs_flags,
+                        };
+                        if ((fs_flags >> 8) & 0xFF) != 0 {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
                         }
                     }
@@ -4500,7 +4590,7 @@ impl CommandPlan {
         let resolve_atts = &mut scratch.resolve_atts;
         let serialized_pipelines = &mut scratch.serialized_pipelines;
         serialized_pipelines.clear();
-        serialized_pipelines.resize(arenas.render_pipelines.len(), SerializedRenderPipelineCache::default());
+        serialized_pipelines.resize(arenas.inline_render_pipelines.len(), SerializedRenderPipelineCache::default());
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
         let hoist_att_domains = &mut scratch.hoist_att_domains;
         let hoist_seen = &mut scratch.hoist_seen;
@@ -4649,7 +4739,13 @@ impl CommandPlan {
                     resource_count: 1,
                     payload_offset: 0,
                     payload_bytes: 0,
-                    inline_args: [tgt.flag_va, tgt.flag_bytes, 0xFFFF_FFFFu64, 0, 0],
+                    inline_args: [
+                        tgt.flag_va,
+                        tgt.flag_bytes,
+                        u64::from(crate::layout::ADRENO740_UBWC_UNCOMPRESSED_U32),
+                        0,
+                        0,
+                    ],
                 });
                 relocs.push(NmRelocEntry {
                     command_index: fill_cmd_idx,
@@ -5340,15 +5436,20 @@ impl CommandPlan {
                                 ACCESS_READ | ACCESS_WRITE,
                             );
                             let mut att_eff = *att;
+                            let is_small_aliased_t63 = rdesc.layout
+                                == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                                && (u64::from(rdesc.width) * u64::from(rdesc.height)) < 32768;
                             if samples == 1
-                                && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                && (rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                    || is_small_aliased_t63)
                                 && (rdesc.visibility.capability_flags
                                     & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
                                     != 0
                                 && att_eff.load_action == LoadAction::DontCare
                             {
-                                // v134: Promote DontCare -> fast-clear(0) on aliased MTLHeap UBWC_4 RTs
-                                // so GPU A2D/GMEM fast-clear resets every UBWC flag byte (~4 KiB) cleanly.
+                                // v134/v456: Promote DontCare -> fast-clear(0) on aliased MTLHeap
+                                // UBWC_4 and small (<32K px) TILE6_3 RTs so GPU A2D/GMEM fast-clear
+                                // resets UBWC flags and prevents stale aliased UI pill pixels.
                                 att_eff.load_action = LoadAction::Clear;
                                 att_eff.clear_value = [0; 4];
                             }
@@ -6379,167 +6480,222 @@ impl CommandPlan {
                     }
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
-                    let pidx = pipeline as usize;
-                    let cached = if serialized_pipelines[pidx].valid {
-                        serialized_pipelines[pidx]
-                    } else {
-                        let PlannedRenderPipeline {
-                            pso,
-                            mrt_ext,
-                            linkage_ext,
-                            ext2,
-                            binning_ext,
-                            ext2_bos,
-                            fill_mode,
-                            sds_va,
-                            sds_dwords,
-                            bin_sds_dwords,
-                            sds_bo,
-                        } = arenas.render_pipelines[pidx];
-                        let ext2_bos = ext2_bos.of(&arenas.tokens);
-                        let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
-                        let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
-                        let vs_desc = resources[vs_idx as usize];
-                        let fs_desc = resources[fs_idx as usize];
-                        let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                        let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                        if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
-                            return Err(EmitStatus::BoundsOverflow.into());
-                        }
-                        let mut sds_reloc: Option<(u32, u64, u64)> = None;
-                        if sds_va != 0 {
-                            let sds_bytes = if bin_sds_dwords > 0 {
-                                u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
-                            } else {
-                                u64::from(sds_dwords) * 4
-                            };
-                            let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
-                                return Err(EmitStatus::InvalidArgument.into());
-                            };
-                            let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                            let sdesc = resources[sidx as usize];
-                            let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
-                                return Err(EmitStatus::BoundsOverflow.into());
-                            };
-                            if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
-                                return Err(EmitStatus::BoundsOverflow.into());
-                            }
-                            sds_reloc = Some((sidx, off, sds_va));
-                        }
-                        let ext2_start = ext2_relocs.len() as u32;
-                        for &tok in ext2_bos {
-                            if tok.id != 0 {
-                                let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                                let rva = resources[ridx as usize].gpu_addr.va;
-                                ext2_relocs.push((ridx, rva));
-                            }
-                        }
-                        let ext2_len = ext2_relocs.len() as u32 - ext2_start;
-                        let mut pl = pso.to_payload(vs_va, fs_va);
-                        pl.fill_mode = fill_mode;
-                        while payload.len() % 8 != 0 {
-                            payload.push(0);
-                        }
-                        let pay_off = payload.len() as u32;
-                        let raw = unsafe {
-                            core::slice::from_raw_parts(
-                                (&pl as *const native_metal_schema::NmRenderPipelinePayload).cast::<u8>(),
-                                core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>(),
-                            )
-                        };
-                        payload.extend_from_slice(raw);
-                        let mut pay_len = raw.len() as u32;
-                        if mrt_ext.is_some() || linkage_ext.is_some() || ext2.is_some() || binning_ext.is_some() {
-                            let ext_pl = if let Some(ext) = mrt_ext {
-                                ext.to_payload()
-                            } else {
-                                let mut mrts = [native_metal_schema::NmRenderPipelineMrtState::default(); 8];
-                                for m in &mut mrts {
-                                    m.ps_output_regid = 0xFC;
+                    // `Inline` entries share one serialized payload per `inline_render_pipelines` slot
+                    // (recent-pipeline dedup makes repeated binds point at the same slot); `Cached`
+                    // entries carry per-bind dynamic cull state and are serialized on every bind.
+                    let entry_ref = &arenas.render_pipelines[pipeline as usize];
+                    let slot = match entry_ref {
+                        PlannedRenderPipelineEntry::Inline(idx) => Some(*idx as usize),
+                        PlannedRenderPipelineEntry::Cached { .. } => None,
+                    };
+                    let cached = match slot.filter(|&s| serialized_pipelines[s].valid) {
+                        Some(s) => serialized_pipelines[s],
+                        None => {
+                            let (
+                                pso,
+                                mrt_ext,
+                                linkage_ext,
+                                ext2,
+                                binning_ext,
+                                ext2_bos,
+                                fill_mode,
+                                dyn_cull_override,
+                                sds_va,
+                                sds_dwords,
+                                bin_sds_dwords,
+                                sds_bo,
+                            ) = match entry_ref {
+                                PlannedRenderPipelineEntry::Inline(idx) => {
+                                    let rp = &arenas.inline_render_pipelines[*idx as usize];
+                                    (
+                                        &rp.pso,
+                                        rp.mrt_ext.as_ref(),
+                                        rp.linkage_ext,
+                                        rp.ext2,
+                                        rp.binning_ext,
+                                        rp.ext2_bos.of(&arenas.tokens),
+                                        rp.fill_mode,
+                                        None,
+                                        rp.sds_va,
+                                        rp.sds_dwords,
+                                        rp.bin_sds_dwords,
+                                        rp.sds_bo,
+                                    )
                                 }
-                                let mrt_count = if pso.mrt0_format != 0 { 1 } else { 0 };
-                                mrts[0] = native_metal_schema::NmRenderPipelineMrtState {
-                                    pixel_format: pso.mrt0_format,
-                                    color_write_mask: (pso.color_write_mask & 0xF) as u8,
-                                    blend_enable: u8::from(pso.blend_enable),
-                                    src_rgb_factor: pso.src_rgb_factor as u8,
-                                    dst_rgb_factor: pso.dst_rgb_factor as u8,
-                                    rgb_blend_op: pso.rgb_blend_op as u8,
-                                    src_alpha_factor: pso.src_alpha_factor as u8,
-                                    dst_alpha_factor: pso.dst_alpha_factor as u8,
-                                    alpha_blend_op: pso.alpha_blend_op as u8,
-                                    ps_output_regid: (pso.ps_output_regid & 0xFF) as u8,
-                                    ps_output_half: u8::from((pso.fs_flags & (1 << 2)) != 0),
-                                    reserved: 0,
+                                PlannedRenderPipelineEntry::Cached {
+                                    prebuilt,
+                                    cull_mode,
+                                    front_facing_cw,
+                                    fill_mode,
+                                } => (
+                                    &prebuilt.pso,
+                                    prebuilt.mrt_ext.as_ref(),
+                                    prebuilt.linkage_ext,
+                                    prebuilt.ext2,
+                                    prebuilt.binning_ext,
+                                    prebuilt.ext2_bos.as_slice(),
+                                    *fill_mode,
+                                    Some((*cull_mode, *front_facing_cw)),
+                                    prebuilt.sds_va,
+                                    prebuilt.sds_dwords,
+                                    prebuilt.bin_sds_dwords,
+                                    prebuilt.sds_bo,
+                                ),
+                            };
+                            let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                            let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+                            let vs_desc = resources[vs_idx as usize];
+                            let fs_desc = resources[fs_idx as usize];
+                            let vs_va =
+                                vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                            let fs_va =
+                                fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                            if pso.vs_offset > vs_desc.gpu_addr.size_bytes
+                                || pso.fs_offset > fs_desc.gpu_addr.size_bytes
+                            {
+                                return Err(EmitStatus::BoundsOverflow.into());
+                            }
+                            let mut sds_reloc: Option<(u32, u64, u64)> = None;
+                            if sds_va != 0 {
+                                let sds_bytes = if bin_sds_dwords > 0 {
+                                    u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
+                                } else {
+                                    u64::from(sds_dwords) * 4
                                 };
-                                NmRenderPipelineMrtExtPayload {
-                                    mrt_count,
-                                    fs_depth_regid: 0xFC,
-                                    fs_smask_regid: 0xFC,
-                                    flags: 0,
-                                    mrts,
+                                let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
+                                    return Err(EmitStatus::InvalidArgument.into());
+                                };
+                                let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                                let sdesc = resources[sidx as usize];
+                                let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
+                                    return Err(EmitStatus::BoundsOverflow.into());
+                                };
+                                if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
+                                    return Err(EmitStatus::BoundsOverflow.into());
                                 }
-                            };
-                            let ext_raw = unsafe {
+                                sds_reloc = Some((sidx, off, sds_va));
+                            }
+                            let ext2_start = ext2_relocs.len() as u32;
+                            for &tok in ext2_bos {
+                                if tok.id != 0 {
+                                    let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                                    let rva = resources[ridx as usize].gpu_addr.va;
+                                    ext2_relocs.push((ridx, rva));
+                                }
+                            }
+                            let ext2_len = ext2_relocs.len() as u32 - ext2_start;
+                            let mut pl = pso.to_payload(vs_va, fs_va);
+                            if let Some((cm, ffcw)) = dyn_cull_override {
+                                pl.cull_mode = cm;
+                                pl.front_facing_cw = u32::from(ffcw);
+                            }
+                            pl.fill_mode = fill_mode;
+                            while payload.len() % 8 != 0 {
+                                payload.push(0);
+                            }
+                            let pay_off = payload.len() as u32;
+                            let raw = unsafe {
                                 core::slice::from_raw_parts(
-                                    (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
-                                    core::mem::size_of::<NmRenderPipelineMrtExtPayload>(),
+                                    (&pl as *const native_metal_schema::NmRenderPipelinePayload).cast::<u8>(),
+                                    core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>(),
                                 )
                             };
-                            payload.extend_from_slice(ext_raw);
-                            pay_len += ext_raw.len() as u32;
-                        }
-                        if linkage_ext.is_some() || ext2.is_some() || binning_ext.is_some() {
-                            let link_pl = linkage_ext.unwrap_or_default();
-                            let link_raw = unsafe {
-                                core::slice::from_raw_parts(
-                                    (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
-                                    core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
-                                )
+                            payload.extend_from_slice(raw);
+                            let mut pay_len = raw.len() as u32;
+                            if mrt_ext.is_some() || linkage_ext.is_some() || ext2.is_some() || binning_ext.is_some() {
+                                let ext_pl = if let Some(ext) = mrt_ext {
+                                    ext.to_payload()
+                                } else {
+                                    let mut mrts = [native_metal_schema::NmRenderPipelineMrtState::default(); 8];
+                                    for m in &mut mrts {
+                                        m.ps_output_regid = 0xFC;
+                                    }
+                                    let mrt_count = if pso.mrt0_format != 0 { 1 } else { 0 };
+                                    mrts[0] = native_metal_schema::NmRenderPipelineMrtState {
+                                        pixel_format: pso.mrt0_format,
+                                        color_write_mask: (pso.color_write_mask & 0xF) as u8,
+                                        blend_enable: u8::from(pso.blend_enable),
+                                        src_rgb_factor: pso.src_rgb_factor as u8,
+                                        dst_rgb_factor: pso.dst_rgb_factor as u8,
+                                        rgb_blend_op: pso.rgb_blend_op as u8,
+                                        src_alpha_factor: pso.src_alpha_factor as u8,
+                                        dst_alpha_factor: pso.dst_alpha_factor as u8,
+                                        alpha_blend_op: pso.alpha_blend_op as u8,
+                                        ps_output_regid: (pso.ps_output_regid & 0xFF) as u8,
+                                        ps_output_half: u8::from((pso.fs_flags & (1 << 2)) != 0),
+                                        reserved: 0,
+                                    };
+                                    NmRenderPipelineMrtExtPayload {
+                                        mrt_count,
+                                        fs_depth_regid: 0xFC,
+                                        fs_smask_regid: 0xFC,
+                                        flags: 0,
+                                        mrts,
+                                    }
+                                };
+                                let ext_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineMrtExtPayload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(ext_raw);
+                                pay_len += ext_raw.len() as u32;
+                            }
+                            if linkage_ext.is_some() || ext2.is_some() || binning_ext.is_some() {
+                                let link_pl = linkage_ext.unwrap_or_default();
+                                let link_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(link_raw);
+                                pay_len += link_raw.len() as u32;
+                            }
+                            if ext2.is_some() || binning_ext.is_some() {
+                                let ext2_pl = ext2.unwrap_or_default();
+                                let ext2_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&ext2_pl as *const NmRenderPipelineExt2Payload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineExt2Payload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(ext2_raw);
+                                pay_len += ext2_raw.len() as u32;
+                            }
+                            if let Some(bin_pl) = binning_ext {
+                                let bin_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&bin_pl as *const NmRenderPipelineBinningExtPayload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineBinningExtPayload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(bin_raw);
+                                pay_len += bin_raw.len() as u32;
+                            }
+                            let entry = SerializedRenderPipelineCache {
+                                valid: true,
+                                pay_off,
+                                pay_len,
+                                vs_idx,
+                                fs_idx,
+                                vs_va,
+                                fs_va,
+                                vs_offset: pso.vs_offset,
+                                fs_offset: pso.fs_offset,
+                                sds_va,
+                                sds_dwords,
+                                bin_sds_dwords,
+                                sds_reloc,
+                                ext2_start,
+                                ext2_len,
                             };
-                            payload.extend_from_slice(link_raw);
-                            pay_len += link_raw.len() as u32;
+                            if let Some(s) = slot {
+                                serialized_pipelines[s] = entry;
+                            }
+                            entry
                         }
-                        if ext2.is_some() || binning_ext.is_some() {
-                            let ext2_pl = ext2.unwrap_or_default();
-                            let ext2_raw = unsafe {
-                                core::slice::from_raw_parts(
-                                    (&ext2_pl as *const NmRenderPipelineExt2Payload).cast::<u8>(),
-                                    core::mem::size_of::<NmRenderPipelineExt2Payload>(),
-                                )
-                            };
-                            payload.extend_from_slice(ext2_raw);
-                            pay_len += ext2_raw.len() as u32;
-                        }
-                        if let Some(bin_pl) = binning_ext {
-                            let bin_raw = unsafe {
-                                core::slice::from_raw_parts(
-                                    (&bin_pl as *const NmRenderPipelineBinningExtPayload).cast::<u8>(),
-                                    core::mem::size_of::<NmRenderPipelineBinningExtPayload>(),
-                                )
-                            };
-                            payload.extend_from_slice(bin_raw);
-                            pay_len += bin_raw.len() as u32;
-                        }
-                        let entry = SerializedRenderPipelineCache {
-                            valid: true,
-                            pay_off,
-                            pay_len,
-                            vs_idx,
-                            fs_idx,
-                            vs_va,
-                            fs_va,
-                            vs_offset: pso.vs_offset,
-                            fs_offset: pso.fs_offset,
-                            sds_va,
-                            sds_dwords,
-                            bin_sds_dwords,
-                            sds_reloc,
-                            ext2_start,
-                            ext2_len,
-                        };
-                        serialized_pipelines[pidx] = entry;
-                        entry
                     };
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -7039,6 +7195,31 @@ impl CommandPlan {
                     referenced_resources,
                 } => {
                     let referenced_resources = referenced_resources.of(&arenas.resource_refs);
+                    if registry.has_pending_ubwc_flag_inits() {
+                        for &(tok, _) in referenced_resources {
+                            if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
+                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                    if in_concurrent_compute {
+                                        flush_concurrent_compute(
+                                            hazards,
+                                            pending_concurrent_compute,
+                                        );
+                                    }
+                                    ensure_ubwc_flag_init(
+                                        tok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     if (offset & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
@@ -10642,12 +10823,26 @@ fn estimate_fused_gmem_ib_budget(
     let mut account_op = |op: &PlannedOp, in_first_span: bool| {
         match op {
             PlannedOp::BindRenderPipeline { pipeline } => {
-                let rp = &arenas.render_pipelines[*pipeline as usize];
+                let (vs_id, fs_id, ext2_bos) = match &arenas.render_pipelines[*pipeline as usize] {
+                    PlannedRenderPipelineEntry::Inline(idx) => {
+                        let rp = &arenas.inline_render_pipelines[*idx as usize];
+                        (
+                            rp.pso.vs_shader.id,
+                            rp.pso.fs_shader.id,
+                            rp.ext2_bos.of(&arenas.tokens),
+                        )
+                    }
+                    PlannedRenderPipelineEntry::Cached { prebuilt, .. } => (
+                        prebuilt.pso.vs_shader.id,
+                        prebuilt.pso.fs_shader.id,
+                        prebuilt.ext2_bos.as_slice(),
+                    ),
+                };
                 body_words = body_words.saturating_add(380);
-                bos.insert(rp.pso.vs_shader.id);
-                bos.insert(rp.pso.fs_shader.id);
+                bos.insert(vs_id);
+                bos.insert(fs_id);
                 relocs = relocs.saturating_add(2);
-                for tok in rp.ext2_bos.of(&arenas.tokens) {
+                for tok in ext2_bos {
                     if tok.id != 0 {
                         bos.insert(tok.id);
                         relocs = relocs.saturating_add(1);
@@ -12992,7 +13187,7 @@ mod occlusion_query_tests {
         let fill_pos = cmds1.iter().position(|c| {
             c.opcode == CommandOpcode::BlitFillBuffer as u16
                 && c.inline_args[1] == u128.flag_total_bytes
-                && c.inline_args[2] == 0xFFFF_FFFF
+                && c.inline_args[2] == u64::from(crate::layout::ADRENO740_UBWC_UNCOMPRESSED_U32)
         });
         let clr_pos = cmds1
             .iter()
@@ -13072,7 +13267,7 @@ mod occlusion_query_tests {
         assert!(cmds3.iter().any(|c| {
             c.opcode == CommandOpcode::BlitFillBuffer as u16
                 && c.inline_args[1] == u_odd.flag_total_bytes
-                && c.inline_args[2] == 0xFFFF_FFFF
+                && c.inline_args[2] == u64::from(crate::layout::ADRENO740_UBWC_UNCOMPRESSED_U32)
         }));
         assert!(!cmds3
             .iter()

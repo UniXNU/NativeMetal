@@ -701,6 +701,18 @@ public:
             meta_.bindings.push_back(vb);
         }
 
+        if (mip_write_tex_index_ >= 0) {
+            NmAirBinding mb{};
+            mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
+            mb.access = NM_AIR_ACCESS_WRITE;
+            mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
+            mb.desc_set = stage_desc_set();
+            mb.desc_slot = 232u;
+            mb.buffer_size = 16u;
+            std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
+            meta_.bindings.push_back(mb);
+        }
+
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
@@ -715,6 +727,7 @@ private:
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
+    int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -3036,8 +3049,7 @@ private:
 
     bool can_materialize_buffer_va(const PointerRef &p) const {
         if (p.kind == PtrKind::GlobalAddr) return true;
-        if (entry_.stage == AirStage::Compute &&
-            (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+        if ((p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
             return true;
@@ -3049,8 +3061,7 @@ private:
         if (p.kind == PtrKind::GlobalAddr) {
             return effective_global_va(p);
         }
-        if (entry_.stage == AirStage::Compute &&
-            (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+        if ((p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
             if (!opts_.bindless) return nullptr;
@@ -3081,16 +3092,61 @@ private:
         return nullptr;
     }
 
+    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
+    static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
+
+    nir_def *make_clamped_tier2_slot(const PointerRef &p, uint32_t limit) {
+        nir_def *raw = effective_global_va(p);
+        if (!raw) {
+            return nir_imm_int(&b_, 0);
+        }
+        // Adreno 740 TPL1 wedges GX AHB if a dynamic Tier-2 bindless index walks past
+        // SP_{GFX,CS}_BINDLESS_BASE[2] (65,536 x 64B) or [3] (4,096 x 64B). Validate the
+        // full 64-bit handle in 32-bit halves so uninitialized values or 48-bit VAs fold
+        // cleanly to reserved safe null descriptor slot 0.
+        if (raw->bit_size == 64) {
+            nir_def *lo = nir_unpack_64_2x32_split_x(&b_, raw);
+            nir_def *hi = nir_unpack_64_2x32_split_y(&b_, raw);
+            nir_def *in_range = nir_iand(&b_, nir_ieq_imm(&b_, hi, 0), nir_ult_imm(&b_, lo, limit));
+            return nir_bcsel(&b_, in_range, lo, nir_imm_int(&b_, 0));
+        }
+        nir_def *slot32 = as_u32(raw);
+        return nir_bcsel(&b_, nir_ult_imm(&b_, slot32, limit), slot32, nir_imm_int(&b_, 0));
+    }
+
     nir_def *make_tex_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
-            return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
+            return make_bindless_handle_dynamic(2u, make_clamped_tier2_slot(p, kTier2MaxTexSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
 
+    // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
+    // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
+    // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
+    nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod) {
+        uint64_t lod_const = 0;
+        if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+            return make_tex_bindless_handle(p);
+        }
+        if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
+            if (mip_write_tex_index_ < 0) {
+                mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
+            } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
+                return nullptr;
+            }
+            meta_.uses_bindless = true;
+            nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, 15));
+            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
+        }
+        return make_tex_bindless_handle(p);
+    }
+
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
-            return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
+            return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
@@ -3578,6 +3634,22 @@ private:
                 break;
             case AirArgKind::BaseInstance:
                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                break;
+            case AirArgKind::AmplificationId:
+                if (entry_.stage == AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.amplification_id is not valid in compute shaders");
+                }
+                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
+                break;
+            case AirArgKind::AmplificationCount:
+                if (entry_.stage == AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.amplification_count is not valid in compute shaders");
+                }
+                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
                 break;
             case AirArgKind::Position:
                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
@@ -6525,6 +6597,11 @@ private:
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
         }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
+        }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_swap_indices idx{};
@@ -6824,13 +6901,14 @@ private:
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
             if (opts_.bindless) {
-                nir_def *h = make_tex_bindless_handle(tex_ptr);
+                nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod);
+                if (!h) return false;
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
-                _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
+                _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, nir_imm_int(&b_, 0), idx);
             } else {
                 struct _nir_image_store_indices idx{};
                 idx.image_dim = store_dim;
@@ -7555,16 +7633,23 @@ private:
             return true;
         }
         // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
-        // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
-        // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
+        // widen FP16 inputs to FP32 before taking derivatives and narrow back.
+        // Metal Shading Language §6.14 dfdx/dfdy/fwidth are 2x2 quad derivatives (identical to
+        // Vulkan OpDPdx/OpDPdy -> single-pass Adreno `dsx`/`dsy`). Using ddx_fine/ddy_fine forces
+        // two-pass `dsxpp.1` + `dsxpp.1.p` per axis (4x cat5 TP ops per fwidth!), saturating TPL1
+        // on macOS 27.3 Liquid Glass rounded-rect SDF shaders (8x fwidth = 32 TP ops -> 5.39 ms/f).
         const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
         const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
         if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
             !args.empty() && args[0].ssa) {
+            static const bool s_force_fine_deriv = []() {
+                const char *e = std::getenv("NM_AIR_FORCE_FINE_DERIV");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
             nir_def *value = args[0].ssa;
             const bool widen_f16 = (value->bit_size == 16);
             nir_def *src = widen_f16 ? nir_f2f32(&b_, value) : value;
-            const bool fine = (entry_.stage == AirStage::Fragment);
+            const bool fine = s_force_fine_deriv && (entry_.stage == AirStage::Fragment);
             nir_def *deriv = nullptr;
             if (derivative_x) {
                 deriv = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
@@ -7944,11 +8029,39 @@ private:
             if (contains(name, ".store.") && args.size() >= 2) {
                 return lower_store(ptr, args[1], 4);
             }
-            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[1].ssa && args[2].ssa) {
-                nir_def *old = nullptr;
-                if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
-                out.ssa = old;
-                return true;
+            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
+                if (args[1].ssa) {
+                    nir_def *old = nullptr;
+                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+                    out.ssa = old;
+                    return true;
+                }
+                if (args[1].is_ptr) {
+                    // Apple AIR atomic_compare_exchange_weak_explicit:
+                    //   iN @air.atomic.{global,local}.cmpxchg.weak.iN(
+                    //       ptr atomic_obj, ptr expected_ptr, iN desired, ...)
+                    // Loads *expected_ptr, runs atomic cmpxchg(obj, expected, desired) -> old,
+                    // writes old back to *expected_ptr (no-op on success since old == expected;
+                    // updates *expected_ptr on failure), and returns old (or i1 ok if i1).
+                    const uint32_t val_tid = args[2].type_id;
+                    const uint32_t align = (args[2].ssa->bit_size == 64u) ? 8u : 4u;
+                    AirVal exp_val;
+                    if (!lower_load(args[1].ptr, val_tid, align, exp_val) || !exp_val.ssa) {
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    name + " failed to load expected pointer");
+                    }
+                    nir_def *old = nullptr;
+                    if (!lower_atomic_cmpxchg(ptr, exp_val.ssa, args[2].ssa, is_local, old)) return false;
+                    AirVal old_val;
+                    old_val.type_id = val_tid;
+                    old_val.ssa = old;
+                    if (!lower_store(args[1].ptr, old_val, align)) return false;
+                    const bool ret_i1 = (inst.type_id < cur_mod_->types.size() &&
+                                         cur_mod_->types[inst.type_id].kind == TypeKind::Integer &&
+                                         cur_mod_->types[inst.type_id].bit_width == 1u);
+                    out.ssa = ret_i1 ? nir_ieq(&b_, old, exp_val.ssa) : old;
+                    return true;
+                }
             }
             if (args.size() >= 2 && args[1].ssa) {
                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
@@ -9660,14 +9773,30 @@ private:
                                 if (nir_def *va = materialize_buffer_va(p)) {
                                     return nir_ieq_imm(&b_, va, 0);
                                 }
+                                if (p.kind == PtrKind::DeviceBuffer) {
+                                    // Graphics stages (VS/FS) do not carry compute's __nm_buf_va_table,
+                                    // while NativeAdrenoMetalV2 zeroes unbound DeviceBuffer descriptors
+                                    // (Turnip null SSBO) and packs bound DeviceBuffers with elements >= 1.
+                                    // resinfo.b (get_ssbo_size) returns 0 iff the slot is unbound/null.
+                                    if (opts_.bindless) meta_.uses_bindless = true;
+                                    nir_def *buf = opts_.bindless
+                                                       ? make_bindless_handle(stage_desc_set(), p.desc_slot)
+                                                       : nir_imm_int(&b_, static_cast<int>(p.metal_index));
+                                    struct _nir_get_ssbo_size_indices sidx{};
+                                    nir_def *sz = _nir_build_get_ssbo_size(&b_, 32, buf, sidx);
+                                    return nir_ieq_imm(&b_, sz, 0);
+                                }
                                 return nullptr;
                             }
                             case PtrKind::LocalAlloca:
                             case PtrKind::ConstGlobalData:
                             case PtrKind::FuncConstGlobal:
                             case PtrKind::FunctionRef:
+                            case PtrKind::Sampler:
                             case PtrKind::InlineSampler:
                             case PtrKind::ThreadgroupBuffer:
+                            case PtrKind::VisibleFuncTable:
+                            case PtrKind::BufferArray:
                                 return nir_imm_false(&b_);
                             case PtrKind::Selected: {
                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;

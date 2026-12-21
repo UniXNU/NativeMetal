@@ -474,6 +474,7 @@ int main(int argc, char **argv) {
 
     std::unordered_map<std::string, uint32_t> fn_stage_by_name;
     for (uint32_t i = 0; i < fcnt; ++i) {
+        if (!fns[i].name || !fns[i].name[0]) { ++skipped_nobc; continue; }
         if (fns[i].bitcode_size == 0) { ++skipped_nobc; continue; }
         if (fns[i].stage != NM_AIR_STAGE_VERTEX &&
             fns[i].stage != NM_AIR_STAGE_FRAGMENT &&
