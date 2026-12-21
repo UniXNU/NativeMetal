@@ -13,7 +13,7 @@ BIN="$OUT/nm-gpubench"
 mkdir -p "$OUT"
 clang++ -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -arch "$ARCH" -mmacosx-version-min="$MACOSX_MIN" \
-  -framework Foundation -framework Metal \
+  -framework Foundation -framework Metal -framework IOKit \
   "$HERE/nm_gpubench.mm" -o "$BIN"
 codesign --force --sign - --pagesize 4096 --identifier org.unixnu.nmgpubench "$BIN"
 echo "built $BIN ($ARCH)"

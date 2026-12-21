@@ -169,3 +169,32 @@ at the boot clocks.
   RPC socket. For 3000 draws its submit + wait takes 5.2 ms inline and 3.1–3.6 ms sds. Moving the
   IB over loopback adds about 38 ms (3.7 MB) and 12 ms (1.2 MB) to each iteration. These are lab
   costs and say nothing about the macOS path.
+
+## macOS A/B (installed onepluspad 0.13.1, no system change)
+
+NativeMetal also runs on the tablet's installed macOS (onepluspad 0.13.1, macOS 27.3 26C62, the `Sm8750Gpu`
+kext's direct ABI). It runs inside one process: `tools/nm-gpubench --bundle` loads
+`NativeAdrenoMetal.bundle` from the user's home directory and builds its device from the `IOAccelerator` port,
+so the installed metal2vulkan + Turnip plugin stays the system's Metal device. The A/B runs the same
+binary on both stacks:
+
+```sh
+# arm64e bundle and nm-gpubench from the erhai-macos-build image, copied over ssh to ~/nmtest
+nm-gpubench --json m2v.json                                                # installed metal2vulkan + Turnip
+nm-gpubench --bundle ~/nmtest/NativeAdrenoMetal.bundle --json nm.json      # NativeMetal (5c36b05)
+NM_GPU_TIMESTAMPS=1 nm-gpubench --bundle ~/nmtest/NativeAdrenoMetal.bundle --json nm-ts.json
+```
+
+### Results (2026-12-21, desktop running, GPU clock not pinned)
+
+There were three rounds of each stack, in turns, at the default 60 iterations. Every scenario passed every round on both stacks with 0 wrong pixels. The tables show the median over the rounds of each round's p50, in ms. `wall` runs from commit to the return of `waitUntilCompleted`. `encode` runs from command buffer creation until just before commit, on the CPU. `gpu` is `GPUEndTime - GPUStartTime`; NativeMetal's numbers are taken with `NM_GPU_TIMESTAMPS=1`.
+
+| scenario | wall m2v | wall NM | gpu m2v | gpu NM | encode m2v | encode NM |
+|---|---:|---:|---:|---:|---:|---:|
+| `pass_fusion_plain_1k` (4 passes, 1024², blend) | 0.327 | **0.280** | 0.252 | **0.185** | 0.073 | **0.016** |
+| `fetch_blend_heavy` (64 framebuffer-fetch draws, 1280x720) | 2.766 | **2.474** | 2.658 | **2.150** | 0.398 | **0.054** |
+| `blur_chain_offscreen` (7 blur passes, 3048x2032) | 6.162 | **5.496** | 5.964 | **4.997** | 0.472 | **0.038** |
+
+* End to end (`wall`), NativeMetal is 11–14% faster. GPU time is 16–27% lower. Command encoding takes 5–12x less CPU.
+* Correctness is the same on both stacks, with one difference in `pass_fusion_matrix`. There, metal2vulkan clears the 125 halo pixels between the 31x29 render area and its 32x32 tile (`halo_clear 1000` over 8 combos); NativeMetal leaves them untouched. Metal allows both.
+* Logs: build VM `~/nm-a830/erhai/device-logs/macos-ab1/{m2v,nm,nm-ts}/round_*.{json,err}`. Summarise them with `tools/nm-gpubench/compare.py`.

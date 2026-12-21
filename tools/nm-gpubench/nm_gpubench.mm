@@ -14,9 +14,11 @@
 // Build: tools/nm-gpubench/build.sh    Usage: nm-gpubench --help
 
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
 #include <mach/mach_time.h>
+#include <objc/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -302,6 +304,7 @@ struct Config {
     int warmup = 5;
     std::vector<std::string> only;
     std::string jsonPath;
+    std::string bundlePath;
 };
 
 struct Ctx {
@@ -349,8 +352,38 @@ id<MTLRenderPipelineState> makePipeline(Ctx &c, const char *vs, const char *fs, 
     return p;
 }
 
-void initContext(Ctx &c) {
-    c.dev = MTLCreateSystemDefaultDevice();
+}  // namespace
+
+// What a Metal plugin's principal class answers to (+[IOGPUMetalDevice registerAcceleratorService:] calls it).
+@protocol NMGBAcceleratorDevice
+- (instancetype)initWithAcceleratorPort:(io_service_t)port;
+@end
+
+namespace {
+
+// Creates the device of the Metal plugin at `path` in this process, as Metal's discovery would, without
+// installing it: loads the bundle, finds the accelerator service and hands its port to the principal class.
+// The system's own plugin stays what every other process uses. NativeAdrenoMetal refuses to publish a device
+// from outside a GPU bundles directory unless NATIVE_ADRENO_METAL_FORCE_PUBLISH=1, which this sets.
+id<MTLDevice> deviceFromBundle(const std::string &path) {
+    NSBundle *bundle = [NSBundle bundleWithPath:@(path.c_str())];
+    if (!bundle) fail("no bundle at " + path);
+    NSError *err = nil;
+    if (![bundle loadAndReturnError:&err]) fail("cannot load " + path, err);
+    Class cls = bundle.principalClass;
+    if (!cls) fail("bundle has no principal class: " + path);
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (!service) fail("no IOAccelerator service");
+    setenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH", "1", 0);
+    id<NMGBAcceleratorDevice> shell = (id<NMGBAcceleratorDevice>)[cls alloc];
+    id<MTLDevice> dev = (id<MTLDevice>)[shell initWithAcceleratorPort:service];
+    // The service is not released: the device may keep using the port.
+    if (!dev) fail(std::string("-[") + class_getName(cls) + " initWithAcceleratorPort:] returned nil");
+    return dev;
+}
+
+void initContext(Ctx &c, const Config &cfg) {
+    c.dev = cfg.bundlePath.empty() ? MTLCreateSystemDefaultDevice() : deviceFromBundle(cfg.bundlePath);
     if (!c.dev) fail("MTLCreateSystemDefaultDevice returned nil");
     c.q = [c.dev newCommandQueue];
     if (!c.q) fail("newCommandQueue returned nil");
@@ -1328,11 +1361,13 @@ void printSummary(const std::vector<Result> &results) {
 
 void usage(FILE *f) {
     fprintf(f,
-            "usage: nm-gpubench [--iters N] [--warmup N] [--only name[,name...]] [--json out.json]\n"
+            "usage: nm-gpubench [--iters N] [--warmup N] [--only name[,name...]] [--json out.json] [--bundle PATH]\n"
             "  --iters N    timed iterations per timed scenario (default 60)\n"
             "  --warmup N   untimed warmup iterations (default 5)\n"
             "  --only LIST  comma-separated scenario names\n"
             "  --json PATH  write the JSON document to PATH instead of stdout\n"
+            "  --bundle PATH  run on the device of the Metal plugin bundle at PATH, loaded in this process,\n"
+            "               instead of the system's default device\n"
             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order\n"
             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
@@ -1370,6 +1405,7 @@ int main(int argc, char **argv) {
                     pos = comma + 1;
                 }
             } else if (a == "--json") cfg.jsonPath = next();
+            else if (a == "--bundle") cfg.bundlePath = next();
             else if (a == "-h" || a == "--help") { usage(stdout); return 0; }
             else { fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(stderr); return 2; }
         }
@@ -1393,7 +1429,7 @@ int main(int argc, char **argv) {
 
         Ctx ctx;
         try {
-            initContext(ctx);
+            initContext(ctx, cfg);
         } catch (const std::exception &e) {
             fprintf(stderr, "nm-gpubench: %s\n", e.what());
             return 3;

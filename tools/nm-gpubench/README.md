@@ -9,8 +9,20 @@ Shaders are compiled once at startup (`newLibraryWithSource:`, safe math mode). 
 ```sh
 tools/nm-gpubench/build.sh                  # arm64e (tablet), ad-hoc signed, 4 KiB pages
 ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
-tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json]
+tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--bundle PATH]
 NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
+```
+
+`--bundle PATH` runs on the device of the Metal plugin bundle at `PATH` instead of the system's default device.
+The program loads the bundle into its own process, finds the `IOAccelerator` service and passes its port to the
+bundle's principal class (`-initWithAcceleratorPort:`), which is what Metal's discovery does with an installed plugin.
+The system's plugin stays the one every other process uses, so one binary can compare NativeMetal with the installed
+stack without touching the system volume. For NativeAdrenoMetal it sets `NATIVE_ADRENO_METAL_FORCE_PUBLISH=1`, because
+the plugin publishes no device from outside a GPU bundles directory otherwise.
+
+```sh
+nm-gpubench --json m2v.json                                               # installed stack (e.g. metal2vulkan + Turnip)
+nm-gpubench --bundle ~/nmtest/NativeAdrenoMetal.bundle --json nm.json     # NativeMetal, same process setup
 ```
 
 Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal device: inside some sandboxes `MTLCreateSystemDefaultDevice` returns nil. Exit status: 0 all checks pass, 1 a check failed or errored, 2 usage error, 3 no Metal device.
