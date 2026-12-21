@@ -998,7 +998,7 @@ bool IbWriter::fast_sync_enabled() const {
     if (is_a8xx()) {
         static const bool sA8xxFastSync = []() {
             const char *e = std::getenv("NATIVE_METAL_A8XX_FAST_SYNC");
-            return e && e[0] != '\0' && e[0] != '0';
+            return !(e && e[0] == '0' && e[1] == '\0');
         }();
         return sA8xxFastSync;
     }
@@ -1622,7 +1622,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // (DEPTH->COLOR, COLOR->DEPTH, COLOR|DEPTH->COLOR, COLOR|DEPTH->COLOR|DEPTH), and bypass
     // when NM_DIRTY_BLIT_CACHE is set (e.g. deferred A2D clear-only pass).
     const bool color_multi_mrt_incoherent =
-        (!is_a750() && src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
+        (!has_concurrent_resolve() && src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
          ccu_color_multi_mrt_or_layered_);
     if (fast_ccu && src_stages != 0u && src_stages == dst_stages &&
         ((src_stages == NM_STAGE_COLOR_OUTPUT && !color_multi_mrt_incoherent) ||
@@ -1728,7 +1728,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool dst_has_non_sp =
         (dst_stages == 0u) || ((dst_stages & ~kShaderStages) != 0u);
     const bool sp_only_no_ccu_barrier =
-        is_a750() && fast_ccu && !exact_dirty_domains_disabled() &&
+        has_ubwc_coherency_quirk() && fast_ccu && !exact_dirty_domains_disabled() &&
         !is_indirect_read &&
         !want_ccu_clean && !has_dirty_cp_mem && !dst_has_non_sp &&
         ((resource_hints & 2u) == 0u);
@@ -2189,7 +2189,7 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (is_a750() && !has_dirty_uche() && !sSplitAllBarriersFb) {
+    if (has_subpass_fence() && !has_dirty_uche() && !sSplitAllBarriersFb) {
         if (!sNoSubpassFence) {
             // Upstream Mesa Turnip (b3068ad7f0, a7xx_gen3 has_subpass_fence=true,
             // subpass_fence_cleans_resolve=true): on Adreno 750 in GMEM mode, a single

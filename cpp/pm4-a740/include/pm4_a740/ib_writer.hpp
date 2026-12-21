@@ -610,8 +610,8 @@ public:
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     // Heuristic barrier elision ("fast sync"). Off when NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy
-    // full-barrier fallback) and, by default, on A8XX: the heuristics were validated on A740/A750
-    // hardware only, so A8XX emits full barriers unless NATIVE_METAL_A8XX_FAST_SYNC=1.
+    // full-barrier fallback) or on A8XX when NATIVE_METAL_A8XX_FAST_SYNC=0. UCHE/UBWC hazards on
+    // A750 and A8XX remain strictly guarded by has_ubwc_coherency_quirk().
     [[nodiscard]] bool fast_sync_enabled() const;
     void set_barrier_origin(NmBarrierOrigin o) { barrier_origin_ = o; }
     [[nodiscard]] NmBarrierOrigin barrier_origin() const { return barrier_origin_; }

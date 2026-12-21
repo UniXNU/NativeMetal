@@ -1703,7 +1703,7 @@ void test_barrier_policy_per_chip() {
     }();
     const bool env_a8xx_fast_sync = []() {
         const char *e = std::getenv("NATIVE_METAL_A8XX_FAST_SYNC");
-        return e && e[0] != '\0' && e[0] != '0';
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     // Compute wrote UCHE, then each barrier flavour; returns the events emitted by the barrier.
     enum class Flavour { Full, ComputeToUbwcFragment, SafeUcheInvalidate };
@@ -1751,7 +1751,7 @@ void test_barrier_policy_per_chip() {
         nm::pm4::IbLimits l830{};
         l830.chip_id = NM_ADRENO830_CHIP_ID;
         const nm::pm4::IbWriter w830(l830);
-        assert(w830.has_ubwc_coherency_quirk() && w830.has_abs_bin_mask());
+        assert(w830.has_ubwc_coherency_quirk() && w830.has_abs_bin_mask() && w830.has_subpass_fence());
         assert(w830.fast_sync_enabled() == (env_a8xx_fast_sync && !env_no_fast_sync));
         for (const Flavour f : {Flavour::Full, Flavour::ComputeToUbwcFragment, Flavour::SafeUcheInvalidate}) {
             uint32_t dirty = ~0u;
@@ -1765,9 +1765,24 @@ void test_barrier_policy_per_chip() {
             // (The full-barrier fallback keeps its dirty bits; the safe invalidate retires UCHE ones.)
             if (f == Flavour::SafeUcheInvalidate) assert((dirty & kUche) == 0u);
         }
+        // Verify A830 GMEM FB-fetch barrier emits SUBPASS_FENCE when UCHE is clean.
+        {
+            nm::pm4::IbLimits l8f{};
+            l8f.chip_id = NM_ADRENO830_CHIP_ID;
+            l8f.emit_ib1_preamble = false;
+            nm::pm4::IbWriter wf(l8f);
+            assert(wf.ensure_budget(64u, 0u, 0u, 0u) == NM_EMIT_OK);
+            wf.clear_dirty_domains();
+            const size_t s0 = wf.word_count();
+            assert(wf.emit_a740_gmem_fb_fetch_barrier() == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch bf{};
+            assert(wf.finish(bf) == NM_EMIT_OK);
+            const auto ef = events_from(bf.words, s0);
+            assert(count_of(ef, SUBPASS_FENCE) == 1u);
+        }
         std::printf("PASS: barrier policy per chip (A830 A750 cache rules: CACHE_CLEAN + CACHE_INVALIDATE7, "
-                    "no CACHE_FLUSH7, fast sync %s)\n",
-                    w830.fast_sync_enabled() ? "opted in" : "off");
+                    "no CACHE_FLUSH7, SUBPASS_FENCE, fast sync %s)\n",
+                    w830.fast_sync_enabled() ? "on" : "off");
     }
 #else
     (void)env_a8xx_fast_sync;
