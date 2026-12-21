@@ -1480,11 +1480,31 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     BOOL _destroyInFlight;
     BOOL _isNoCopyReservation;
     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+    NmV2ResourceInfo _ubwcCompRes;        // Phase 2b: optional WindowServer DPU UBWC 6.0 companion BO
+    uint64_t _ubwcCompLinVa;
+    uint32_t _ubwcCompLinSz;
+    BOOL _ubwcCompReg;
 }
 @end
 
+static bool nm_v2_dpu_ubwc_ws_enabled(void);
+static int nm_v2_dpu_ubwc_ws_reg(uint64_t linVa, uint32_t linSz, uint64_t compVa, uint32_t compSz);
+
 @implementation NMV2IoSurfaceRoot
 - (void)dealloc {
+    if (_ubwcCompReg) {
+        (void)nm_v2_dpu_ubwc_ws_reg(_ubwcCompLinVa, _ubwcCompLinSz, 0ULL, 0u);
+        _ubwcCompReg = NO;
+    }
+    if (_ubwcCompRes.token_id != 0) {
+        NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+        if (dev) {
+            uint32_t st2 = NM_V2_DESTROY_FREED;
+            nm_v2_resource_destroy_ex(dev, _ubwcCompRes.token_id, _ubwcCompRes.token_generation,
+                                      _ubwcCompRes.token_kind, _ubwcCompRes.token_flags, &st2);
+        }
+        _ubwcCompRes.token_id = 0;
+    }
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
     if (_res.token_id != 0) {
         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
@@ -2007,6 +2027,30 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     }
     const bool disableFree = (access("/tmp/nm_disable_free_wakeup", F_OK) == 0);
     gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
+}
+
+static bool nm_v2_dpu_ubwc_ws_enabled(void) {
+    static int sEnabled = -1;
+    if (sEnabled >= 0) return sEnabled != 0;
+    const char *prog = getprogname();
+    sEnabled = (prog && strcmp(prog, "WindowServer") == 0 && nm_v2_bootarg_set("dpu-ubwc-ws=1")) ? 1 : 0;
+    return sEnabled != 0;
+}
+
+static int nm_v2_dpu_ubwc_ws_reg(uint64_t linVa, uint32_t linSz, uint64_t compVa, uint32_t compSz) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+    if (!svc) svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IcelandBacklight"));
+    if (!svc) return -1;
+    NSDictionary *sub = @{
+        @"lv": @(linVa),
+        @"ls": @(linSz),
+        @"cv": @(compVa),
+        @"cs": @(compSz),
+    };
+    NSDictionary *props = @{@"dpu-ubwc-reg": sub};
+    kern_return_t kr = IORegistryEntrySetCFProperties(svc, (__bridge CFDictionaryRef)props);
+    IOObjectRelease(svc);
+    return (kr == KERN_SUCCESS) ? 0 : -2;
 }
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
@@ -33215,11 +33259,57 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
         }
         NmV2ResourceInfo activeInfo{};
-        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                                          root->_res.token_kind, root->_res.token_flags,
-                                                          NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
-                                                          fmt, (uint32_t)desc.width, (uint32_t)desc.height,
-                                                          (uint32_t)bpr, &activeInfo);
+        BOOL usedUbwcComp = NO;
+        // Phase 2b (default OFF, gated by WindowServer + dpu-ubwc-ws=1): back the primary
+        // 3392x2400 BGRA8 render-target IOSurface with a kernel-registered UBWC 6.0 companion BO
+        // so DPU 13.0 scans out directly with zero linear resolve.
+        if (nm_v2_dpu_ubwc_ws_enabled() &&
+            !bindBiPlanarYCbCr && plane == 0 && planeCount <= 1 &&
+            desc.width == 3392 && desc.height == 2400 && bpr == 13568 &&
+            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
+            (desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+            allocSize >= 32563200ULL && (surfAddr & 0xfffULL) == 0ULL) {
+            constexpr uint64_t kWsUbwcBytes = 32718848ULL;
+            static os_unfair_lock sWsUbwcLock = OS_UNFAIR_LOCK_INIT;
+            os_unfair_lock_lock(&sWsUbwcLock);
+            if (!root->_ubwcCompReg && root->_ubwcCompRes.token_id == 0) {
+                NmV2ResourceInfo comp{};
+                if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, kWsUbwcBytes, 4096,
+                                                     fmt, NM_LAYOUT_UBWC_4,
+                                                     3392u, 2400u, 13568u, 0, &comp) == NM_V2_OK &&
+                    comp.cpu_ptr != nullptr && comp.size_bytes >= kWsUbwcBytes &&
+                    ((uintptr_t)comp.cpu_ptr & 0xfffULL) == 0ULL) {
+                    if (nm_v2_dpu_ubwc_ws_reg((uint64_t)surfAddr, 32563200u,
+                                              (uint64_t)(uintptr_t)comp.cpu_ptr, (uint32_t)kWsUbwcBytes) == 0) {
+                        root->_ubwcCompRes = comp;
+                        root->_ubwcCompLinVa = (uint64_t)surfAddr;
+                        root->_ubwcCompLinSz = 32563200u;
+                        root->_ubwcCompReg = YES;
+                    } else {
+                        nm_v2_resource_destroy(st->_dev, comp.token_id, comp.token_generation,
+                                               comp.token_kind, comp.token_flags);
+                    }
+                }
+            }
+            const NmV2ResourceInfo compRes = root->_ubwcCompRes;
+            const BOOL compReady = root->_ubwcCompReg && (compRes.token_id != 0);
+            os_unfair_lock_unlock(&sWsUbwcLock);
+            if (compReady &&
+                nm_v2_resource_create_view_with_layout(st->_dev, compRes.token_id, compRes.token_generation,
+                                                       compRes.token_kind, compRes.token_flags,
+                                                       NM_RES_TEXTURE_2D, NM_LAYOUT_UBWC_4,
+                                                       0ULL, kWsUbwcBytes, fmt,
+                                                       3392u, 2400u, 13568u, &activeInfo) == NM_V2_OK &&
+                activeInfo.token_id != 0) {
+                usedUbwcComp = YES;
+            }
+        }
+        const int32_t viewRc = usedUbwcComp ? NM_V2_OK :
+            nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                       root->_res.token_kind, root->_res.token_flags,
+                                       NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                                       fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                       (uint32_t)bpr, &activeInfo);
         if (viewRc != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
             [st _releaseIoSurfaceRoot:root];
@@ -33257,10 +33347,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_iosurfacePlane = plane;
         tex->_bytesPerRow = bpr;
         tex->_plane1BytesPerRow = plane1Bpr;
-        tex->_bytesPerImage = (NSUInteger)planeBytes;
-        tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+        tex->_bytesPerImage = usedUbwcComp ? 32718848u : (NSUInteger)planeBytes;
+        tex->_bufferOffset = usedUbwcComp ? 0u : (NSUInteger)planeOffsetFromPage;
         tex->_nmPixelFormat = fmt;
-        tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+        tex->_layout = usedUbwcComp ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+        tex->_gpuReadOnly = usedUbwcComp ? NO : ((root->_gpuAccessMask & 2u) == 0u);
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         return tex;
     }
