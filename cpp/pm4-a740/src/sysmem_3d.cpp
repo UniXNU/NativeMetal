@@ -5080,9 +5080,15 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
     );
     const uint32_t pkt_words = 3u + dwords;
     if (pkt_words <= 256u) {
-        uint32_t stack_pkt[256]{};
+        uint32_t stack_pkt[256];
         stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+        stack_pkt[1] = 0u;
+        stack_pkt[2] = 0u;
         std::memcpy(stack_pkt + 3, data, byte_len);
+        const uint32_t tail_rem = byte_len & 15u;
+        if (tail_rem != 0u) {
+            std::memset(reinterpret_cast<uint8_t *>(stack_pkt + 3) + byte_len, 0, 16u - tail_rem);
+        }
         return writer.emit_pkt7(pkt_op, stack_pkt, pkt_words);
     }
     std::vector<uint32_t> pkt(pkt_words, 0);

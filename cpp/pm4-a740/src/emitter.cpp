@@ -2258,6 +2258,18 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         auto a8_note_const_load = [&](uint32_t stage, uint32_t dst_off, uint32_t num_vec4s,
                                       uint32_t payload_off, uint32_t payload_bytes, uint64_t src_va) {
             if (CHIP < A8XX || (stage != 0u && stage != 4u) || num_vec4s == 0u) return;
+            // Fast path: when a single live load covers the exact same range (common per-draw VS/FS
+            // uniform update), overwrite it in place without erase+push churn.
+            if (pstate.a8_consts.size() == 1u) {
+                auto &e = pstate.a8_consts[0];
+                if (e.stage == stage && e.dst_off == dst_off && e.num_vec4s == num_vec4s) {
+                    e.payload_off = payload_off;
+                    e.payload_bytes = payload_bytes;
+                    e.src_va = src_va;
+                    e.stale = false;
+                    return;
+                }
+            }
             const uint32_t end = dst_off + num_vec4s;
             std::erase_if(pstate.a8_consts, [&](const auto &e) {
                 return e.stage == stage && e.dst_off >= dst_off && e.dst_off + e.num_vec4s <= end;
@@ -8371,11 +8383,18 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     );
                     const uint32_t pkt_words = 3u + const_dwords;
                     if (pkt_words <= 64u) {
-                        uint32_t stack_pkt[64]{};
+                        uint32_t stack_pkt[64];
                         stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        stack_pkt[1] = 0u;
+                        stack_pkt[2] = 0u;
                         std::memcpy(stack_pkt + 3,
                                     batch_bytes + hdr.payload_offset + cmd.payload_offset,
                                     cmd.payload_bytes);
+                        const uint32_t tail_rem = cmd.payload_bytes & 15u;
+                        if (tail_rem != 0u) {
+                            std::memset(reinterpret_cast<uint8_t *>(stack_pkt + 3) + cmd.payload_bytes,
+                                        0, 16u - tail_rem);
+                        }
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
                     } else {
                         static thread_local std::vector<uint32_t> tls_load_pkt;
@@ -8635,11 +8654,18 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     );
                     const uint32_t pkt_words = 3u + const_dwords;
                     if (pkt_words <= 64u) {
-                        uint32_t stack_pkt[64]{};
+                        uint32_t stack_pkt[64];
                         stack_pkt[0] = static_cast<uint32_t>(ls0.value);
+                        stack_pkt[1] = 0u;
+                        stack_pkt[2] = 0u;
                         std::memcpy(stack_pkt + 3,
                                     batch_bytes + hdr.payload_offset + cmd.payload_offset,
                                     cmd.payload_bytes);
+                        const uint32_t tail_rem = cmd.payload_bytes & 15u;
+                        if (tail_rem != 0u) {
+                            std::memset(reinterpret_cast<uint8_t *>(stack_pkt + 3) + cmd.payload_bytes,
+                                        0, 16u - tail_rem);
+                        }
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
                     } else {
                         static thread_local std::vector<uint32_t> tls_load_pkt;

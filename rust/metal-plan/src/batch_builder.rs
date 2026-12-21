@@ -1886,18 +1886,6 @@ impl CommandPlan {
         if bin_sds_dwords > 0xFFFF || (bin_sds_dwords != 0 && sds_va == 0) {
             return Err(EmitStatus::InvalidArgument.into());
         }
-        self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
-        self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
-        for &tok in ext2_bos {
-            if tok.id != 0 {
-                self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
-            }
-        }
-        if let Some(tok) = sds_bo {
-            if tok.id != 0 {
-                self.explicit_leases.add(tok, ACCESS_READ);
-            }
-        }
         let mut rp = PlannedRenderPipeline {
             pso,
             mrt_ext,
@@ -1918,6 +1906,21 @@ impl CommandPlan {
         let pipeline = match recent {
             Some(pipeline) => pipeline,
             None => {
+                // Only add explicit leases when recording a new pipeline entry; a hit in
+                // `recent_render_pipelines` guarantees its shaders/ext2_bos/sds_bo are already
+                // present in `self.explicit_leases` for this plan.
+                self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
+                self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
+                for &tok in ext2_bos {
+                    if tok.id != 0 {
+                        self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
+                    }
+                }
+                if let Some(tok) = sds_bo {
+                    if tok.id != 0 {
+                        self.explicit_leases.add(tok, ACCESS_READ);
+                    }
+                }
                 rp.ext2_bos = push_range(&mut arenas.tokens, ext2_bos);
                 let pipeline = arenas.render_pipelines.len() as u32;
                 arenas.render_pipelines.push(rp);
