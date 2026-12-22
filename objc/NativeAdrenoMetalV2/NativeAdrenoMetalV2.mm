@@ -2784,8 +2784,11 @@ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
     });
     return sEn && !nm_v2_is_window_server_proc();
 }
-static inline uint64_t nm_v2_owned_pool_max_single_bytes(void) {
-    return nm_v2_large_bo_pool_enabled() ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
+static inline uint64_t nm_v2_owned_pool_max_single_bytes(uint32_t chipId) {
+    // Erhai staging copies share this pool with ordinary mapped buffers. Do not
+    // retain full-screen upload/readback BOs just because RAM exceeds 12 GiB.
+    return chipId != NM_ADRENO830_CHIP_ID && nm_v2_large_bo_pool_enabled()
+        ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
     if (!nm_v2_large_bo_pool_enabled()) return 64ULL * 1024ULL * 1024ULL;
@@ -6048,7 +6051,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     if (outEpoch) *outEpoch = 0ULL;
     const uint64_t minBytes = (kind == NM_RES_TEXTURE_2D) ? kNMV2OwnedPoolTexMinBytes : kNMV2OwnedPoolMinBytes;
     const uint64_t maxSingle = (kind == NM_RES_TEXTURE_2D)
-        ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes();
+        ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes(_devInfo.chip_id);
     if (!_dev || !outInfo || allocBytes < minBytes || allocBytes > maxSingle) {
         return NO;
     }
@@ -6146,7 +6149,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
 - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry {
     const BOOL isTex = (entry.kind == NM_RES_TEXTURE_2D);
     const uint64_t minBytes = isTex ? kNMV2OwnedPoolTexMinBytes : kNMV2OwnedPoolMinBytes;
-    const uint64_t maxSingle = isTex ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes();
+    const uint64_t maxSingle = isTex ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes(_devInfo.chip_id);
     // Shared textures require a valid CPU mapping so reuse can zero-init pixels; v437 NO_CPU_MAP
     // Private textures (`entry.noCpuMap`) recycle cleanly via GPU-timeline UBWC init / RT clear.
     if (!_dev || entry.res.token_id == 0 || entry.epoch == 0ULL ||
@@ -18198,7 +18201,7 @@ static NMV2TransientBO *nm_v2_alloc_pooled_staging_bo_state(NMV2DeviceState *st,
                                                             size_t allocBytes, BOOL zeroInit) {
     if (!st || !st->_dev || allocBytes == 0) return nil;
     const uint64_t reqBytes = (uint64_t)allocBytes;
-    const BOOL poolEligible = (reqBytes <= nm_v2_owned_pool_max_single_bytes());
+    const BOOL poolEligible = (reqBytes <= nm_v2_owned_pool_max_single_bytes(st->_devInfo.chip_id));
     const uint64_t targetBytes = poolEligible
         ? nm_v2_owned_pool_bucket_bytes(reqBytes)
         : ((reqBytes + 4095ULL) & ~4095ULL);
@@ -39263,7 +39266,7 @@ static inline Class nm_v2_device_superclass(void) {
     }();
     const BOOL isPrivateOnlyBuf =
         (!pointer && ((options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate));
-    if ((uint64_t)length <= nm_v2_owned_pool_max_single_bytes() &&
+    if ((uint64_t)length <= nm_v2_owned_pool_max_single_bytes(st->_devInfo.chip_id) &&
         !(isPrivateOnlyBuf && sPrivNonCoh && (uint64_t)length >= 65536ULL)) {
         const uint64_t bucketBytes = nm_v2_owned_pool_bucket_bytes((uint64_t)length);
         NmV2ResourceInfo info{};
