@@ -3097,14 +3097,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         // `IMPORT_RW_COHERENT` (eliminating per-frame 6-20 MiB kernel `dc civac` on client
         // drawables while keeping WindowServer / DPU scanout and WC surfaces non-coherent
         // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
-        let allow_coherent_iosurface = req.kind
-            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+        let is_iosurface_import =
+            req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = is_imported
             && !want_gpu_ro
             && self.owned_is_coherent()
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || allow_coherent_iosurface);
+                || (is_iosurface_import && self.import_rw_coherent_supported()));
         let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
@@ -3116,8 +3115,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         } else {
             map_perm::READ | map_perm::WRITE
         };
-        let probe_uncached_first =
-            is_imported && !want_gpu_ro && !want_rw_coherent_import && self.import_uncached_probe_supported();
+        let probe_uncached_first = is_iosurface_import
+            && !want_gpu_ro
+            && !want_rw_coherent_import
+            && self.import_uncached_probe_supported();
         let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
@@ -3166,7 +3167,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             effective_rw_coherent_import = false;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -3208,7 +3209,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             map_req.permissions = mapped_permissions;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
