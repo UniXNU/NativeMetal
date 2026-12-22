@@ -2917,6 +2917,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     if (_presentQueue) {
         dispatch_queue_set_specific(_presentQueue, &kNMV2PresentQueueKey, (__bridge void *)self, nullptr);
     }
+    extern void nm_v2_maybe_install_uncap_present_hook(void);
+    nm_v2_maybe_install_uncap_present_hook();
     _deferredReleaseQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.deferred-release",
                                                   DISPATCH_QUEUE_SERIAL);
     _ioSurfaceMaintQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.iosurface-maint",
@@ -21211,7 +21213,8 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
         if (_status >= MTLCommandBufferStatusCommitted) return;
     }
     NMV2Texture *nmTex = nil;
-    if ([drawable respondsToSelector:@selector(texture)]) {
+    const BOOL isSyntheticUncap = [drawable respondsToSelector:@selector(nm_isSyntheticUncapDrawable)];
+    if (!isSyntheticUncap && [drawable respondsToSelector:@selector(texture)]) {
         id<MTLTexture> dtex = ((id<MTLTexture> (*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
         if ([dtex isKindOfClass:[NMV2Texture class]]) {
             nmTex = (NMV2Texture *)dtex;
@@ -39573,5 +39576,177 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
     return base;
 }
 #endif
+
+// Opt-in benchmark mode (NM_A840_UNCAP_PRESENT=1, default OFF):
+// Bypasses macOS CAMetalLayer's 3-drawable / 2x144Hz WindowServer recycling ceiling by rendering
+// intermediate frames into a 4-slot real GPU MTLTexture ring while still forwarding live frames
+// to the real CAMetalLayer at ~144Hz (or NM_A840_UNCAP_PRESENT_HZ, 0 = pure offscreen).
+struct NMV2UncapCGSize {
+    double width;
+    double height;
+};
+
+@interface NMV2SyntheticDrawable : NSObject <MTLDrawable> {
+@public
+    __weak id _layer;
+    id<MTLTexture> _texture;
+    NSUInteger _drawableID;
+    CFTimeInterval _presentedTime;
+    BOOL _presented;
+    NSMutableArray<MTLDrawablePresentedHandler> *_handlers;
+}
+- (instancetype)initWithLayer:(id)layer texture:(id<MTLTexture>)texture drawableID:(NSUInteger)did;
+- (id<MTLTexture>)texture;
+- (id)layer;
+- (BOOL)nm_isSyntheticUncapDrawable;
+@end
+
+@implementation NMV2SyntheticDrawable
+- (instancetype)initWithLayer:(id)layer texture:(id<MTLTexture>)texture drawableID:(NSUInteger)did {
+    self = [super init];
+    if (self) {
+        _layer = layer;
+        _texture = texture;
+        _drawableID = did;
+        _presentedTime = 0.0;
+        _presented = NO;
+    }
+    return self;
+}
+- (id<MTLTexture>)texture { return _texture; }
+- (id)layer { return _layer; }
+- (NSUInteger)drawableID { return _drawableID; }
+- (CFTimeInterval)presentedTime { return _presentedTime; }
+- (BOOL)nm_isSyntheticUncapDrawable { return YES; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block {
+    if (!block) return;
+    BOOL already = NO;
+    @synchronized(self) {
+        if (_presented) {
+            already = YES;
+        } else {
+            if (!_handlers) _handlers = [[NSMutableArray alloc] init];
+            [_handlers addObject:[block copy]];
+        }
+    }
+    if (already) block(self);
+}
+- (void)present {
+    NSArray<MTLDrawablePresentedHandler> *toRun = nil;
+    @synchronized(self) {
+        if (_presented) return;
+        _presented = YES;
+        _presentedTime = nm_v2_uptime_sec();
+        if (_handlers.count > 0) {
+            toRun = [_handlers copy];
+            [_handlers removeAllObjects];
+        }
+    }
+    for (MTLDrawablePresentedHandler h in toRun) {
+        h(self);
+    }
+}
+- (void)presentAtTime:(CFTimeInterval)presentationTime {
+    (void)presentationTime;
+    [self present];
+}
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
+    (void)duration;
+    [self present];
+}
+@end
+
+struct NMV2UncapLayerRing {
+    NSUInteger width = 0;
+    NSUInteger height = 0;
+    MTLPixelFormat fmt = MTLPixelFormatInvalid;
+    uint32_t idx = 0;
+    uint64_t lastRealNs = 0;
+    id<MTLTexture> ring[4] = {nil, nil, nil, nil};
+};
+
+void nm_v2_maybe_install_uncap_present_hook(void) {
+    const char *env = getenv("NM_A840_UNCAP_PRESENT");
+    if (!env || env[0] != '1') return;
+    const char *prog = getprogname();
+    if (prog && (strcmp(prog, "WindowServer") == 0 ||
+                 strcmp(prog, "loginwindow") == 0 ||
+                 strcmp(prog, "Dock") == 0 ||
+                 strcmp(prog, "ControlCenter") == 0 ||
+                 strcmp(prog, "SystemUIServer") == 0 ||
+                 strcmp(prog, "Finder") == 0)) {
+        return;
+    }
+    static std::atomic<bool> sHookInstalled{false};
+    if (sHookInstalled.load(std::memory_order_acquire)) return;
+    Class caLayerCls = objc_getClass("CAMetalLayer");
+    if (!caLayerCls) return;
+    SEL nextSel = sel_registerName("nextDrawable");
+    Method m = class_getInstanceMethod(caLayerCls, nextSel);
+    if (!m) return;
+    bool expected = false;
+    if (!sHookInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+
+    uint64_t realIntervalNs = 6944444ULL; // 144Hz default live display cadence
+    if (const char *hzEnv = getenv("NM_A840_UNCAP_PRESENT_HZ")) {
+        const long hz = strtol(hzEnv, nullptr, 10);
+        if (hz <= 0) realIntervalNs = 0ULL;
+        else if (hz <= 240) realIntervalNs = 1000000000ULL / (uint64_t)hz;
+    }
+    static os_unfair_lock sRingLock = OS_UNFAIR_LOCK_INIT;
+    static std::unordered_map<void *, NMV2UncapLayerRing> *sRings =
+        new std::unordered_map<void *, NMV2UncapLayerRing>();
+    static std::atomic<uint64_t> sDrawableSeq{1000000ULL};
+
+    auto origNextDrawable = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(m));
+    method_setImplementation(m, imp_implementationWithBlock(^id(id selfObj) {
+        id<MTLDevice> dev = ((id<MTLDevice> (*)(id, SEL))objc_msgSend)(selfObj, @selector(device));
+        if (!dev) return origNextDrawable(selfObj, nextSel);
+        const NMV2UncapCGSize sz =
+            ((NMV2UncapCGSize (*)(id, SEL))objc_msgSend)(selfObj, @selector(drawableSize));
+        const NSUInteger w = (NSUInteger)(sz.width + 0.5);
+        const NSUInteger h = (NSUInteger)(sz.height + 0.5);
+        if (w == 0 || h == 0) return origNextDrawable(selfObj, nextSel);
+        const MTLPixelFormat fmt =
+            ((MTLPixelFormat (*)(id, SEL))objc_msgSend)(selfObj, @selector(pixelFormat));
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+        BOOL useReal = NO;
+        id<MTLTexture> chosenTex = nil;
+        os_unfair_lock_lock(&sRingLock);
+        NMV2UncapLayerRing &r = (*sRings)[(__bridge void *)selfObj];
+        if (realIntervalNs > 0ULL && (r.lastRealNs == 0ULL || (nowNs - r.lastRealNs) >= realIntervalNs)) {
+            r.lastRealNs = nowNs;
+            useReal = YES;
+        } else {
+            if (r.width != w || r.height != h || r.fmt != fmt || !r.ring[0]) {
+                MTLTextureDescriptor *desc =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                       width:w
+                                                                      height:h
+                                                                   mipmapped:NO];
+                desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                desc.storageMode = MTLStorageModePrivate;
+                for (int i = 0; i < 4; ++i) {
+                    r.ring[i] = [dev newTextureWithDescriptor:desc];
+                }
+                r.width = w;
+                r.height = h;
+                r.fmt = fmt;
+                r.idx = 0;
+            }
+            chosenTex = r.ring[r.idx++ & 3u];
+        }
+        os_unfair_lock_unlock(&sRingLock);
+
+        if (useReal || !chosenTex) {
+            return origNextDrawable(selfObj, nextSel);
+        }
+        const NSUInteger did = (NSUInteger)sDrawableSeq.fetch_add(1ULL, std::memory_order_relaxed);
+        return [[NMV2SyntheticDrawable alloc] initWithLayer:selfObj texture:chosenTex drawableID:did];
+    }));
+    fprintf(stderr, "[NM-V2 pid=%d] NM_A840_UNCAP_PRESENT active (real_interval_ns=%llu)\n",
+            (int)getpid(), (unsigned long long)realIntervalNs);
+}
 
 #pragma clang diagnostic pop
