@@ -283,11 +283,37 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
+std::atomic<bool> g_fsync_sandbox_denied{false};
+
+bool is_nonfatal_fsync_errno(int err) {
+    return err == EPERM || err == EACCES || err == EINVAL || err == ENOTSUP || err == EROFS;
+}
+
 bool fsync_fd(int fd) {
+    // Strict Seatbelt sandboxes (e.g. com.apple.WebKit.GPU) allow open/write/rename inside the
+    // container cache directory but deny fcntl(F_FULLFSYNC) (51) and fsync (syscall 95) with EPERM.
+    // Cache entries are written atomically via temp+rename and verified by full SHA-256 on load, so
+    // treating EPERM/EACCES/EINVAL/ENOTSUP as best-effort preserves both safety and disk caching.
+    if (g_fsync_sandbox_denied.load(std::memory_order_relaxed)) {
+        return true;
+    }
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+    const int full_err = errno;
+    if (full_err == EPERM || full_err == EACCES) {
+        g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+        return true;
+    }
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+    const int sync_err = errno;
+    if (is_nonfatal_fsync_errno(sync_err)) {
+        if (sync_err == EPERM || sync_err == EACCES) {
+            g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
@@ -977,11 +1003,15 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
+    // Best-effort parent directory fsync for crash durability (skip when sandbox denies fsync)
+    if (!g_fsync_sandbox_denied.load(std::memory_order_relaxed)) {
+        const int dfd = ::open(sub.c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            if (::fsync(dfd) != 0 && (errno == EPERM || errno == EACCES)) {
+                g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+            }
+            (void)::close(dfd);
+        }
     }
     return NM_AIR_CACHE_STORED;
 }
