@@ -1394,6 +1394,46 @@ NmEmitStatus nm_pm4_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740Tex
     return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, is_a840_chip(chip_id), out_dwords);
 }
 
+static NmEmitStatus pack_null_texture_descriptor_impl(bool is_a840, uint32_t out_dwords[16]) {
+    if (!out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    if (is_a840) {
+        // Adreno 840 (A8XX, fdl/fd6_view.cc): BASE_LO/HI=0, WIDTH=HEIGHT=0, TYPE=TEX_BUFFER,
+        // FMT=FMT6_8_8_8_8_UNORM, SWAP=WZYX, SWIZ=ZERO x4, TILE_MODE=TILE6_LINEAR.
+        const uint32_t sz = a6xx_swiz_to_a8xx(A6XX_TEX_ZERO);
+        out_dwords[1] = (static_cast<uint32_t>(A6XX_TEX_BUFFER) << 17u);
+        out_dwords[3] =
+            (static_cast<uint32_t>(FMT6_8_8_8_8_UNORM) & 0xFFu) |
+            (static_cast<uint32_t>(WZYX) << 8u) |
+            (sz << 10u) | (sz << 13u) | (sz << 16u) | (sz << 19u);
+        out_dwords[4] = static_cast<uint32_t>(TILE6_LINEAR);
+        return NM_EMIT_OK;
+    }
+    // A7XX (Mesa Turnip tu_null_descriptor): legal FMT6_8_8_8_8_UNORM + TILE6_LINEAR +
+    // A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle.
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    return pack_null_texture_descriptor_impl(false, out_dwords);
+}
+
+NmEmitStatus nm_pm4_pack_null_texture_descriptor(uint32_t chip_id, uint32_t out_dwords[16]) {
+    return pack_null_texture_descriptor_impl(is_a840_chip(chip_id), out_dwords);
+}
+
 static NmEmitStatus pack_sampler_descriptor_impl(const NmA740SamplerDescParams *params,
                                                  bool is_a840,
                                                  uint32_t out_dwords[16]) {

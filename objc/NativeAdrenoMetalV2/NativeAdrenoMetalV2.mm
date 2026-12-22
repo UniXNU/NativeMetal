@@ -7763,6 +7763,7 @@ nmv2_ios_root_unlocked:
     static constexpr uint32_t kTier2MaxTexSlots = 65536u;
     static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
     if (!_dev) return NO;
+    const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
     if (_tier2TexHeap.token_id == 0) {
         const uint64_t texBytes = (uint64_t)kTier2MaxTexSlots * 64ULL;
         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, texBytes, 4096, NM_FMT_NONE,
@@ -7770,7 +7771,12 @@ nmv2_ios_root_unlocked:
             !_tier2TexHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
+        uint32_t nullTex[16]{};
+        (void)nm_pm4_pack_null_texture_descriptor(chipId, nullTex);
+        uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
+            memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
+        }
         _tier2TexNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -7782,7 +7788,13 @@ nmv2_ios_root_unlocked:
             !_tier2SmpHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
+        uint32_t nullSmp[16]{};
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_pm4_pack_sampler_descriptor(chipId, &nullSmpParams, nullSmp);
+        uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
+            memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
+        }
         _tier2SmpNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -7795,21 +7807,43 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+    const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+    BOOL texCleared = NO;
+    uint32_t nullTex[16]{};
+    if (!_tier2TexRetireQueue.empty()) {
+        (void)nm_pm4_pack_null_texture_descriptor(chipId, nullTex);
+    }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+            texCleared = YES;
             _tier2TexFreeSlots.push_back(s);
         }
+    }
+    if (texCleared) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    BOOL smpCleared = NO;
+    uint32_t nullSmp[16]{};
+    if (!_tier2SmpRetireQueue.empty()) {
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_pm4_pack_sampler_descriptor(chipId, &nullSmpParams, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+            smpCleared = YES;
             _tier2SmpFreeSlots.push_back(s);
         }
+    }
+    if (smpCleared) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
 }
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
@@ -7844,7 +7878,12 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+                uint32_t nullTex[16]{};
+                (void)nm_pm4_pack_null_texture_descriptor(chipId, nullTex);
+                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
                 _tier2TexFreeSlots.push_back(slot);
             }
         }
@@ -7882,7 +7921,13 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+                uint32_t nullSmp[16]{};
+                const NmA740SamplerDescParams nullSmpParams{};
+                (void)nm_pm4_pack_sampler_descriptor(chipId, &nullSmpParams, nullSmp);
+                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }
@@ -12587,7 +12632,9 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
 }
 - (uint64_t)gpuHandle {
-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+    // MTLTextureSPI: return Tier-2 bindless resource handle (matches gpuResourceID._impl and NMV2SamplerState),
+    // never a raw 48-bit GPU VA that can walk past SP_GFX_BINDLESS_BASE[2].
+    return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
