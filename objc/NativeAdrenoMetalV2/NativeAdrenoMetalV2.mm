@@ -10430,6 +10430,101 @@ struct NMV2BindlessRefStorage {
             heapWrites.clear();
         }
     }
+    inline void push(uint64_t id, uint32_t gen, uint16_t kind, uint16_t flags, uint8_t isWrite) {
+        if (id == 0ULL) return;
+        if (__builtin_expect(heapIds.empty() && stackCount < 64u, 1)) {
+            stackIds[stackCount] = id;
+            stackGens[stackCount] = gen;
+            stackKinds[stackCount] = kind;
+            stackFlags[stackCount] = flags;
+            stackWrites[stackCount] = isWrite;
+            ++stackCount;
+            return;
+        }
+        if (heapIds.empty()) {
+            heapIds.assign(stackIds, stackIds + stackCount);
+            heapGens.assign(stackGens, stackGens + stackCount);
+            heapKinds.assign(stackKinds, stackKinds + stackCount);
+            heapFlags.assign(stackFlags, stackFlags + stackCount);
+            heapWrites.assign(stackWrites, stackWrites + stackCount);
+        }
+        heapIds.push_back(id);
+        heapGens.push_back(gen);
+        heapKinds.push_back(kind);
+        heapFlags.push_back(flags);
+        heapWrites.push_back(isWrite);
+    }
+    inline void copyFrom(const NMV2BindlessRefStorage &src) {
+        if (__builtin_expect(src.heapIds.empty(), 1)) {
+            if (__builtin_expect(!heapIds.empty(), 0)) {
+                heapIds.clear();
+                heapGens.clear();
+                heapKinds.clear();
+                heapFlags.clear();
+                heapWrites.clear();
+            }
+            const uint32_t n = src.stackCount;
+            stackCount = n;
+            if (n > 0u) {
+                memcpy(stackIds, src.stackIds, (size_t)n * sizeof(uint64_t));
+                memcpy(stackGens, src.stackGens, (size_t)n * sizeof(uint32_t));
+                memcpy(stackKinds, src.stackKinds, (size_t)n * sizeof(uint16_t));
+                memcpy(stackFlags, src.stackFlags, (size_t)n * sizeof(uint16_t));
+                memcpy(stackWrites, src.stackWrites, (size_t)n * sizeof(uint8_t));
+            }
+        } else {
+            stackCount = 0u;
+            heapIds = src.heapIds;
+            heapGens = src.heapGens;
+            heapKinds = src.heapKinds;
+            heapFlags = src.heapFlags;
+            heapWrites = src.heapWrites;
+        }
+    }
+};
+
+struct NMV2StageBindlessCache {
+    const uint8_t *slicePtr = nullptr;
+    size_t sliceBytes = 0u;
+    const void *pso = nullptr;
+    BOOL valid = NO;
+    BOOL hasTexPhysAcc = NO;
+    uint32_t bufHasRefMask = 0u;
+    uint32_t bufHasPhysAccMask = 0u;
+    uint64_t bufRefIds[kNMV2MaxComputeBufferSlots];
+    uint32_t bufRefGens[kNMV2MaxComputeBufferSlots];
+    uint16_t bufRefKinds[kNMV2MaxComputeBufferSlots];
+    uint16_t bufRefFlags[kNMV2MaxComputeBufferSlots];
+    uint8_t bufRefWrites[kNMV2MaxComputeBufferSlots];
+    NMV2BindlessRefStorage texRefs;
+    inline void invalidate() noexcept {
+        valid = NO;
+        slicePtr = nullptr;
+        sliceBytes = 0u;
+        pso = nullptr;
+        hasTexPhysAcc = NO;
+        bufHasRefMask = 0u;
+        bufHasPhysAccMask = 0u;
+        texRefs.reset();
+    }
+};
+
+struct NMV2DrawTail {
+    uint32_t flags;
+    uint32_t draw_prim_type;
+    uint32_t draw_vertex_start;
+    uint32_t draw_count;
+    uint32_t draw_instance_count;
+    uint32_t draw_base_instance;
+    int32_t draw_vertex_offset;
+    uint32_t draw_index_type;
+    uint64_t draw_idx_id;
+    uint32_t draw_idx_gen;
+    uint16_t draw_idx_kind;
+    uint16_t draw_idx_flags;
+    uint64_t draw_idx_offset;
+    uint32_t draw_prim_restart_flags;
+    uint32_t draw_prim_restart_index;
 };
 
 // Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
@@ -10456,6 +10551,7 @@ struct NMV2RenderSlotTable {
     __unsafe_unretained NMV2Texture *fragmentTextures[kNMV2MaxTextureSlots];
     __unsafe_unretained NMV2SamplerState *fragmentSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *fragmentVFTs[kNMV2MaxComputeBufferSlots];
+    NMV2StageBindlessCache stageBindlessCache[2];
 };
 
 @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
@@ -22474,11 +22570,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK(self) {
         _kernelStartTime = nm_v2_uptime_sec();
         hasExistingError = (_error != nil);
-        waits = [_pendingEventWaits copy];
+        waits = (_pendingEventWaits.count > 0) ? [_pendingEventWaits copy] : nil;
         // Keep `_segments`, `_curBatchShadowSyncs`, and `_curBatchDirectAccesses` attached on
         // `self` until after waits and commit finish so concurrent `nm_v2_cb_has_write_to_buffer`
         // checks remain safe!
-        segs = [_segments copy];
+        segs = (_segments.count > 0) ? [_segments copy] : nil;
         tailExplicitShadowSyncs = (_curBatchShadowSyncs.count > 0) ? [_curBatchShadowSyncs copy] : nil;
         tailDeferredUboCopies = (_curBatchDeferredUboCopies.count > 0) ? [_curBatchDeferredUboCopies copy] : nil;
         tailDirectAccesses = _curBatchDirectAccesses;
@@ -24840,6 +24936,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     enc->_fsBindlessDirty = YES;
     enc->_vsDirtyBufMask = 0u;
     enc->_fsDirtyBufMask = 0u;
+    enc->_slots->stageBindlessCache[0].invalidate();
+    enc->_slots->stageBindlessCache[1].invalidate();
     // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
     // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
     enc->_primitiveRestartEnabled = YES;
@@ -29814,7 +29912,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     return YES;
 }
 
-- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+static inline BOOL nm_v2_pack_tex_desc_fast(__unsafe_unretained NMV2Texture *tex,
+                                            uint32_t outDwords[16]) {
+    if (__builtin_expect(!tex || !outDwords || !tex->_desc || tex->_res.gpu_va == 0ULL, 0)) return NO;
+    if (__builtin_expect(tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
+                         tex->_cachedA740DescGpuVa == tex->_res.gpu_va, 1)) {
+        memcpy(outDwords, tex->_cachedA740Descriptor, sizeof(tex->_cachedA740Descriptor));
+        return YES;
+    }
+    return [tex _packA740Descriptor:outDwords];
+}
+
+- (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
@@ -29990,6 +30099,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     BOOL preparedFsBindless = NO;
     if (needVsBindless || needFsBindless) {
         auto prepareStageBindless = [&](uint32_t bindlessSlot,
+                                        uint32_t stageIdx,
+                                        BOOL stageFullDirty,
+                                        uint32_t dirtyBufMask,
                                         BOOL usesArgbuf,
                                         BOOL hasRefl,
                                         BOOL hasReflSlotMask,
@@ -30058,7 +30170,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 if (poolBytes < gfxAlign) poolBytes = gfxAlign;
                 if (poolBytes > (size_t)NM_A740_BINDLESS_TABLE_BYTES) poolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
             }
-            const BOOL zeroInitFull =
+            NMV2StageBindlessCache &cache = _slots->stageBindlessCache[stageIdx];
+            const void *curPsoPtr = (__bridge const void *)_pipeline;
+            const BOOL canIncremental =
+                !stageFullDirty &&
+                cache.valid &&
+                cache.pso == curPsoPtr &&
+                cache.slicePtr != nullptr &&
+                cache.sliceBytes == poolBytes &&
+                !cache.hasTexPhysAcc &&
+                !nm_v2_disable_bindless_skip();
+            const BOOL zeroInitFull = canIncremental ? NO :
                 (!hasRefl || !hasReflSlotMask || !reflSlotMask || usesArgbuf ||
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
@@ -30079,35 +30201,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             };
             auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
-                if (r.token_id == 0) return;
-                if (rs.heapIds.empty() && rs.stackCount < 64u) {
-                    rs.stackIds[rs.stackCount] = r.token_id;
-                    rs.stackGens[rs.stackCount] = r.token_generation;
-                    rs.stackKinds[rs.stackCount] = r.token_kind;
-                    rs.stackFlags[rs.stackCount] = r.token_flags;
-                    rs.stackWrites[rs.stackCount] = isWrite;
-                    ++rs.stackCount;
-                    return;
-                }
-                if (rs.heapIds.empty()) {
-                    rs.heapIds.assign(rs.stackIds, rs.stackIds + rs.stackCount);
-                    rs.heapGens.assign(rs.stackGens, rs.stackGens + rs.stackCount);
-                    rs.heapKinds.assign(rs.stackKinds, rs.stackKinds + rs.stackCount);
-                    rs.heapFlags.assign(rs.stackFlags, rs.stackFlags + rs.stackCount);
-                    rs.heapWrites.assign(rs.stackWrites, rs.stackWrites + rs.stackCount);
-                }
-                rs.heapIds.push_back(r.token_id);
-                rs.heapGens.push_back(r.token_generation);
-                rs.heapKinds.push_back(r.token_kind);
-                rs.heapFlags.push_back(r.token_flags);
-                rs.heapWrites.push_back(isWrite);
+                rs.push(r.token_id, r.token_generation, r.token_kind, r.token_flags, isWrite);
             };
             _scratchPhysAcc.clear();
 
-            uint32_t bm = activeBufMask;
-            while (bm != 0u) {
-                const uint32_t slot = (uint32_t)__builtin_ctz(bm);
-                bm &= (bm - 1u);
+            auto packBufferSlot = [&](uint32_t slot, BOOL pushNow, BOOL zeroOnUnbound) -> BOOL {
                 uint64_t va = 0;
                 uint64_t sz = 0;
                 __unsafe_unretained NMV2Buffer *chosenBuf = nil;
@@ -30149,11 +30247,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     isTransient = YES;
                     usedFallbackTbuf = YES;
                 }
+                const uint32_t slotBit = (1u << slot);
                 if (va != 0 && sz > 0) {
-                    const BOOL isUbo = (uboMask & (1u << slot)) != 0u;
+                    const BOOL isUbo = (uboMask & slotBit) != 0u;
                     uint8_t slotIsWrite = isUbo
                         ? 0u
-                        : ((!hasRefl || (rwBufMask & (1u << slot))) ? 1u : 0u);
+                        : ((!hasRefl || (rwBufMask & slotBit)) ? 1u : 0u);
                     // nm04a Pillar 3: fail closed on reflected GPU writes to RO buffers. Without
                     // reflection the write is only assumed, so a read-only buffer is bound as read.
                     if (chosenBuf && chosenBuf->_isGpuRo && slotIsWrite != 0u && !hasRefl) slotIsWrite = 0u;
@@ -30217,113 +30316,211 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         return NO;
                     }
                     markWritten(NM_A740_SLOT_BUFFER_BASE + slot);
-                    if (hasChosenRes) {
+                    if (hasChosenRes && chosenResVal.token_id != 0ULL) {
+                        cache.bufHasRefMask |= slotBit;
+                        cache.bufRefIds[slot] = chosenResVal.token_id;
+                        cache.bufRefGens[slot] = chosenResVal.token_generation;
+                        cache.bufRefKinds[slot] = chosenResVal.token_kind;
+                        cache.bufRefFlags[slot] = chosenResVal.token_flags;
+                        cache.bufRefWrites[slot] = slotIsWrite;
                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
-                            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
+                            cache.bufHasPhysAccMask |= slotBit;
+                            if (pushNow) {
+                                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
+                            }
+                        } else {
+                            cache.bufHasPhysAccMask &= ~slotBit;
                         }
-                        pushRef(chosenResVal, slotIsWrite);
+                        if (pushNow) {
+                            pushRef(chosenResVal, slotIsWrite);
+                        }
+                    } else {
+                        cache.bufHasRefMask &= ~slotBit;
+                        cache.bufHasPhysAccMask &= ~slotBit;
                     }
-                }
-            }
-            auto processTexSlot = [&](uint32_t t) -> BOOL {
-                __unsafe_unretained NMV2Texture *tex =
-                    (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
-                if (!tex) return YES;
-                if ([tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
-                    markWritten(NM_A740_SLOT_TEXTURE_BASE + t);
                 } else {
-                    if (!zeroInitFull) {
-                        memset(slotPtr(NM_A740_SLOT_TEXTURE_BASE + t), 0, NM_A740_BINDLESS_DESC_BYTES);
+                    if (zeroOnUnbound) {
+                        const uint32_t descSlot = NM_A740_SLOT_BUFFER_BASE + slot;
+                        if (((size_t)(descSlot + 1u) * (size_t)NM_A740_BINDLESS_DESC_BYTES) <= poolBytes) {
+                            memset(slotPtr(descSlot), 0, NM_A740_BINDLESS_DESC_BYTES);
+                        }
                     }
-                    nm_v2_oslog_err("gfx.packTexDesc FAIL set=%u slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
-                                    bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
-                                    (unsigned long)tex->_desc.pixelFormat, (unsigned long)tex->_desc.textureType,
-                                    (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
-                                    (unsigned long)tex->_bytesPerRow, (unsigned long long)tex->_res.gpu_va,
-                                    (unsigned)tex->_layout);
-                    nm_v2_diag_logf("graphics set %u texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
-                                    bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
-                                    (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
-                                    (unsigned long)tex->_bytesPerRow, (unsigned)tex->_layerSizeBytes);
-                    if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
-                        [self _recordError:NM_V2_ERR_INVALID_ARG
-                                   message:[NSString stringWithFormat:@"graphics set %u shadowed texture slot %u descriptor pack failed",
-                                                                      bindlessSlot, t]];
+                    cache.bufHasRefMask &= ~slotBit;
+                    cache.bufHasPhysAccMask &= ~slotBit;
+                }
+                return YES;
+            };
+
+            if (canIncremental) {
+                memcpy(poolBase, cache.slicePtr, poolBytes);
+                uint32_t pm = dirtyBufMask;
+                while (pm != 0u) {
+                    const uint32_t slot = (uint32_t)__builtin_ctz(pm);
+                    pm &= (pm - 1u);
+                    if (!packBufferSlot(slot, NO, YES)) {
+                        cache.invalidate();
                         return NO;
                     }
                 }
-                const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
-                const BOOL texWritable = hasRefl
-                    ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
-                                 : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
-                    : (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                                  ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)));
-                if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
-                    [self _recordError:NM_V2_ERR_INVALID_ARG
-                               message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
-                                                                  bindlessSlot, t]];
-                    return NO;
+                rs.copyFrom(cache.texRefs);
+                uint32_t refMask = activeBufMask & cache.bufHasRefMask;
+                while (refMask != 0u) {
+                    const uint32_t slot = (uint32_t)__builtin_ctz(refMask);
+                    refMask &= (refMask - 1u);
+                    rs.push(cache.bufRefIds[slot], cache.bufRefGens[slot],
+                            cache.bufRefKinds[slot], cache.bufRefFlags[slot],
+                            cache.bufRefWrites[slot]);
                 }
-                if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
-                    tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
-                    nm_v2_append_texture_accesses(_scratchPhysAcc, tex, texWritable);
+                uint32_t physMask = activeBufMask & cache.bufHasPhysAccMask;
+                while (physMask != 0u) {
+                    const uint32_t slot = (uint32_t)__builtin_ctz(physMask);
+                    physMask &= (physMask - 1u);
+                    __unsafe_unretained NMV2Buffer *chosenBuf = nil;
+                    uint64_t chosenOff = 0ULL;
+                    uint64_t sz = 0ULL;
+                    if (bufs && bufs[slot] && bufs[slot]->_res.gpu_va != 0ULL) {
+                        chosenBuf = bufs[slot];
+                        chosenOff = offs[slot];
+                        sz = szs[slot] ? szs[slot] : (chosenBuf->_length - chosenOff);
+                    } else if (fallbackBufs && fallbackBufs[slot] && fallbackBufs[slot]->_res.gpu_va != 0ULL) {
+                        chosenBuf = fallbackBufs[slot];
+                        chosenOff = fallbackOffs[slot];
+                        sz = fallbackSzs[slot] ? fallbackSzs[slot] : (chosenBuf->_length - chosenOff);
+                    }
+                    if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL && sz > 0ULL) {
+                        nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz,
+                                                            (cache.bufRefWrites[slot] != 0u));
+                    }
                 }
-                const uint8_t tw = texWritable ? 1u : 0u;
-                pushRef(tex->_res, tw);
-                if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
-                return YES;
-            };
-            uint64_t tmLo = activeTexMaskLo;
-            while (tmLo != 0ULL) {
-                const uint32_t t = (uint32_t)__builtin_ctzll(tmLo);
-                tmLo &= (tmLo - 1ULL);
-                if (!processTexSlot(t)) return NO;
-            }
-            uint64_t tmHi = activeTexMaskHi;
-            while (tmHi != 0ULL) {
-                const uint32_t t = 64u + (uint32_t)__builtin_ctzll(tmHi);
-                tmHi &= (tmHi - 1ULL);
-                if (!processTexSlot(t)) return NO;
-            }
-            uint32_t sm = (uint32_t)activeSampMask;
-            while (sm != 0u) {
-                const uint32_t s = (uint32_t)__builtin_ctz(sm);
-                sm &= (sm - 1u);
-                __unsafe_unretained NMV2SamplerState *samp =
-                    (samps && samps[s]) ? samps[s] : ((fallbackSamps && fallbackSamps[s]) ? fallbackSamps[s] : nil);
-                if (samp) {
-                    memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), samp->_a740Descriptor,
-                           NM_A740_BINDLESS_DESC_BYTES);
-                    markWritten(NM_A740_SLOT_SAMPLER_BASE + s);
+                if (!_scratchPhysAcc.empty()) {
+                    if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+                        cache.invalidate();
+                        return NO;
+                    }
                 }
-            }
-            for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
-                const NMV2InlineSamplerSlot &is = inlineSamps[i];
-                if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
-                    is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
-                    memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
-                    markWritten(is.slot);
+                cache.slicePtr = poolBase;
+            } else {
+                cache.invalidate();
+                uint32_t bm = activeBufMask;
+                while (bm != 0u) {
+                    const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+                    bm &= (bm - 1u);
+                    if (!packBufferSlot(slot, YES, NO)) {
+                        cache.invalidate();
+                        return NO;
+                    }
                 }
-            }
-            if (!zeroInitFull) {
-                const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
-                for (uint32_t w = 0u; w < 4u; ++w) {
-                    uint64_t uninit = reflSlotMask[w] & ~writtenSlotMask[w];
-                    while (uninit != 0ULL) {
-                        const uint32_t b = (uint32_t)__builtin_ctzll(uninit);
-                        uninit &= (uninit - 1ULL);
-                        const uint32_t slotIdx = (w << 6u) | b;
-                        if ((size_t)slotIdx < totalSliceSlots) {
-                            memset(slotPtr(slotIdx), 0, NM_A740_BINDLESS_DESC_BYTES);
+                auto processTexSlot = [&](uint32_t t) -> BOOL {
+                    __unsafe_unretained NMV2Texture *tex =
+                        (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
+                    if (!tex) return YES;
+                    if (nm_v2_pack_tex_desc_fast(tex, slotPtr(NM_A740_SLOT_TEXTURE_BASE + t))) {
+                        markWritten(NM_A740_SLOT_TEXTURE_BASE + t);
+                    } else {
+                        if (!zeroInitFull) {
+                            memset(slotPtr(NM_A740_SLOT_TEXTURE_BASE + t), 0, NM_A740_BINDLESS_DESC_BYTES);
+                        }
+                        nm_v2_oslog_err("gfx.packTexDesc FAIL set=%u slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
+                                        bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                        (unsigned long)tex->_desc.pixelFormat, (unsigned long)tex->_desc.textureType,
+                                        (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                                        (unsigned long)tex->_bytesPerRow, (unsigned long long)tex->_res.gpu_va,
+                                        (unsigned)tex->_layout);
+                        nm_v2_diag_logf("graphics set %u texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                        bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                        (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                                        (unsigned long)tex->_bytesPerRow, (unsigned)tex->_layerSizeBytes);
+                        if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+                            [self _recordError:NM_V2_ERR_INVALID_ARG
+                                       message:[NSString stringWithFormat:@"graphics set %u shadowed texture slot %u descriptor pack failed",
+                                                                          bindlessSlot, t]];
+                            return NO;
+                        }
+                    }
+                    const BOOL texRo = tex->_gpuReadOnly || tex->_isImmutableGpuRo;
+                    const BOOL texWritable = hasRefl
+                        ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
+                                     : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
+                        : (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                                      ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)));
+                    if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
+                        [self _recordError:NM_V2_ERR_INVALID_ARG
+                                   message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
+                                                                      bindlessSlot, t]];
+                        return NO;
+                    }
+                    if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
+                        tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
+                        cache.hasTexPhysAcc = YES;
+                        nm_v2_append_texture_accesses(_scratchPhysAcc, tex, texWritable);
+                    }
+                    const uint8_t tw = texWritable ? 1u : 0u;
+                    pushRef(tex->_res, tw);
+                    cache.texRefs.push(tex->_res.token_id, tex->_res.token_generation,
+                                       tex->_res.token_kind, tex->_res.token_flags, tw);
+                    if (tex->_plane1Res.token_id != 0) {
+                        pushRef(tex->_plane1Res, tw);
+                        cache.texRefs.push(tex->_plane1Res.token_id, tex->_plane1Res.token_generation,
+                                           tex->_plane1Res.token_kind, tex->_plane1Res.token_flags, tw);
+                    }
+                    return YES;
+                };
+                uint64_t tmLo = activeTexMaskLo;
+                while (tmLo != 0ULL) {
+                    const uint32_t t = (uint32_t)__builtin_ctzll(tmLo);
+                    tmLo &= (tmLo - 1ULL);
+                    if (!processTexSlot(t)) return NO;
+                }
+                uint64_t tmHi = activeTexMaskHi;
+                while (tmHi != 0ULL) {
+                    const uint32_t t = 64u + (uint32_t)__builtin_ctzll(tmHi);
+                    tmHi &= (tmHi - 1ULL);
+                    if (!processTexSlot(t)) return NO;
+                }
+                uint32_t sm = (uint32_t)activeSampMask;
+                while (sm != 0u) {
+                    const uint32_t s = (uint32_t)__builtin_ctz(sm);
+                    sm &= (sm - 1u);
+                    __unsafe_unretained NMV2SamplerState *samp =
+                        (samps && samps[s]) ? samps[s] : ((fallbackSamps && fallbackSamps[s]) ? fallbackSamps[s] : nil);
+                    if (samp) {
+                        memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), samp->_a740Descriptor,
+                               NM_A740_BINDLESS_DESC_BYTES);
+                        markWritten(NM_A740_SLOT_SAMPLER_BASE + s);
+                    }
+                }
+                for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                    const NMV2InlineSamplerSlot &is = inlineSamps[i];
+                    if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+                        is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+                        memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
+                        markWritten(is.slot);
+                    }
+                }
+                if (!zeroInitFull) {
+                    const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                    for (uint32_t w = 0u; w < 4u; ++w) {
+                        uint64_t uninit = reflSlotMask[w] & ~writtenSlotMask[w];
+                        while (uninit != 0ULL) {
+                            const uint32_t b = (uint32_t)__builtin_ctzll(uninit);
+                            uninit &= (uninit - 1ULL);
+                            const uint32_t slotIdx = (w << 6u) | b;
+                            if ((size_t)slotIdx < totalSliceSlots) {
+                                memset(slotPtr(slotIdx), 0, NM_A740_BINDLESS_DESC_BYTES);
+                            }
                         }
                     }
                 }
-            }
-            (void)fbFetchMask;
-            if (!_scratchPhysAcc.empty()) {
-                if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
-                    return NO;
+                (void)fbFetchMask;
+                if (!_scratchPhysAcc.empty()) {
+                    if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+                        return NO;
+                    }
                 }
+                cache.slicePtr = poolBase;
+                cache.sliceBytes = poolBytes;
+                cache.pso = curPsoPtr;
+                cache.valid = YES;
             }
 
             const uint32_t finalRefCount = rs.heapIds.empty() ? rs.stackCount : (uint32_t)rs.heapIds.size();
@@ -30348,7 +30545,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
         if (_pipeline->_fsUsesDescSet1) {
             if (needVsBindless) {
-                if (!prepareStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                if (!prepareStageBindless(0u, 0u, _vsBindlessDirty, (_vsDirtyBufMask & vsReflBufMask),
+                                          _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
                                           _pipeline->_vsHasReflectedSlotMask, _pipeline->_vsReflectedSlotMask,
                                           _pipeline->_vsMaxBindlessSlot, _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
                                           _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
@@ -30365,7 +30563,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 preparedVsBindless = YES;
             }
             if (needFsBindless) {
-                if (!prepareStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
+                if (!prepareStageBindless(1u, 1u, _fsBindlessDirty, (_fsDirtyBufMask & fsReflBufMask),
+                                          _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
                                           _pipeline->_fsHasReflectedSlotMask, _pipeline->_fsReflectedSlotMask,
                                           _pipeline->_fsMaxBindlessSlot, _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
                                           _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
@@ -30382,11 +30581,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 preparedFsBindless = YES;
             }
         } else {
-            if (!prepareStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
+            const uint32_t unifiedReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
+            if (!prepareStageBindless(0u, 0u, (_vsBindlessDirty || _fsBindlessDirty),
+                                      ((_fsDirtyBufMask | _vsDirtyBufMask) & unifiedReflBufMask),
+                                      _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
                                       _pipeline->_hasReflectedSlotMask, _pipeline->_reflectedSlotMask,
                                       _pipeline->_maxBindlessSlot, _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
-                                      ((_fsBufMask | _vsBufMask) & (nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)),
+                                      ((_fsBufMask | _vsBufMask) & unifiedReflBufMask),
                                       ((_fsTexMaskLo | _vsTexMaskLo) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskLo)),
                                       ((_fsTexMaskHi | _vsTexMaskHi) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskHi)), (uint16_t)(_fsSampMask | _vsSampMask),
                                       _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
@@ -30617,13 +30819,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    NmV2DrawBundle drawTail{};
+    NMV2DrawTail drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
     drawTail.draw_prim_type = pt;
     drawTail.draw_vertex_start = (uint32_t)vertexStart;
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
+    drawTail.draw_vertex_offset = 0;
+    drawTail.draw_index_type = 0u;
+    drawTail.draw_idx_id = 0ULL;
+    drawTail.draw_idx_gen = 0u;
+    drawTail.draw_idx_kind = 0u;
+    drawTail.draw_idx_flags = 0u;
+    drawTail.draw_idx_offset = 0ULL;
+    drawTail.draw_prim_restart_flags = 0u;
+    drawTail.draw_prim_restart_index = 0u;
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
@@ -30758,9 +30969,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
 
-    NmV2DrawBundle drawTail{};
+    NMV2DrawTail drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
     drawTail.draw_prim_type = pt;
+    drawTail.draw_vertex_start = 0u;
     drawTail.draw_count = (uint32_t)indexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
@@ -31405,6 +31617,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _fsBindlessDirty = YES;
     _vsDirtyBufMask = 0u;
     _fsDirtyBufMask = 0u;
+    if (_slots) {
+        _slots->stageBindlessCache[0].invalidate();
+        _slots->stageBindlessCache[1].invalidate();
+    }
     _lastVsBindlessPso = nil;
     _lastFsBindlessPso = nil;
     _vsBufMask = 0u;

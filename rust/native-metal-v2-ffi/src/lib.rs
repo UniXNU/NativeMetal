@@ -475,6 +475,10 @@ struct DeviceInner {
     pending_clean_bo_frees: Vec<NmResourceToken>,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    clean_spans_scratch: Vec<(usize, usize)>,
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    resolved_cleans_scratch: Vec<(NmResourceToken, Option<(u32, u64)>, u64)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
@@ -1114,6 +1118,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             cleaning_bo_ids: Vec::new(),
             pending_clean_bo_frees: Vec::new(),
             clean_roots_scratch: Vec::with_capacity(32),
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            clean_spans_scratch: Vec::with_capacity(32),
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            resolved_cleans_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
             lease_ancestors_scratch: Vec::with_capacity(128),
@@ -7902,17 +7910,47 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
     })
 }
 
-/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
-/// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
-#[allow(dead_code)]
-fn validate_and_slice_segments_with_ib2<'a>(
+/// Stack-backed validated IB1 slices + optional per-segment IB2 patches.
+/// Avoids heap allocations in the common case (<= 16 IB1 segments and 0 IB2 patches).
+struct ValidatedSegments<'a> {
+    inline_slices: [&'a [u32]; 16],
+    inline_len: usize,
+    heap_slices: Vec<&'a [u32]>,
+    per_seg_patches: Vec<Vec<Ib2Patch>>,
+}
+
+impl<'a> ValidatedSegments<'a> {
+    #[inline]
+    fn slices(&self) -> &[&'a [u32]] {
+        if self.heap_slices.is_empty() {
+            &self.inline_slices[..self.inline_len]
+        } else {
+            &self.heap_slices
+        }
+    }
+
+    #[inline]
+    fn patches_for(&self, idx: usize) -> &[Ib2Patch] {
+        self.per_seg_patches
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn validate_and_slice_segments_fast<'a>(
     all_words: &'a [u32],
     segs: &[NmIbSegmentDesc],
     ib2_words: &'a [u32],
     ib2_patches: &[NmPm4Ib2Patch],
-) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
-    let mut slices = Vec::with_capacity(segs.len());
-    let mut ib_index_to_slice: Vec<(u32, usize)> = Vec::with_capacity(segs.len());
+) -> Result<ValidatedSegments<'a>, i32> {
+    let mut inline_slices: [&'a [u32]; 16] = [&[]; 16];
+    let mut inline_len: usize = 0;
+    let mut heap_slices: Vec<&'a [u32]> = Vec::new();
+    let mut inline_ib_map: [(u32, usize); 16] = [(0, 0); 16];
+    let mut heap_ib_map: Vec<(u32, usize)> = Vec::new();
+    let need_ib_map = !ib2_patches.is_empty();
+
     for s in segs {
         if s.word_count == 0 {
             continue;
@@ -7925,26 +7963,105 @@ fn validate_and_slice_segments_with_ib2<'a>(
         if end > all_words.len() {
             return Err(NM_V2_ERR_EMIT);
         }
-        let idx = slices.len();
-        slices.push(&all_words[start..end]);
-        ib_index_to_slice.push((s.ib_index, idx));
-    }
-    let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
-    for p in ib2_patches {
-        let Some(&(_, slice_idx)) = ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index) else {
-            return Err(NM_V2_ERR_EMIT);
+        let slice = &all_words[start..end];
+        let idx = if heap_slices.is_empty() {
+            if inline_len < 16 {
+                let i = inline_len;
+                inline_slices[i] = slice;
+                if need_ib_map {
+                    inline_ib_map[i] = (s.ib_index, i);
+                }
+                inline_len += 1;
+                i
+            } else {
+                heap_slices.reserve(segs.len());
+                heap_slices.extend_from_slice(&inline_slices[..inline_len]);
+                heap_slices.push(slice);
+                if need_ib_map {
+                    heap_ib_map.reserve(segs.len());
+                    heap_ib_map.extend_from_slice(&inline_ib_map[..inline_len]);
+                    heap_ib_map.push((s.ib_index, inline_len));
+                }
+                inline_len
+            }
+        } else {
+            let i = heap_slices.len();
+            heap_slices.push(slice);
+            if need_ib_map {
+                heap_ib_map.push((s.ib_index, i));
+            }
+            i
         };
-        let ib2_start = p.ib2_word_offset as usize;
-        let ib2_len = p.ib2_word_count as usize;
-        if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words.len()) {
-            return Err(NM_V2_ERR_EMIT);
-        }
-        per_seg_patches[slice_idx].push(Ib2Patch {
-            ib1_word_offset: p.ib1_word_offset,
-            ib2_word_offset: p.ib2_word_offset,
-            ib2_word_count: p.ib2_word_count,
-        });
+        let _ = idx;
     }
+
+    let num_slices = if heap_slices.is_empty() {
+        inline_len
+    } else {
+        heap_slices.len()
+    };
+    let mut per_seg_patches: Vec<Vec<Ib2Patch>> = Vec::new();
+    if need_ib_map {
+        per_seg_patches.resize_with(num_slices, Vec::new);
+        let ib_map: &[(u32, usize)] = if heap_ib_map.is_empty() {
+            &inline_ib_map[..inline_len]
+        } else {
+            &heap_ib_map
+        };
+        for p in ib2_patches {
+            let direct_idx = p.segment_index as usize;
+            let slice_idx = if let Some(&(ib_i, si)) = ib_map.get(direct_idx) {
+                if ib_i == p.segment_index {
+                    si
+                } else {
+                    let Some(&(_, si2)) = ib_map.iter().find(|&&(ib_i2, _)| ib_i2 == p.segment_index) else {
+                        return Err(NM_V2_ERR_EMIT);
+                    };
+                    si2
+                }
+            } else {
+                let Some(&(_, si2)) = ib_map.iter().find(|&&(ib_i2, _)| ib_i2 == p.segment_index) else {
+                    return Err(NM_V2_ERR_EMIT);
+                };
+                si2
+            };
+            let ib2_start = p.ib2_word_offset as usize;
+            let ib2_len = p.ib2_word_count as usize;
+            if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words.len()) {
+                return Err(NM_V2_ERR_EMIT);
+            }
+            per_seg_patches[slice_idx].push(Ib2Patch {
+                ib1_word_offset: p.ib1_word_offset,
+                ib2_word_offset: p.ib2_word_offset,
+                ib2_word_count: p.ib2_word_count,
+            });
+        }
+    }
+
+    Ok(ValidatedSegments {
+        inline_slices,
+        inline_len,
+        heap_slices,
+        per_seg_patches,
+    })
+}
+
+/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
+/// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
+#[allow(dead_code)]
+fn validate_and_slice_segments_with_ib2<'a>(
+    all_words: &'a [u32],
+    segs: &[NmIbSegmentDesc],
+    ib2_words: &'a [u32],
+    ib2_patches: &[NmPm4Ib2Patch],
+) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
+    let v = validate_and_slice_segments_fast(all_words, segs, ib2_words, ib2_patches)?;
+    let slices = v.slices().to_vec();
+    let per_seg_patches = if v.per_seg_patches.is_empty() {
+        vec![Vec::new(); slices.len()]
+    } else {
+        v.per_seg_patches
+    };
     Ok((slices, per_seg_patches))
 }
 
@@ -8593,8 +8710,8 @@ fn batch_commit_impl(
                     )
                 }
             };
-            let Ok((slices, per_seg_patches)) =
-                validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
+            let Ok(validated_segs) =
+                validate_and_slice_segments_fast(all_words, segs, ib2_words, ib2_patches)
             else {
                 let sc = seg_res.segment_count;
                 let wc = seg_res.word_count;
@@ -8610,7 +8727,7 @@ fn batch_commit_impl(
             };
             let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
             let has_render = segs.iter().any(|s| (s.flags & 0x20u32) != 0);
-            Some((all_words, segs, ib2_words, slices, per_seg_patches, has_compute, has_render))
+            Some((all_words, segs, ib2_words, validated_segs, has_compute, has_render))
         };
 
         // Phase 3: Serialize GPU submitters via `d.submit_lock` (ordered BEFORE `d.inner`) so
@@ -8782,9 +8899,13 @@ fn batch_commit_impl(
         let mut clean_err: Option<(NmResourceToken, _)> = None;
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         {
-            let mut clean_spans: Vec<(usize, usize)> = Vec::new();
-            let mut resolved_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, u64)> =
-                Vec::with_capacity(clean_roots.len());
+            let mut clean_spans = core::mem::take(&mut g.clean_spans_scratch);
+            clean_spans.clear();
+            let mut resolved_cleans = core::mem::take(&mut g.resolved_cleans_scratch);
+            resolved_cleans.clear();
+            if resolved_cleans.capacity() < clean_roots.len() {
+                resolved_cleans.reserve(clean_roots.len() - resolved_cleans.capacity());
+            }
             let mut total_clean_calls = 0u64;
             let mut total_clean_bytes = 0u64;
             for &(root_tok, managed_info) in &clean_roots {
@@ -8842,7 +8963,7 @@ fn batch_commit_impl(
                     d.drain_pending_cpu_writes(&mut g);
                     g.backend.note_unlocked_cpu_clean(total_clean_calls, total_clean_bytes);
                 }
-                for (root_tok, managed_info, cleaned_bytes) in resolved_cleans {
+                for (root_tok, managed_info, cleaned_bytes) in resolved_cleans.drain(..) {
                     g.root_dirty_byte_range.remove(&root_tok.id);
                     if let Some((cur_gen, _)) = managed_info {
                         g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
@@ -8851,6 +8972,14 @@ fn batch_commit_impl(
                             g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
                     }
                 }
+            }
+            if clean_spans.capacity() <= 1024 {
+                clean_spans.clear();
+                g.clean_spans_scratch = clean_spans;
+            }
+            if resolved_cleans.capacity() <= 1024 {
+                resolved_cleans.clear();
+                g.resolved_cleans_scratch = resolved_cleans;
             }
         }
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
@@ -9029,7 +9158,8 @@ fn batch_commit_impl(
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let fence = {
-            let submit_res = if let Some((all_words, segs, ib2_words, slices, per_seg_patches, has_compute, has_render)) = validated_pm4 {
+            let submit_res = if let Some((all_words, segs, ib2_words, validated_segs, has_compute, has_render)) = validated_pm4 {
+                let slices = validated_segs.slices();
                 let has_shaders = has_compute || has_render;
                 let dump_min = diag.dump_min;
                 let dump_max = diag.dump_max;
@@ -9136,21 +9266,42 @@ fn batch_commit_impl(
                     if dump_commit {
                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
                     }
-                    let submit_segs: Vec<IbSubmitSegment<'_>> = slices
-                        .iter()
-                        .zip(per_seg_patches.iter())
-                        .map(|(&ib1_w, patches)| IbSubmitSegment {
-                            ib1_words: ib1_w,
-                            ib2_words,
-                            ib2_patches: patches.as_slice(),
-                        })
-                        .collect();
-                    let r = g.backend.submit_ib_segments_with_manifest(
-                        &submit_segs,
-                        &scoped_imports,
-                        None,
-                        5_000_000_000,
-                    );
+                    let r = if slices.len() <= 16 {
+                        let mut inline_submit = [IbSubmitSegment {
+                            ib1_words: &[],
+                            ib2_words: &[],
+                            ib2_patches: &[],
+                        }; 16];
+                        for (i, &ib1_w) in slices.iter().enumerate() {
+                            inline_submit[i] = IbSubmitSegment {
+                                ib1_words: ib1_w,
+                                ib2_words,
+                                ib2_patches: validated_segs.patches_for(i),
+                            };
+                        }
+                        g.backend.submit_ib_segments_with_manifest(
+                            &inline_submit[..slices.len()],
+                            &scoped_imports,
+                            None,
+                            5_000_000_000,
+                        )
+                    } else {
+                        let submit_segs: Vec<IbSubmitSegment<'_>> = slices
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &ib1_w)| IbSubmitSegment {
+                                ib1_words: ib1_w,
+                                ib2_words,
+                                ib2_patches: validated_segs.patches_for(i),
+                            })
+                            .collect();
+                        g.backend.submit_ib_segments_with_manifest(
+                            &submit_segs,
+                            &scoped_imports,
+                            None,
+                            5_000_000_000,
+                        )
+                    };
                     if dump_commit {
                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
                     }
