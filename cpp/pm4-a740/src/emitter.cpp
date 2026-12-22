@@ -5758,7 +5758,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                     // Flush CCU (clean_ccu=true) + UCHE invalidate BEFORE any tail CP_MEM_WRITE so
                     // 256B CCU writeback cannot clobber tail bytes and subsequent shaders/CP see A2D data.
-                    st = writer.emit_a740_barrier(true, true, true);
+                    // Producer is strictly fixed-function A2D CP_BLIT (never SP/UCHE), so pass NM_STAGE_BLIT
+                    // to avoid spurious L2 CACHE_CLEAN while preserving CCU clean + UCHE invalidate + WFI/WFM.
+                    st = writer.emit_a740_barrier_ex(true, true, true,
+                                                     NM_STAGE_BLIT, NM_STAGE_ALL_COMMANDS, 0u);
                     if (st != NM_EMIT_OK) return st;
                 }
                 if (rem > 0) {
@@ -6078,7 +6081,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // so a shared 256B CCU line cannot overwrite tail bytes on later writeback.
                             st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
                             if (st != NM_EMIT_OK) return st;
-                            st = writer.emit_a740_barrier(true, true, true);
+                            st = writer.emit_a740_barrier_ex(true, true, true,
+                                                             NM_STAGE_BLIT, NM_STAGE_ALL_COMMANDS, 0u);
                             if (st != NM_EMIT_OK) return st;
                             used_a2d = false;
                         }
@@ -6091,7 +6095,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (!next_is_a2d_copy) {
                             st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
                             if (st != NM_EMIT_OK) return st;
-                            st = writer.emit_a740_barrier(true, true, true);
+                            st = writer.emit_a740_barrier_ex(true, true, true,
+                                                             NM_STAGE_BLIT, NM_STAGE_ALL_COMMANDS, 0u);
                             if (st != NM_EMIT_OK) return st;
                         }
                     }
@@ -7260,7 +7265,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (st != NM_EMIT_OK) return st;
 
                         // Flush CCU/UCHE before next mip level reads lvl+1 as its TPL1 source!
-                        st = writer.emit_a740_barrier(true, true, true);
+                        st = writer.emit_a740_barrier_ex(true, true, true,
+                                                         NM_STAGE_BLIT, NM_STAGE_ALL_COMMANDS, 1u);
                         if (st != NM_EMIT_OK) return st;
                     }
                 }

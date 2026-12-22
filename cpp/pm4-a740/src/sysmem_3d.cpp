@@ -1762,7 +1762,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
     if (st != NM_EMIT_OK) return st;
 
-    return writer.emit_a740_barrier(true, true, true);
+    return writer.emit_a740_barrier_ex(true, true, true,
+                                       NM_STAGE_BLIT, NM_STAGE_ALL_COMMANDS, 1u);
 }
 
 namespace {
