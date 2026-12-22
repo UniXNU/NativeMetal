@@ -429,7 +429,7 @@ typedef struct NmAirCompiledShader {
 } NmAirCompiledShader;
 
 typedef struct NmAirFunctionDesc {
-    char     name[256];
+    const char *name;       /* NUL-terminated UTF-8 name owned by the array (freed by nm_air_metallib_free_functions) */
     uint32_t stage;         /* NmAirShaderStage */
     uint32_t air_major;
     uint32_t air_minor;
