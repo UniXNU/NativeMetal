@@ -7793,6 +7793,109 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3) {
+    // Verify Vertex Shader non-sysval VertexInput slots record float/half vs integer type in
+    // NmAirIoSlot.interp_mode (NM_AIR_VS_INPUT_TYPE_FLOAT vs NM_AIR_VS_INPUT_TYPE_INT) so the
+    // runtime sets NM_VTX_DST_REGID_FLOAT_CONVERT (VFD USCALED/SSCALED) only for float/half inputs.
+    ModBuilder mb;
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tv4f = mb.t_vec(tf32, 4);
+    const uint32_t tv2h = mb.t_vec(tf16, 2);
+    const uint32_t tv2i = mb.t_vec(ti32, 2);
+    const uint32_t tfn = mb.t_fn(tv4f, {tv4f, tv2h, tv2i, ti32});
+    const uint32_t fidx = mb.add_func("v122_vs_mixed_vfd", tfn, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    mb.begin_func_body(fidx, 1);
+    const auto &a = mb.mod.functions[fidx].arg_value_ids;
+    // Use all 4 inputs so IR3 keeps every VertexInput slot live:
+    //   out.x = pos.x + fpext(h2.x)
+    //   out.y = uitofp(u2.x)
+    //   out.z = sitofp(s1)
+    //   out.w = pos.w
+    AirInst eh0{}; eh0.kind = InstKind::ExtractElement; eh0.type_id = tf16; eh0.operands = {a[1], c0};
+    const uint32_t h0 = mb.emit(fidx, 0, eh0);
+    AirInst fext{}; fext.kind = InstKind::Cast; fext.opcode = 8; /* FPExt */ fext.type_id = tf32; fext.operands = {h0};
+    const uint32_t hf0 = mb.emit(fidx, 0, fext);
+    AirInst ep0{}; ep0.kind = InstKind::ExtractElement; ep0.type_id = tf32; ep0.operands = {a[0], c0};
+    const uint32_t px = mb.emit(fidx, 0, ep0);
+    AirInst addx{}; addx.kind = InstKind::BinOp; addx.opcode = 0; /* FAdd */ addx.type_id = tf32; addx.operands = {px, hf0};
+    const uint32_t ox = mb.emit(fidx, 0, addx);
+
+    AirInst eu0{}; eu0.kind = InstKind::ExtractElement; eu0.type_id = ti32; eu0.operands = {a[2], c0};
+    const uint32_t u0 = mb.emit(fidx, 0, eu0);
+    AirInst uitofp{}; uitofp.kind = InstKind::Cast; uitofp.opcode = 4; /* UIToFP */ uitofp.type_id = tf32; uitofp.operands = {u0};
+    const uint32_t oy = mb.emit(fidx, 0, uitofp);
+
+    AirInst sitofp{}; sitofp.kind = InstKind::Cast; sitofp.opcode = 5; /* SIToFP */ sitofp.type_id = tf32; sitofp.operands = {a[3]};
+    const uint32_t oz = mb.emit(fidx, 0, sitofp);
+
+    AirInst ins0{}; ins0.kind = InstKind::InsertElement; ins0.type_id = tv4f; ins0.operands = {a[0], ox, c0};
+    const uint32_t p1 = mb.emit(fidx, 0, ins0);
+    AirInst ins1{}; ins1.kind = InstKind::InsertElement; ins1.type_id = tv4f; ins1.operands = {p1, oy, c1};
+    const uint32_t p2 = mb.emit(fidx, 0, ins1);
+    AirInst ins2{}; ins2.kind = InstKind::InsertElement; ins2.type_id = tv4f; ins2.operands = {p2, oz, c2};
+    const uint32_t pos = mb.emit(fidx, 0, ins2);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {pos};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Vertex;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v122_vs_mixed_vfd";
+    AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::VertexInput; a0.location_index = 0; a0.has_location_index = true; a0.arg_name = "pos"; a0.type_name = "float4";
+    AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::VertexInput; a1.location_index = 1; a1.has_location_index = true; a1.arg_name = "h2";  a1.type_name = "half2";
+    AirArgMeta a2{}; a2.arg_index = 2; a2.kind = AirArgKind::VertexInput; a2.location_index = 2; a2.has_location_index = true; a2.arg_name = "u2";  a2.type_name = "uint2";
+    AirArgMeta a3{}; a3.arg_index = 3; a3.kind = AirArgKind::VertexInput; a3.location_index = 3; a3.has_location_index = true; a3.arg_name = "s1";  a3.type_name = "int";
+    ep.inputs = {a0, a1, a2, a3};
+    AirOutputMeta o0{}; o0.kind = AirOutputKind::Position; o0.type_name = "float4";
+    ep.outputs = {o0};
+
+    LoweringOptions opts{};
+    opts.allow_fp16 = true;
+    opts.bindless = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v122 VS mixed float/half/uint/int compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    uint32_t seen = 0u;
+    for (const auto &in_slot : res.meta.inputs) {
+        if (in_slot.sysval) continue;
+        if (in_slot.location == 0u || in_slot.location == 1u) {
+            if (in_slot.interp_mode != NM_AIR_VS_INPUT_TYPE_FLOAT) {
+                std::fprintf(stderr, "[FAIL] v122 VS float/half loc=%u expected interp_mode=%u got=%u\n",
+                             in_slot.location, NM_AIR_VS_INPUT_TYPE_FLOAT, in_slot.interp_mode);
+                return false;
+            }
+            seen |= (1u << in_slot.location);
+        } else if (in_slot.location == 2u || in_slot.location == 3u) {
+            if (in_slot.interp_mode != NM_AIR_VS_INPUT_TYPE_INT) {
+                std::fprintf(stderr, "[FAIL] v122 VS uint/int loc=%u expected interp_mode=%u got=%u\n",
+                             in_slot.location, NM_AIR_VS_INPUT_TYPE_INT, in_slot.interp_mode);
+                return false;
+            }
+            seen |= (1u << in_slot.location);
+        }
+    }
+    if (seen != 0xFu) {
+        std::fprintf(stderr, "[FAIL] v122 VS VertexInput reflection missing slots (seen=0x%x)\n", seen);
+        return false;
+    }
+    const char *rev = nm_air_compiler_revision();
+    if (!rev || std::strstr(rev, "air-to-nir-v122-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v122-*, got %s\n",
+                     rev ? rev : "(null)");
+        return false;
+    }
+    std::printf("[PASS] v122 VS VertexInput float/half vs uint/int reflection (loc 0,1=FLOAT, loc 2,3=INT, rev=%s)\n", rev);
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8143,6 +8246,7 @@ int main() {
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
+    if (!test_v122_vs_vertex_input_float_vs_int_reflection(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

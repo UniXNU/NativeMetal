@@ -255,6 +255,14 @@ typedef struct NmAirBinding {
     char     name[64];
 } NmAirBinding;
 
+/* NmAirIoSlot.interp_mode values for Vertex Shader non-sysval inputs (stage == NM_AIR_STAGE_VERTEX):
+ *   0 / 1                         : legacy/unspecified (preserve vertex format default)
+ *   NM_AIR_VS_INPUT_TYPE_FLOAT (2): floating-point VS attribute (float/half -> VFD USCALED/SSCALED)
+ *   NM_AIR_VS_INPUT_TYPE_INT   (3): pure integer VS attribute (int/uint/short/ushort/char/uchar/bool)
+ */
+#define NM_AIR_VS_INPUT_TYPE_FLOAT UINT32_C(2)
+#define NM_AIR_VS_INPUT_TYPE_INT   UINT32_C(3)
+
 typedef struct NmAirIoSlot {
     uint32_t location;           /* Metal attribute/varying/color index */
     uint32_t slot;               /* Mesa gl_vert_attrib / gl_varying_slot / gl_frag_result */
@@ -263,7 +271,7 @@ typedef struct NmAirIoSlot {
     uint32_t compmask;           /* Component bitmask (non-zero on all active inputs & outputs) */
     uint32_t half;               /* 1 if 16-bit half register */
     uint32_t sysval;             /* 1 if system value */
-    uint32_t interp_mode;        /* 0=smooth, 1=flat, 2=noperspective */
+    uint32_t interp_mode;        /* FS: 0=smooth, 1=flat, 2=noperspective; VS input: NM_AIR_VS_INPUT_TYPE_* */
     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
     uint32_t flat;               /* FS input: 1 if flat varying */
     uint32_t aliased_components; /* FS output: aliased component mask */

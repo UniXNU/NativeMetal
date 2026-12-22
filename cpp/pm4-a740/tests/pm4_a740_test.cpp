@@ -8078,9 +8078,50 @@ void test_vfd_dest_cntl_shader_compmask() {
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
 
-    // Negative: bits above [11:8] must still be rejected.
+    // Verify NM_VTX_DST_REGID_FLOAT_CONVERT forces VFD_FETCH_INSTR._float (USCALED/SSCALED)
+    // for unnormalized integer vertex formats bound to floating-point VS stage_in inputs
+    // while keeping integer attributes raw (_float=false) and stripping bit 12 from DEST_CNTL.
+    {
+        NmVertexInputPayload vi_int{};
+        vi_int.binding_count = 1;
+        vi_int.attr_count = 3;
+        vi_int.bindings[0].va = NM_ADRENO740_VA_START + 0x330000ULL;
+        vi_int.bindings[0].size_bytes = 4096;
+        vi_int.bindings[0].stride = 16;
+        vi_int.attrs[0] = {0u, 0u, NM_VTX_FMT_UCHAR2, NM_VTX_DST_REGID_FLOAT_CONVERT | (0x3u << 8u) | 0u};
+        vi_int.attrs[1] = {0u, 4u, NM_VTX_FMT_SHORT2, NM_VTX_DST_REGID_FLOAT_CONVERT | (0x3u << 8u) | 4u};
+        vi_int.attrs[2] = {0u, 8u, NM_VTX_FMT_USHORT2, (0x3u << 8u) | 8u};
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.begin_pass(1, true) == NM_EMIT_OK);
+        assert(nm::pm4::emit_vertex_input_state(w, vi_int) == NM_EMIT_OK);
+        assert(w.end_pass(1) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(w.finish(batch) == NM_EMIT_OK);
+        auto writes = extract_reg_writes(batch.words.data(), static_cast<uint32_t>(batch.words.size()));
+        uint32_t instr[3] = {0, 0, 0};
+        uint32_t dest[3] = {0, 0, 0};
+        uint32_t seen_i = 0, seen_d = 0;
+        for (const auto &[reg, val] : writes) {
+            if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) { instr[0] = val; seen_i |= 1u; }
+            if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) { instr[1] = val; seen_i |= 2u; }
+            if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(2)) { instr[2] = val; seen_i |= 4u; }
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { dest[0] = val; seen_d |= 1u; }
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { dest[1] = val; seen_d |= 2u; }
+            if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(2)) { dest[2] = val; seen_d |= 4u; }
+        }
+        assert(seen_i == 7u && seen_d == 7u);
+        assert((instr[0] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) != 0u);
+        assert((instr[1] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) != 0u);
+        assert((instr[2] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == 0u);
+        assert(dest[0] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0x3u, .regid = 0u).value));
+        assert(dest[1] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value));
+        assert(dest[2] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x3u, .regid = 8u).value));
+    }
+
+    // Negative: bits above [12:0] must still be rejected.
     NmVertexInputPayload bad_vi = vi;
-    bad_vi.attrs[0].dst_regid = 0x1000u;
+    bad_vi.attrs[0].dst_regid = 0x2000u;
     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
 }
 
