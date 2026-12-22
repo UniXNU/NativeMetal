@@ -4230,11 +4230,17 @@ pub extern "C" fn nm_v2_resource_rebind_scanout_layout(
             kind: root_kind,
             flags: root_flags,
         };
-        if let Err(e) = g.backend.rebind_external_scanout_layout(tok, new_layout) {
-            g.last_error = format!("rebind_external_scanout_layout: {e:?}");
-            return NM_V2_ERR_INVALID_ARG;
-        }
+        let (prev_layout, prev_caps) = match g.backend.rebind_external_scanout_layout(tok, new_layout) {
+            Ok(prev) => prev,
+            Err(e) => {
+                g.last_error = format!("rebind_external_scanout_layout: {e:?}");
+                return NM_V2_ERR_INVALID_ARG;
+            }
+        };
         if let Err(e) = g.registry.rebind_scanout_subtree_layout(root_id, new_layout, want_ubwc) {
+            let _ = g
+                .backend
+                .restore_external_scanout_layout(tok, prev_layout, prev_caps);
             g.last_error = format!("rebind_scanout_subtree_layout: {e:?}");
             return NM_V2_ERR_PLAN;
         }
@@ -21607,6 +21613,135 @@ mod tests {
             ),
             NM_V2_OK
         );
+
+        nm_v2_device_destroy(dev830);
+    }
+
+    #[test]
+    fn ffi_rebind_scanout_layout_rolls_back_backend_on_registry_failure() {
+        let mut tr830 = backend_xnu_adreno::transport::MockXnuTransport::new_sm8750_direct();
+        tr830.params_flags |= 2u32 << 10; // DPU UBWC scanout mode = 2
+        let dev830 = device_create_with_backend(XnuAdrenoBackend::new(tr830, 1).unwrap());
+        assert!(!dev830.is_null());
+
+        let u5_scan = metal_plan::compute_ubwc_layout_for_chip(
+            native_metal_schema::ADRENO830_CHIP_ID,
+            3392,
+            2400,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut scan_backing = vec![0u8; 33_128_448];
+
+        // Case 1: Linear -> Ubwc4 where Step 2 (registry subtree rebind) fails after Step 1 succeeds.
+        let mut lin_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                scan_backing.len() as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                scan_backing.as_mut_ptr() as u64,
+                &mut lin_imp,
+            ),
+            NM_V2_OK
+        );
+        let lin_tok = NmResourceToken {
+            id: lin_imp.token_id,
+            generation: lin_imp.token_generation,
+            kind: lin_imp.token_kind,
+            flags: lin_imp.token_flags,
+        };
+        let (lin_before_layout, lin_before_caps) = {
+            let d = unsafe { &*dev830 };
+            let mut g = d.inner.lock().unwrap();
+            let before = g.backend.bo_layout_and_caps(lin_imp.token_id).unwrap();
+            assert_eq!(before.0, ImageLayout::Linear as u16);
+            assert_eq!(before.1 & native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+            // Fault injection: destroy registry entry so Step 2 fails while backend BO is still live.
+            assert!(g.registry.request_destroy(lin_tok).unwrap());
+            before
+        };
+        assert_eq!(
+            nm_v2_resource_rebind_scanout_layout(
+                dev830,
+                lin_imp.token_id,
+                lin_imp.token_generation,
+                lin_imp.token_kind,
+                lin_imp.token_flags,
+                ImageLayout::Ubwc4 as u16,
+            ),
+            NM_V2_ERR_PLAN
+        );
+        {
+            let d = unsafe { &*dev830 };
+            let mut g = d.inner.lock().unwrap();
+            let after = g.backend.bo_layout_and_caps(lin_imp.token_id).unwrap();
+            assert_eq!(after.0, lin_before_layout);
+            assert_eq!(after.1, lin_before_caps);
+            g.backend.free_bo(lin_tok).unwrap();
+        }
+
+        // Case 2: Ubwc4 -> Linear where Step 2 (registry subtree rebind) fails after Step 1 succeeds.
+        let mut ubwc_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                scan_backing.len() as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                scan_backing.as_mut_ptr() as u64,
+                &mut ubwc_imp,
+            ),
+            NM_V2_OK
+        );
+        let ubwc_tok = NmResourceToken {
+            id: ubwc_imp.token_id,
+            generation: ubwc_imp.token_generation,
+            kind: ubwc_imp.token_kind,
+            flags: ubwc_imp.token_flags,
+        };
+        let (ubwc_before_layout, ubwc_before_caps) = {
+            let d = unsafe { &*dev830 };
+            let mut g = d.inner.lock().unwrap();
+            let before = g.backend.bo_layout_and_caps(ubwc_imp.token_id).unwrap();
+            assert_eq!(before.0, ImageLayout::Ubwc4 as u16);
+            assert_ne!(before.1 & native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+            assert!(g.registry.request_destroy(ubwc_tok).unwrap());
+            before
+        };
+        assert_eq!(
+            nm_v2_resource_rebind_scanout_layout(
+                dev830,
+                ubwc_imp.token_id,
+                ubwc_imp.token_generation,
+                ubwc_imp.token_kind,
+                ubwc_imp.token_flags,
+                ImageLayout::Linear as u16,
+            ),
+            NM_V2_ERR_PLAN
+        );
+        {
+            let d = unsafe { &*dev830 };
+            let mut g = d.inner.lock().unwrap();
+            let after = g.backend.bo_layout_and_caps(ubwc_imp.token_id).unwrap();
+            assert_eq!(after.0, ubwc_before_layout);
+            assert_eq!(after.1, ubwc_before_caps);
+            g.backend.free_bo(ubwc_tok).unwrap();
+        }
 
         nm_v2_device_destroy(dev830);
     }

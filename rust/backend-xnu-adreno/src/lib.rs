@@ -1225,14 +1225,46 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(if mode <= 2 { mode } else { 0 })
     }
 
+    /// Snapshot of an external scanout BO's previous layout and visibility flags,
+    /// returned by [`Self::rebind_external_scanout_layout`] so callers can roll back
+    /// atomically if a subsequent registry update fails.
+    pub fn restore_external_scanout_layout(
+        &mut self,
+        token: NmResourceToken,
+        prev_layout: u16,
+        prev_capability_flags: u32,
+    ) -> Result<(), XnuAdrenoError> {
+        let bo = self.bos.get_mut(&token.id).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.token != token
+            || !bo.is_imported
+            || bo.descriptor.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
+        {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "restore_external_scanout_layout requires a live ExternalIoSurface BO",
+            ));
+        }
+        bo.descriptor.layout = prev_layout;
+        bo.descriptor.visibility.capability_flags = prev_capability_flags;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn bo_layout_and_caps(&self, token_id: u64) -> Option<(u16, u32)> {
+        self.bos
+            .get(&token_id)
+            .map(|bo| (bo.descriptor.layout, bo.descriptor.visibility.capability_flags))
+    }
+
     /// Rebinds an imported BGRA8 scanout IOSurface BO in-place between `ImageLayout::Linear`
     /// and `ImageLayout::Ubwc4` (used for live DPU UBWC 5.0 <-> Linear mode toggles without
     /// unmapping or reallocating the underlying IOSurface).
+    ///
+    /// Returns `(prev_layout, prev_capability_flags)` so callers can roll back on downstream errors.
     pub fn rebind_external_scanout_layout(
         &mut self,
         token: NmResourceToken,
         new_layout: u16,
-    ) -> Result<(), XnuAdrenoError> {
+    ) -> Result<(u16, u32), XnuAdrenoError> {
         let want_ubwc = match new_layout {
             x if x == native_metal_schema::ImageLayout::Linear as u16 => false,
             x if x == native_metal_schema::ImageLayout::Ubwc4 as u16 => true,
@@ -1258,6 +1290,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 "rebind_external_scanout_layout requires BGRA8 pixel format",
             ));
         }
+        let prev = (bo.descriptor.layout, bo.descriptor.visibility.capability_flags);
         if want_ubwc {
             let scanout_ubwc_ok = self
                 .gpu_profile
@@ -1290,7 +1323,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             bo.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
         }
         bo.descriptor.layout = new_layout;
-        Ok(())
+        Ok(prev)
     }
 
     pub fn pooled_ib_count(&self) -> usize {
