@@ -2341,44 +2341,6 @@ static inline BOOL nm_v2_is_replayd_proc(void) {
     return sIsReplayd;
 }
 
-static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
-    static const BOOL sEnvDisabled = []() {
-        const char *dis = getenv("NM_DISABLE_UBWC_SCANOUT");
-        return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
-    }();
-    if (sEnvDisabled) return 0;
-    // v437: Cache for 2s to avoid per-IOSurface-bind kernel calls while still honoring
-    // runtime toggles. Prefer NativeAdreno IOKit QUERY capability bits (works inside iOS
-    // Sandbox without sysctl-read), falling back to sysctlbyname for macOS/caihong.
-    static std::atomic<uint64_t> sLastCheckNs{0ULL};
-    static std::atomic<int> sCachedMode{0};
-    const uint64_t nowNs = nm_v2_uptime_ns();
-    const uint64_t prevNs = sLastCheckNs.load(std::memory_order_acquire);
-    if (prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < 2000ULL * 1000ULL * 1000ULL) {
-        return sCachedMode.load(std::memory_order_relaxed);
-    }
-    int val = 0;
-    if (dev) {
-        const int32_t kmode = nm_v2_device_dpu_ubwc_scanout_mode(dev);
-        if (kmode >= 1 && kmode <= 2) {
-            val = (int)kmode;
-        }
-    }
-    if (val == 0) {
-        size_t len = sizeof(val);
-        if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-            len = sizeof(val);
-            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-                val = 0;
-            }
-        }
-    }
-    const int clamped = (val >= 0 && val <= 2) ? val : 0;
-    sCachedMode.store(clamped, std::memory_order_relaxed);
-    sLastCheckNs.store(nowNs ? nowNs : 1ULL, std::memory_order_release);
-    return clamped;
-}
-
 static inline CFStringRef nm_v2_ubwc_inplace_tag_key(uint32_t chipId) {
     const NmGpuProfile *prof = nm_gpu_profile_for_chip(chipId);
     if (prof && prof->gpu_gen == NM_GPU_GEN_A8XX) {
@@ -2395,13 +2357,6 @@ static inline BOOL nm_v2_is_native_scanout_geom(uint32_t chipId, NSUInteger widt
                bpr == NM_ADRENO830_SCANOUT_STRIDE_BYTES;
     }
     return width == 3000u && (height == 2120u || height == 2030u) && bpr == 12032u;
-}
-
-static inline int nm_v2_dpu_ubwc_scanout_mode_for_chip(uint32_t chipId, NmV2Device *dev) {
-    if (!nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT)) {
-        return 0;
-    }
-    return nm_v2_dpu_ubwc_scanout_mode(dev);
 }
 
 static bool nm_v2_trace_dpu_ios() {
@@ -3995,6 +3950,9 @@ struct NMV2AirInFlightCompile {
     std::atomic<uint64_t> _mallocReliefFirstRequestNs;
     std::atomic<uint64_t> _mallocReliefDeadlineNs;
     std::atomic<bool> _mallocReliefPending;
+    std::atomic<uint64_t> _dpuUbwcModeLastCheckNs;
+    std::atomic<int> _dpuUbwcModeCached;
+    std::atomic<uint64_t> _dpuUbwcModeVersion;
     id<MTLCommandQueue> _internalUploadQueue; // cached internal upload queue for tiled replaceRegion:
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
@@ -4445,6 +4403,9 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
     _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
     _mallocReliefPending.store(false, std::memory_order_relaxed);
+    _dpuUbwcModeLastCheckNs.store(0ULL, std::memory_order_relaxed);
+    _dpuUbwcModeCached.store(0, std::memory_order_relaxed);
+    _dpuUbwcModeVersion.store(0ULL, std::memory_order_relaxed);
 #if NM_V2_HAS_AIR_COMPILER
     _airCompilerActiveCompiles = 0u;
     _airCompilerLastUseNs = 0ULL;
@@ -10558,6 +10519,53 @@ static inline uint32_t nm_v2_state_chip_id(NMV2DeviceState *st) {
     return (st && st->_devInfo.chip_id) ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
 }
 
+static inline int nm_v2_dpu_ubwc_scanout_mode_for_state(NMV2DeviceState *st, uint32_t chipId) {
+    static const BOOL sEnvDisabled = []() {
+        const char *dis = getenv("NM_DISABLE_UBWC_SCANOUT");
+        return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
+    }();
+    if (sEnvDisabled) return 0;
+    if (!nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT)) {
+        return 0;
+    }
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    if (st) {
+        const uint64_t prevNs = st->_dpuUbwcModeLastCheckNs.load(std::memory_order_acquire);
+        if (prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < 2000ULL * 1000ULL * 1000ULL) {
+            return st->_dpuUbwcModeCached.load(std::memory_order_relaxed);
+        }
+    }
+    const BOOL isA8xx = (nm_v2_gpu_profile(chipId)->gpu_gen >= NM_GPU_GEN_A8XX);
+    int val = 0;
+    NmV2Device *dev = st ? st->_dev : nullptr;
+    if (dev) {
+        const int32_t kmode = nm_v2_device_dpu_ubwc_scanout_mode(dev);
+        if (kmode >= 1 && kmode <= 2) {
+            val = (int)kmode;
+        }
+    }
+    // On A8XX (SM8750), strictly trust Sm8750Gpu IOKit QUERY; never fall through to
+    // legacy A740/A750 sysctl knobs (hw.unixnu_dpu_ubwc_scanout / hw.opd2404_dpu_ubwc_scanout).
+    if (!isA8xx && val == 0) {
+        size_t len = sizeof(val);
+        if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+            len = sizeof(val);
+            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+                val = 0;
+            }
+        }
+    }
+    const int clamped = (val >= 0 && val <= 2) ? val : 0;
+    if (st) {
+        const int prevMode = st->_dpuUbwcModeCached.exchange(clamped, std::memory_order_relaxed);
+        if (prevMode != clamped) {
+            st->_dpuUbwcModeVersion.fetch_add(1ULL, std::memory_order_release);
+        }
+        st->_dpuUbwcModeLastCheckNs.store(nowNs ? nowNs : 1ULL, std::memory_order_release);
+    }
+    return clamped;
+}
+
 static inline uint32_t nm_v2_device_chip_id(id device, NMV2BackendBox *box) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (st && st->_devInfo.chip_id) return st->_devInfo.chip_id;
@@ -11015,7 +11023,7 @@ static void nm_v2_register_spi_protocols(void);
     std::atomic<bool> _submittedDrawable;
     uint8_t _wsUbwcProbeAttempts;
     uint64_t _wsUbwcLastCbKey;
-    uint64_t _a830UbwcLastCbKey;
+    std::atomic<uint64_t> _a830UbwcLastCbSeq;
     NMV2IoSurfaceRoot *_retiredWsLinearRoot;
     NmV2ResourceInfo _retiredWsLinearRes;
 }
@@ -12976,6 +12984,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _gpuUboStageCacheLen[16];
     NmV2ResourceInfo _gpuUboStageCacheRes[16];
     uint64_t _gpuUboStageCacheDstOff[16];
+    uint64_t _seqId;
     uint64_t _submitSeq;
     BOOL _completing;
     BOOL _finished;
@@ -24949,6 +24958,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    static std::atomic<uint64_t> sNextCbSeqId{1ULL};
+    cb->_seqId = sNextCbSeqId.fetch_add(1ULL, std::memory_order_relaxed);
     cb->_device = _device;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
@@ -29179,7 +29190,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         return;
     }
     const uint32_t chipId = nm_v2_state_chip_id(st);
-    if (nm_v2_dpu_ubwc_scanout_mode_for_chip(chipId, st->_dev) < 2) return;
+    if (nm_v2_dpu_ubwc_scanout_mode_for_state(st, chipId) < 2) return;
     static NMV2Lock sWsUbwcPromoteLock;
     static std::atomic<uint32_t> sWsUbwcLogCount{0u};
     NMV2_LOCK_RAW(sWsUbwcPromoteLock) {
@@ -29470,7 +29481,19 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 
 // Live A830 in-place UBWC 5.0 <-> Linear scanout mode sync on cached WindowServer '&BGA'
 // swapchain textures when machdep.sm8750_dpu_ubwc_scanout is toggled at runtime (0 <-> 2).
-// Fast path (no toggle) is a single cached atomic check (~3 ns) with zero locks.
+// Fast path (no toggle) is a single cached atomic check (~3 ns) with zero locks, and pins
+// baseTex->_a830UbwcLastCbSeq on first access so subsequent render passes in the same
+// uncommitted command buffer never switch layout mid-CB.
+static inline void nm_v2_a830_restore_iosurface_tag(IOSurfaceRef surf, uint32_t chipId, BOOL hadUbwc) {
+    if (!surf) return;
+    CFStringRef key = nm_v2_ubwc_inplace_tag_key(chipId);
+    if (hadUbwc) {
+        IOSurfaceSetValue(surf, key, kCFBooleanTrue);
+    } else {
+        IOSurfaceRemoveValue(surf, key);
+    }
+}
+
 static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
                                               NMV2Texture *tex,
                                               MTLLoadAction loadAction) {
@@ -29479,29 +29502,57 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
     while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
     NMV2DeviceState *st = nm_v2_state(baseTex->_device);
     if (!st || !st->_dev || !baseTex->_desc || !baseTex->_iosurface || !baseTex->_iosurfaceRoot) return;
+
+    const uint64_t cbSeq = cb->_seqId;
+    if (cbSeq != 0ULL &&
+        baseTex->_a830UbwcLastCbSeq.load(std::memory_order_acquire) == cbSeq) {
+        const uint16_t lockedLayout = baseTex->_layout;
+        if (tex->_layout != lockedLayout) {
+            tex->_layout = lockedLayout;
+            tex->_cachedA740DescState.store(0u, std::memory_order_release);
+        }
+        return;
+    }
+
     const uint32_t chipId = nm_v2_state_chip_id(st);
-    const BOOL wantUbwc = (nm_v2_dpu_ubwc_scanout_mode_for_chip(chipId, st->_dev) >= 2);
+    const BOOL wantUbwc = (nm_v2_dpu_ubwc_scanout_mode_for_state(st, chipId) >= 2);
     const uint16_t wantLayout = wantUbwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
     if (baseTex->_layout == wantLayout) {
+        if (cbSeq != 0ULL) {
+            baseTex->_a830UbwcLastCbSeq.store(cbSeq, std::memory_order_release);
+        }
         if (tex->_layout != wantLayout) {
             tex->_layout = wantLayout;
             tex->_cachedA740DescState.store(0u, std::memory_order_release);
         }
         return;
     }
+
     static NMV2Lock sA830UbwcSyncLock;
     NMV2_LOCK_RAW(sA830UbwcSyncLock) {
+        if (cbSeq != 0ULL &&
+            baseTex->_a830UbwcLastCbSeq.load(std::memory_order_acquire) == cbSeq) {
+            const uint16_t lockedLayout = baseTex->_layout;
+            if (tex->_layout != lockedLayout) {
+                tex->_layout = lockedLayout;
+                tex->_cachedA740DescState.store(0u, std::memory_order_release);
+            }
+            return;
+        }
         if (baseTex->_layout == wantLayout) {
+            if (cbSeq != 0ULL) {
+                baseTex->_a830UbwcLastCbSeq.store(cbSeq, std::memory_order_release);
+            }
             if (tex->_layout != wantLayout) {
                 tex->_layout = wantLayout;
                 tex->_cachedA740DescState.store(0u, std::memory_order_release);
             }
             return;
         }
-        // Only transition on the first render pass referencing baseTex in a command buffer.
-        const uint64_t cbKey = (uint64_t)(uintptr_t)cb;
-        if (cbKey != 0ULL && baseTex->_a830UbwcLastCbKey == cbKey) return;
-        baseTex->_a830UbwcLastCbKey = cbKey;
+        // Lock this command buffer sequence so subsequent render passes in cb never switch layout mid-CB.
+        if (cbSeq != 0ULL) {
+            baseTex->_a830UbwcLastCbSeq.store(cbSeq, std::memory_order_release);
+        }
 
         const uint16_t baseFmt = baseTex->_nmPixelFormat
             ? baseTex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)baseTex->_desc.pixelFormat);
@@ -29513,19 +29564,34 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
         }
 
         NMV2IoSurfaceRoot *root = baseTex->_iosurfaceRoot;
-        (void)nm_v2_resource_wait_idle(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                       root->_res.token_kind, root->_res.token_flags,
-                                       2000ULL * 1000ULL * 1000ULL);
+        const int32_t waitRc = nm_v2_resource_wait_idle(
+            st->_dev, root->_res.token_id, root->_res.token_generation,
+            root->_res.token_kind, root->_res.token_flags,
+            2000ULL * 1000ULL * 1000ULL);
+        if (waitRc != NM_V2_OK) {
+            if (nm_v2_trace_dpu_ios()) {
+                fprintf(stderr, "A830_UBWC_SYNC sid=%u wait_idle failed rc=%d; keeping layout=%u\n",
+                        unsigned(IOSurfaceGetID(baseTex->_iosurface)), waitRc, unsigned(baseTex->_layout));
+            }
+            return;
+        }
+
+        const uint16_t oldLayout = baseTex->_layout;
+        const BOOL oldUbwc = (oldLayout == NM_LAYOUT_UBWC_4);
+        const BOOL oldRootUbwc4 = root->_isUbwc4;
+        const NSUInteger oldBytesPerImage = baseTex->_bytesPerImage;
 
         // Preserve prior pixels when a live toggle arrives on a partial-damage MTLLoadActionLoad pass.
         // Always submit save/restore blits on the device's internal upload queue (NEVER on cb->_queue,
         // because cb is uncommitted on that serial queue and waitUntilCompleted would self-deadlock).
-        id<MTLCommandQueue> syncQueue =
-            (loadAction == MTLLoadActionLoad && baseTex->_device)
-                ? [st _internalUploadQueueForDevice:baseTex->_device]
-                : nil;
+        // Any failure during save aborts cleanly and preserves the old layout without losing pixels.
+        id<MTLCommandQueue> syncQueue = nil;
         id<MTLTexture> scratchTex = nil;
-        if (syncQueue) {
+        if (loadAction == MTLLoadActionLoad) {
+            syncQueue = baseTex->_device ? [st _internalUploadQueueForDevice:baseTex->_device] : nil;
+            if (!syncQueue) {
+                return;
+            }
             MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:baseTex->_desc.pixelFormat
                                                                                           width:w
                                                                                          height:h
@@ -29533,25 +29599,33 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
             sd.storageMode = MTLStorageModePrivate;
             sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             scratchTex = [baseTex->_device newTextureWithDescriptor:sd];
-            if (scratchTex) {
-                id<MTLCommandBuffer> saveCb = [syncQueue commandBuffer];
-                id<MTLBlitCommandEncoder> saveEnc = [saveCb blitCommandEncoder];
-                if (saveEnc) {
-                    [saveEnc copyFromTexture:baseTex
-                                 sourceSlice:0
-                                 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(w, h, 1)
-                                   toTexture:scratchTex
-                            destinationSlice:0
-                            destinationLevel:0
-                           destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    [saveEnc endEncoding];
-                    [saveCb commit];
-                    [saveCb waitUntilCompleted];
-                } else {
-                    scratchTex = nil;
-                }
+            if (!scratchTex) {
+                return;
+            }
+            id<MTLCommandBuffer> saveCb = [syncQueue commandBuffer];
+            id<MTLBlitCommandEncoder> saveEnc = saveCb ? [saveCb blitCommandEncoder] : nil;
+            if (!saveCb || !saveEnc) {
+                return;
+            }
+            [saveEnc copyFromTexture:baseTex
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(w, h, 1)
+                           toTexture:scratchTex
+                    destinationSlice:0
+                    destinationLevel:0
+                   destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [saveEnc endEncoding];
+            [saveCb commit];
+            [saveCb waitUntilCompleted];
+            if (saveCb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr,
+                        "[NativeMetalV2] A830 UBWC sync save blit failed (sid=%u status=%lu); preserving layout=%u\n",
+                        unsigned(IOSurfaceGetID(baseTex->_iosurface)),
+                        (unsigned long)saveCb.status,
+                        unsigned(oldLayout));
+                return;
             }
         }
 
@@ -29563,13 +29637,24 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
         }
 
         if (wantUbwc) {
-            if (IOSurfaceLock(baseTex->_iosurface, 0, nullptr) == kIOReturnSuccess) {
-                void *initBase = IOSurfaceGetBaseAddress(baseTex->_iosurface);
-                const size_t initAlloc = IOSurfaceGetAllocSize(baseTex->_iosurface);
-                if (initBase && ubwcLayout.flag_total_bytes <= (uint64_t)initAlloc) {
-                    memset(initBase, 0x1F, (size_t)ubwcLayout.flag_total_bytes);
-                }
-                IOSurfaceUnlock(baseTex->_iosurface, 0, nullptr);
+            if (IOSurfaceLock(baseTex->_iosurface, 0, nullptr) != kIOReturnSuccess) {
+                (void)nm_v2_resource_rebind_scanout_layout(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags, oldLayout);
+                return;
+            }
+            void *initBase = IOSurfaceGetBaseAddress(baseTex->_iosurface);
+            const size_t initAlloc = IOSurfaceGetAllocSize(baseTex->_iosurface);
+            const BOOL flagInitOk = (initBase != nullptr && ubwcLayout.flag_total_bytes <= (uint64_t)initAlloc);
+            if (flagInitOk) {
+                memset(initBase, 0x1F, (size_t)ubwcLayout.flag_total_bytes);
+            }
+            IOSurfaceUnlock(baseTex->_iosurface, 0, nullptr);
+            if (!flagInitOk) {
+                (void)nm_v2_resource_rebind_scanout_layout(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags, oldLayout);
+                return;
             }
             IOSurfaceSetValue(baseTex->_iosurface, nm_v2_ubwc_inplace_tag_key(chipId), kCFBooleanTrue);
         } else {
@@ -29587,8 +29672,9 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
 
         if (scratchTex && syncQueue) {
             id<MTLCommandBuffer> restoreCb = [syncQueue commandBuffer];
-            id<MTLBlitCommandEncoder> restoreEnc = [restoreCb blitCommandEncoder];
-            if (restoreEnc) {
+            id<MTLBlitCommandEncoder> restoreEnc = restoreCb ? [restoreCb blitCommandEncoder] : nil;
+            BOOL restoreOk = NO;
+            if (restoreCb && restoreEnc) {
                 [restoreEnc copyFromTexture:scratchTex
                                 sourceSlice:0
                                 sourceLevel:0
@@ -29601,6 +29687,28 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
                 [restoreEnc endEncoding];
                 [restoreCb commit];
                 [restoreCb waitUntilCompleted];
+                restoreOk = (restoreCb.status == MTLCommandBufferStatusCompleted);
+            }
+            if (!restoreOk) {
+                fprintf(stderr,
+                        "[NativeMetalV2] A830 UBWC sync restore blit failed (sid=%u status=%lu); rolling back to layout=%u\n",
+                        unsigned(IOSurfaceGetID(baseTex->_iosurface)),
+                        (unsigned long)(restoreCb ? restoreCb.status : 0),
+                        unsigned(oldLayout));
+                (void)nm_v2_resource_wait_idle(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags,
+                    2000ULL * 1000ULL * 1000ULL);
+                (void)nm_v2_resource_rebind_scanout_layout(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags, oldLayout);
+                nm_v2_a830_restore_iosurface_tag(baseTex->_iosurface, chipId, oldUbwc);
+                root->_isUbwc4 = oldRootUbwc4;
+                baseTex->_layout = oldLayout;
+                baseTex->_bytesPerImage = oldBytesPerImage;
+                baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
+                tex->_layout = oldLayout;
+                tex->_cachedA740DescState.store(0u, std::memory_order_release);
             }
         }
     }
@@ -40125,8 +40233,12 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areBarycentricCoordsSupported { return NO; }
-- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
+- (BOOL)areBarycentricCoordsSupported {
+    return nm_v2_gpu_profile(nm_v2_state_chip_id(nm_v2_state(self)))->gpu_gen < NM_GPU_GEN_A8XX;
+}
+- (BOOL)supportsShaderBarycentricCoordinates {
+    return nm_v2_gpu_profile(nm_v2_state_chip_id(nm_v2_state(self)))->gpu_gen < NM_GPU_GEN_A8XX;
+}
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
@@ -42397,7 +42509,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             ubwcScanoutLayout.total_bo_bytes <= (32ULL<<20)) {
             const uint32_t ubwcPitch = ubwcScanoutLayout.pixel_pitch;
             const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
-            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode_for_chip(iosChipId, st->_dev);
+            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode_for_state(st, iosChipId);
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = isA8xx
                 ? (surfFourCC == 0x26424741u /* '&BGA' */)
@@ -48632,6 +48744,117 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
     }
     return (id<MTLDevice>)deviceObj;
+}
+
+extern "C" void nm_v2_host_test_set_device_chip_id(id<MTLDevice> device, uint32_t chipId) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (!state) return;
+    state->_devInfo.chip_id = chipId;
+    state->_dpuUbwcModeLastCheckNs.store(0ULL, std::memory_order_release);
+}
+
+extern "C" int nm_v2_host_test_query_dpu_ubwc_mode(id<MTLDevice> device,
+                                                   BOOL invalidateCache,
+                                                   uint64_t *outVersion) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (!state) return -1;
+    if (invalidateCache) {
+        state->_dpuUbwcModeLastCheckNs.store(0ULL, std::memory_order_release);
+    }
+    const int mode = nm_v2_dpu_ubwc_scanout_mode_for_state(state, nm_v2_state_chip_id(state));
+    if (outVersion) {
+        *outVersion = state->_dpuUbwcModeVersion.load(std::memory_order_acquire);
+    }
+    return mode;
+}
+
+extern "C" void nm_v2_host_test_seed_dpu_ubwc_cache(id<MTLDevice> device, int mode) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (!state) return;
+    const int prev = state->_dpuUbwcModeCached.exchange(mode, std::memory_order_relaxed);
+    if (prev != mode) {
+        state->_dpuUbwcModeVersion.fetch_add(1ULL, std::memory_order_release);
+    }
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    state->_dpuUbwcModeLastCheckNs.store(nowNs ? nowNs : 1ULL, std::memory_order_release);
+}
+
+extern "C" uint64_t nm_v2_host_test_cb_seq_id(id<MTLCommandBuffer> cbObj) {
+    if (!cbObj || ![cbObj isKindOfClass:[NMV2CommandBuffer class]]) return 0ULL;
+    return ((NMV2CommandBuffer *)cbObj)->_seqId;
+}
+
+extern "C" BOOL nm_v2_host_test_exercise_a830_ubwc_sync(id<MTLDevice> device,
+                                                        id<MTLCommandQueue> queue) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st || !queue) return NO;
+    const uint32_t origChipId = st->_devInfo.chip_id;
+    st->_devInfo.chip_id = NM_ADRENO830_CHIP_ID;
+
+    NSDictionary *surfProps = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(3392u),
+        (__bridge NSString *)kIOSurfaceHeight: @(2400u),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(13568u),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(33128448u),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x26424741u),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)surfProps);
+    if (!surf) {
+        st->_devInfo.chip_id = origChipId;
+        return NO;
+    }
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:3392
+                                                                                 height:2400
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    NMV2Texture *tex = [[NMV2Texture alloc] init];
+    tex->_device = device;
+    tex->_desc = [td copy];
+    tex->_nmPixelFormat = NM_FMT_BGRA8_UNORM;
+    tex->_bytesPerRow = 13568u;
+    tex->_bytesPerImage = 13568u * 2400u;
+    tex->_layout = NM_LAYOUT_LINEAR;
+    tex->_a830InPlaceUbwcEligible = YES;
+    tex->_iosurface = surf;
+    CFRetain(surf);
+    NMV2IoSurfaceRoot *root = [[NMV2IoSurfaceRoot alloc] init];
+    root->_res = NmV2ResourceInfo{};
+    root->_res.token_id = 0xDEAD0001ULL; // invalid token -> wait_idle/rebind must fail closed
+    root->_isUbwc4 = NO;
+    tex->_iosurfaceRoot = root;
+
+    // 1. Fast-path first access locks cb1->_seqId so a mid-CB mode toggle does NOT switch layout.
+    nm_v2_host_test_seed_dpu_ubwc_cache(device, 0);
+    NMV2CommandBuffer *cb1 = (NMV2CommandBuffer *)[queue commandBuffer];
+    nm_v2_sync_a830_inplace_ubwc_mode(cb1, tex, MTLLoadActionClear);
+    BOOL ok = (tex->_layout == NM_LAYOUT_LINEAR &&
+               tex->_a830UbwcLastCbSeq.load(std::memory_order_acquire) == cb1->_seqId);
+
+    // Toggle cached mode to 2 mid-CB (same cb1): must stay pinned at LINEAR!
+    nm_v2_host_test_seed_dpu_ubwc_cache(device, 2);
+    nm_v2_sync_a830_inplace_ubwc_mode(cb1, tex, MTLLoadActionClear);
+    ok = ok && (tex->_layout == NM_LAYOUT_LINEAR &&
+                IOSurfaceCopyValue(surf, CFSTR("Sm8750Ubwc5")) == nullptr);
+
+    // 2. New CB (cb2) attempts transition with invalid resource token -> wait_idle fails closed,
+    // preserving LINEAR layout and NEVER attaching Sm8750Ubwc5 tag.
+    NMV2CommandBuffer *cb2 = (NMV2CommandBuffer *)[queue commandBuffer];
+    ok = ok && (cb2->_seqId > cb1->_seqId);
+    nm_v2_sync_a830_inplace_ubwc_mode(cb2, tex, MTLLoadActionClear);
+    ok = ok && (tex->_layout == NM_LAYOUT_LINEAR &&
+                !root->_isUbwc4 &&
+                tex->_a830UbwcLastCbSeq.load(std::memory_order_acquire) == cb2->_seqId &&
+                IOSurfaceCopyValue(surf, CFSTR("Sm8750Ubwc5")) == nullptr);
+
+    // Release our test-only IOSurface cleanly before tex dealloc.
+    CFRelease(surf);
+    st->_devInfo.chip_id = origChipId;
+    st->_dpuUbwcModeLastCheckNs.store(0ULL, std::memory_order_release);
+    return ok;
 }
 
 // Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing

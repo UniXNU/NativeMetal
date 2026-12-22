@@ -2,6 +2,7 @@
 #include <vector>
 #import <Foundation/Foundation.h>
 #include "NativeMetalV2FFI.h"
+#include "native_metal/resource_contract.h"
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -11,7 +12,7 @@
 #include <cstring>
 #include <memory>
 
-extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(void *, uint8_t *, size_t, size_t *, uint64_t *) { return -1; }
+extern "C" __attribute__((weak)) int32_t nm_v2_host_test_copy_last_frozen_batch(void *, uint8_t *, size_t, size_t *, uint64_t *) { return -1; }
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device,
                                                              const char *name,
@@ -28,6 +29,14 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outMisses,
                                                  uint64_t *outStageAllocs,
                                                  uint64_t *outIdleBufCount);
+extern "C" void nm_v2_host_test_set_device_chip_id(id<MTLDevice> device, uint32_t chipId);
+extern "C" int nm_v2_host_test_query_dpu_ubwc_mode(id<MTLDevice> device,
+                                                   BOOL invalidateCache,
+                                                   uint64_t *outVersion);
+extern "C" void nm_v2_host_test_seed_dpu_ubwc_cache(id<MTLDevice> device, int mode);
+extern "C" uint64_t nm_v2_host_test_cb_seq_id(id<MTLCommandBuffer> cbObj);
+extern "C" BOOL nm_v2_host_test_exercise_a830_ubwc_sync(id<MTLDevice> device,
+                                                        id<MTLCommandQueue> queue);
 
 static void test_commit_wait_submitted_fastpath(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -519,6 +528,53 @@ static void test_r7_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice>
     }
 }
 
+static void test_a830_hardening_isolation_cb_seq_and_barycentric(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. P1-3: supportsShaderBarycentricCoordinates / areBarycentricCoordsSupported
+        //    must stay YES on A740/A750 and return NO only on A830.
+        SEL barySel = sel_registerName("areBarycentricCoordsSupported");
+        nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO740_CHIP_ID);
+        assert([dev supportsShaderBarycentricCoordinates] == YES);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == YES);
+
+        nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO750_CHIP_ID);
+        assert([dev supportsShaderBarycentricCoordinates] == YES);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == YES);
+
+        nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO830_CHIP_ID);
+        assert([dev supportsShaderBarycentricCoordinates] == NO);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == NO);
+
+        // 2. P0-2: Per-device DPU UBWC mode cache + A830 isolation (never falls through to A7xx sysctls).
+        id<MTLDevice> dev2 = nm_v2_create_host_test_device();
+        assert(dev2 != nil);
+        nm_v2_host_test_set_device_chip_id(dev2, NM_ADRENO830_CHIP_ID);
+        uint64_t v1 = 0, v2 = 0;
+        assert(nm_v2_host_test_query_dpu_ubwc_mode(dev, YES, &v1) == 0);
+        nm_v2_host_test_seed_dpu_ubwc_cache(dev, 2);
+        assert(nm_v2_host_test_query_dpu_ubwc_mode(dev, NO, &v1) == 2);
+        // dev2 has its own independent per-device cache (still 0, not polluted by dev).
+        assert(nm_v2_host_test_query_dpu_ubwc_mode(dev2, NO, &v2) == 0);
+        // Cache invalidation on A830 queries backend (0) and bumps version.
+        uint64_t v1After = 0;
+        assert(nm_v2_host_test_query_dpu_ubwc_mode(dev, YES, &v1After) == 0);
+        assert(v1After > v1);
+
+        // 3. P1-1 + P0-1: Monotonic CB _seqId, fast-path first-access locking, and fail-closed rollback.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLCommandBuffer> cbA = [q commandBuffer];
+        id<MTLCommandBuffer> cbB = [q commandBuffer];
+        uint64_t seqA = nm_v2_host_test_cb_seq_id(cbA);
+        uint64_t seqB = nm_v2_host_test_cb_seq_id(cbB);
+        assert(seqA > 0ULL && seqB > seqA);
+        assert(nm_v2_host_test_exercise_a830_ubwc_sync(dev, q) == YES);
+
+        nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO740_CHIP_ID);
+        printf("PASS: test_a830_hardening_isolation_cb_seq_and_barycentric\n");
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
@@ -530,6 +586,7 @@ int main() {
         test_compute_encoder_buffer_and_bytes_fastpath(dev);
         test_r4_completed_handlers_and_non_rt_executor(dev);
         test_r7_lazy_cb_collections_and_selective_desc_zeroing(dev);
+        test_a830_hardening_isolation_cb_seq_and_barycentric(dev);
     }
     printf("ALL ROUND-7 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
     return 0;
