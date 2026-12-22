@@ -890,6 +890,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_WAIT_FOR_IDLE:
             case CP_WAIT_MEM_WRITES:
             case CP_WAIT_FOR_ME:
+            case CP_BARRIER:
             case CP_CCHE_INVALIDATE:
             case CP_LOAD_STATE6:
             case CP_LOAD_STATE6_GEOM:
