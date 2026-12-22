@@ -1730,8 +1730,12 @@ static BOOL nm_check_publish_marker(void) {
     if (env && env[0] == '1') {
         return YES;
     }
-    // Live kill-switch on OPD2413 Data volume: immediately prevents Metal device registration
-    // without touching the sealed root/project image.
+    // Live kill-switch (per-process env or Data-volume marker): immediately prevents Metal device
+    // registration without touching the sealed root/project image.
+    const char *disEnv = getenv("NATIVE_ADRENO_METAL_DISABLE");
+    if (disEnv && disEnv[0] == '1') {
+        return NO;
+    }
     if (access("/private/var/ngpu/debug/disable-native-metal-v2", F_OK) == 0) {
         return NO;
     }
@@ -2913,13 +2917,29 @@ static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 static BOOL nm_v2_ws_any_a830_device(NmV2Device **outDev);
 
+static std::atomic<uint64_t> gNmWsDisplayHoldTicketedCount{0};
+static std::atomic<uint64_t> gNmWsDisplayHoldSyncCount{0};
+static std::atomic<int> gNmWsDisplayHoldLastMode{-1};
+
 static inline void nm_v2_ws_refresh_display_hold_enabled(void) {
     static const bool sEnvNoHold = []() {
         const char *e = getenv("NATIVE_METAL_NO_DISPLAY_HOLD");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool fileNoHold = (access("/private/var/ngpu/debug/no-display-hold", F_OK) == 0);
-    gNmWsDisplayHoldEnabled.store(!sEnvNoHold && !fileNoHold, std::memory_order_release);
+    const bool fileNoHold =
+        (access("/private/var/ngpu/debug/no-display-hold", F_OK) == 0) ||
+        (access("/private/var/tmp/nm-v2-no-display-hold", F_OK) == 0);
+    const bool enabled = !sEnvNoHold && !fileNoHold;
+    gNmWsDisplayHoldEnabled.store(enabled, std::memory_order_release);
+    const int modeInt = enabled ? 1 : 0;
+    const int prev = gNmWsDisplayHoldLastMode.exchange(modeInt, std::memory_order_acq_rel);
+    if (prev != modeInt) {
+        os_log(OS_LOG_DEFAULT,
+               "NativeAdrenoMetalV2: DisplayHold mode=%{public}s (ticketed=%llu sync=%llu)",
+               enabled ? "Stage5B-pipelined" : "Stage5A-sync-drain",
+               (unsigned long long)gNmWsDisplayHoldTicketedCount.load(std::memory_order_relaxed),
+               (unsigned long long)gNmWsDisplayHoldSyncCount.load(std::memory_order_relaxed));
+    }
 }
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
@@ -2991,6 +3011,13 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
                 if (!holdMode) {
                     nm_v2_ws_drain_pending_submits();
                     (void)nm_v2_device_display_hold(a830Dev, NM_V2_DISPLAY_HOLD_NOTE_SYNC, 0ULL, nullptr);
+                    const uint64_t sc = gNmWsDisplayHoldSyncCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+                    if (sc == 1ULL || sc == 100ULL || (sc % 1000ULL) == 0ULL) {
+                        os_log(OS_LOG_DEFAULT,
+                               "NativeAdrenoMetalV2: DisplayHold Stage5A NOTE_SYNC frames=%llu (ticketed=%llu)",
+                               (unsigned long long)sc,
+                               (unsigned long long)gNmWsDisplayHoldTicketedCount.load(std::memory_order_relaxed));
+                    }
                 }
             } else {
                 nm_v2_ws_drain_pending_submits();
@@ -22854,6 +22881,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
 #if NM_V2_HAS_AIR_COMPILER
     if (src->_hasAirCompiled) {
         fn->_airCompiled = src->_airCompiled;
@@ -26972,6 +27003,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (!_displayHoldTicket.compare_exchange_strong(expected, ticket, std::memory_order_acq_rel,
                                                     std::memory_order_acquire)) {
         (void)nm_v2_device_display_hold(st->_dev, NM_V2_DISPLAY_HOLD_ABANDON, ticket, nullptr);
+    } else {
+        const uint64_t tc = gNmWsDisplayHoldTicketedCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        if (tc == 1ULL || tc == 100ULL || (tc % 1000ULL) == 0ULL) {
+            os_log(OS_LOG_DEFAULT,
+                   "NativeAdrenoMetalV2: DisplayHold Stage5B ticketed=%llu (sync=%llu)",
+                   (unsigned long long)tc,
+                   (unsigned long long)gNmWsDisplayHoldSyncCount.load(std::memory_order_relaxed));
+        }
     }
     return YES;
 }
@@ -45704,6 +45743,10 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     return fn;
 }
 #endif
