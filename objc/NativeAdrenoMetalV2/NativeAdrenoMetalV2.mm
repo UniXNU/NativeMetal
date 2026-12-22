@@ -16643,7 +16643,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     } else {
         return NO;
     }
-    return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
+    // Chip-aware like the base descriptor: on A830 the A7XX packer gave an invalid A8XX descriptor, so every
+    // compute write with a non-zero lod (per-mip table, slots 232..247) was dropped. QuartzCore's Apple4
+    // variable blur builds its mip chain that way, so Liquid Glass scroll edges and sidebars came out black.
+    return nm_a740_pack_texture_descriptor_for_chip(nm_v2_device_chip_id(_device, _backendBox), &p, _swizzle, 0.0f,
+                                                    outDwords) == NM_EMIT_OK;
 }
 - (void)dealloc {
     if (_tier2TexSlot != 0u) {
