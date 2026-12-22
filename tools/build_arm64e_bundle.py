@@ -142,16 +142,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_mesa_compiler_libs(
-    mesa_src: Path,
-    mesa_build: Path,
-    sdk: Path,
-    llvm_bin: Path,
-    linker: Path,
-    jobs: int,
-    ccache: str | None,
-) -> list[Path]:
-    """Cross-compile the 11 pure-compiler Mesa static libraries for arm64e-apple-macos14.0."""
+def prepare_patched_mesa_src(
+    mesa_src: Path, patches_dir: Path, work_dir: Path
+) -> tuple[Path, str, list[str]]:
+    """Apply repo-local Mesa compiler patches in a work-dir symlink overlay without touching mesa_src."""
     if (mesa_src / ".git").exists():
         head = subprocess.check_output(
             ["git", "-C", str(mesa_src), "rev-parse", "HEAD"], text=True
@@ -161,6 +155,76 @@ def ensure_mesa_compiler_libs(
                 f"Mesa source commit mismatch: expected {EXPECTED_MESA_COMMIT}, got {head}"
             )
 
+    patches = sorted(patches_dir.glob("*.patch")) if patches_dir.is_dir() else []
+    if not patches:
+        return mesa_src, "", []
+
+    h = hashlib.sha256()
+    touched_relpaths: set[Path] = set()
+    for p in patches:
+        raw = p.read_bytes()
+        h.update(p.name.encode())
+        h.update(b"\0")
+        h.update(raw)
+        h.update(b"\0")
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("+++ b/"):
+                rel = line[len("+++ b/"):].split("\t", 1)[0].strip()
+                if rel and rel != "/dev/null":
+                    touched_relpaths.add(Path(rel))
+    patch_digest = h.hexdigest()
+
+    overlay = work_dir / "mesa-src-patched"
+    stamp = work_dir / ".nm_mesa_patches.sha256"
+    if overlay.is_dir() and stamp.is_file() and stamp.read_text() == patch_digest:
+        return overlay, patch_digest, [p.name for p in patches]
+
+    shutil.rmtree(overlay, ignore_errors=True)
+    overlay.mkdir(parents=True, exist_ok=True)
+
+    expanded_dirs: set[Path] = {Path(".")}
+    for rel in touched_relpaths:
+        cur = rel.parent
+        while cur != Path("."):
+            expanded_dirs.add(cur)
+            cur = cur.parent
+
+    def _populate(rel_dir: Path) -> None:
+        src_dir = mesa_src if rel_dir == Path(".") else (mesa_src / rel_dir)
+        dst_dir = overlay if rel_dir == Path(".") else (overlay / rel_dir)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for entry in src_dir.iterdir():
+            if rel_dir == Path(".") and entry.name == ".git":
+                continue
+            rel_entry = Path(entry.name) if rel_dir == Path(".") else (rel_dir / entry.name)
+            dst_entry = dst_dir / entry.name
+            if rel_entry in expanded_dirs and entry.is_dir():
+                _populate(rel_entry)
+            elif rel_entry in touched_relpaths and entry.is_file():
+                shutil.copy2(entry, dst_entry)
+            else:
+                dst_entry.symlink_to(entry.resolve())
+
+    _populate(Path("."))
+
+    for p in patches:
+        run(["patch", "-p1", "--batch", "--forward", "-d", str(overlay), "-i", str(p)])
+
+    stamp.write_text(patch_digest)
+    return overlay, patch_digest, [p.name for p in patches]
+
+
+def ensure_mesa_compiler_libs(
+    mesa_src: Path,
+    mesa_build: Path,
+    sdk: Path,
+    llvm_bin: Path,
+    linker: Path,
+    jobs: int,
+    ccache: str | None,
+    patch_digest: str = "",
+) -> list[Path]:
+    """Cross-compile the 11 pure-compiler Mesa static libraries for arm64e-apple-macos14.0."""
     mesa_build.mkdir(parents=True, exist_ok=True)
     flags = [
         "-target",
@@ -232,7 +296,17 @@ def ensure_mesa_compiler_libs(
         )
 
     setup_key = hashlib.sha256(
-        (EXPECTED_MESA_COMMIT + "\0" + cross_text + "\0" + " ".join(options)).encode()
+        (
+            EXPECTED_MESA_COMMIT
+            + "\0"
+            + patch_digest
+            + "\0"
+            + str(mesa_src.resolve())
+            + "\0"
+            + cross_text
+            + "\0"
+            + " ".join(options)
+        ).encode()
     ).hexdigest()
     stamp = mesa_build / ".nm_setup.sha256"
     compile_dir = mesa_build / "compile"
@@ -551,9 +625,19 @@ def main() -> int:
         tbd.parent.mkdir(parents=True, exist_ok=True)
         tbd.write_text(DEFAULT_IOGPU_TBD)
 
+    effective_mesa_src, patch_digest, applied_patches = prepare_patched_mesa_src(
+        args.mesa_src, args.repo / "patches/mesa", work_dir
+    )
     mesa_build = work_dir / "mesa-arm64e"
     mesa_libs = ensure_mesa_compiler_libs(
-        args.mesa_src, mesa_build, args.sdk, args.llvm_bin, linker, args.jobs, ccache
+        effective_mesa_src,
+        mesa_build,
+        args.sdk,
+        args.llvm_bin,
+        linker,
+        args.jobs,
+        ccache,
+        patch_digest=patch_digest,
     )
     rust_ffi_a = build_rust_ffi(
         args.repo,
@@ -568,7 +652,7 @@ def main() -> int:
     )
     objs = compile_cpp_and_objc(
         args.repo,
-        args.mesa_src,
+        effective_mesa_src,
         mesa_build / "compile",
         work_dir / "obj",
         args.sdk,
@@ -640,6 +724,7 @@ def main() -> int:
                     "metal_source_sha256": sha256_file(dest_bin),
                     "metal_backend": "native-v2",
                     "mesa_commit": EXPECTED_MESA_COMMIT,
+                    "mesa_patches": applied_patches,
                 },
                 indent=2,
             )
