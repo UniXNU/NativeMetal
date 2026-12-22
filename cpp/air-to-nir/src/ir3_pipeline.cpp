@@ -576,13 +576,13 @@ void mark_speculatable_global_const_loads(nir_shader *nir);
 // Because the hoisted `if` sits at nonuniform_cf_nesting == 0, Mesa's nir_opt_preamble
 // reconstructs the exact uniform guard inside the hardware preamble (shps..shpe) and
 // loads all values ONCE per wave into constant RAM c[] with ZERO fault risk when cond==0.
-void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
-    if (legacy_v34_mode()) return;
+bool hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
+    if (legacy_v34_mode()) return false;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_NO_UNIFORM_IF_HOIST");
         return !e || !e[0] || e[0] == '0';
     }();
-    if (!s_enable) return;
+    if (!s_enable) return false;
 
     auto is_u32_ext_simple = [](nir_def *d) -> bool {
         if (!d || d->bit_size != 64u || d->num_components != 1u) return false;
@@ -843,6 +843,7 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
     const int max_iters = aggressive ? 16 : 8;
     const uint32_t max_hoisted_scalars = max_scalars_override ? max_scalars_override : (aggressive ? 384u : 256u);
     uint32_t total_hoisted_scalars = 0u;
+    bool any_progress = false;
     for (int iter = 0; iter < max_iters; ++iter) {
         nir_divergence_analysis(nir);
         bool iter_progress = false;
@@ -1182,9 +1183,11 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
         }
 
         if (!iter_progress) break;
+        any_progress = true;
         nir_opt_cse(nir);
         nir_opt_dce(nir);
     }
+    return any_progress;
 }
 
 // Tag safe uniform constant-buffer load_global intrinsics with ACCESS_CAN_SPECULATE
@@ -1382,13 +1385,13 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
 // store_global_ir3 with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
 // Unlocks hardware ldg/stg imm13, ldg.a/stg.a g[base + off32 + imm8], and ldg.k bulk copies.
-void lower_global_to_ir3_base_offset(nir_shader *nir) {
-    if (legacy_v34_mode()) return;
+bool lower_global_to_ir3_base_offset(nir_shader *nir) {
+    if (legacy_v34_mode()) return false;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_GLOBAL_IR3_ADDR");
         return !e || !e[0] || e[0] != '0';
     }();
-    if (!s_enable) return;
+    if (!s_enable) return false;
 
     // First split 64-bit / >vec4 / unaligned global accesses to native 8/16/32-bit <=vec4
     // (identical to Mesa ir3_nir.c:1554 ir3_mem_access_size_align) so 64-bit pointer loads
@@ -1396,7 +1399,8 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
     nir_lower_mem_access_bit_sizes_options mb_opts{};
     mb_opts.callback = nm_global_size_align;
     mb_opts.modes = nir_var_mem_global;
-    if (nir_lower_mem_access_bit_sizes(nir, &mb_opts)) {
+    const bool lowered_mb = nir_lower_mem_access_bit_sizes(nir, &mb_opts);
+    if (lowered_mb) {
         nir_opt_copy_prop(nir);
         nir_opt_constant_folding(nir);
         nir_opt_algebraic(nir);
@@ -1612,6 +1616,7 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
         nir_opt_cse(nir);
         nir_opt_dce(nir);
     }
+    return lowered_mb || any_progress;
 }
 
 // Eliminate redundant loop-carried keyed-cache selects (v322, e.g. WLE_CS240 volumetric
@@ -2545,6 +2550,20 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
             }
         }
     }
+}
+
+uint64_t count_nir_instrs(const nir_shader *nir) {
+    uint64_t total = 0u;
+    if (!nir) return 0u;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                (void)instr;
+                ++total;
+            }
+        }
+    }
+    return total;
 }
 
 bool count_ssa_def_cb(nir_def *def, void *state) {
@@ -11208,15 +11227,31 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     NmAirReflection ubo_div_refl{};
     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
 
+    // Giant uber-shaders (e.g. QuartzCore fixed_frag_lph_cph, >40k IR3 insns) can take several
+    // seconds per backend pass. Compiling them in a single pass without cloning fallback NIR
+    // copies prevents 10x compile latency spikes (Safari WebKit.GPU 15s watchdog) and saves
+    // hundreds of MiB of transient NIR clone RSS while leaving normal shaders untouched.
+    static const uint64_t s_single_pass_instrs = []() -> uint64_t {
+        const char *e = std::getenv("NM_AIR_SINGLE_PASS_INSTRS");
+        if (e && e[0]) {
+            return static_cast<uint64_t>(std::strtoull(e, nullptr, 10));
+        }
+        return 6000ULL;
+    }();
+    bool single_pass_large =
+        (s_single_pass_instrs > 0ULL && count_nir_instrs(nir) >= s_single_pass_instrs);
+
     nir_shader *pre_lsr_unroll_nir =
-        (!legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
+        (!legacy_v34_mode() && !single_pass_large && shader_has_loop(nir))
+            ? nir_shader_clone(nullptr, nir)
+            : nullptr;
     bool lsr_or_unroll_changed = false;
     if (!legacy_v34_mode()) {
         if (opt_loop_strength_reduction(nir)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
         }
-        if (opt_partial_unroll_4x(nir)) {
+        if (!single_pass_large && opt_partial_unroll_4x(nir)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
             nir_opt_peephole_select_options unroll_peep{};
@@ -11275,6 +11310,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+    if (!single_pass_large && s_single_pass_instrs > 0ULL &&
+        count_nir_instrs(nir) >= s_single_pass_instrs) {
+        single_pass_large = true;
+        if (pre_lsr_unroll_nir) {
+            ralloc_free(pre_lsr_unroll_nir);
+            pre_lsr_unroll_nir = nullptr;
+        }
+    }
     if (!legacy_v34_mode()) {
         disable_dynamic_ubo_push(nir);
         fold_bit_permutations_to_bfrev(nir);
@@ -11303,7 +11346,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     nir_shader *pre_licm_nir = nullptr;
     bool licm_changed = false;
-    if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
+    if (!legacy_v34_mode() && !single_pass_large && !s_disable_licm && shader_has_loop(nir)) {
         pre_licm_nir = nir_shader_clone(nullptr, nir);
         const NmLicmMode lmode = s_licm_spec ? NmLicmMode::FullSpec : NmLicmMode::DomOnly;
         licm_changed = run_nm_licm(nir, lmode);
@@ -11319,7 +11362,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // v338: Promote loop-carried f16 PHIs whose only uses are f2f32 (e.g. WLE #67) with a
     // zero-spill / zero-occupancy-drop fallback clone.
     nir_shader *pre_f2f32_phi_nir = nullptr;
-    if (!legacy_v34_mode() && shader_has_loop(nir)) {
+    if (!legacy_v34_mode() && !single_pass_large && shader_has_loop(nir)) {
         bool has_f16_phi = false;
         nir_foreach_function_impl (impl, nir) {
             nir_foreach_block (blk, impl) {
@@ -11344,23 +11387,34 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // Keep a pre-hoist clone for Compute/Fragment shaders so if aggressive uniform-if hoisting
     // introduces private-memory spilling (pvtmem_size > 0) or drops double_threadsize (W128->W64),
     // we cleanly fall back to conservative v47 hoisting with zero regressions.
+    // Free immediately if hoist_uniform_if_const_loads made zero changes so we never waste 5
+    // redundant backend recompiles on identical NIR.
     nir_shader *pre_hoist_nir =
-        (!legacy_v34_mode() &&
+        (!legacy_v34_mode() && !single_pass_large &&
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
     mark_speculatable_global_const_loads(nir);
-    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+    const bool hoist_changed = hoist_uniform_if_const_loads(nir, /*aggressive=*/!single_pass_large);
+    if (!hoist_changed && pre_hoist_nir) {
+        ralloc_free(pre_hoist_nir);
+        pre_hoist_nir = nullptr;
+    }
     mark_speculatable_global_const_loads(nir);
     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
     // into private-memory spilling (pvtmem_size > 0), we fall back cleanly without spilling.
+    // Free immediately if lower_global_to_ir3_base_offset made zero changes.
     nir_shader *pre_global_ir3_nir =
-        (!legacy_v34_mode() &&
+        (!legacy_v34_mode() && !single_pass_large &&
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    lower_global_to_ir3_base_offset(nir);
+    const bool global_ir3_changed = lower_global_to_ir3_base_offset(nir);
+    if (!global_ir3_changed && pre_global_ir3_nir) {
+        ralloc_free(pre_global_ir3_nir);
+        pre_global_ir3_nir = nullptr;
+    }
     lower_ssbo_aligned_offset_shift(nir);
     if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
     mark_nonuniform_bindless_accesses(nir);
@@ -11629,20 +11683,20 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 4u;
     }();
     const bool eligible_single_on_spill =
-        s_single_on_spill &&
+        !single_pass_large && s_single_on_spill &&
         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
     const uint32_t cs_wg_size = res.meta.local_size[0] * res.meta.local_size[1] * res.meta.local_size[2];
     const bool eligible_w128_retry =
-        !legacy_v34_mode() && s_w128_max_reg > 12 &&
+        !legacy_v34_mode() && !single_pass_large && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
         (entry.stage == AirStage::Fragment ||
          (entry.stage == AirStage::Compute && cs_wg_size >= 128u));
     const bool eligible_cs_w8_occ_retry =
-        !legacy_v34_mode() && !s_no_w8_occ_retry &&
+        !legacy_v34_mode() && !single_pass_large && !s_no_w8_occ_retry &&
         entry.stage == AirStage::Compute;
     const bool eligible_cs_single_low_occ =
-        s_cs_single_low_occ &&
+        !single_pass_large && s_cs_single_low_occ &&
         entry.stage == AirStage::Compute &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE &&
         !(res.meta.uses_subgroups && cs_wg_size > 64u);
