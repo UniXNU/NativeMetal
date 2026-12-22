@@ -602,6 +602,7 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
                                      const uint8_t *data, uint32_t byte_len);
 NmEmitStatus emit_graphics_constants_indirect(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
                                               uint64_t src_va, uint32_t num_vec4s);
+bool a840_keep_bindless_const_reload();
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl = true);
 NmEmitStatus emit_graphics_bindless_update(IbWriter &writer);
@@ -620,7 +621,10 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
                                   uint32_t vs_dp_dwords = 0,
-                                  bool emit_prim_restart = true);
+                                  bool emit_prim_restart = true,
+                                  bool emit_vfd_index_offset = true,
+                                  bool emit_vfd_instance_offset = true,
+                                  bool emit_vs_dp = true);
 NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
                                           uint32_t index_type, uint32_t index_count,
                                           uint32_t instance_count, int32_t vertex_offset,
@@ -630,7 +634,10 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           bool prim_restart_enable = true,
                                           bool has_custom_restart_index = false,
                                           uint32_t custom_restart_index = 0,
-                                          bool emit_prim_restart = true);
+                                          bool emit_prim_restart = true,
+                                          bool emit_vfd_index_offset = true,
+                                          bool emit_vfd_instance_offset = true,
+                                          bool emit_vs_dp = true);
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
                                            uint32_t stride, uint32_t vs_dp_dst_off = 0,

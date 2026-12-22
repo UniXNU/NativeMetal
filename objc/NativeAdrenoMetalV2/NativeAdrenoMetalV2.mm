@@ -939,6 +939,14 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
     return sDisabled;
 }
 
+static inline BOOL nm_v2_a840_keep_bindless_const_reload(void) {
+    static const BOOL sKeep = []() {
+        const char *e = getenv("NM_A840_KEEP_BINDLESS_CONST_RELOAD");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return sKeep;
+}
+
 static inline BOOL nm_v2_disable_multi_draw(void) {
     static const BOOL sDisabled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_MULTI_DRAW");
@@ -28524,7 +28532,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
-                                       NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id));
+                                       (nm_v2_a840_keep_bindless_const_reload() &&
+                                        NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id)));
     const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
 
     uint32_t dpWords[16] = {};
@@ -30623,7 +30632,8 @@ static inline BOOL nm_v2_pack_tex_desc_fast(__unsafe_unretained NMV2Texture *tex
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
     NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
-                                       NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id));
+                                       (nm_v2_a840_keep_bindless_const_reload() &&
+                                        NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id)));
     if (pipelineJustChanged || (isA750 && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;

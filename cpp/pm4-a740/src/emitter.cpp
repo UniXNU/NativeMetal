@@ -958,6 +958,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool last_pr_valid = false;
         bool last_pr_en = false;
         uint32_t last_pr_idx = 0u;
+        bool last_vfd_idx_valid = false;
+        uint32_t last_vfd_idx_off = 0u;
+        bool last_vfd_inst_valid = false;
+        uint32_t last_vfd_inst_off = 0u;
+        bool last_vs_dp_valid = false;
+        uint32_t last_vs_dp_off = 0u;
+        uint32_t last_vs_dp_vtx = 0u;
+        uint32_t last_vs_dp_inst = 0u;
+        struct CachedUbo {
+            bool valid = false;
+            uint64_t va = 0ULL;
+            uint64_t bytes = 0ULL;
+        };
+        CachedUbo last_ubo[2][16]{};
+        struct CachedIndirectConst {
+            bool valid = false;
+            uint32_t dst_off = 0u;
+            uint64_t src_va = 0ULL;
+            uint32_t num_vec4s = 0u;
+        };
+        CachedIndirectConst last_ind_const[2]{};
+        void invalidate_shader_consts() {
+            last_vs_dp_valid = false;
+            last_ind_const[0].valid = false;
+            last_ind_const[1].valid = false;
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    last_ubo[s][i].valid = false;
+                }
+            }
+        }
         uint32_t prof_fs_stats = 0u;
         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
         // every emitted pipeline bind drops a CP_LOAD_STATE6_FRAG(SB6_FS_TEX) queued before it
@@ -1395,6 +1426,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.last_dbias_valid = false;
                 pstate.last_pf_valid = false;
                 pstate.last_vi_valid = false;
+                pstate.invalidate_shader_consts();
                 if (pstate.lrz.active || (pstate.has_depth_plane && !pstate.ds_is_s8_only)) {
                     pstate.lrz.pipe_force_late_z =
                         pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
@@ -1682,6 +1714,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (is_indirect) {
                     const uint64_t src_va = c.inline_args[2];
                     const uint32_t num_vec4s = static_cast<uint32_t>(c.inline_args[3]);
+                    const int st_idx = (stage == 0u) ? 0 : (stage == 4u ? 1 : -1);
+                    if (stage != 5u && pstate.gfx_bindless_dirty) {
+                        if (!record_only) {
+                            rs = dst_writer.ensure_budget(4u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        rs = emit_graphics_bindless_update(dst_writer);
+                        if (rs != NM_EMIT_OK) return rs;
+                        pstate.gfx_bindless_dirty = false;
+                        if (!dst_writer.is_a840() || a840_keep_bindless_const_reload()) {
+                            pstate.invalidate_shader_consts();
+                        }
+                    }
+                    if (st_idx >= 0) {
+                        const auto &ci_c = pstate.last_ind_const[st_idx];
+                        if (ci_c.valid && ci_c.dst_off == dst_off && ci_c.src_va == src_va &&
+                            ci_c.num_vec4s == num_vec4s) {
+                            if (!record_only) {
+                                rs = attach_refs_for(idx);
+                                if (rs != NM_EMIT_OK) return rs;
+                            }
+                            return NM_EMIT_OK;
+                        }
+                    }
                     if (!record_only) {
                         const uint32_t seg_flag = (stage == 5u)
                             ? NM_IB_SEG_CONTAINS_COMPUTE
@@ -1691,12 +1747,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         rs = attach_refs_for(idx);
                         if (rs != NM_EMIT_OK) return rs;
                     }
-                    if (stage != 5u && pstate.gfx_bindless_dirty) {
-                        rs = emit_graphics_bindless_update(dst_writer);
-                        if (rs != NM_EMIT_OK) return rs;
-                        pstate.gfx_bindless_dirty = false;
+                    rs = emit_graphics_constants_indirect(dst_writer, stage, dst_off, src_va, num_vec4s);
+                    if (rs == NM_EMIT_OK && st_idx >= 0) {
+                        pstate.last_ind_const[st_idx] = {true, dst_off, src_va, num_vec4s};
+                        if (stage == 0u) pstate.last_vs_dp_valid = false;
                     }
-                    return emit_graphics_constants_indirect(dst_writer, stage, dst_off, src_va, num_vec4s);
+                    return rs;
                 }
                 const uint32_t vec4s = (c.payload_bytes + 15u) / 16u;
                 if (!record_only) {
@@ -1710,6 +1766,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = emit_graphics_bindless_update(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
+                    if (!dst_writer.is_a840() || a840_keep_bindless_const_reload()) {
+                        pstate.invalidate_shader_consts();
+                    }
+                }
+                if (stage == 0u) {
+                    pstate.last_ind_const[0].valid = false;
+                    pstate.last_vs_dp_valid = false;
+                } else if (stage == 4u) {
+                    pstate.last_ind_const[1].valid = false;
                 }
                 return emit_graphics_constants(dst_writer, stage, dst_off,
                                                batch_bytes + hdr.payload_offset + c.payload_offset,
@@ -1751,6 +1816,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 // Adreno 7XX BINNING_PASS forbids CP_LOAD_STATE6_FRAG (FS stage == 4); skip FS UBOs in VSC binning IB!
                 if (pstate.binning_only && stage == 4u) return NM_EMIT_OK;
+                if (stage != 5u && pstate.gfx_bindless_dirty) {
+                    if (!record_only) {
+                        rs = dst_writer.ensure_budget(4u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                        if (rs != NM_EMIT_OK) return rs;
+                    }
+                    rs = emit_graphics_bindless_update(dst_writer);
+                    if (rs != NM_EMIT_OK) return rs;
+                    pstate.gfx_bindless_dirty = false;
+                    if (!dst_writer.is_a840() || a840_keep_bindless_const_reload()) {
+                        pstate.invalidate_shader_consts();
+                    }
+                }
+                const int st_idx = (stage == 0u) ? 0 : (stage == 4u ? 1 : -1);
+                if (st_idx >= 0 && ubo_idx < 16u) {
+                    const auto &cu = pstate.last_ubo[st_idx][ubo_idx];
+                    if (cu.valid && cu.va == ubo_va && cu.bytes == ubo_bytes) {
+                        if (!record_only) {
+                            rs = attach_refs_for(idx);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        return NM_EMIT_OK;
+                    }
+                }
                 if (!record_only) {
                     const uint32_t seg_flag = (stage == 5u)
                         ? NM_IB_SEG_CONTAINS_COMPUTE
@@ -1760,12 +1848,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                if (stage != 5u && pstate.gfx_bindless_dirty) {
-                    rs = emit_graphics_bindless_update(dst_writer);
-                    if (rs != NM_EMIT_OK) return rs;
-                    pstate.gfx_bindless_dirty = false;
+                rs = emit_shader_ubo_state(dst_writer, stage, ubo_idx, ubo_va, ubo_bytes);
+                if (rs == NM_EMIT_OK && st_idx >= 0 && ubo_idx < 16u) {
+                    pstate.last_ubo[st_idx][ubo_idx] = {true, ubo_va, ubo_bytes};
                 }
-                return emit_shader_ubo_state(dst_writer, stage, ubo_idx, ubo_va, ubo_bytes);
+                return rs;
             }
             case NM_CMD_SET_FS_PREFETCH: {
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmFsPrefetchPayload)) {
@@ -1814,6 +1901,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = emit_graphics_bindless_update(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
+                    if (!dst_writer.is_a840() || a840_keep_bindless_const_reload()) {
+                        pstate.invalidate_shader_consts();
+                    }
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
@@ -1826,8 +1916,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool emit_pr = !pstate.last_pr_valid || pstate.last_pr_en;
                 pstate.last_pr_valid = true;
                 pstate.last_pr_en = false;
+                const bool emit_vfd_idx = !pstate.last_vfd_idx_valid || pstate.last_vfd_idx_off != vstart;
+                const bool emit_vfd_inst = !pstate.last_vfd_inst_valid || pstate.last_vfd_inst_off != binst;
+                const bool emit_vs_dp = (pstate.vs_dp_dwords > 0u) &&
+                    (!pstate.last_vs_dp_valid ||
+                     pstate.last_vs_dp_off != pstate.vs_dp_offset ||
+                     pstate.last_vs_dp_vtx != vstart ||
+                     pstate.last_vs_dp_inst != binst);
+                pstate.last_vfd_idx_valid = true;
+                pstate.last_vfd_idx_off = vstart;
+                pstate.last_vfd_inst_valid = true;
+                pstate.last_vfd_inst_off = binst;
+                if (pstate.vs_dp_dwords > 0u) {
+                    pstate.last_vs_dp_valid = true;
+                    pstate.last_vs_dp_off = pstate.vs_dp_offset;
+                    pstate.last_vs_dp_vtx = vstart;
+                    pstate.last_vs_dp_inst = binst;
+                }
                 return emit_draw_primitives(dst_writer, prim_type, vstart, vcount, icount, binst,
-                                            pstate.vs_dp_offset, pstate.vs_dp_dwords, emit_pr);
+                                            pstate.vs_dp_offset, pstate.vs_dp_dwords, emit_pr,
+                                            emit_vfd_idx, emit_vfd_inst, emit_vs_dp);
             }
             case NM_CMD_DRAW_INDEXED_PRIMITIVES: {
                 if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
@@ -1861,6 +1969,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = emit_graphics_bindless_update(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
+                    if (!dst_writer.is_a840() || a840_keep_bindless_const_reload()) {
+                        pstate.invalidate_shader_consts();
+                    }
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
@@ -1882,10 +1993,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.last_pr_valid = true;
                 pstate.last_pr_en = pr_enable;
                 if (pr_enable) pstate.last_pr_idx = eff_pr_idx;
+                const uint32_t voff_u = static_cast<uint32_t>(voff);
+                const bool emit_vfd_idx = !pstate.last_vfd_idx_valid || pstate.last_vfd_idx_off != voff_u;
+                const bool emit_vfd_inst = !pstate.last_vfd_inst_valid || pstate.last_vfd_inst_off != binst;
+                const bool emit_vs_dp = (pstate.vs_dp_dwords > 0u) &&
+                    (!pstate.last_vs_dp_valid ||
+                     pstate.last_vs_dp_off != pstate.vs_dp_offset ||
+                     pstate.last_vs_dp_vtx != voff_u ||
+                     pstate.last_vs_dp_inst != binst);
+                pstate.last_vfd_idx_valid = true;
+                pstate.last_vfd_idx_off = voff_u;
+                pstate.last_vfd_inst_valid = true;
+                pstate.last_vfd_inst_off = binst;
+                if (pstate.vs_dp_dwords > 0u) {
+                    pstate.last_vs_dp_valid = true;
+                    pstate.last_vs_dp_off = pstate.vs_dp_offset;
+                    pstate.last_vs_dp_vtx = voff_u;
+                    pstate.last_vs_dp_inst = binst;
+                }
                 return emit_draw_indexed_primitives(dst_writer, prim_type, idx_va, idx_type,
                                                     icount, inst_cnt, voff, binst, idx_bytes,
                                                     pstate.vs_dp_offset, pstate.vs_dp_dwords,
-                                                    pr_enable, pr_has_custom, pr_custom_idx, emit_pr);
+                                                    pr_enable, pr_has_custom, pr_custom_idx, emit_pr,
+                                                    emit_vfd_idx, emit_vfd_inst, emit_vs_dp);
             }
             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: {
                 if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
@@ -1919,6 +2049,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool emit_pr = !pstate.last_pr_valid || pstate.last_pr_en;
                 pstate.last_pr_valid = true;
                 pstate.last_pr_en = false;
+                pstate.last_vfd_idx_valid = false;
+                pstate.last_vfd_inst_valid = false;
+                pstate.last_vs_dp_valid = false;
                 return emit_draw_primitives_indirect(dst_writer, prim_type, indirect_va, draw_count, stride, dst_off, need_wfm, emit_pr);
             }
             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
@@ -1976,6 +2109,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.last_pr_valid = true;
                 pstate.last_pr_en = pr_enable;
                 if (pr_enable) pstate.last_pr_idx = eff_pr_idx;
+                pstate.last_vfd_idx_valid = false;
+                pstate.last_vfd_inst_valid = false;
+                pstate.last_vs_dp_valid = false;
                 return emit_draw_indexed_primitives_indirect(
                     dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
                     pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
@@ -5209,7 +5345,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
 
                     if (writer.is_a840()) {
-                        st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
+                        if (a840_keep_bindless_const_reload()) {
+                            st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
+                        }
                     } else {
                         const auto upd = SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu);
                         st = writer.emit_reg32(upd);
@@ -5487,7 +5625,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
                     if (writer.is_a840()) {
-                        st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
+                        if (a840_keep_bindless_const_reload()) {
+                            st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
+                        }
                     } else {
                         st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
                     }

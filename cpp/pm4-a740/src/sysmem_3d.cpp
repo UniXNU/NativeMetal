@@ -3897,6 +3897,14 @@ NmEmitStatus emit_graphics_constants_indirect(IbWriter &writer, uint32_t stage, 
     return writer.emit_pkt7(pkt_op, pkt, 3u);
 }
 
+bool a840_keep_bindless_const_reload() {
+    static const bool s_keep = []() {
+        const char *e = std::getenv("NM_A840_KEEP_BINDLESS_CONST_RELOAD");
+        return (e != nullptr && e[0] != '\0' && e[0] != '0');
+    }();
+    return s_keep;
+}
+
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl) {
     if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
@@ -3908,6 +3916,7 @@ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bi
     if (st != NM_EMIT_OK) return st;
     if (!emit_update_cntl) return NM_EMIT_OK;
     if (writer.is_a840()) {
+        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
@@ -3915,6 +3924,7 @@ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bi
 
 NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
     if (writer.is_a840()) {
+        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
@@ -3929,6 +3939,7 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
     if (writer.is_a840()) {
+        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
@@ -4058,7 +4069,9 @@ static NmEmitStatus emit_vs_driver_params(IbWriter &writer, uint32_t dst_off_vec
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4,
-                                  uint32_t vs_dp_dwords, bool emit_prim_restart) {
+                                  uint32_t vs_dp_dwords, bool emit_prim_restart,
+                                  bool emit_vfd_index_offset, bool emit_vfd_instance_offset,
+                                  bool emit_vs_dp) {
     if (vertex_count == 0 || instance_count == 0) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
@@ -4067,12 +4080,19 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
     if (!valid) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
-    NmEmitStatus st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = vertex_start));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
-    if (st != NM_EMIT_OK) return st;
-    st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u, vertex_start, base_instance);
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (emit_vfd_index_offset) {
+        st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = vertex_start));
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (emit_vfd_instance_offset) {
+        st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (emit_vs_dp) {
+        st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u, vertex_start, base_instance);
+        if (st != NM_EMIT_OK) return st;
+    }
     // Non-indexed draws (DI_SRC_SEL_AUTO_INDEX): disable primitive restart so auto-index >= 65535
     // never spuriously cuts primitives if a prior indexed draw left PC_CNTL.PRIMITIVE_RESTART = 1.
     if (emit_prim_restart) {
@@ -4103,7 +4123,10 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           bool prim_restart_enable,
                                           bool has_custom_restart_index,
                                           uint32_t custom_restart_index,
-                                          bool emit_prim_restart) {
+                                          bool emit_prim_restart,
+                                          bool emit_vfd_index_offset,
+                                          bool emit_vfd_instance_offset,
+                                          bool emit_vs_dp) {
     if (index_count == 0 || instance_count == 0 || idx_va == 0 || idx_bytes == 0 ||
         idx_bytes > UINT32_MAX) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
@@ -4126,13 +4149,20 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
-    NmEmitStatus st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = static_cast<uint32_t>(vertex_offset)));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
-    if (st != NM_EMIT_OK) return st;
-    st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u,
-                               static_cast<uint32_t>(vertex_offset), base_instance);
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (emit_vfd_index_offset) {
+        st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = static_cast<uint32_t>(vertex_offset)));
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (emit_vfd_instance_offset) {
+        st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (emit_vs_dp) {
+        st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u,
+                                   static_cast<uint32_t>(vertex_offset), base_instance);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // Adreno 740 HW Primitive Restart (golden 04_system_apps__pid417__sub2.txt:2799-2807):
     // Metal enables primitive restart by default for all indexed draws (0xFFFF for U16, 0xFFFFFFFF
