@@ -3933,7 +3933,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
+        const bool convert_to_float = (a.dst_regid & NM_VTX_DST_REGID_FLOAT_CONVERT) != 0u;
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -3942,6 +3943,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        if (convert_to_float) {
+            is_float = true;
         }
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches

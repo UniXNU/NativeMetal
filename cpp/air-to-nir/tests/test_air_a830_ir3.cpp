@@ -576,6 +576,19 @@ bool test_live_vs_fs_texture_sampler_and_link(ChipCompiler &c740, ChipCompiler &
         }
 
         if (!check(vs_res.reflection.vs_pos_regid != NM_AIR_INVALID_REGID, "VS writes position")) return false;
+        // Verify VS non-sysval VertexInput slots record float vs integer type in interp_mode
+        // so the runtime sets NM_VTX_DST_REGID_FLOAT_CONVERT (VFD USCALED/SSCALED) for float/half inputs.
+        {
+            uint32_t seen_float_vs_in = 0u;
+            for (const auto &in_slot : vs_res.meta.inputs) {
+                if (!in_slot.sysval && (in_slot.location == 0u || in_slot.location == 1u)) {
+                    if (!check(in_slot.interp_mode == NM_AIR_VS_INPUT_TYPE_FLOAT,
+                               "VS float VertexInput slot records NM_AIR_VS_INPUT_TYPE_FLOAT")) return false;
+                    seen_float_vs_in |= (1u << in_slot.location);
+                }
+            }
+            if (!check(seen_float_vs_in == 3u, "VS float VertexInput slots 0 and 1 reflected")) return false;
+        }
         if (!check(vs_res.reflection.constlen_vec4s <= 128u, "VS constlen <= 128")) return false;
         if (!check(fs_res.reflection.constlen_vec4s <= 384u, "FS constlen <= 384")) return false;
         if (!check((fs_res.reflection.fs_mrt_written_mask & 1u) != 0u, "FS writes RT0")) return false;
@@ -606,6 +619,55 @@ bool test_live_vs_fs_texture_sampler_and_link(ChipCompiler &c740, ChipCompiler &
                         fs_res.reflection.constlen_vec4s, fs_res.meta.inline_samplers.size(),
                         lk.stride_in_vpc, lk.num_nonpos_var);
         }
+    }
+
+    // Also verify mixed float + integer VS VertexInput attributes emit distinct interp_mode tags
+    // (NM_AIR_VS_INPUT_TYPE_FLOAT vs NM_AIR_VS_INPUT_TYPE_INT) on A830.
+    {
+        ModBuilder mb_vint;
+        const uint32_t tf32 = mb_vint.t_float();
+        const uint32_t ti32 = mb_vint.t_int(32);
+        const uint32_t tv4f = mb_vint.t_vec(tf32, 4);
+        const uint32_t tv2i = mb_vint.t_vec(ti32, 2);
+        const uint32_t tfn = mb_vint.t_fn(tv4f, {tv4f, tv2i});
+        const uint32_t fidx = mb_vint.add_func("a830_vs_mixed_vfd", tfn, false);
+        const uint32_t c0 = mb_vint.add_const_int(ti32, 0);
+        mb_vint.begin_func_body(fidx, 1);
+        const auto &a = mb_vint.mod.functions[fidx].arg_value_ids;
+        AirInst ex0{}; ex0.kind = InstKind::ExtractElement; ex0.type_id = ti32; ex0.operands = {a[1], c0};
+        const uint32_t ix = mb_vint.emit(fidx, 0, ex0);
+        AirInst uitofp{}; uitofp.kind = InstKind::Cast; uitofp.type_id = tf32; uitofp.opcode = 4; uitofp.operands = {ix};
+        const uint32_t fx = mb_vint.emit(fidx, 0, uitofp);
+        AirInst ins0{}; ins0.kind = InstKind::InsertElement; ins0.type_id = tv4f; ins0.operands = {a[0], fx, c0};
+        const uint32_t pos = mb_vint.emit(fidx, 0, ins0);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {pos};
+        mb_vint.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Vertex;
+        ep.func_val_id = mb_vint.mod.functions[fidx].value_id;
+        ep.func_name = "a830_vs_mixed_vfd";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::VertexInput; a0.location_index = 0; a0.has_location_index = true; a0.arg_name = "pos"; a0.type_name = "float4";
+        AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::VertexInput; a1.location_index = 1; a1.has_location_index = true; a1.arg_name = "ids"; a1.type_name = "uint2";
+        ep.inputs = {a0, a1};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::Position; o0.type_name = "float4";
+        ep.outputs = {o0};
+
+        LoweringResult r = compile_air_entry_to_ir3(c830.ir3, c830.chip_id, mb_vint.mod, ep, vs_opts);
+        if (!check(r.status == NM_AIR_OK, "VS mixed float+int VertexInput compiles OK")) return false;
+        uint32_t seen = 0u;
+        for (const auto &in_slot : r.meta.inputs) {
+            if (!in_slot.sysval && in_slot.location == 0u) {
+                if (!check(in_slot.interp_mode == NM_AIR_VS_INPUT_TYPE_FLOAT,
+                           "VS mixed slot 0 (float4) -> NM_AIR_VS_INPUT_TYPE_FLOAT")) return false;
+                seen |= 1u;
+            } else if (!in_slot.sysval && in_slot.location == 1u) {
+                if (!check(in_slot.interp_mode == NM_AIR_VS_INPUT_TYPE_INT,
+                           "VS mixed slot 1 (uint2) -> NM_AIR_VS_INPUT_TYPE_INT")) return false;
+                seen |= 2u;
+            }
+        }
+        if (!check(seen == 3u, "VS mixed float+int VertexInput slots reflected")) return false;
     }
     return true;
 }

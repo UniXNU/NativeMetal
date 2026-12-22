@@ -5022,6 +5022,126 @@ void test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(const char *rd
     std::printf("PASS: test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain (OPT-C 4->1 fusion, P2-clear negative, 3392x2400 GmemScissorClip 4->1 tile, VSC empty-tile skip, CONCURRENT_RESOLVE_MODE_2 0 tile-end WFI, sysmem_fast_chain 4->1 direct render & 0 depth CCU flush, A2D ROTATE_90)\n");
 }
 
+void test_a830_vfd_int_to_float_convert() {
+    constexpr uint64_t kGen = 41ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+
+    auto emit_vfd_batch = [&](const NmVertexInputPayload &vi, NmEmitStatus expected_st,
+                              NmPm4SegmentedResult &out) {
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.render_width = 64u;
+        rp.render_height = 64u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x150000000ULL;
+        rp.colors[0].size_bytes = 64ULL * 64ULL * 4ULL;
+        rp.colors[0].width = 64u;
+        rp.colors[0].height = 64u;
+        rp.colors[0].stride_bytes = 64u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+        cmds.push_back(bp);
+
+        NmCommandRecord vb{};
+        vb.opcode = NM_CMD_SET_VERTEX_BUFFERS;
+        vb.pass_id = 1u;
+        append_payload(pl, &vi, sizeof(vi), &vb.payload_offset, &vb.payload_bytes);
+        cmds.push_back(vb);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == expected_st);
+    };
+
+    NmVertexInputPayload vi{};
+    vi.binding_count = 1u;
+    vi.attr_count = 3u;
+    vi.bindings[0].va = 0x151000000ULL;
+    vi.bindings[0].size_bytes = 4096u;
+    vi.bindings[0].stride = 16u;
+    vi.attrs[0] = {0u, 0u, NM_VTX_FMT_UCHAR2, NM_VTX_DST_REGID_FLOAT_CONVERT | (0x3u << 8u) | 0u};
+    vi.attrs[1] = {0u, 4u, NM_VTX_FMT_SHORT2, NM_VTX_DST_REGID_FLOAT_CONVERT | (0x3u << 8u) | 4u};
+    vi.attrs[2] = {0u, 8u, NM_VTX_FMT_UINT, (0x1u << 8u) | 8u};
+
+    NmPm4SegmentedResult out{};
+    emit_vfd_batch(vi, NM_EMIT_OK, out);
+    uint32_t instr[3] = {0u, 0u, 0u};
+    uint32_t dest[3] = {0u, 0u, 0u};
+    uint32_t seen_i = 0u, seen_d = 0u;
+    for (uint32_t wi = 0u; wi < out.word_count;) {
+        const uint32_t w = out.words[wi];
+        const uint32_t type = w >> 28u;
+        if (type == 4u) {
+            const uint32_t reg0 = (w >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = w & 0x7Fu;
+            for (uint32_t k = 0u; k < cnt && (wi + 1u + k) < out.word_count; ++k) {
+                const uint32_t reg = reg0 + k;
+                const uint32_t val = out.words[wi + 1u + k];
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) { instr[0] = val; seen_i |= 1u; }
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) { instr[1] = val; seen_i |= 2u; }
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(2)) { instr[2] = val; seen_i |= 4u; }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { dest[0] = val; seen_d |= 1u; }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { dest[1] = val; seen_d |= 2u; }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(2)) { dest[2] = val; seen_d |= 4u; }
+            }
+            wi += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (w >> 16u) & 0x7Fu;
+            const uint32_t cnt = w & 0x7FFFu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0u; k + 1u < cnt && (wi + 2u + k) < out.word_count; k += 2u) {
+                    const uint32_t reg = out.words[wi + 1u + k];
+                    const uint32_t val = out.words[wi + 2u + k];
+                    if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) { instr[0] = val; seen_i |= 1u; }
+                    if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) { instr[1] = val; seen_i |= 2u; }
+                    if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(2)) { instr[2] = val; seen_i |= 4u; }
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { dest[0] = val; seen_d |= 1u; }
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { dest[1] = val; seen_d |= 2u; }
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(2)) { dest[2] = val; seen_d |= 4u; }
+                }
+            }
+            wi += 1u + cnt;
+        } else {
+            ++wi;
+        }
+    }
+    assert(seen_i == 7u && seen_d == 7u);
+    assert((instr[0] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) != 0u);
+    assert((instr[1] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) != 0u);
+    assert((instr[2] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == 0u);
+    assert(dest[0] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0x3u, .regid = 0u).value));
+    assert(dest[1] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value));
+    assert(dest[2] == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x1u, .regid = 8u).value));
+    nm_pm4_a740_result_free(&out);
+
+    // Negative: bits above [12:0] must be rejected.
+    NmVertexInputPayload bad_vi = vi;
+    bad_vi.attrs[0].dst_regid = 0x2000u;
+    NmPm4SegmentedResult bad_out{};
+    emit_vfd_batch(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, bad_out);
+    nm_pm4_a740_result_free(&bad_out);
+
+    std::printf("PASS: test_a830_vfd_int_to_float_convert (UChar2/Short2 USCALED/SSCALED _float=1, UInt raw _float=0, 0x2000 rejected)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5046,6 +5166,7 @@ int main(int argc, char **argv) {
     test_a830_fb_fetch_gmem_fallback_and_short_circuit(rd_fb);
     test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics();
     test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(rd_opt);
+    test_a830_vfd_int_to_float_convert();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

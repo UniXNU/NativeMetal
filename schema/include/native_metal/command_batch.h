@@ -448,6 +448,13 @@ typedef struct NmVertexBufferBinding {
     uint32_t step_function;
 } NmVertexBufferBinding;
 
+/* NmVertexAttributeDesc::dst_regid bit layout:
+ *   bits [7:0]   : IR3 hardware destination regid (0..255; 0xFC = disabled/stripped)
+ *   bits [11:8]  : VS input active component writemask (0 = fall back to vertex format width)
+ *   bit  [12]    : Metal integer->float VFD conversion (USCALED/SSCALED: VFD_FETCH_INSTR.FLOAT = 1)
+ */
+#define NM_VTX_DST_REGID_FLOAT_CONVERT UINT32_C(0x1000)
+
 typedef struct NmVertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;
