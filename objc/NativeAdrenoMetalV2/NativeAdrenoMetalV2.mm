@@ -1075,6 +1075,8 @@ static inline uint32_t nm_v2_pack_stencil_word(MTLStencilDescriptor *sd) {
     const uint32_t fail = nm_v2_map_stencil_op(sd.stencilFailureOperation) & 0x7u;
     const uint32_t zpass = nm_v2_map_stencil_op(sd.depthStencilPassOperation) & 0x7u;
     const uint32_t zfail = nm_v2_map_stencil_op(sd.depthFailureOperation) & 0x7u;
+    // Metal may materialize default Always/Keep faces for a depth-only state.
+    if (cmp == NM_COMPARE_ALWAYS && !fail && !zpass && !zfail) return 0u;
     return (1u << 16) | cmp | (fail << 4) | (zpass << 8) | (zfail << 12);
 }
 
@@ -2782,8 +2784,11 @@ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
     });
     return sEn && !nm_v2_is_window_server_proc();
 }
-static inline uint64_t nm_v2_owned_pool_max_single_bytes(void) {
-    return nm_v2_large_bo_pool_enabled() ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
+static inline uint64_t nm_v2_owned_pool_max_single_bytes(uint32_t chipId) {
+    // Erhai staging copies share this pool with ordinary mapped buffers. Do not
+    // retain full-screen upload/readback BOs just because RAM exceeds 12 GiB.
+    return chipId != NM_ADRENO830_CHIP_ID && nm_v2_large_bo_pool_enabled()
+        ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
     if (!nm_v2_large_bo_pool_enabled()) return 64ULL * 1024ULL * 1024ULL;
@@ -6046,7 +6051,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     if (outEpoch) *outEpoch = 0ULL;
     const uint64_t minBytes = (kind == NM_RES_TEXTURE_2D) ? kNMV2OwnedPoolTexMinBytes : kNMV2OwnedPoolMinBytes;
     const uint64_t maxSingle = (kind == NM_RES_TEXTURE_2D)
-        ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes();
+        ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes(_devInfo.chip_id);
     if (!_dev || !outInfo || allocBytes < minBytes || allocBytes > maxSingle) {
         return NO;
     }
@@ -6144,7 +6149,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
 - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry {
     const BOOL isTex = (entry.kind == NM_RES_TEXTURE_2D);
     const uint64_t minBytes = isTex ? kNMV2OwnedPoolTexMinBytes : kNMV2OwnedPoolMinBytes;
-    const uint64_t maxSingle = isTex ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes();
+    const uint64_t maxSingle = isTex ? nm_v2_owned_tex_pool_max_single_bytes() : nm_v2_owned_pool_max_single_bytes(_devInfo.chip_id);
     // Shared textures require a valid CPU mapping so reuse can zero-init pixels; v437 NO_CPU_MAP
     // Private textures (`entry.noCpuMap`) recycle cleanly via GPU-timeline UBWC init / RT clear.
     if (!_dev || entry.res.token_id == 0 || entry.epoch == 0ULL ||
@@ -13141,6 +13146,17 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     return YES;
 }
 
+// A view may opt out of tracking, but cannot restore it on untracked storage.
+static MTLHazardTrackingMode nm_tracking(MTLHazardTrackingMode request, MTLHazardTrackingMode backing) {
+    return request == MTLHazardTrackingModeUntracked ? MTLHazardTrackingModeUntracked : backing;
+}
+
+static MTLResourceOptions nm_tracking_options(MTLResourceOptions options, MTLHazardTrackingMode backing) {
+    auto request = (MTLHazardTrackingMode)((options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
+    return (MTLResourceOptions)((options & ~MTLResourceHazardTrackingModeMask) |
+        (nm_tracking(request, backing) << MTLResourceHazardTrackingModeShift));
+}
+
 @implementation NMV2Buffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
 - (id<MTLDevice>)device { return _device; }
@@ -13194,9 +13210,11 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (MTLStorageMode)storageMode {
     return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
 }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
-- (MTLResourceOptions)resourceOptions { return _options; }
-- (MTLResourceOptions)unfilteredResourceOptions { return _options; }
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    return (MTLHazardTrackingMode)((self.resourceOptions & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
+}
+- (MTLResourceOptions)resourceOptions { return nm_tracking_options(_options, MTLHazardTrackingModeTracked); }
+- (MTLResourceOptions)unfilteredResourceOptions { return self.resourceOptions; }
 - (NSUInteger)protectionOptions { return 0; }
 - (NSUInteger)resourceIndex { return 0; }
 - (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
@@ -14228,6 +14246,11 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 
     const BOOL needsAlignShadow =
         ((bpr & 63u) != 0u) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
+    // Only a read-only client raster can use a shadow on Gen8. Writable buffer
+    // views must alias the original bytes, including writes through other views.
+    if (needsAlignShadow && nm_v2_device_chip_id(_device, _backendBox) == NM_ADRENO830_CHIP_ID &&
+        !(_isHostImport && _isGpuRo && parentRes.cpu_ptr &&
+          !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) return nil;
     if (needsAlignShadow && (bw > 1u || bh > 1u)) {
         // The alignment shadow copies pixel rows; compressed formats would need block rows.
         nm_v2_oslog_err("buf.newLinearTex -> nil (compressed format needs 64B-aligned address and bytesPerRow mtlFmt=%lu)",
@@ -14257,6 +14280,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         pinTransferred = YES;
         tex->_res = shadowInfo;
         tex->_desc = [desc copy];
+        tex->_desc.hazardTrackingMode = nm_tracking(desc.hazardTrackingMode, self.hazardTrackingMode);
         tex->_hwSampleCount = 1u;
         tex->_bytesPerRow = shadowBpr;
         tex->_bytesPerImage = (NSUInteger)shadowSliceStride;
@@ -14300,6 +14324,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     pinTransferred = YES;
     tex->_res = viewInfo;
     tex->_desc = [desc copy];
+    tex->_desc.hazardTrackingMode = nm_tracking(desc.hazardTrackingMode, self.hazardTrackingMode);
     tex->_hwSampleCount = 1u;
     tex->_bytesPerRow = bpr;
     tex->_bytesPerImage = (NSUInteger)sliceStride;
@@ -14689,12 +14714,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         ? MTLStorageModePrivate
         : MTLStorageModeShared;
 }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    return nm_tracking(_desc.hazardTrackingMode, MTLHazardTrackingModeTracked);
+}
 - (MTLResourceOptions)resourceOptions {
-    const MTLStorageMode sm = [self storageMode];
-    if (sm == MTLStorageModeMemoryless) return MTLResourceStorageModeMemoryless;
-    if (sm == MTLStorageModePrivate) return MTLResourceStorageModePrivate;
-    return MTLResourceStorageModeShared;
+    return (MTLResourceOptions)((self.storageMode << MTLResourceStorageModeShift) |
+        (self.cpuCacheMode << MTLResourceCPUCacheModeShift) |
+        (self.hazardTrackingMode << MTLResourceHazardTrackingModeShift));
 }
 - (MTLResourceOptions)unfilteredResourceOptions { return [self resourceOptions]; }
 - (NSUInteger)protectionOptions { return 0; }
@@ -16965,7 +16991,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     buf->_backendBox = _backendBox;
     buf->_res = info;
     buf->_length = length;
-    buf->_options = options;
+    buf->_options = nm_tracking_options(options, self.hazardTrackingMode);
     buf->_heap = self;
     buf->_heapOffset = (NSUInteger)off;
     buf->_heapAllocSize = alignedSize;
@@ -17697,6 +17723,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     tex->_backendBox = _backendBox;
     tex->_res = info;
     tex->_desc = [desc copy];
+    tex->_desc.hazardTrackingMode = nm_tracking(desc.hazardTrackingMode, self.hazardTrackingMode);
     tex->_heap = self;
     tex->_heapOffset = (NSUInteger)off;
     tex->_heapAllocSize = totalBytes;
@@ -18174,7 +18201,7 @@ static NMV2TransientBO *nm_v2_alloc_pooled_staging_bo_state(NMV2DeviceState *st,
                                                             size_t allocBytes, BOOL zeroInit) {
     if (!st || !st->_dev || allocBytes == 0) return nil;
     const uint64_t reqBytes = (uint64_t)allocBytes;
-    const BOOL poolEligible = (reqBytes <= nm_v2_owned_pool_max_single_bytes());
+    const BOOL poolEligible = (reqBytes <= nm_v2_owned_pool_max_single_bytes(st->_devInfo.chip_id));
     const uint64_t targetBytes = poolEligible
         ? nm_v2_owned_pool_bucket_bytes(reqBytes)
         : ((reqBytes + 4095ULL) & ~4095ULL);
@@ -33182,6 +33209,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
+    const auto exceedsBarrierLimit = [&](NMV2ComputePipelineState *pipe) {
+        if (!pipe->_hasBarrier) return false;
+        const MTLSize t = threadsPerThreadgroup;
+        return !t.width || !t.height || !t.depth || t.width > 1024 || t.height > 1024 ||
+               t.depth > 64 || t.width * t.height * t.depth > pipe.maxTotalThreadsPerThreadgroup;
+    };
+    if (exceedsBarrierLimit(origPipe)) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds barrier residency limit");
+        }
+        return;
+    }
     uint32_t largeBufMask = 0u;
     if (origPipe->_hasAirCompiled && origPipe->_function) {
         const uint32_t openClShiftSpec = origPipe->_isOpenCL ? 3u : 0u;
@@ -33397,6 +33436,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
         }
+    }
+    // Specialization can increase the register footprint and reduce resident waves.
+    if (activePipe != origPipe && exceedsBarrierLimit(activePipe)) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds specialized barrier residency limit");
+        }
+        return;
     }
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
@@ -39220,7 +39266,7 @@ static inline Class nm_v2_device_superclass(void) {
     }();
     const BOOL isPrivateOnlyBuf =
         (!pointer && ((options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate));
-    if ((uint64_t)length <= nm_v2_owned_pool_max_single_bytes() &&
+    if ((uint64_t)length <= nm_v2_owned_pool_max_single_bytes(st->_devInfo.chip_id) &&
         !(isPrivateOnlyBuf && sPrivNonCoh && (uint64_t)length >= 65536ULL)) {
         const uint64_t bucketBytes = nm_v2_owned_pool_bucket_bytes((uint64_t)length);
         NmV2ResourceInfo info{};
@@ -39354,6 +39400,8 @@ static inline Class nm_v2_device_superclass(void) {
     const uintptr_t addr = (uintptr_t)pointer;
     const uint64_t pageBase = ((uint64_t)addr) & ~pageMask;
     const uint64_t headSlack = (uint64_t)addr - pageBase;
+    // Erhai accepts sub-page imports at halfword offsets; lengths remain byte-granular.
+    if ((addr & 1u) && nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) return nil;
     if ((uint64_t)length > UINT32_MAX - headSlack - pageMask) {
         return nil;
     }
@@ -41949,6 +41997,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     heap->_backendBox = st->_backendBox;
     heap->_res = info;
     heap->_desc = [descriptor copy];
+    if (heap->_desc.hazardTrackingMode == MTLHazardTrackingModeDefault)
+        heap->_desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     heap->_freeRanges.push_back({0ULL, info.size_bytes});
     heap->_usedBytes = 0ULL;
     return heap;
@@ -46397,9 +46447,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // Leaving back nil packs 0 (disabled) for back-face stencil while keeping front enabled.
         MTLStencilDescriptor *front = descriptor.frontFaceStencil;
         MTLStencilDescriptor *back = descriptor.backFaceStencil;
-        ds->_stencilEnable = (front != nil || back != nil) ? 1u : 0u;
         ds->_stencilFrontWord = nm_v2_pack_stencil_word(front);
         ds->_stencilBackWord = nm_v2_pack_stencil_word(back);
+        ds->_stencilEnable = (ds->_stencilFrontWord || ds->_stencilBackWord) ? 1u : 0u;
         ds->_stencilFrontReadMask = (uint8_t)(front ? (front.readMask & 0xFFu) : 0xFFu);
         ds->_stencilBackReadMask = (uint8_t)(back ? (back.readMask & 0xFFu) : 0xFFu);
         ds->_stencilFrontWriteMask = (uint8_t)(front ? (front.writeMask & 0xFFu) : 0x00u);

@@ -1493,6 +1493,11 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         uint64_t oq_offset = 0ULL;
         int32_t oq_slot_idx = -1;
         bool oq_hw_open = false;
+        // Draw barriers cannot order two overlapping primitives within one draw.
+        // A830 needs raster order for framebuffer reads even without UBWC flags.
+        bool needs_primitive_flush(bool reads_fb) const {
+            return pass_raster_order_feedback || (reads_fb && (CHIP >= A8XX || pass_has_ubwc_color));
+        }
         bool pass_has_ubwc_color = false;
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
@@ -2549,8 +2554,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             }
                         }
                         if (!record_only) {
-                            const bool want_flush =
-                                pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                            const bool want_flush = pstate.needs_primitive_flush(reads_fb);
                             if (want_flush != pstate.single_prim_flush_active) {
                                 const auto gras_sc = GRAS_SC_CNTL(
                                     CHIP,
@@ -2820,12 +2824,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     }
                 }
                 if (!record_only && !pstate.binning_only) {
-                    // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
-                    // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
-                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
-                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
-                    const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                    const bool want_flush = pstate.needs_primitive_flush(reads_fb);
                     if (want_flush != pstate.single_prim_flush_active) {
                         // A830 keeps FLUSH_PER_OVERLAP_AND_OVERWRITE, as validated on hardware.
                         const auto fb_prim_mode = (dst_writer.is_a750() || dst_writer.is_a8xx())
@@ -6959,12 +6958,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                 st = writer.emit_a750_bv_wait_for_br(false);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // Mesa Turnip tu_pipeline.cc:3823-3835: FLUSH_PER_OVERLAP_AND_OVERWRITE is
-                            // only needed in GMEM for explicit raster-order feedback (raster_order_group),
-                            // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
-                            // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
-                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            // GMEM replays a recorded body without SYSMEM's per-bind mode toggles.
+                            // Use the merged fetch mask, not barriers alone, to order A830 fetches.
+                            const bool gmem_fb_order = raster_order_feedback ||
+                                (CHIP >= A8XX && gmem_fb_fetch_mask != 0u);
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;

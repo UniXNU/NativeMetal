@@ -444,6 +444,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
     }
+    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
+        // IR3 budgets variable-size barrier kernels for the worst-case group.
+        // Metal exposes a per-PSO limit, so allow the full r0..r47 file instead
+        // of spilling to fit 16 waves. The no-SALU compiler only sees fixed 1x1x1.
+        const unsigned threads = (ctx->ir3->reg_size_vec4 / 48u) *
+            info->wave_granularity * info->threadsize_base;
+        ctx->ir3->max_variable_workgroup_size = threads;
+        ctx->ir3_safe->max_variable_workgroup_size = threads;
+    }
     glsl_type_singleton_init_or_ref();
 #endif
 

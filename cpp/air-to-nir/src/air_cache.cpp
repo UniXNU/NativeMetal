@@ -570,6 +570,8 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, NM_AIR_CABI_VERSION);
     put_u32(buf, chip_id);
     put_lstr(buf, nm_air_compiler_revision());
+    if (chip_id == NM_AIR_CHIP_ADRENO_830)
+        put_lstr(buf, "a830-barrier-occupancy-v1");
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
