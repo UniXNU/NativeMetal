@@ -4533,11 +4533,17 @@ impl CommandPlan {
                     let need_raster_order =
                         has_pass_flag(pass_flags, pass_id, PASS_FLAG_COLOR_FEEDBACK)
                             || (force_ds_ro && has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK));
+                    let pass_uses_writable_res = self
+                        .pass_use_resources
+                        .get(&pass_id)
+                        .map(|list| list.iter().any(|&(_, acc)| (acc & ACCESS_WRITE) != 0))
+                        .unwrap_or(false);
                     let begin_pass_flag_bits = if need_raster_order {
                         begin_pass_flags::RASTER_ORDER_FEEDBACK
                     } else {
                         0
-                    } | vis_flag_bit;
+                    } | vis_flag_bit
+                        | if pass_uses_writable_res { 4u64 } else { 0u64 };
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -4550,7 +4556,8 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        // inline_args[2]: bit 0 = raster-ordered feedback, bit 1 = visibility accumulate.
+                        // inline_args[2]: bit 0 = raster-ordered feedback, bit 1 = visibility accumulate,
+                        //                 bit 2 = pass_use_resources contains ACCESS_WRITE.
                         // inline_args[3..4]: visibilityResultBuffer GPU VA and size (0 when unused).
                         inline_args: [
                             u64::from(pass_id),

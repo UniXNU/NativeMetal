@@ -285,6 +285,11 @@ public:
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+    // Diagnostic-only zero-stage caller tag (0=other, 1=close_seg, 2=fence, 3=cmd_barrier, 4=present).
+    void set_diag_barrier_tag(uint8_t tag) { diag_barrier_tag_ = tag; }
+    // Conservative per-pass hint: false only when the emitter proves the active render pass has
+    // zero VS/FS SSBO/image/UAV/timestamp/visibility writes (resets to fail-safe true on pass boundaries).
+    void set_pass_has_shader_uav_write(bool has_write) { pass_has_shader_uav_write_ = has_write; }
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
@@ -401,9 +406,11 @@ private:
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
+    bool pass_has_shader_uav_write_ = true;
     PersistentComputeState compute_state_{};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
     uint32_t last_vs_sideband_cnt_ = 0u;
+    uint8_t diag_barrier_tag_ = 0u;
 };
 
 // Top-level batch emitter (Contract 2 -> Contract 3).

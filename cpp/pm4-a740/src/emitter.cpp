@@ -1988,6 +1988,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
+                dst_writer.set_diag_barrier_tag(2u);
                 return dst_writer.emit_a740_barrier(true, true, !record_only);
             }
             case NM_CMD_BARRIER: {
@@ -2003,6 +2004,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
+                    dst_writer.set_diag_barrier_tag(3u);
                     return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
                 }
                 // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
@@ -2011,6 +2013,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
+                dst_writer.set_diag_barrier_tag(3u);
                 return dst_writer.emit_a740_barrier(flush, inv, false);
             }
             default:
@@ -4526,6 +4529,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     uint32_t sys_fb_tex_count = 0u;
                     bool sys_fb_raster_order = raster_order_feedback;
                     bool sys_has_any_barrier = false;
+                    bool sys_pass_has_shader_uav_write = true;
                     {
                         uint32_t sys_end = hdr.command_count;
                         for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
@@ -4537,15 +4541,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                         if (sys_end < hdr.command_count) {
+                            bool has_uav_write =
+                                ((commands[ci].inline_args[2] & 4ULL) != 0ULL) || !cur_pass_oq.slots.empty();
                             bool sys_has_fb_fetch_barrier = false;
                             for (uint32_t j = ci + 1u; j < sys_end; ++j) {
-                                if (commands[j].opcode == NM_CMD_BARRIER) {
+                                const uint16_t op = commands[j].opcode;
+                                if (op == NM_CMD_BARRIER) {
                                     sys_has_any_barrier = true;
                                     if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
                                         sys_has_fb_fetch_barrier = true;
                                     }
                                 }
+                                if (!has_uav_write) {
+                                    if (op == NM_CMD_WRITE_TIMESTAMP) {
+                                        has_uav_write = true;
+                                    } else if (op != NM_CMD_BIND_RENDER_PIPELINE) {
+                                        for (const auto &rel : relocs_by_cmd[j]) {
+                                            if ((rel.access_flags & 2u) != 0u) {
+                                                has_uav_write = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                            sys_pass_has_shader_uav_write = has_uav_write;
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
@@ -4626,6 +4646,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);
                     if (st != NM_EMIT_OK) return st;
+                    writer.set_pass_has_shader_uav_write(sys_pass_has_shader_uav_write);
                     st = attach_cmd_refs();
                     if (st != NM_EMIT_OK) return st;
                     if (!cur_pass_oq.slots.empty() && !limits.skip_reloc_tables &&
@@ -7296,9 +7317,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                          NM_STAGE_COMPUTE,
                                                          NM_STAGE_ALL_COMMANDS, 4u);
                     } else {
+                        writer.set_diag_barrier_tag(3u);
                         st = writer.emit_a740_barrier_ex(flush, inv, flush || inv, src_stages, dst_stages, res_hints);
                     }
                 } else {
+                    writer.set_diag_barrier_tag(3u);
                     st = writer.emit_a740_barrier_ex(flush, inv, flush || inv, src_stages, dst_stages, res_hints);
                 }
                 if (st != NM_EMIT_OK) return st;
@@ -7368,6 +7391,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         break;
                     }
                 }
+                writer.set_diag_barrier_tag(2u);
                 st = writer.emit_a740_barrier(true, true, true);
                 if (st != NM_EMIT_OK) return st;
                 if (event_va != 0ULL) {
@@ -7435,6 +7459,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_pkt7(CP_WAIT_REG_MEM, wrm, 6);
                     if (st != NM_EMIT_OK) return st;
                 }
+                writer.set_diag_barrier_tag(2u);
                 st = writer.emit_a740_barrier(true, true, true);
                 if (st != NM_EMIT_OK) return st;
                 if (!writer.is_a840()) {
@@ -7449,6 +7474,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
+                writer.set_diag_barrier_tag(4u);
                 st = writer.emit_a740_barrier(true, false, true);
                 if (st != NM_EMIT_OK) return st;
                 break;

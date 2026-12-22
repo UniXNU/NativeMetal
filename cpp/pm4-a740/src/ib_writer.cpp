@@ -42,6 +42,9 @@ std::atomic<uint64_t> g_fs_d_noncs_src{0};
 std::atomic<uint64_t> g_fs_d_uche_clean{0};
 std::atomic<uint64_t> g_fs_d_uche_clean_zero{0};
 std::atomic<uint64_t> g_fs_d_uche_clean_cs_tex{0};
+// Zero-stage caller breakdown: 0=other, 1=close_seg, 2=fence, 3=cmd_barrier, 4=present.
+std::atomic<uint64_t> g_fs_d_zero_by_tag[5] = {};
+std::atomic<uint64_t> g_fs_d_uche_zero_by_tag[5] = {};
 } // namespace
 
 IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
@@ -226,6 +229,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
         // uncleaned dirty 256-byte cache lines from A2D blits / compute!).
         // Wave 11A: Clean-only (`invalidate_reads = false`) — nothing executes after segment end,
         // so emitting trailing CCU_INVALIDATE + CACHE_INVALIDATE7 here is strictly dead work.
+        set_diag_barrier_tag(1u);
         NmEmitStatus st = emit_a740_barrier(true, false, true);
         if (st != NM_EMIT_OK) return st;
     }
@@ -239,6 +243,7 @@ NmEmitStatus IbWriter::begin_pass(uint32_t pass_id, bool unsplittable) {
     }
     active_pass_id_ = pass_id;
     pass_unsplittable_ = unsplittable;
+    pass_has_shader_uav_write_ = true;
     return NM_EMIT_OK;
 }
 
@@ -248,6 +253,7 @@ NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
     }
     active_pass_id_ = 0;
     pass_unsplittable_ = false;
+    pass_has_shader_uav_write_ = true;
     return NM_EMIT_OK;
 }
 
@@ -921,7 +927,16 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
                 break;
             case CP_BLIT:
                 reset_barrier_state();
-                dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE;
+                // A2D 2D blits write through RB/CCU color (and A2D blit cache), not SP/UCHE storage images.
+                dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE;
+                break;
+            case CP_DRAW_INDX_OFFSET:
+            case CP_DRAW_INDIRECT_MULTI:
+                reset_barrier_state();
+                dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH;
+                if (pass_has_shader_uav_write_) {
+                    dirty_domains_ |= NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
+                }
                 break;
             case CP_EVENT_WRITE7: {
                 const uint32_t ev = (count > 0u && payload) ? (payload[0] & 0x3Fu) : 0x3Fu;
@@ -1148,7 +1163,9 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
         if (log_fast_sync_enabled()) {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu "
-                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu)\n",
+                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu) "
+                         "| zero_src(seg=%llu,fence=%llu,cmd=%llu,pres=%llu,oth=%llu) "
+                         "uche_z(seg=%llu,fence=%llu,cmd=%llu,pres=%llu,oth=%llu)\n",
                          static_cast<int>(::getpid()),
                          static_cast<unsigned long long>(b_idx),
                          static_cast<unsigned long long>(g_fs_cs_buf_only.load(std::memory_order_relaxed)),
@@ -1161,7 +1178,17 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
                          static_cast<unsigned long long>(g_fs_d_noncs_src.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean_zero.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[1].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[2].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[3].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[4].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[0].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[1].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[2].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[3].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[4].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[0].load(std::memory_order_relaxed)));
         } else {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu\n",
@@ -1291,10 +1318,13 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                                             uint32_t src_stages, uint32_t dst_stages,
                                             uint32_t resource_hints) {
     const bool fast_sync = !fast_sync_disabled();
+    const uint8_t diag_tag = (diag_barrier_tag_ < 5u) ? diag_barrier_tag_ : 0u;
+    diag_barrier_tag_ = 0u;
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (log_fast_sync_enabled()) {
         if (src_stages == 0u || dst_stages == 0u) {
             g_fs_d_zero_stg.fetch_add(1u, std::memory_order_relaxed);
+            g_fs_d_zero_by_tag[diag_tag].fetch_add(1u, std::memory_order_relaxed);
         } else if (src_stages == NM_STAGE_COMPUTE) {
             if ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) != 0u) {
                 g_fs_d_cs_nonsp.fetch_add(1u, std::memory_order_relaxed);
@@ -1311,7 +1341,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         if (log_fast_sync_enabled()) {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu "
-                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu)\n",
+                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu) "
+                         "| zero_src(seg=%llu,fence=%llu,cmd=%llu,pres=%llu,oth=%llu) "
+                         "uche_z(seg=%llu,fence=%llu,cmd=%llu,pres=%llu,oth=%llu)\n",
                          static_cast<int>(::getpid()),
                          static_cast<unsigned long long>(b_idx),
                          static_cast<unsigned long long>(g_fs_cs_buf_only.load(std::memory_order_relaxed)),
@@ -1324,7 +1356,17 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                          static_cast<unsigned long long>(g_fs_d_noncs_src.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean_zero.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[1].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[2].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[3].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[4].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_zero_by_tag[0].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[1].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[2].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[3].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[4].load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_uche_zero_by_tag[0].load(std::memory_order_relaxed)));
         } else {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu\n",
@@ -1656,6 +1698,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                 g_fs_d_uche_clean.fetch_add(1u, std::memory_order_relaxed);
                 if (src_stages == 0u || dst_stages == 0u) {
                     g_fs_d_uche_clean_zero.fetch_add(1u, std::memory_order_relaxed);
+                    g_fs_d_uche_zero_by_tag[diag_tag].fetch_add(1u, std::memory_order_relaxed);
                 } else if (src_stages == NM_STAGE_COMPUTE &&
                            ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u) &&
                            (resource_hints & 2u) == 0u && (resource_hints & 1u) != 0u) {
