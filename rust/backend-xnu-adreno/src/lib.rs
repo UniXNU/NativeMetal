@@ -494,6 +494,16 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Drains write-combined CPU stores to memory before the GPU reads them (full-system store DSB).
+#[inline]
+fn arm64_wc_drain_barrier() {
+    fence(Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -528,6 +538,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// preventing concurrent idle-sweep/purge calls from freeing the ring while in flight.
     pm4_ring_submit_pinned: bool,
     is_ws_process: bool,
+    /// Owned BOs' CPU views are write-combined (`XnuAdrenoTransport::owned_cpu_view_uncached`):
+    /// no `dc cvac` / `dc civac` around GPU use, only a store drain before submit.
+    owned_cpu_uncached: bool,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
     pub ib_pool_hits: u64,
@@ -689,6 +702,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+        // `NM_V2_OWNED_CPU_MAINT=1` keeps the per-use CPU cache maintenance on owned BOs anyway.
+        let owned_cpu_uncached = transport.owned_cpu_view_uncached()
+            && !matches!(std::env::var("NM_V2_OWNED_CPU_MAINT").as_deref(), Ok(v) if !v.is_empty() && v != "0");
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
             let ws = is_window_server_process();
@@ -730,6 +746,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pm4_ring_promoted: false,
             pm4_ring_submit_pinned: false,
             is_ws_process,
+            owned_cpu_uncached,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
             ib_pool_hits: 0,
@@ -1130,6 +1147,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn owned_is_coherent(&self) -> bool {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
+    }
+
+    /// Whether the CPU must clean (and invalidate) owned BOs around GPU use: they are neither
+    /// I/O coherent nor uncached for the CPU. On the direct A830 kext they are write-combined,
+    /// so a `dc cvac` sweep only costs time (a whole BO per GPU read in the compositor).
+    pub fn owned_needs_cpu_maint(&self) -> bool {
+        !self.owned_is_coherent() && !self.owned_cpu_uncached
     }
 
     fn is_compositor_exe_name(name: &str) -> bool {
@@ -1765,7 +1789,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::write_bytes(ptr.add(flag_len), 0, total_len - flag_len);
                 }
             }
-            if !self.owned_is_coherent() {
+            if self.owned_needs_cpu_maint() {
                 arm64_clean_dcache_range(ptr, total_len);
                 self.cpu_clean_count += 1;
             }
@@ -1837,7 +1861,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     flag_len,
                 );
             }
-            if !self.owned_is_coherent() {
+            if self.owned_needs_cpu_maint() {
                 arm64_clean_dcache_range(sub_ptr, flag_len);
                 self.cpu_clean_count += 1;
             }
@@ -2176,7 +2200,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         } else if !is_compressed && prep.req.layout == native_metal_schema::ImageLayout::Linear as u16 {
             eff_vis_flags |= visibility_flags::SCANOUT_COMPATIBLE;
         }
-        if !coherent {
+        if !coherent && !self.owned_cpu_uncached {
             eff_vis_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                 | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
         }
@@ -3080,6 +3104,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
             Vec::with_capacity(segments.len());
         let coherent = self.owned_is_coherent();
+        // IB bytes need a `dc cvac` sweep only on cached non-coherent BOs; write-combined ones a store drain.
+        let ib_cpu_maint = self.owned_needs_cpu_maint();
         let rollback_gen = self.address_space_generation;
 
         // Pre-validate every segment & IB2 patch layout BEFORE touching either the PM4 ring or IB pool.
@@ -3352,11 +3378,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
-                    arm64_release_store_barrier();
-                } else {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
+                } else if coherent {
+                    arm64_release_store_barrier();
+                } else {
+                    arm64_wc_drain_barrier();
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
             } else {
@@ -3540,10 +3568,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                 }
             }
-            if !coherent {
+            if ib_cpu_maint {
                 // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
                 arm64_clean_dcache_range(ptr, total_bytes);
                 self.cpu_clean_count += 1;
+            } else if !coherent {
+                arm64_wc_drain_barrier();
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
@@ -3833,6 +3863,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
             Vec::with_capacity(segments.len());
         let coherent = self.owned_is_coherent();
+        // IB bytes need a `dc cvac` sweep only on cached non-coherent BOs; write-combined ones a store drain.
+        let ib_cpu_maint = self.owned_needs_cpu_maint();
         let rollback_gen = self.address_space_generation;
 
         struct PreparedSeg {
@@ -4105,11 +4137,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
-                    arm64_release_store_barrier();
-                } else {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
+                } else if coherent {
+                    arm64_release_store_barrier();
+                } else {
+                    arm64_wc_drain_barrier();
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
                 self.pm4_ring_submit_pinned = true;
@@ -4289,9 +4323,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                     }
                 }
-                if !coherent {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(ptr, total_bytes);
                     self.cpu_clean_count += 1;
+                } else if !coherent {
+                    arm64_wc_drain_barrier();
                 }
                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                     handle,
@@ -5602,7 +5638,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
                     flags |= visibility_flags::SCANOUT_COMPATIBLE;
                 }
-                if !coherent {
+                if !coherent && !self.owned_cpu_uncached {
                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
                 }
@@ -6267,7 +6303,9 @@ mod tests {
         assert!(!backend.manifest_submit_active());
         assert!(!backend.has_memory_pressure().unwrap(), "GPU_PRIVATE must not read as MEMORY_PRESSURE");
 
-        // Owned BO: non-coherent, so the CPU cleans (dc cvac + dsb sy) before GPU use.
+        // Owned BO: not I/O coherent, but write-combined for the CPU on the direct kernel, so it
+        // carries no CPU maintenance flags and nothing sweeps it with `dc cvac` before GPU use.
+        assert!(!backend.owned_needs_cpu_maint());
         let req = ResourceAllocRequest {
             kind: ResourceKind::Buffer as u16,
             size_bytes: 8192,
@@ -6286,9 +6324,13 @@ mod tests {
             external_handle: None,
         };
         let owned = backend.allocate_or_import(&req).unwrap();
+        let maint = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+        assert_eq!(owned.visibility.capability_flags & maint, 0);
         backend.write_bo(owned.token, 0, b"A830").unwrap();
+        let cleans = backend.cpu_clean_count;
         backend.make_gpu_visible(owned.token).unwrap();
-        assert!(backend.cpu_clean_count >= 1);
+        assert_eq!(backend.cpu_clean_count, cleans);
         assert_eq!(&backend.read_bo(owned.token, 0, 4).unwrap(), b"A830");
 
         // Host import, then a scoped submit naming it: the 3872-byte scoped record is refused
@@ -6306,6 +6348,8 @@ mod tests {
                 ..req
             })
             .unwrap();
+        // Imported pages stay the owner's (cacheable), so they keep explicit maintenance.
+        assert_ne!(imp.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
         let nop_ib = [0x7010_0001u32, 0u32];
         let f1 = backend.submit_ibs_scoped(&[&nop_ib], &[(imp.token, true)], None, 1_000_000).unwrap();
         assert!(!backend.scoped_submit_supported);

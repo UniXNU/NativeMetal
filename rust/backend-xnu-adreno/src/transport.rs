@@ -183,6 +183,14 @@ pub trait XnuAdrenoTransport: Send {
         true
     }
 
+    /// Whether owned BOs' CPU views are uncached (write-combined): the CPU then holds none of
+    /// their lines, so they need no cache maintenance around GPU use, only a store drain before
+    /// submit. The direct `Sm8750Gpu` kext makes every user BO write-combined (the pages' pmap
+    /// attribute), and `IOConnectMapMemory64` with the default cache mode inherits it.
+    fn owned_cpu_view_uncached(&self) -> bool {
+        false
+    }
+
     /// Maps the read-only shared fence/status page (`NativeAdrenoStatusPageType = 'STAT'`) when
     /// advertised via `params_flags::STATUS_PAGE` (`M4.9 R2-1`).
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
@@ -730,6 +738,10 @@ pub mod iokit {
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
+        }
+
+        fn owned_cpu_view_uncached(&self) -> bool {
+            self.is_direct()
         }
 
         fn call_tunnel(
@@ -1788,6 +1800,10 @@ impl MockXnuTransport {
 }
 
 impl XnuAdrenoTransport for MockXnuTransport {
+    fn owned_cpu_view_uncached(&self) -> bool {
+        self.direct_abi
+    }
+
     fn call_tunnel(
         &mut self,
         abi_method: u32,

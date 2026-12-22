@@ -11944,7 +11944,8 @@ fn batch_commit_impl(
             )
         });
         let has_imported_views = !g.imported_view_ids.is_empty() && frozen.leases.may_have_imported();
-        let owned_coherent = g.backend.owned_is_coherent();
+        // Owned views need no CPU clean when owned BOs are I/O coherent or write-combined for the CPU.
+        let owned_coherent = !g.backend.owned_needs_cpu_maint();
         if has_managed || has_views {
             if fast_phase3 && !has_managed && owned_coherent {
                 if used_unlocked && !has_imported_views {
