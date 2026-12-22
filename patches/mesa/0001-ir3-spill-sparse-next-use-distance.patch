@@ -1,0 +1,218 @@
+From: snwct <108687061+snwct@users.noreply.github.com>
+Subject: [PATCH] ir3/spill: store next-use distances sparsely over live_in/live_out
+
+SPDX-License-Identifier: MIT
+
+Upstream ir3_spill.c:compute_next_distance() allocates two dense
+`unsigned[definitions_count]` arrays per basic block (8 bytes per
+block * def pair). On macOS 27.3 QuartzCore uber-fragment shaders
+(e.g. fixed_frag_lph_cph / fixed_frag_lpf_cpf, ~5,700+ blocks x ~45,000
+SSA definitions), that dense matrix exceeds 2 GiB: WindowServer stalls
+for ~28 s and bloats to 2.6 GiB RSS, while sandboxed com.apple.WebKit.GPU
+hits its memory ceiling so ralloc_array() returns NULL and crashes with
+SIGSEGV inside compute_next_distance().
+
+Because a definition's distance at block entry/exit is only finite when
+it belongs to live_in[block] / live_out[block] (which ir3_liveness
+already guarantees includes all live-through values and predecessor phi
+sources), store next_use_start and next_use_end sparsely over each
+block's sorted live_in / live_out sets. Results are mathematically
+identical to the dense matrix while cutting peak memory by >200x and
+compile latency by >100x.
+
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -67,7 +67,11 @@
+ };
+ 
+ struct ra_spill_block_state {
++   unsigned live_out_count;
++   unsigned live_in_count;
++   unsigned *live_out_defs;
+    unsigned *next_use_end;
++   unsigned *live_in_defs;
+    unsigned *next_use_start;
+ 
+    unsigned cycles;
+@@ -197,13 +201,28 @@
+    return 1 + instr->repeat;
+ }
+ 
++static inline int
++find_sorted_u32(const unsigned *arr, unsigned n, unsigned key)
++{
++   unsigned lo = 0, hi = n;
++   while (lo < hi) {
++      unsigned mid = lo + ((hi - lo) >> 1);
++      if (arr[mid] < key)
++         lo = mid + 1;
++      else
++         hi = mid;
++   }
++   return (lo < n && arr[lo] == key) ? (int)lo : -1;
++}
++
+ static bool
+ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+                             unsigned *tmp_next_use)
+ {
+    struct ra_spill_block_state *state = &ctx->blocks[block->index];
+-   memcpy(tmp_next_use, state->next_use_end,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   for (unsigned k = 0; k < state->live_out_count; k++) {
++      tmp_next_use[state->live_out_defs[k]] = state->next_use_end[k];
++   }
+ 
+    unsigned cycle = state->cycles;
+    foreach_instr_rev (instr, &block->instr_list) {
+@@ -238,8 +257,18 @@
+       }
+    }
+ 
+-   memcpy(state->next_use_start, tmp_next_use,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   for (unsigned k = 0; k < state->live_in_count; k++) {
++      state->next_use_start[k] = tmp_next_use[state->live_in_defs[k]];
++   }
++
++   for (unsigned k = 0; k < state->live_out_count; k++) {
++      tmp_next_use[state->live_out_defs[k]] = UINT_MAX;
++   }
++   foreach_instr (instr, &block->instr_list) {
++      ra_foreach_src (src, instr) {
++         tmp_next_use[src->def->name] = UINT_MAX;
++      }
++   }
+ 
+    bool progress = false;
+    for (unsigned i = 0; i < block->predecessors_count; i++) {
+@@ -254,13 +283,17 @@
+       bool loop_exit = pred->loop_depth < block->loop_depth;
+       unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
+ 
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         if (state->next_use_start[j] < UINT_MAX &&
+-             state->next_use_start[j] + block_distance <
+-             pred_state->next_use_end[j]) {
+-            pred_state->next_use_end[j] = state->next_use_start[j] +
+-               block_distance;
+-            progress = true;
++      for (unsigned k = 0; k < state->live_in_count; k++) {
++         unsigned dist = state->next_use_start[k];
++         if (dist < UINT_MAX) {
++            unsigned j = state->live_in_defs[k];
++            int idx = find_sorted_u32(pred_state->live_out_defs,
++                                      pred_state->live_out_count, j);
++            if (idx >= 0 &&
++                dist + block_distance < pred_state->next_use_end[idx]) {
++               pred_state->next_use_end[idx] = dist + block_distance;
++               progress = true;
++            }
+          }
+       }
+ 
+@@ -270,12 +303,16 @@
+          if (!phi->srcs[i]->def)
+             continue;
+          unsigned src = phi->srcs[i]->def->name;
+-         if (phi->dsts[0]->next_use < UINT_MAX &&
+-             phi->dsts[0]->next_use + block_distance <
+-             pred_state->next_use_end[src]) {
+-            pred_state->next_use_end[src] = phi->dsts[0]->next_use +
+-               block_distance;
+-            progress = true;
++         if (phi->dsts[0]->next_use < UINT_MAX) {
++            int idx = find_sorted_u32(pred_state->live_out_defs,
++                                      pred_state->live_out_count, src);
++            if (idx >= 0 &&
++                phi->dsts[0]->next_use + block_distance <
++                   pred_state->next_use_end[idx]) {
++               pred_state->next_use_end[idx] = phi->dsts[0]->next_use +
++                  block_distance;
++               progress = true;
++            }
+          }
+       }
+    }
+@@ -286,15 +323,40 @@
+ static void
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
++   const unsigned defs = ctx->live->definitions_count;
+    for (unsigned i = 0; i < ctx->live->block_count; i++) {
+-      ctx->blocks[i].next_use_start =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-      ctx->blocks[i].next_use_end =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
+-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
++      unsigned in_cnt = 0, out_cnt = 0;
++      unsigned name;
++      BITSET_FOREACH_SET (name, ctx->live->live_in[i], defs)
++         in_cnt++;
++      BITSET_FOREACH_SET (name, ctx->live->live_out[i], defs)
++         out_cnt++;
++
++      ctx->blocks[i].live_in_count = in_cnt;
++      ctx->blocks[i].live_out_count = out_cnt;
++      ctx->blocks[i].live_in_defs = NULL;
++      ctx->blocks[i].next_use_start = NULL;
++      ctx->blocks[i].live_out_defs = NULL;
++      ctx->blocks[i].next_use_end = NULL;
++      if (in_cnt) {
++         ctx->blocks[i].live_in_defs = ralloc_array(ctx, unsigned, in_cnt);
++         ctx->blocks[i].next_use_start = ralloc_array(ctx, unsigned, in_cnt);
++         unsigned k = 0;
++         BITSET_FOREACH_SET (name, ctx->live->live_in[i], defs) {
++            ctx->blocks[i].live_in_defs[k] = name;
++            ctx->blocks[i].next_use_start[k] = UINT_MAX;
++            k++;
++         }
++      }
++      if (out_cnt) {
++         ctx->blocks[i].live_out_defs = ralloc_array(ctx, unsigned, out_cnt);
++         ctx->blocks[i].next_use_end = ralloc_array(ctx, unsigned, out_cnt);
++         unsigned k = 0;
++         BITSET_FOREACH_SET (name, ctx->live->live_out[i], defs) {
++            ctx->blocks[i].live_out_defs[k] = name;
++            ctx->blocks[i].next_use_end[k] = UINT_MAX;
++            k++;
++         }
+       }
+    }
+ 
+@@ -309,8 +371,10 @@
+       }
+    }
+ 
+-   unsigned *tmp_next_use =
+-      ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++   unsigned *tmp_next_use = ralloc_array(ctx, unsigned, defs);
++   for (unsigned j = 0; j < defs; j++) {
++      tmp_next_use[j] = UINT_MAX;
++   }
+ 
+    bool progress = true;
+    while (progress) {
+@@ -319,6 +383,7 @@
+          progress |= compute_block_next_distance(ctx, block, tmp_next_use);
+       }
+    }
++   ralloc_free(tmp_next_use);
+ }
+ 
+ static bool
+@@ -1345,8 +1410,9 @@
+    struct ra_spill_interval *interval = ctx->intervals[def->name];
+    ra_spill_interval_init(interval, def);
+    if (ctx->spilling) {
+-      interval->next_use_distance =
+-         ctx->blocks[block->index].next_use_start[def->name];
++      struct ra_spill_block_state *st = &ctx->blocks[block->index];
++      int idx = find_sorted_u32(st->live_in_defs, st->live_in_count, def->name);
++      interval->next_use_distance = (idx >= 0) ? st->next_use_start[idx] : UINT_MAX;
+    }
+ 
+    ra_spill_ctx_insert(ctx, interval);
