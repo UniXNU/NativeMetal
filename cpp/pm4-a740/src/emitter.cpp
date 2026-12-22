@@ -2793,13 +2793,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 }
 #if NM_PM4_GEN8
-                            } else if (a830_fb_sysmem_enabled() &&
+                            } else if ((a830_fb_sysmem_enabled() ||
+                                        (a840_sysmem_first_mode() != 0u &&
+                                         (limits.chip_id == NM_ADRENO830_CHIP_ID ||
+                                          limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
+                                         plan.total_tiles > 1u &&
+                                         rp.color_count > 0u &&
+                                         rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                                         rp.colors[0].va != 0ULL &&
+                                         static_cast<uint64_t>(rp.render_width) * rp.render_height >= 2000000ULL)) &&
                                        limits.chip_id != NM_ADRENO840_CHIP_ID) {
                                 // A830 gen1 framebuffer-fetch pass (see a830_fb_sysmem_enabled above): replaying
-                                // every draw and WFI across every GMEM tile is where the black blocks track. The
-                                // sysmem path has the gen8 framebuffer-feedback drain, which cleans CCU colour and
-                                // blit and invalidates UCHE before each reading draw. The outer branch already
-                                // required can_fallback_to_sysmem(rp), so this is a legal sysmem pass.
+                                // every draw and WFI across every GMEM tile is where the black blocks track, and
+                                // for multi-tile >=2MP linear scanout passes (e.g. WindowServer 3392x2400 Liquid
+                                // Glass) GMEM pays 65 MB Load+Store per pass. The sysmem path has the gen8
+                                // framebuffer-feedback drain, which cleans CCU colour and blit and invalidates
+                                // UCHE before each reading draw. The outer branch already required
+                                // can_fallback_to_sysmem(rp), so this is a legal sysmem pass.
                                 rp.render_mode = NM_RENDER_MODE_SYSMEM;
 #endif
                             }
@@ -2812,7 +2822,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // raster-order feedback is carried by sys_fb_raster_order (SINGLE_PRIM_MODE) and the 0038 drain
                     // covers the reading draws; MSAA sysmem clears use the existing empty-body GMEM Clear+Store prepass.
                     if (rp.render_mode == NM_RENDER_MODE_GMEM &&
-                        a830_fb_sysmem_enabled() &&
+                        (a830_fb_sysmem_enabled() ||
+                         (a840_sysmem_first_mode() != 0u &&
+                          (limits.chip_id == NM_ADRENO830_CHIP_ID ||
+                           limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
+                          (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                          plan.total_tiles > 1u &&
+                          rp.color_count > 0u &&
+                          rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                          rp.colors[0].va != 0ULL &&
+                          static_cast<uint64_t>(rp.render_width) * rp.render_height >= 2000000ULL)) &&
                         limits.chip_id != NM_ADRENO840_CHIP_ID &&
                         (raster_order_feedback || (rp.sample_count ? rp.sample_count : 1u) != 1u) &&
                         can_fallback_to_sysmem(rp)) {

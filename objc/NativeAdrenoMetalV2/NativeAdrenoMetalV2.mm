@@ -3205,7 +3205,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
-    _a830ColorLayouts = nm_v2_is_window_server_proc() ? 0 : nm_v2_device_a830_color_layouts(_dev);
+    _a830ColorLayouts = nm_v2_device_a830_color_layouts(_dev);
     g_nmv2DescChipId.store(_devInfo.chip_id, std::memory_order_relaxed);
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
