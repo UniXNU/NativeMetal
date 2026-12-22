@@ -1773,7 +1773,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                                              const NmRenderPipelineLinkageExtPayload *link_ext,
                                              const NmRenderPipelineExt2Payload *ext2,
                                              bool emit_immutable,
-                                             bool emit_dynamic) {
+                                             bool emit_dynamic,
+                                             NmDynPipeRegCache *dyn_cache = nullptr,
+                                             bool rast_only = false) {
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -2420,7 +2422,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     //    MUST stay inline (`emit_dynamic`) so subsequent inline CP_LOAD_STATE6 constants/UBOs
     //    observe the new SP_*_CONST_CONFIG immediately and SP_UPDATE_CNTL(.gfx_bindless=0xFF)
     //    is never clobbered by a deferred SDS execution at draw time.
-    if (emit_dynamic) {
+    if (emit_dynamic && !rast_only) {
         const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
             {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
             {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
@@ -2605,6 +2607,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     if (emit_dynamic) {
         // 5b. Inline-only dynamic/shared pipeline registers (written by set_fs_prefetch, set_depth_bias,
         //     set_vertex_buffers, fill_mode, or S8-only late-Z override — NEVER in deferred SDS).
+        const bool use_dyn_cache =
+            (!emit_immutable && dyn_cache != nullptr && writer.is_a840() && !a840_keep_dyn_pipe_reload());
         const struct fd_reg_pair pipe_pkt4_dyn[] = {
             sp_init_tex,
             vpc_rast,
@@ -2615,24 +2619,57 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             rb_z_plane,
             gras_z_plane,
         };
-        for (const auto &r : pipe_pkt4_dyn) {
+        if (rast_only) {
+            if (!use_dyn_cache ||
+                !dyn_cache->matches_or_record(4u, gras_su.reg, static_cast<uint32_t>(gras_su.value))) {
+                st = writer.emit_reg32(gras_su);
+                if (st != NM_EMIT_OK) return st;
+            }
+            if (!use_dyn_cache ||
+                !dyn_cache->matches_or_record(5u, gras_cl.reg, static_cast<uint32_t>(gras_cl.value))) {
+                st = writer.emit_reg32(gras_cl);
+                if (st != NM_EMIT_OK) return st;
+            }
+            return NM_EMIT_OK;
+        }
+        for (uint32_t ri = 0u; ri < 8u; ++ri) {
+            const auto &r = pipe_pkt4_dyn[ri];
+            if (use_dyn_cache &&
+                dyn_cache->matches_or_record(ri, r.reg, static_cast<uint32_t>(r.value))) {
+                continue;
+            }
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
         if (writer.is_a840()) {
-            st = writer.emit_reg32_raw(GRAS_SU_STEREO_CNTL(A8XX, .dword = 0u));
-            if (st != NM_EMIT_OK) return st;
-            st = writer.emit_reg32_raw(GRAS_RAST_CNTL(A8XX, .mode = poly_mode));
-            if (st != NM_EMIT_OK) return st;
+            const auto stereo = GRAS_SU_STEREO_CNTL(A8XX, .dword = 0u);
+            if (!use_dyn_cache ||
+                !dyn_cache->matches_or_record(8u, stereo.reg, static_cast<uint32_t>(stereo.value))) {
+                st = writer.emit_reg32_raw(stereo);
+                if (st != NM_EMIT_OK) return st;
+            }
+            const auto rast = GRAS_RAST_CNTL(A8XX, .mode = poly_mode);
+            if (!use_dyn_cache ||
+                !dyn_cache->matches_or_record(9u, rast.reg, static_cast<uint32_t>(rast.value))) {
+                st = writer.emit_reg32_raw(rast);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
         if (!emit_immutable) {
             // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in SDS).
-            st = writer.emit_reg32(vfd0);
-            if (st != NM_EMIT_OK) return st;
-            if (writer.is_a840()) {
-                st = writer.emit_reg32_raw(PC_VS_INPUT_CNTL(
-                    A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt));
+            if (!use_dyn_cache ||
+                !dyn_cache->matches_or_record(10u, vfd0.reg, static_cast<uint32_t>(vfd0.value))) {
+                st = writer.emit_reg32(vfd0);
                 if (st != NM_EMIT_OK) return st;
+            }
+            if (writer.is_a840()) {
+                const auto pvic = PC_VS_INPUT_CNTL(
+                    A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt);
+                if (!use_dyn_cache ||
+                    !dyn_cache->matches_or_record(11u, pvic.reg, static_cast<uint32_t>(pvic.value))) {
+                    st = writer.emit_reg32_raw(pvic);
+                    if (st != NM_EMIT_OK) return st;
+                }
             }
         }
     }
@@ -2799,8 +2836,11 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2) {
-    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+    const NmRenderPipelineExt2Payload *ext2,
+    NmDynPipeRegCache *dyn_cache,
+    bool rast_only) {
+    return emit_render_pipeline_state_impl(
+        writer, pl, mrt_ext, link_ext, ext2, false, true, dyn_cache, rast_only);
 }
 
 namespace {
@@ -3900,6 +3940,14 @@ NmEmitStatus emit_graphics_constants_indirect(IbWriter &writer, uint32_t stage, 
 bool a840_keep_bindless_const_reload() {
     static const bool s_keep = []() {
         const char *e = std::getenv("NM_A840_KEEP_BINDLESS_CONST_RELOAD");
+        return (e != nullptr && e[0] != '\0' && e[0] != '0');
+    }();
+    return s_keep;
+}
+
+bool a840_keep_dyn_pipe_reload() {
+    static const bool s_keep = []() {
+        const char *e = std::getenv("NM_A840_KEEP_DYN_PIPE_RELOAD");
         return (e != nullptr && e[0] != '\0' && e[0] != '0');
     }();
     return s_keep;

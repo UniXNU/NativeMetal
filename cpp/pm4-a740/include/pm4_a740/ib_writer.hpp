@@ -521,11 +521,41 @@ NmEmitStatus emit_render_pipeline_state_immutable(
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+bool a840_keep_dyn_pipe_reload();
+
+// cpu_opt4: Per-pass single-register PKT4 diff cache for emit_render_pipeline_state_dynamic().
+// Skips unchanged inline-only dynamic pipeline registers across PSO switches on A840.
+struct NmDynPipeRegCache {
+    static constexpr uint32_t kMaxSlots = 12u;
+    uint16_t valid_mask = 0u;
+    uint32_t regs[kMaxSlots]{};
+    uint32_t vals[kMaxSlots]{};
+    void invalidate_all() { valid_mask = 0u; }
+    void invalidate_slot(uint32_t slot) {
+        if (slot < kMaxSlots) {
+            valid_mask &= static_cast<uint16_t>(~(1u << slot));
+        }
+    }
+    bool matches_or_record(uint32_t slot, uint32_t reg, uint32_t val) {
+        if (slot >= kMaxSlots) return false;
+        const uint16_t bit = static_cast<uint16_t>(1u << slot);
+        if ((valid_mask & bit) != 0u && regs[slot] == reg && vals[slot] == val) {
+            return true;
+        }
+        regs[slot] = reg;
+        vals[slot] = val;
+        valid_mask |= bit;
+        return false;
+    }
+};
+
 NmEmitStatus emit_render_pipeline_state_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
-    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+    const NmRenderPipelineExt2Payload *ext2 = nullptr,
+    NmDynPipeRegCache *dyn_cache = nullptr,
+    bool rast_only = false);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);

@@ -930,10 +930,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint32_t draw_idx = 0u;
         // Phase A intra-pass redundant state skip cache (zero heap allocations).
         bool last_pipe_valid = false;
+        bool last_pipe_rast_clobbered = false;
         uint32_t last_pipe_off = 0u;
         uint32_t last_pipe_len = 0u;
         uint64_t last_sds_va = 0ULL;
         uint32_t last_sds_dwords = 0u;
+        NmDynPipeRegCache dyn_pipe_cache{};
         bool last_vp_valid = false;
         uint32_t last_vp_off = 0u;
         uint32_t last_vp_len = 0u;
@@ -1225,7 +1227,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             const auto zmode = oq_on ? A6XX_LATE_Z : A6XX_EARLY_Z;
             NmEmitStatus zs = w.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
             if (zs != NM_EMIT_OK) return zs;
-            return w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = zmode));
+            zs = w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = zmode));
+            if (zs == NM_EMIT_OK) {
+                pstate.dyn_pipe_cache.invalidate_slot(6u);
+                pstate.dyn_pipe_cache.invalidate_slot(7u);
+            }
+            return zs;
         };
         auto ensure_oq_open_for_draw = [&](IbWriter &w) -> NmEmitStatus {
             if (pstate.oq_slot_idx < 0 || pstate.oq_hw_open || !pstate.oq_slots) return NM_EMIT_OK;
@@ -1271,12 +1278,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
                 const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
-                if (pstate.last_pipe_valid &&
+                const bool same_pipe =
+                    pstate.last_pipe_valid &&
                     c.payload_bytes == pstate.last_pipe_len &&
                     pstate.last_sds_va == sds_va &&
                     pstate.last_sds_dwords == sds_dwords &&
                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
-                                c.payload_bytes) == 0) {
+                                c.payload_bytes) == 0;
+                if (same_pipe && !pstate.last_pipe_rast_clobbered) {
                     if (!record_only) {
                         rs = attach_refs_for(idx);
                         if (rs != NM_EMIT_OK) return rs;
@@ -1333,12 +1342,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
+                if (same_pipe && pstate.last_pipe_rast_clobbered &&
+                    sds_va != 0ULL && !mask_unbound &&
+                    dst_writer.is_a840() && !a840_keep_dyn_pipe_reload()) {
+                    if (!record_only) {
+                        rs = dst_writer.ensure_budget(8u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                        if (rs != NM_EMIT_OK) return rs;
+                        rs = attach_refs_for(idx);
+                        if (rs != NM_EMIT_OK) return rs;
+                    }
+                    rs = emit_render_pipeline_state_dynamic(
+                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
+                        &pstate.dyn_pipe_cache, /*rast_only=*/true);
+                    if (rs != NM_EMIT_OK) return rs;
+                    pstate.cull_mode = rp_pl.cull_mode;
+                    pstate.front_cw = (rp_pl.front_facing_cw != 0u);
+                    pstate.last_pipe_rast_clobbered = false;
+                    pstate.last_dbias_valid = false;
+                    return NM_EMIT_OK;
+                }
                 if (sds_va != 0ULL && !mask_unbound) {
                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
-                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                    rs = emit_render_pipeline_state_dynamic(
+                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
+                        &pstate.dyn_pipe_cache, /*rast_only=*/false);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.last_sds_va = sds_va;
                     pstate.last_sds_dwords = sds_dwords;
@@ -1349,6 +1379,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         pstate.last_sds_va = 0ULL;
                         pstate.last_sds_dwords = 0u;
                     }
+                    pstate.dyn_pipe_cache.invalidate_all();
                     rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -1359,6 +1390,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
+                    pstate.dyn_pipe_cache.invalidate_slot(6u);
+                    pstate.dyn_pipe_cache.invalidate_slot(7u);
                 }
                 const auto valid_r = [](uint32_t r) { return r < 0xFCu; };
                 const uint32_t pipe_d_reg = mrt_ext_ptr ? mrt_ext_ptr->fs_depth_regid : 0xFCu;
@@ -1403,6 +1436,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
+                    pstate.dyn_pipe_cache.invalidate_slot(6u);
+                    pstate.dyn_pipe_cache.invalidate_slot(7u);
                 }
                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
@@ -1420,6 +1455,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
                 pstate.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
                 pstate.last_pipe_valid = true;
+                pstate.last_pipe_rast_clobbered = false;
                 pstate.last_pipe_off = c.payload_offset;
                 pstate.last_pipe_len = c.payload_bytes;
                 // emit_render_pipeline_state[_dynamic] overwrites GRAS_SU_CNTL, VFD_CNTL_0, and SP_PS_INITIAL_TEX_LOAD_CNTL.
@@ -1539,6 +1575,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_vi_valid = true;
                     pstate.last_vi_off = c.payload_offset;
                     pstate.last_vi_len = c.payload_bytes;
+                    pstate.dyn_pipe_cache.invalidate_slot(10u);
                 }
                 return rs;
             }
@@ -1616,7 +1653,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_dbias_a0 = c.inline_args[0];
                     pstate.last_dbias_a1 = c.inline_args[1];
                     pstate.last_dbias_a2 = c.inline_args[2];
-                    pstate.last_pipe_valid = false;
+                    pstate.dyn_pipe_cache.invalidate_slot(4u);
+                    pstate.dyn_pipe_cache.invalidate_slot(5u);
+                    if (dst_writer.is_a840() && !a840_keep_dyn_pipe_reload()) {
+                        pstate.last_pipe_rast_clobbered = true;
+                    } else {
+                        pstate.last_pipe_valid = false;
+                    }
                 }
                 return rs;
             }
@@ -1880,6 +1923,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_pf_valid = true;
                     pstate.last_pf_off = c.payload_offset;
                     pstate.last_pf_len = c.payload_bytes;
+                    pstate.dyn_pipe_cache.invalidate_slot(0u);
                 }
                 return rs;
             }
