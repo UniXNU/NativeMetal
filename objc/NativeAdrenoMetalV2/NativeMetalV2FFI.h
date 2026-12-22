@@ -103,7 +103,9 @@ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
+uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
@@ -231,6 +233,11 @@ int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, 
                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
                                       uint32_t width, uint32_t height);
+int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id,
+                                              uint32_t src_gen, uint16_t src_kind,
+                                              uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen,
+                                              uint16_t dst_kind, uint16_t dst_flags, uint32_t width,
+                                              uint32_t height, uint32_t rot_mode);
 int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
                                           uint32_t shader_gen, uint16_t shader_kind,
                                           uint16_t shader_flags, uint64_t shader_offset,

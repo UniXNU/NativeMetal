@@ -606,6 +606,7 @@ enum PlannedOp {
         dst: NmResourceToken,
         width: u32,
         height: u32,
+        rot_mode: u8,
     },
     BlitCopyBufferToTexture {
         src_buf: NmResourceToken,
@@ -3210,6 +3211,17 @@ impl CommandPlan {
         width: u32,
         height: u32,
     ) {
+        self.blit_copy_texture_rotated(src, dst, width, height, 0);
+    }
+
+    pub fn blit_copy_texture_rotated(
+        &mut self,
+        src: NmResourceToken,
+        dst: NmResourceToken,
+        width: u32,
+        height: u32,
+        rot_mode: u8,
+    ) {
         self.explicit_leases.add(src, ACCESS_READ);
         self.explicit_leases.add(dst, ACCESS_WRITE);
         self.ops.push(PlannedOp::BlitCopyTexture {
@@ -3217,6 +3229,7 @@ impl CommandPlan {
             dst,
             width,
             height,
+            rot_mode: rot_mode & 3,
         });
     }
 
@@ -8305,6 +8318,7 @@ impl CommandPlan {
                     dst,
                     width,
                     height,
+                    rot_mode,
                 } => {
                     let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
@@ -8312,12 +8326,17 @@ impl CommandPlan {
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
                     validate_ubwc_usage(&dst_desc, 1)?;
+                    let (dst_w, dst_h) = if rot_mode == 1 || rot_mode == 3 {
+                        (height, width)
+                    } else {
+                        (width, height)
+                    };
                     // Contract 7: A2D UBWC layout transitions derive flag-plane geometry from
                     // full surface dims; reject partial sub-rect copies on UBWC surfaces honestly.
                     if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
                         && (width != src_desc.width || height != src_desc.height))
                         || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                            && (width != dst_desc.width || height != dst_desc.height))
+                            && (dst_w != dst_desc.width || dst_h != dst_desc.height))
                     {
                         note_reject_detail(format!(
                             "BlitCopyTexture ubwc subrect copy={}x{} src=(lay={} {}x{} fmt={}) dst=(lay={} {}x{} fmt={})",
@@ -8341,7 +8360,7 @@ impl CommandPlan {
                         ensure_ubwc_flag_init(
                             dst,
                             false,
-                            width == dst_desc.width && height == dst_desc.height,
+                            dst_w == dst_desc.width && dst_h == dst_desc.height,
                             hazards,
                             &mut commands,
                             &mut resources,
@@ -8409,7 +8428,9 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BlitCopyTexture as u16,
-                        flags: base_flags,
+                        flags: base_flags
+                            | (u16::from(rot_mode & 3)
+                                << native_metal_schema::command_flags::BLIT_ROTATE_SHIFT),
                         pass_id: cur_pass_id,
                         resource_start: 0,
                         resource_count: 0,

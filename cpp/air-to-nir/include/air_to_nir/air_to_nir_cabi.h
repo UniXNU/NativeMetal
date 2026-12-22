@@ -607,9 +607,18 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
                                                     NmAirInspectedArgBuf *out_argbuf);
 void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 
+/* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
+ * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while
+ * ir3_compiler->shader_count is atomic and glsl_type singleton tables are mutex-guarded).
+ * Callers must keep `compiler` alive until all in-flight nm_air_compile() calls have returned. */
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
+
+/* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
+ * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */
+NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
+                                NmAirCompiledShader *dst);
 
 void        nm_air_shader_free(NmAirCompiledShader *shader);
 
