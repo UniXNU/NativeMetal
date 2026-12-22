@@ -7935,20 +7935,30 @@ nmv2_ios_root_unlocked:
     for (size_t i = 0; i < _inFlightDirectLeases.size(); ++i) {
         if (_inFlightDirectLeases[i].leaseId == leaseId) {
             if (!fenceRetired) {
-                // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
-                // ranges against future shadow imports/uploads/writebacks until device teardown!
-                const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
-                                       !_inFlightDirectLeases[i].readRanges.empty();
-                for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
-                    _faultedDirectRanges.push_back(wr);
-                }
-                for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
-                    _faultedDirectRanges.push_back(rr);
-                }
-                if (hadRanges && _backendBox) {
-                    os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
-                    _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
-                    os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
+                if (nm_v2_is_window_server_proc()) {
+                    // WindowServer never tears down its MTLDevice and reuses its display scanout
+                    // IOSurfaces on every frame. Permanently quarantining those ranges after a
+                    // cross-process GPU recovery traps WindowServer in a 120 Hz "Flushing display
+                    // space to aid GPU restart recovery" flicker loop until reboot. The kernel has
+                    // already reset/retired the old GPU ring on recovery, so release the lease cleanly.
+                    nm_v2_oslog_err("WindowServer direct lease %llu ended without fence retire; skipping permanent range quarantine",
+                                    (unsigned long long)leaseId);
+                } else {
+                    // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
+                    // ranges against future shadow imports/uploads/writebacks until device teardown!
+                    const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
+                                           !_inFlightDirectLeases[i].readRanges.empty();
+                    for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
+                        _faultedDirectRanges.push_back(wr);
+                    }
+                    for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
+                        _faultedDirectRanges.push_back(rr);
+                    }
+                    if (hadRanges && _backendBox) {
+                        os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
+                        _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
+                        os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
+                    }
                 }
             }
             if (fenceRetired && _directLeasePool.size() < 16u &&
