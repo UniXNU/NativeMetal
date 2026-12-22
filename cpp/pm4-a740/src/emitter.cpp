@@ -130,9 +130,9 @@ NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
     }
     const uint32_t slot = t_prof.next_slot++;
     const uint64_t dst_va = t_prof.ts_bo_va + static_cast<uint64_t>(slot) * 8ULL;
-    NmEmitStatus st = writer.ensure_budget(6u, 0u, 0u, 0u);
+    NmEmitStatus st = writer.ensure_budget(5u + writer.counter_barrier_dwords(), 0u, 0u, 0u);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = writer.emit_counter_barrier();
     if (st != NM_EMIT_OK) return st;
     const auto r2m0 = CP_REG_TO_MEM_0(
         .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
@@ -7304,10 +7304,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (dst_va == 0 || (dst_va & 7u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
+                const uint32_t ts_cb_dw = writer.is_a840() ? writer.counter_barrier_dwords() : 0u;
+                st = writer.ensure_budget(6u + ts_cb_dw, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
+                if (writer.is_a840()) {
+                    st = writer.emit_counter_barrier();
+                    if (st != NM_EMIT_OK) return st;
+                }
 
                 const auto r2m0 = CP_REG_TO_MEM_0(
                     .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,

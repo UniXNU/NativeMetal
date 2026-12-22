@@ -314,6 +314,19 @@ public:
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
     [[nodiscard]] bool is_a840() const { return NM_IS_ADRENO840_CHIP_ID(limits_.chip_id); }
+    // Turnip emit_counter_barrier<CHIP> (PR #93 7abe7c47): WFI before CP reads a GPU counter
+    // (CP_ALWAYS_ON_COUNTER) or ZPASS_DONE accumulators; A8XX also requires CP_BARRIER(1) (opcode 0x59).
+    [[nodiscard]] uint32_t counter_barrier_dwords() const {
+        return is_a840() ? 3u : 1u;
+    }
+    NmEmitStatus emit_counter_barrier() {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st == NM_EMIT_OK && is_a840()) {
+            const uint32_t one = 1u;
+            st = emit_pkt7(CP_BARRIER, &one, 1);
+        }
+        return st;
+    }
     void set_vs_sideband_cnt(uint32_t cnt) { last_vs_sideband_cnt_ = cnt; }
     [[nodiscard]] uint32_t vs_sideband_cnt() const { return last_vs_sideband_cnt_; }
 
