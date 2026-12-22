@@ -12659,6 +12659,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    uint32_t max_waves = v->info.max_waves;
+    const bool variable_barrier = chip_id == NM_AIR_CHIP_ADRENO_830 &&
+        entry.stage == AirStage::Compute && v->local_size_variable &&
+        (v->has_barrier || v->shader->nir->info.uses_control_barrier);
+    if (variable_barrier) {
+        // All waves must be resident together. Round the final variant's
+        // register and branch-stack limit down to whole allocation units.
+        max_waves -= max_waves % compiler->info->wave_granularity;
+        if (!max_waves) {
+            ir3_shader_destroy(shader);
+            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.error_detail = "invalid barrier wave occupancy";
+            return res;
+        }
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -12687,7 +12703,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.max_waves = max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
@@ -12722,7 +12738,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
-    if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (entry.stage == AirStage::Compute && (v->has_barrier || variable_barrier))
+        refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image)      refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
     if (entry.stage == AirStage::Compute) {
         refl.flags |= (ubo_div_refl.flags & (NM_AIR_REFL_CS_WGS_IDIV | NM_AIR_REFL_CS_WGS_LOOP));

@@ -33206,6 +33206,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
+    const auto exceedsBarrierLimit = [&](NMV2ComputePipelineState *pipe) {
+        if (!pipe->_hasBarrier) return false;
+        const MTLSize t = threadsPerThreadgroup;
+        return !t.width || !t.height || !t.depth || t.width > 1024 || t.height > 1024 ||
+               t.depth > 64 || t.width * t.height * t.depth > pipe.maxTotalThreadsPerThreadgroup;
+    };
+    if (exceedsBarrierLimit(origPipe)) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds barrier residency limit");
+        }
+        return;
+    }
     uint32_t largeBufMask = 0u;
     if (origPipe->_hasAirCompiled && origPipe->_function) {
         const uint32_t openClShiftSpec = origPipe->_isOpenCL ? 3u : 0u;
@@ -33421,6 +33433,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
         }
+    }
+    // Specialization can increase the register footprint and reduce resident waves.
+    if (activePipe != origPipe && exceedsBarrierLimit(activePipe)) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds specialized barrier residency limit");
+        }
+        return;
     }
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
