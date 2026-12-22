@@ -29824,10 +29824,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     NmV2DrawBundle bnd{};
-    NmV2RenderPipelineDesc pipeDesc{};
-    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
-    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
-    uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+    // Only written when the matching dirty flag is set; every active entry is populated before
+    // passing to nm_v2_draw_bundle, so skip ~3.5 KiB of unconditional per-draw stack zeroing.
+    NmV2RenderPipelineDesc pipeDesc;
+    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
+    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
+    uint64_t vbSizes[kNMV2MaxVertexBindings];
     NMV2BindlessRefStorage *blRefs = nullptr;
     if (__builtin_expect(!_ownsSlots, 1)) {
         blRefs = _cmdBuf->_cbBlRefs;
