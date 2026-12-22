@@ -2379,6 +2379,24 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
     return clamped;
 }
 
+static inline CFStringRef nm_v2_ubwc_inplace_tag_key(uint32_t chipId) {
+    const NmGpuProfile *prof = nm_gpu_profile_for_chip(chipId);
+    if (prof && prof->gpu_gen == NM_GPU_GEN_A8XX) {
+        return CFSTR("Sm8750Ubwc5");
+    }
+    return CFSTR("Opd2404Ubwc4");
+}
+
+static inline BOOL nm_v2_is_native_scanout_geom(uint32_t chipId, NSUInteger width,
+                                                NSUInteger height, size_t bpr) {
+    if (chipId == NM_ADRENO830_CHIP_ID) {
+        return width == NM_ADRENO830_SCANOUT_WIDTH &&
+               height == NM_ADRENO830_SCANOUT_HEIGHT &&
+               bpr == NM_ADRENO830_SCANOUT_STRIDE_BYTES;
+    }
+    return width == 3000u && (height == 2120u || height == 2030u) && bpr == 12032u;
+}
+
 static inline int nm_v2_dpu_ubwc_scanout_mode_for_chip(uint32_t chipId, NmV2Device *dev) {
     if (!nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT)) {
         return 0;
@@ -10992,10 +11010,12 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _xr10FP16; // Set only by the private allocator or a verified scanout import.
     MTLPixelFormat _pvrtcRequestedFormat;
     BOOL _wsUbwcCandidate;
+    BOOL _a830InPlaceUbwcEligible;
     BOOL _nonNativeScanout;
     std::atomic<bool> _submittedDrawable;
     uint8_t _wsUbwcProbeAttempts;
     uint64_t _wsUbwcLastCbKey;
+    uint64_t _a830UbwcLastCbKey;
     NMV2IoSurfaceRoot *_retiredWsLinearRoot;
     NmV2ResourceInfo _retiredWsLinearRes;
 }
@@ -17216,6 +17236,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
+    view->_a830InPlaceUbwcEligible = _a830InPlaceUbwcEligible;
 
     uint8_t childSwiz[4]{};
     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
@@ -17293,6 +17314,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
+    view->_a830InPlaceUbwcEligible = _a830InPlaceUbwcEligible;
     memcpy(view->_swizzle, _swizzle, sizeof(view->_swizzle));
     return view;
 }
@@ -29446,6 +29468,144 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     }
 }
 
+// Live A830 in-place UBWC 5.0 <-> Linear scanout mode sync on cached WindowServer '&BGA'
+// swapchain textures when machdep.sm8750_dpu_ubwc_scanout is toggled at runtime (0 <-> 2).
+// Fast path (no toggle) is a single cached atomic check (~3 ns) with zero locks.
+static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
+                                              NMV2Texture *tex,
+                                              MTLLoadAction loadAction) {
+    if (!cb || cb->_inRenderPass || !tex || !tex->_a830InPlaceUbwcEligible) return;
+    NMV2Texture *baseTex = tex;
+    while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+    NMV2DeviceState *st = nm_v2_state(baseTex->_device);
+    if (!st || !st->_dev || !baseTex->_desc || !baseTex->_iosurface || !baseTex->_iosurfaceRoot) return;
+    const uint32_t chipId = nm_v2_state_chip_id(st);
+    const BOOL wantUbwc = (nm_v2_dpu_ubwc_scanout_mode_for_chip(chipId, st->_dev) >= 2);
+    const uint16_t wantLayout = wantUbwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+    if (baseTex->_layout == wantLayout) {
+        if (tex->_layout != wantLayout) {
+            tex->_layout = wantLayout;
+            tex->_cachedA740DescState.store(0u, std::memory_order_release);
+        }
+        return;
+    }
+    static NMV2Lock sA830UbwcSyncLock;
+    NMV2_LOCK_RAW(sA830UbwcSyncLock) {
+        if (baseTex->_layout == wantLayout) {
+            if (tex->_layout != wantLayout) {
+                tex->_layout = wantLayout;
+                tex->_cachedA740DescState.store(0u, std::memory_order_release);
+            }
+            return;
+        }
+        // Only transition on the first render pass referencing baseTex in a command buffer.
+        const uint64_t cbKey = (uint64_t)(uintptr_t)cb;
+        if (cbKey != 0ULL && baseTex->_a830UbwcLastCbKey == cbKey) return;
+        baseTex->_a830UbwcLastCbKey = cbKey;
+
+        const uint16_t baseFmt = baseTex->_nmPixelFormat
+            ? baseTex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)baseTex->_desc.pixelFormat);
+        const uint32_t w = (uint32_t)baseTex->_desc.width;
+        const uint32_t h = (uint32_t)baseTex->_desc.height;
+        NmA740Ubwc4Layout ubwcLayout{};
+        if (nm_compute_ubwc_layout_for_chip(chipId, w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK) {
+            return;
+        }
+
+        NMV2IoSurfaceRoot *root = baseTex->_iosurfaceRoot;
+        (void)nm_v2_resource_wait_idle(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                       root->_res.token_kind, root->_res.token_flags,
+                                       2000ULL * 1000ULL * 1000ULL);
+
+        // Preserve prior pixels when a live toggle arrives on a partial-damage MTLLoadActionLoad pass.
+        // Always submit save/restore blits on the device's internal upload queue (NEVER on cb->_queue,
+        // because cb is uncommitted on that serial queue and waitUntilCompleted would self-deadlock).
+        id<MTLCommandQueue> syncQueue =
+            (loadAction == MTLLoadActionLoad && baseTex->_device)
+                ? [st _internalUploadQueueForDevice:baseTex->_device]
+                : nil;
+        id<MTLTexture> scratchTex = nil;
+        if (syncQueue) {
+            MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:baseTex->_desc.pixelFormat
+                                                                                          width:w
+                                                                                         height:h
+                                                                                      mipmapped:NO];
+            sd.storageMode = MTLStorageModePrivate;
+            sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            scratchTex = [baseTex->_device newTextureWithDescriptor:sd];
+            if (scratchTex) {
+                id<MTLCommandBuffer> saveCb = [syncQueue commandBuffer];
+                id<MTLBlitCommandEncoder> saveEnc = [saveCb blitCommandEncoder];
+                if (saveEnc) {
+                    [saveEnc copyFromTexture:baseTex
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(w, h, 1)
+                                   toTexture:scratchTex
+                            destinationSlice:0
+                            destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [saveEnc endEncoding];
+                    [saveCb commit];
+                    [saveCb waitUntilCompleted];
+                } else {
+                    scratchTex = nil;
+                }
+            }
+        }
+
+        const int32_t rebindRc = nm_v2_resource_rebind_scanout_layout(
+            st->_dev, root->_res.token_id, root->_res.token_generation,
+            root->_res.token_kind, root->_res.token_flags, wantLayout);
+        if (rebindRc != NM_V2_OK) {
+            return;
+        }
+
+        if (wantUbwc) {
+            if (IOSurfaceLock(baseTex->_iosurface, 0, nullptr) == kIOReturnSuccess) {
+                void *initBase = IOSurfaceGetBaseAddress(baseTex->_iosurface);
+                const size_t initAlloc = IOSurfaceGetAllocSize(baseTex->_iosurface);
+                if (initBase && ubwcLayout.flag_total_bytes <= (uint64_t)initAlloc) {
+                    memset(initBase, 0x1F, (size_t)ubwcLayout.flag_total_bytes);
+                }
+                IOSurfaceUnlock(baseTex->_iosurface, 0, nullptr);
+            }
+            IOSurfaceSetValue(baseTex->_iosurface, nm_v2_ubwc_inplace_tag_key(chipId), kCFBooleanTrue);
+        } else {
+            IOSurfaceRemoveValue(baseTex->_iosurface, nm_v2_ubwc_inplace_tag_key(chipId));
+        }
+
+        root->_isUbwc4 = wantUbwc;
+        baseTex->_layout = wantLayout;
+        baseTex->_bytesPerImage = wantUbwc
+            ? (NSUInteger)ubwcLayout.total_bo_bytes
+            : (NSUInteger)((uint64_t)baseTex->_bytesPerRow * (uint64_t)h);
+        baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
+        tex->_layout = wantLayout;
+        tex->_cachedA740DescState.store(0u, std::memory_order_release);
+
+        if (scratchTex && syncQueue) {
+            id<MTLCommandBuffer> restoreCb = [syncQueue commandBuffer];
+            id<MTLBlitCommandEncoder> restoreEnc = [restoreCb blitCommandEncoder];
+            if (restoreEnc) {
+                [restoreEnc copyFromTexture:scratchTex
+                                sourceSlice:0
+                                sourceLevel:0
+                               sourceOrigin:MTLOriginMake(0, 0, 0)
+                                 sourceSize:MTLSizeMake(w, h, 1)
+                                  toTexture:baseTex
+                           destinationSlice:0
+                           destinationLevel:0
+                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [restoreEnc endEncoding];
+                [restoreCb commit];
+                [restoreCb waitUntilCompleted];
+            }
+        }
+    }
+}
+
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     NM_CPUPROF_SCOPE(kNmProfRenderEnc);
     if (!desc || !_batch) {
@@ -29545,6 +29705,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
+        if (__builtin_expect(i == 0u && tex->_a830InPlaceUbwcEligible && att.level == 0u && att.slice == 0u, 0)) {
+            nm_v2_sync_a830_inplace_ubwc_mode(self, tex, att.loadAction);
+        }
         if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
             NMV2Texture *baseTex = tex;
             while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
@@ -42202,8 +42365,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
         //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
         const uint32_t iosChipId = nm_v2_state_chip_id(st);
-        const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
-        const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
+        const NmGpuProfile *iosChipProf = nm_gpu_profile_for_chip(iosChipId);
+        const BOOL isA8xx = (iosChipProf != nullptr && iosChipProf->gpu_gen == NM_GPU_GEN_A8XX);
+        const CFStringRef ubwcInPlaceKey = nm_v2_ubwc_inplace_tag_key(iosChipId);
+        const BOOL nativeSize = nm_v2_is_native_scanout_geom(iosChipId, desc.width, desc.height, bpr);
+        const BOOL ubwcScanoutSizeOk = isA8xx
+            ? nativeSize
+            : (nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20)));
         const BOOL geomUbwcScanoutEligible =
             (nm_v2_chip_has_feature(iosChipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) &&
              ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
@@ -42213,6 +42381,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         BOOL wantUbwc4 = NO;
         BOOL didTagUbwc4 = NO;
         BOOL wsUbwcDeferCandidate = NO;
+        BOOL a830InPlaceEligible = NO;
         NmA740Ubwc4Layout ubwcScanoutLayout{};
         NMV2PhysRange effP0PhysRange = p0PhysRange;
         int32_t rootRc = NM_V2_OK;
@@ -42230,13 +42399,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
             const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode_for_chip(iosChipId, st->_dev);
             const BOOL isWs = nm_v2_is_window_server_proc();
-            const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
-                                       surfFourCC == 0x42475241u /* 'BGRA' */);
+            const BOOL ubwcFourCCOk = isA8xx
+                ? (surfFourCC == 0x26424741u /* '&BGA' */)
+                : (surfFourCC == 0x26424741u /* '&BGA' */ ||
+                   surfFourCC == 0x42475241u /* 'BGRA' */);
             const BOOL producerEligible =
                 !wantRo && !nm_v2_is_replayd_proc() &&
 #if TARGET_OS_IPHONE
                 isWs &&
 #endif
+                (!isA8xx || isWs) &&
                 (desc.usage == MTLTextureUsageUnknown ||
                  (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) &&
                 ubwcFourCCOk &&
@@ -42245,10 +42417,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 (pitchMatchesInPlace &&
                  totalPinBytes >= ubwcScanoutLayout.total_bo_bytes &&
                  (uint64_t)allocSize >= ubwcScanoutLayout.total_bo_bytes);
+            a830InPlaceEligible =
+                (isA8xx && !wantRo && isWs && nativeSize && fitsInPlace &&
+                 surfFourCC == 0x26424741u &&
+                 (desc.usage == MTLTextureUsageUnknown ||
+                  (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0));
             dbgProdElig = producerEligible;
             dbgFitsInPlace = fitsInPlace;
 
-            // 1. Reuse existing paired WC UBWC4 companion (both producer frames 2..N and RO consumers).
+            // 1. Reuse existing paired WC UBWC4 companion (A7XX only; A830 3392x2400 '&BGA' fits in-place).
             // v437: Consult `_liveIoSurfaceRoots` first for RO consumers so already-cached window/
             // swapchain IOSurfaces skip `IOSurfaceCopyValue` IOKit IPC traps completely!
             BOOL ubwcHintKnown = NO;
@@ -42262,8 +42439,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                          outCompanionId:&ubwcHintCompId];
             }
             const BOOL skipCopyVal = ubwcHintKnown && (ubwcHintCompId != 0u || ubwcHintIsUbwc4);
-            uint32_t pairedCompId = skipCopyVal ? ubwcHintCompId : 0u;
-            if (!skipCopyVal) {
+            uint32_t pairedCompId = (!isA8xx && skipCopyVal) ? ubwcHintCompId : 0u;
+            if (!isA8xx && !skipCopyVal) {
                 CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
                 if (compIdVal) {
                     int64_t tmpId = 0;
@@ -42275,7 +42452,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     CFRelease(compIdVal);
                 }
             }
-            if (pairedCompId != 0u && (wantRo || ubwcMode > 0)) {
+            if (!isA8xx && pairedCompId != 0u && (wantRo || ubwcMode > 0)) {
                 dbgPairedId = pairedCompId;
                 IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
                 if (!compSurf) {
@@ -42318,47 +42495,39 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
                 }
                 if (compSurf) CFRelease(compSurf);
-            } else if (pairedCompId != 0u && !wantRo) {
+            } else if (!isA8xx && pairedCompId != 0u && !wantRo) {
                 IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
             }
 
-            // Check existing in-place UBWC4 tag before running any WindowServer DPU-slot probe.
+            // Check existing in-place UBWC tag before running any WindowServer DPU-slot probe.
             BOOL alreadyTaggedInPlace = NO;
             if (!root && fitsInPlace) {
                 if (skipCopyVal && ubwcHintCompId == 0u) {
                     alreadyTaggedInPlace = ubwcHintIsUbwc4;
                 } else {
-                    CFTypeRef taggedVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Ubwc4"));
+                    CFTypeRef taggedVal = IOSurfaceCopyValue(iosurface, ubwcInPlaceKey);
                     alreadyTaggedInPlace = (taggedVal == kCFBooleanTrue);
                     if (taggedVal) CFRelease(taggedVal);
                 }
-                if (alreadyTaggedInPlace && (wantRo || ubwcMode > 0)) {
+                if (alreadyTaggedInPlace && (wantRo || ubwcMode >= (isA8xx ? 2 : 1))) {
                     wantUbwc4 = YES;
                 } else if (alreadyTaggedInPlace && !wantRo) {
-                    IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+                    IOSurfaceRemoveValue(iosurface, ubwcInPlaceKey);
                     alreadyTaggedInPlace = NO;
                 }
             }
 
             // v353: Inside WindowServer:
-            // - '&BGA' (0x26424741, 26,312,704 B, fitsInPlace) is exclusively WindowServer's
-            //   display swapchain format (never allocated by screencapture/ScreenCaptureKit), so
-            //   promote it in-place on Frame 1 before any partial-damage MTLLoadActionLoad passes.
-            // - 'BGRA' (0x42475241, 25,509,888 B, !fitsInPlace) is shared by WindowServer's
-            //   fullscreen swapchain and screencapture/ScreenCaptureKit targets; gate on SM8650
-            //   DPU directSlots[] confirmation ("DPUQ"), deferring Frame 1 via _wsUbwcCandidate
-            //   so cached swapchain NMV2Textures hot-promote cleanly on Frame 2 while capture
-            //   targets remain 100% linear and CPU-readable.
+            // - '&BGA' (0x26424741, fitsInPlace) is exclusively WindowServer's display swapchain
+            //   format (never allocated by screencapture/ScreenCaptureKit), so promote it in-place
+            //   on Frame 1 before any partial-damage MTLLoadActionLoad passes.
+            // - On A7XX, 'BGRA' (0x42475241, !fitsInPlace) gates on DPU directSlots[] confirmation
+            //   ("DPUQ") via companion BOs. On A8XX, '&BGA' fits in-place so companion/DPUQ is skipped.
             BOOL wsDpuConfirmed = nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u));
-            if (!nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2) {
-                // Non-OPD2404 display panels (e.g. 3048x2032) and scaled drawables defer
-                // until a positive DPUQ kernel slot lookup confirms the surface is live
-                // on DPU directSlots[]. Never repurpose the original allocation in place.
+            if (!isA8xx && !nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2) {
                 wsUbwcDeferCandidate = YES;
             }
-            if (nativeSize && !root && !wantUbwc4 && producerEligible && isWs && !wsDpuConfirmed) {
-                // The slot lookup is metadata only. Mapping one page in
-                // the GPU VM would alias a later full-size drawable import.
+            if (!isA8xx && nativeSize && !root && !wantUbwc4 && producerEligible && isWs && !wsDpuConfirmed) {
                 dbgLinkRc = nm_v2_link_scanout_address(
                     st->_dev, pageAlignedBase, 0, 0, 0, 0, 0, 0, 0, 0);
                 wsDpuConfirmed = (dbgLinkRc == NM_V2_OK);
@@ -42371,8 +42540,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 }
             }
 
-            // 2. First-time producer creation of WC UBWC4 companion when original IOSurface is tight.
-            if (!root && producerEligible && wsDpuConfirmed && !fitsInPlace) {
+            // 2. First-time producer creation of WC UBWC4 companion when original IOSurface is tight (A7XX only).
+            if (!isA8xx && !root && producerEligible && wsDpuConfirmed && !fitsInPlace) {
                 NSDictionary *compProps = @{
                     (__bridge NSString *)kIOSurfaceWidth: @(desc.width),
                     (__bridge NSString *)kIOSurfaceHeight: @(desc.height),
@@ -42445,7 +42614,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 }
             }
 
-            // 3. First-time in-place UBWC4 tagging when the caller's IOSurface already fits UBWC4 natively.
+            // 3. First-time in-place UBWC tagging when the caller's IOSurface already fits UBWC natively.
             if (!root && !wantUbwc4 && fitsInPlace && producerEligible && wsDpuConfirmed) {
                 if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
                     void *initBase = IOSurfaceGetBaseAddress(iosurface);
@@ -42454,7 +42623,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     }
                     IOSurfaceUnlock(iosurface, 0, nullptr);
                 }
-                IOSurfaceSetValue(iosurface, CFSTR("Opd2404Ubwc4"), kCFBooleanTrue);
+                IOSurfaceSetValue(iosurface, ubwcInPlaceKey, kCFBooleanTrue);
                 didTagUbwc4 = YES;
                 wantUbwc4 = YES;
             }
@@ -42516,7 +42685,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         if (!root && wantUbwc4) {
             if (didTagUbwc4) {
-                IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+                IOSurfaceRemoveValue(iosurface, ubwcInPlaceKey);
             }
             wantUbwc4 = NO;
             rootRc = NM_V2_OK;
@@ -42558,7 +42727,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             return nil;
         }
         if (root) {
-            uint64_t viewBytes = wantUbwc4 ? root->_res.size_bytes : planeBytes;
+            uint64_t viewBytes = (wantUbwc4 || a830InPlaceEligible) ? root->_res.size_bytes : planeBytes;
             if (!wantUbwc4 && planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
                 const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
                 if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
@@ -42631,6 +42800,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_nmPixelFormat = fmt;
             tex->_xr10FP16 = xr10Panel;
             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+            if (a830InPlaceEligible) {
+                tex->_a830InPlaceUbwcEligible = YES;
+            }
             if (wantUbwc4) {
                 tex->_layout = NM_LAYOUT_UBWC_4;
             } else if (wsUbwcDeferCandidate) {
@@ -42644,9 +42816,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 
     if (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage)) {
         // Rotated IOSurface writes target the linear physical plane directly; clear any
-        // prior portrait UBWC4 companion tag so future wraps never reuse stale UBWC data.
+        // prior UBWC tag/companion so future wraps and DPU flips never read stale UBWC data.
         IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
         IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+        IOSurfaceRemoveValue(iosurface, CFSTR("Sm8750Ubwc5"));
     }
 
     if (p0GpuRotEligible) {

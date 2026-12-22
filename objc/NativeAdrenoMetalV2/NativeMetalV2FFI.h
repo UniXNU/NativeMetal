@@ -135,6 +135,10 @@ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id,
                                          uint64_t pixel_va, uint64_t flag_va,
                                          uint32_t flag_pitch, uint32_t flag_layer_size);
+int32_t nm_v2_resource_rebind_scanout_layout(NmV2Device *dev,
+                                             uint64_t root_id, uint32_t root_gen,
+                                             uint16_t root_kind, uint16_t root_flags,
+                                             uint16_t new_layout);
 int32_t nm_v2_resource_create_view(NmV2Device *dev,
                                    uint64_t parent_id, uint32_t parent_gen,
                                    uint16_t parent_kind, uint16_t parent_flags,
