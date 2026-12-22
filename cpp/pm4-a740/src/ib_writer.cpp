@@ -923,7 +923,9 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_MEM_TO_MEM:
             case CP_MEM_WRITE:
                 reset_barrier_state();
-                dirty_domains_ |= NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE;
+                // Adreno CP/SQE memory writes bypass UCHE and land directly in DRAM:
+                // consumers need CP_WAIT_MEM_WRITES (+ reader CACHE_INVALIDATE7), not CACHE_CLEAN.
+                dirty_domains_ |= NM_DIRTY_CP_MEM_WRITE;
                 break;
             case CP_BLIT:
                 reset_barrier_state();
