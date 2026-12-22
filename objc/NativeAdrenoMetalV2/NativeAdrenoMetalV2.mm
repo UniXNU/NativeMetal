@@ -14250,7 +14250,14 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     // views must alias the original bytes, including writes through other views.
     if (needsAlignShadow && nm_v2_device_chip_id(_device, _backendBox) == NM_ADRENO830_CHIP_ID &&
         !(_isHostImport && _isGpuRo && parentRes.cpu_ptr &&
-          !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) return nil;
+          !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) {
+        nm_v2_oslog_err("buf.newLinearTex -> nil (A830 unaligned view needs a read-only client raster mtlFmt=%lu %lux%lu "
+                        "off=%lu bpr=%lu import=%d ro=%d usage=0x%lx)",
+                        (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
+                        (unsigned long)offset, (unsigned long)bpr, (int)_isHostImport, (int)_isGpuRo,
+                        (unsigned long)desc.usage);
+        return nil;
+    }
     if (needsAlignShadow && (bw > 1u || bh > 1u)) {
         // The alignment shadow copies pixel rows; compressed formats would need block rows.
         nm_v2_oslog_err("buf.newLinearTex -> nil (compressed format needs 64B-aligned address and bytesPerRow mtlFmt=%lu)",
@@ -33216,6 +33223,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                t.depth > 64 || t.width * t.height * t.depth > pipe.maxTotalThreadsPerThreadgroup;
     };
     if (exceedsBarrierLimit(origPipe)) {
+        nm_v2_oslog_err("compute.dispatch -> error (barrier threadgroup %lux%lux%lu > max %lu)",
+                        (unsigned long)threadsPerThreadgroup.width, (unsigned long)threadsPerThreadgroup.height,
+                        (unsigned long)threadsPerThreadgroup.depth, (unsigned long)origPipe.maxTotalThreadsPerThreadgroup);
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds barrier residency limit");
         }
@@ -33439,6 +33449,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     // Specialization can increase the register footprint and reduce resident waves.
     if (activePipe != origPipe && exceedsBarrierLimit(activePipe)) {
+        nm_v2_oslog_err("compute.dispatch -> error (specialized barrier threadgroup %lux%lux%lu > max %lu)",
+                        (unsigned long)threadsPerThreadgroup.width, (unsigned long)threadsPerThreadgroup.height,
+                        (unsigned long)threadsPerThreadgroup.depth, (unsigned long)activePipe.maxTotalThreadsPerThreadgroup);
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Threadgroup exceeds specialized barrier residency limit");
         }
