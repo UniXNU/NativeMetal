@@ -91,25 +91,39 @@ pub fn direct_submit_busy_stats() -> (u64, u64) {
 }
 
 /// Runs `call` and, for `Submit` only, runs it again while it answers `kIOReturnBusy`, sleeping
-/// 50 us doubling to 2 ms between tries until `limit` of sleep has passed. Returns the last
-/// status and the number of retries.
-pub fn retry_direct_submit_busy<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, mut sleep: S) -> (i32, u32)
+/// 50 us doubling to 2 ms. The retry deadline includes time spent inside IOKit;
+/// a call already in progress cannot be interrupted or presumed not submitted.
+pub fn retry_direct_submit_busy<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, sleep: S) -> (i32, u32)
 where
     C: FnMut() -> i32,
     S: FnMut(std::time::Duration),
 {
+    if abi_method != method::SUBMIT {
+        return (call(), 0);
+    }
+    let start = std::time::Instant::now();
+    retry_submit_until(limit, call, sleep, || start.elapsed())
+}
+
+pub(super) fn retry_submit_until(
+    limit: std::time::Duration,
+    mut call: impl FnMut() -> i32,
+    mut sleep: impl FnMut(std::time::Duration),
+    elapsed: impl Fn() -> std::time::Duration,
+) -> (i32, u32) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     let mut kr = call();
-    if abi_method != method::SUBMIT || kr != K_IORETURN_BUSY {
+    if kr != K_IORETURN_BUSY {
         return (kr, 0);
     }
     let mut backoff = Duration::from_micros(50);
-    let mut slept = Duration::ZERO;
     let mut retries = 0u32;
-    while kr == K_IORETURN_BUSY && slept < limit {
+    while kr == K_IORETURN_BUSY && elapsed().saturating_add(backoff) < limit {
         sleep(backoff);
-        slept += backoff;
+        if elapsed() >= limit {
+            break;
+        }
         backoff = (backoff * 2).min(Duration::from_millis(2));
         retries += 1;
         kr = call();

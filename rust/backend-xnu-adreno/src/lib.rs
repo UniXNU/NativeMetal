@@ -2662,30 +2662,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
         // transient kernel error can be retried and never drops the handle silently.
-        let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
-            let bo = self
-                .bos
-                .get(&token.id)
-                .filter(|b| b.token == token)
-                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-            (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
-        };
-        if let Some(tok) = cpu_token {
-            if let Some(ptr) = cpu_ptr {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+        let bo = self
+            .bos
+            .get_mut(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let (handle, iova, size_bytes) = (bo.handle, bo.iova, bo.size_bytes);
+        if let Some(tok) = bo.cpu_token {
+            if let Some(ptr) = bo.cpu_ptr {
+                self.transport.unmap_cpu_view(tok, ptr)?;
+                bo.cpu_ptr = None;
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
-                .transport
-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
-            if let Some(bo) = self.bos.get_mut(&token.id) {
-                bo.cpu_ptr = None;
-                bo.cpu_token = None;
-            }
+            self.transport
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
+            bo.cpu_token = None;
         }
         let free_req = NativeAdrenoAbiBoFree { handle };
         let free_res = self
@@ -4901,43 +4896,42 @@ pub fn execute_prepared_free_bo_tunnel_raw(
     selector: u32,
     prep: &PreparedBoFree,
 ) -> PreparedBoFreeOutcome {
+    execute_bo_release(
+        prep,
+        |tok, ptr| crate::transport::iokit::unmap_cpu_view_raw(connect, tok, ptr),
+        |method, input| {
+            crate::transport::iokit::call_tunnel_raw(connect, selector, method, input, &mut [])
+                .map(|_| ())
+        },
+    )
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn execute_bo_release(
+    prep: &PreparedBoFree,
+    unmap: impl FnOnce(u32, *mut u8) -> Result<(), XnuAdrenoError>,
+    mut call: impl FnMut(u32, &[u8]) -> Result<(), XnuAdrenoError>,
+) -> PreparedBoFreeOutcome {
     let mut rem_tok = prep.cpu_token.unwrap_or(0);
     let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
-    if rem_tok != 0 {
-        if !rem_ptr.is_null() {
-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
-            rem_ptr = core::ptr::null_mut();
+    // Commit each step separately: a retry must neither unmap a stale address nor lose a lease.
+    let result = (|| {
+        if rem_tok != 0 {
+            if !rem_ptr.is_null() {
+                unmap(rem_tok, rem_ptr)?;
+                rem_ptr = core::ptr::null_mut();
+            }
+            let req = NativeAdrenoAbiBoCpuUnmap {
+                handle: prep.handle,
+                token: rem_tok,
+                reserved: 0,
+            };
+            call(method::BO_CPU_UNMAP, as_bytes(&req))?;
+            rem_tok = 0;
         }
-        let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-            handle: prep.handle,
-            token: rem_tok,
-            reserved: 0,
-        };
-        let _ = crate::transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::BO_CPU_UNMAP,
-            as_bytes(&unmap_req),
-            &mut [],
-        );
-        rem_tok = 0;
-    }
-    let free_req = NativeAdrenoAbiBoFree {
-        handle: prep.handle,
-    };
-    let result = crate::transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::BO_FREE,
-        as_bytes(&free_req),
-        &mut [],
-    )
-    .map(|_| ());
-    PreparedBoFreeOutcome {
-        result,
-        rem_cpu_token: rem_tok,
-        rem_cpu_ptr: rem_ptr,
-    }
+        call(method::BO_FREE, as_bytes(&NativeAdrenoAbiBoFree { handle: prep.handle }))
+    })();
+    PreparedBoFreeOutcome { result, rem_cpu_token: rem_tok, rem_cpu_ptr: rem_ptr }
 }
 
 /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
@@ -6172,26 +6166,35 @@ mod tests {
         );
         assert_eq!((kr, n), (0, 2));
         assert_eq!(slept, vec![Duration::from_micros(50), Duration::from_micros(100)]);
-        // Always Busy: gives up once the sleep budget is spent, backoff capped at 2 ms.
+        // Each refused call also consumes budget. Never start another call after expiry.
         let mut calls = 0u32;
-        let mut total = Duration::ZERO;
+        let total = std::cell::Cell::new(Duration::ZERO);
         let mut max_step = Duration::ZERO;
-        let (kr, n) = retry_direct_submit_busy(
-            method::SUBMIT,
-            Duration::from_millis(20),
+        let (kr, n) = crate::transport::retry_submit_until(
+            Duration::from_secs(2),
             || {
                 calls += 1;
+                total.set(total.get() + Duration::from_millis(200));
                 K_IORETURN_BUSY
             },
             |d| {
-                total += d;
+                total.set(total.get() + d);
                 max_step = max_step.max(d);
             },
+            || total.get(),
         );
-        assert_eq!(kr, K_IORETURN_BUSY);
-        assert_eq!(n + 1, calls);
-        assert!(total >= Duration::from_millis(20) && total < Duration::from_millis(23));
+        assert_eq!((kr, n, calls), (K_IORETURN_BUSY, 9, 10));
         assert_eq!(max_step, Duration::from_millis(2));
+        total.set(Duration::ZERO);
+        let mut calls = 0;
+        let result = crate::transport::retry_submit_until(
+            Duration::from_millis(1),
+            || { calls += 1; K_IORETURN_BUSY },
+            |_| total.set(Duration::from_millis(2)),
+            || total.get(),
+        );
+        assert_eq!(result, (K_IORETURN_BUSY, 0));
+        assert_eq!(calls, 1);
         // Other methods and other errors are never retried.
         let mut calls = 0u32;
         let (kr, n) = retry_direct_submit_busy(method::BO_FREE, Duration::from_secs(2), || {
@@ -6597,6 +6600,16 @@ mod tests {
         let free_after_alloc = backend.free_iova_bytes();
         assert_eq!(free_after_alloc, 60 * 1024);
 
+        let cpu_token = backend.bos[&a.token.id].cpu_token.unwrap();
+        backend.transport_mut().fail_method = Some(method::BO_CPU_UNMAP);
+        assert!(matches!(backend.free_bo(a.token), Err(XnuAdrenoError::IoKitError {
+            method: method::BO_CPU_UNMAP, ..
+        })));
+        assert_eq!(backend.bos[&a.token.id].cpu_ptr, None);
+        assert_eq!(backend.bos[&a.token.id].cpu_token, Some(cpu_token));
+        assert_eq!(backend.transport().live_cpu_token_count(), 1);
+        assert_eq!(backend.free_iova_bytes(), free_after_alloc);
+
         // Simulate kernel BO_FREE failure: IOVA MUST remain quarantined (never recycled)!
         backend.transport_mut().fail_method = Some(method::BO_FREE);
         assert!(backend.free_bo(a.token).is_err());
@@ -6609,6 +6622,48 @@ mod tests {
         assert_eq!(backend.free_iova_bytes(), 56 * 1024);
         backend.free_bo(b.token).unwrap();
         assert_eq!(backend.free_iova_bytes(), 60 * 1024);
+        backend.free_bo(a.token).unwrap();
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+    }
+
+    #[test]
+    fn unlocked_release_retries_only_the_failed_step() {
+        let mut byte = 0u8;
+        let ptr = &mut byte as *mut u8;
+        let mut prep = PreparedBoFree {
+            token: NmResourceToken {
+                id: 1,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            },
+            handle: 12,
+            cpu_token: Some(7),
+            cpu_ptr: Some(ptr),
+            iova_range: None,
+        };
+        let err = XnuAdrenoError::InvalidBoHandle;
+        let mut calls = Vec::new();
+        for step in 0..4 {
+            let out = execute_bo_release(&prep, |tok, addr| {
+                assert!(step < 2);
+                assert_eq!((tok, addr), (7, ptr));
+                if step == 0 { Err(err.clone()) } else { Ok(()) }
+            }, |op, _| {
+                calls.push(op);
+                if step == 1 || (step == 2 && op == method::BO_FREE) {
+                    return Err(err.clone());
+                }
+                Ok(())
+            });
+            assert_eq!(out.result, if step < 3 { Err(err.clone()) } else { Ok(()) });
+            prep.cpu_token = (out.rem_cpu_token != 0).then_some(out.rem_cpu_token);
+            prep.cpu_ptr = (!out.rem_cpu_ptr.is_null()).then_some(out.rem_cpu_ptr);
+            assert_eq!(prep.cpu_ptr, (step == 0).then_some(ptr));
+            assert_eq!(prep.cpu_token, (step < 2).then_some(7));
+        }
+        assert_eq!(calls, [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]);
     }
 
     #[test]
