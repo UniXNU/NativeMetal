@@ -751,7 +751,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
         let manifest_submit_supported =
             !direct_abi && (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
-        let manifest_flex_supported = !direct_abi;
+        let manifest_flex_supported =
+            !direct_abi || (params.flags & params_flags::SUBMIT_MANIFEST_FLEX) != 0;
         let scoped_submit_supported = !direct_abi;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
@@ -844,7 +845,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     #[inline]
     fn memory_pressure_active(&self) -> bool {
-        !self.direct_abi && (self.params.flags & params_flags::MEMORY_PRESSURE) != 0
+        if self.direct_abi {
+            (self.params.flags & params_flags::DIRECT_MEMORY_PRESSURE_ACTIVE) != 0
+        } else {
+            (self.params.flags & params_flags::MEMORY_PRESSURE) != 0
+        }
     }
 
     /// Sm8750Gpu selector 17 `DisplayHold` call (`op`: `display_hold_op::{TAKE_OR_END, ABANDON, NOTE_SYNC}`).
@@ -977,11 +982,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
+    /// Enabled on Tunnel mode when `SUBMIT_MANIFEST` + `SUBMIT_MANIFEST_FLEX` are advertised, and
+    /// on Direct ABI (`Sm8750Gpu`) whenever `SUBMIT_MANIFEST_FLEX` (bit 6) is advertised.
     pub fn manifest_flex_active(&self) -> bool {
-        !self.direct_abi
-            && self.manifest_flex_supported
-            && self.manifest_submit_active()
-            && (self.params.flags & params_flags::SUBMIT_MANIFEST_FLEX) != 0
+        if !self.manifest_flex_supported
+            || (self.params.flags & params_flags::SUBMIT_MANIFEST_FLEX) == 0
+        {
+            return false;
+        }
+        self.direct_abi || self.manifest_submit_active()
     }
 
     /// Sends `sub` with its manifest as Method 21: a 48 B header, then only the IBs used and up
@@ -1207,6 +1216,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
+        if self.direct_abi && (self.params.flags & params_flags::DIRECT_MEMORY_PRESSURE_CAP) == 0 {
+            return Ok(false);
+        }
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
@@ -3166,10 +3178,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
+        let manifest_flex_active = self.manifest_flex_active() && (scoped_imports.is_some() || self.direct_abi);
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
         if let Some(leases) = scoped_imports {
-            if use_manifest || self.scoped_submit_supported {
+            if use_manifest || manifest_flex_active || self.scoped_submit_supported {
                 for entry in leases {
                     if let Some(bo) = self.bos.get(&entry.token.id) {
                         if bo.token != entry.token
@@ -3723,7 +3736,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut rep = NativeAdrenoAbiSubmitReply::default();
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
-        let flex_res = if use_manifest {
+        let flex_res = if use_manifest || manifest_flex_active {
             self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
         } else {
             None
@@ -3942,7 +3955,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             !self.direct_abi && (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
-        if use_manifest || self.scoped_submit_supported {
+        if use_manifest || manifest_flex_active || self.scoped_submit_supported {
             for entry in scoped_imports {
                 if let Some(bo) = self.bos.get(&entry.token.id) {
                     if bo.token != entry.token || bo.as_generation != self.address_space_generation {
@@ -5200,7 +5213,7 @@ pub fn execute_prepared_submit_tunnel_raw(
         manifest_used: false,
     };
 
-    if prep.use_manifest && prep.manifest_flex_active {
+    if prep.manifest_flex_active {
         let n_ib = prep.sub.buffer_count as usize;
         if n_ib <= NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS {
             let max_accesses = NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES
@@ -8147,6 +8160,84 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn sm8750_direct_abi_submit_manifest_flex_and_memory_pressure() {
+        // 1. Old Sm8750Gpu kernel (no SUBMIT_MANIFEST_FLEX, no DIRECT_MEMORY_PRESSURE_CAP):
+        //    fails closed to Selector 5 (0 flex attempts) and bit 2 (GPU_PRIVATE) NEVER triggers pressure.
+        let tr_old = MockXnuTransport::new_sm8750_direct();
+        let mut b_old = XnuAdrenoBackend::new(tr_old, 1).unwrap();
+        assert!(!b_old.manifest_flex_active());
+        assert!(!b_old.has_memory_pressure().unwrap());
+        let ib = [0x7010_0001u32, 0u32];
+        let f_old = b_old.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert_eq!(f_old.value, 1);
+        assert_eq!(b_old.transport().manifest_flex_attempts, 0);
+        assert_eq!(b_old.manifest_flex_submit_count, 0);
+
+        // 2. New Sm8750Gpu kernel advertising SUBMIT_MANIFEST_FLEX + DIRECT_MEMORY_PRESSURE_CAP:
+        //    takes Method 21 for both 0-access and imported-BO access submissions!
+        let mut tr_new = MockXnuTransport::new_sm8750_direct();
+        tr_new.params_flags |=
+            params_flags::SUBMIT_MANIFEST_FLEX | params_flags::DIRECT_MEMORY_PRESSURE_CAP;
+        let mut b_new = XnuAdrenoBackend::new(tr_new, 1).unwrap();
+        assert!(b_new.manifest_flex_active());
+        assert!(!b_new.has_memory_pressure().unwrap());
+
+        let imp = b_new
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+                size_bytes: 8192,
+                align_bytes: 4096,
+                pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                layout: native_metal_schema::ImageLayout::Linear as u16,
+                width: 64,
+                height: 32,
+                stride_bytes: 256,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: Some(0x1_6000_0000),
+            })
+            .unwrap();
+        let seg = IbSubmitSegment {
+            ib1_words: &ib,
+            ib2_words: &[],
+            ib2_patches: &[],
+        };
+        let acc = [ScopedImportAccess {
+            token: imp.token,
+            is_write: true,
+            cpu_tag: 0x1234,
+        }];
+        let f1 = b_new
+            .submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
+            .unwrap();
+        assert_eq!(f1.value, 1);
+        assert_eq!(b_new.transport().manifest_flex_attempts, 1);
+        assert_eq!(b_new.manifest_flex_submit_count, 1);
+        assert_eq!(b_new.transport().last_manifest_accesses.len(), 1);
+
+        // 3. Runtime refusal of Method 21 disables flex and falls back straight to Selector 5 (never Method 19).
+        b_new.transport_mut().reject_manifest_flex = true;
+        let f2 = b_new
+            .submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
+            .unwrap();
+        assert_eq!(f2.value, 2);
+        assert!(!b_new.manifest_flex_active());
+        assert_eq!(b_new.manifest_flex_submit_count, 1);
+
+        // 4. Direct ABI Memory Pressure bit 13 toggles live via QUERY and trims retired IB BOs.
+        b_new.transport_mut().params_flags |= params_flags::DIRECT_MEMORY_PRESSURE_ACTIVE;
+        assert!(b_new.has_memory_pressure().unwrap());
+        assert_eq!(b_new.pooled_ib_count(), 0);
+        b_new.transport_mut().params_flags &= !params_flags::DIRECT_MEMORY_PRESSURE_ACTIVE;
+        assert!(!b_new.has_memory_pressure().unwrap());
+        b_new.free_bo(imp.token).unwrap();
     }
 }
 

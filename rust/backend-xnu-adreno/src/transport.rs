@@ -1485,9 +1485,6 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::SUBMIT_MANIFEST_FLEX => {
-                if self.direct_abi {
-                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
-                }
                 // The kernel refuses a method it does not know with kIOReturnUnsupported.
                 const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
                 const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;

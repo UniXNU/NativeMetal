@@ -76,6 +76,11 @@ pub mod params_flags {
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
     pub const DPU_UBWC_MODE_MASK: u32 = 3;
+    /// Sm8750Gpu Direct ABI bit 12: kernel supports live GPU/VM memory pressure reporting via bit 13
+    /// (separate from bit 2 which is `GPU_PRIVATE` on Sm8750Gpu).
+    pub const DIRECT_MEMORY_PRESSURE_CAP: u32 = 1 << 12;
+    /// Sm8750Gpu Direct ABI bit 13: live GPU/VM memory pressure active; userspace should trim idle BO pools.
+    pub const DIRECT_MEMORY_PRESSURE_ACTIVE: u32 = 1 << 13;
 }
 
 pub mod manifest_flags {
