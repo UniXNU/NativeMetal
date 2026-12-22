@@ -686,6 +686,9 @@ pub struct MockXnuTransport {
     pub params_flags: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
+    /// Return `kIOReturnBusy` (`0xe000_02d5`) for the next N submit calls to test busy retry backoff.
+    pub fail_submit_busy_count: u32,
+    pub submit_busy_rejections: u32,
     pub fail_map_cpu_view: bool,
     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
@@ -747,6 +750,8 @@ impl Default for MockXnuTransport {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
             fail_method: None,
+            fail_submit_busy_count: 0,
+            submit_busy_rejections: 0,
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
@@ -1065,6 +1070,14 @@ impl XnuAdrenoTransport for MockXnuTransport {
             }
             method::CLOSE_QUEUE => Ok(0),
             method::SUBMIT => {
+                if self.fail_submit_busy_count > 0 {
+                    self.fail_submit_busy_count -= 1;
+                    self.submit_busy_rejections += 1;
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: 0xe000_02d5u32 as i32, // kIOReturnBusy
+                    });
+                }
                 let buffer_count: usize =
                     if input.len() == size_of::<NativeAdrenoAbiSubmit>() {
                         let mut req = NativeAdrenoAbiSubmit::default();
@@ -1156,6 +1169,14 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::SUBMIT_MANIFEST => {
+                if self.fail_submit_busy_count > 0 {
+                    self.fail_submit_busy_count -= 1;
+                    self.submit_busy_rejections += 1;
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: 0xe000_02d5u32 as i32, // kIOReturnBusy
+                    });
+                }
                 if input.len() != size_of::<NativeAdrenoAbiSubmitManifest>() {
                     return Err(XnuAdrenoError::AbiMismatch("bad SUBMIT_MANIFEST size"));
                 }

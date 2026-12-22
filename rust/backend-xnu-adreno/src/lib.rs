@@ -902,9 +902,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_tag,
             }));
         }
-        let res = self
-            .transport
-            .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep));
+        let res = retry_submit_on_busy(|| {
+            self.transport
+                .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep))
+        });
         if matches!(
             res,
             Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
@@ -3480,11 +3481,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         .copy_from_slice(as_bytes(&leg));
                 }
             }
-            let res = self.transport.call_tunnel(
-                method::SUBMIT_MANIFEST,
-                as_bytes(&mreq),
-                as_bytes_mut(&mut rep),
-            );
+            let res = retry_submit_on_busy(|| {
+                self.transport.call_tunnel(
+                    method::SUBMIT_MANIFEST,
+                    as_bytes(&mreq),
+                    as_bytes_mut(&mut rep),
+                )
+            });
             if matches!(
                 res,
                 Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
@@ -3494,8 +3497,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     })
             ) {
                 self.manifest_submit_supported = false;
-                self.transport
-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                retry_submit_on_busy(|| {
+                    self.transport
+                        .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                })
             } else {
                 if res.is_ok() {
                     self.manifest_submit_count += 1;
@@ -3520,11 +3525,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     bytes: access,
                 };
             }
-            let res = self.transport.call_tunnel(
-                method::SUBMIT,
-                as_bytes(&sub_scoped),
-                as_bytes_mut(&mut rep),
-            );
+            let res = retry_submit_on_busy(|| {
+                self.transport.call_tunnel(
+                    method::SUBMIT,
+                    as_bytes(&sub_scoped),
+                    as_bytes_mut(&mut rep),
+                )
+            });
             if matches!(
                 res,
                 Err(XnuAdrenoError::IoKitError {
@@ -3533,14 +3540,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 })
             ) {
                 self.scoped_submit_supported = false;
-                self.transport
-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                retry_submit_on_busy(|| {
+                    self.transport
+                        .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                })
             } else {
                 res
             }
         } else {
-            self.transport
-                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+            retry_submit_on_busy(|| {
+                self.transport
+                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+            })
         };
         if let Err(e) = submit_res {
             let g = self.address_space_generation;
@@ -4808,6 +4819,38 @@ pub struct RawSubmitOutcome {
     pub manifest_used: bool,
 }
 
+/// Transient kernel ring saturation status (`IOReturn` `kIOReturnBusy`, `-536870187`).
+const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+/// Total retry window for transient `kIOReturnBusy` on multi-process GPU ring contention.
+const SUBMIT_BUSY_RETRY_DEADLINE: Duration = Duration::from_millis(2000);
+
+/// Retries a kernel GPU submit ioctl with bounded exponential backoff when `Sm8750Gpu` /
+/// `NativeAdrenoUserClient` returns `kIOReturnBusy` (`0xe000_02d5`) under concurrent ring pressure.
+fn retry_submit_on_busy<T, F>(mut f: F) -> Result<T, XnuAdrenoError>
+where
+    F: FnMut() -> Result<T, XnuAdrenoError>,
+{
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    loop {
+        match f() {
+            Err(XnuAdrenoError::IoKitError {
+                status: K_IORETURN_BUSY,
+                ..
+            }) if start.elapsed() < SUBMIT_BUSY_RETRY_DEADLINE => {
+                let backoff_us = match attempt {
+                    0..=3 => 200,
+                    4..=15 => 500,
+                    _ => 1000,
+                };
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(Duration::from_micros(backoff_us));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
 /// `SUBMIT_MANIFEST` / `SUBMIT` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -4876,13 +4919,15 @@ pub fn execute_prepared_submit_tunnel_raw(
                     cpu_tag,
                 }));
             }
-            let res = transport::iokit::call_tunnel_raw(
-                connect,
-                selector,
-                method::SUBMIT_MANIFEST_FLEX,
-                &wire[..len],
-                as_bytes_mut(&mut rep),
-            );
+            let res = retry_submit_on_busy(|| {
+                transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::SUBMIT_MANIFEST_FLEX,
+                    &wire[..len],
+                    as_bytes_mut(&mut rep),
+                )
+            });
             if matches!(
                 res,
                 Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
@@ -4970,13 +5015,15 @@ pub fn execute_prepared_submit_tunnel_raw(
                     .copy_from_slice(as_bytes(&leg));
             }
         }
-        let res = transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::SUBMIT_MANIFEST,
-            as_bytes(&mreq),
-            as_bytes_mut(&mut rep),
-        );
+        let res = retry_submit_on_busy(|| {
+            transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::SUBMIT_MANIFEST,
+                as_bytes(&mreq),
+                as_bytes_mut(&mut rep),
+            )
+        });
         if matches!(
             res,
             Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
@@ -4986,13 +5033,15 @@ pub fn execute_prepared_submit_tunnel_raw(
                 })
         ) {
             out.disable_manifest = true;
-            let fb = transport::iokit::call_tunnel_raw(
-                connect,
-                selector,
-                method::SUBMIT,
-                as_bytes(&prep.sub),
-                as_bytes_mut(&mut rep),
-            );
+            let fb = retry_submit_on_busy(|| {
+                transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::SUBMIT,
+                    as_bytes(&prep.sub),
+                    as_bytes_mut(&mut rep),
+                )
+            });
             out.res = fb.map(|_| rep);
         } else {
             if res.is_ok() {
@@ -5021,13 +5070,15 @@ pub fn execute_prepared_submit_tunnel_raw(
                 bytes: access,
             };
         }
-        let res = transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::SUBMIT,
-            as_bytes(&sub_scoped),
-            as_bytes_mut(&mut rep),
-        );
+        let res = retry_submit_on_busy(|| {
+            transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                method::SUBMIT,
+                as_bytes(&sub_scoped),
+                as_bytes_mut(&mut rep),
+            )
+        });
         if matches!(
             res,
             Err(XnuAdrenoError::IoKitError {
@@ -5036,13 +5087,15 @@ pub fn execute_prepared_submit_tunnel_raw(
             })
         ) {
             out.disable_scoped = true;
-            let fb = transport::iokit::call_tunnel_raw(
-                connect,
-                selector,
-                method::SUBMIT,
-                as_bytes(&prep.sub),
-                as_bytes_mut(&mut rep),
-            );
+            let fb = retry_submit_on_busy(|| {
+                transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::SUBMIT,
+                    as_bytes(&prep.sub),
+                    as_bytes_mut(&mut rep),
+                )
+            });
             out.res = fb.map(|_| rep);
         } else {
             out.res = res.map(|_| rep);
@@ -5050,13 +5103,15 @@ pub fn execute_prepared_submit_tunnel_raw(
         return out;
     }
 
-    let res = transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::SUBMIT,
-        as_bytes(&prep.sub),
-        as_bytes_mut(&mut rep),
-    );
+    let res = retry_submit_on_busy(|| {
+        transport::iokit::call_tunnel_raw(
+            connect,
+            selector,
+            method::SUBMIT,
+            as_bytes(&prep.sub),
+            as_bytes_mut(&mut rep),
+        )
+    });
     out.res = res.map(|_| rep);
     out
 }
@@ -7464,6 +7519,29 @@ mod tests {
         ));
         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
         assert_eq!(va_64k_4k, PAGE);
+    }
+    #[test]
+    fn submit_ibs_retries_transient_k_ioreturn_busy() {
+        let mut tr = MockXnuTransport::default();
+        tr.fail_submit_busy_count = 3;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let ib = [0x7010_0001u32, 0u32];
+        let fence = backend.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert_eq!(fence.value, 1);
+        assert_eq!(backend.transport().submit_busy_rejections, 3);
+        assert_eq!(backend.transport().submitted_ib_count, 1);
+
+        // Also verify non-busy IOKit error is NOT retried and propagates immediately.
+        let mut calls = 0u32;
+        let err = retry_submit_on_busy::<u32, _>(|| {
+            calls += 1;
+            Err(XnuAdrenoError::IoKitError {
+                method: method::SUBMIT,
+                status: 0xe000_02c2u32 as i32,
+            })
+        });
+        assert!(err.is_err());
+        assert_eq!(calls, 1);
     }
 }
 
