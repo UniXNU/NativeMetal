@@ -524,11 +524,11 @@ NmEmitStatus emit_render_pipeline_state_impl(Gen8IbWriter &writer, const NmRende
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 64u ||
+        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 64u ||
         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
     const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
@@ -2470,9 +2470,9 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 64u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
     const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
     const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;

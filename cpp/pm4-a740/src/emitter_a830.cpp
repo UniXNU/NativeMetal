@@ -153,6 +153,9 @@ struct A830PassState {
     uint32_t vs_sideband_cnt = 0u;
     uint32_t vs_dp_offset = 0u;
     uint32_t vs_dp_dwords = 0u;
+    bool bin_vfd_active = false;
+    uint32_t bin_vfd_attr_count = 0u;
+    uint16_t bin_vfd_dst_regid[16]{};
     bool pipe_has_a2c_or_ss = false;
     bool pipe_base_late_z = false;
 
@@ -559,6 +562,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
     const auto *fences = reinterpret_cast<const NmFenceDependency *>(batch_bytes + hdr.fences_offset);
 
     Gen8IbWriter writer(limits);
+    uint64_t batch_gmem_emitted = 0ULL;
+    uint64_t batch_sysmem_emitted = 0ULL;
+    uint64_t batch_msaa_gmem_emitted = 0ULL;
+    uint64_t batch_fb_gmem_kept = 0ULL;
+    uint64_t batch_fb_sysmem_demoted = 0ULL;
     for (uint32_t fi = 0u; fi < hdr.fence_count; ++fi) {
         writer.add_fence(fences[fi]);
     }
@@ -1101,8 +1109,22 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 ps.cull_mode = rp_pl.cull_mode;
                 ps.front_cw = (rp_pl.front_facing_cw != 0u);
                 ps.vs_sideband_cnt = compute_vs_sideband_cnt(rp_pl);
-                ps.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
-                ps.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
+                ps.vs_dp_offset = bin_ext_ptr
+                    ? bin_ext_ptr->binning_vs_dp_offset
+                    : (ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u);
+                ps.vs_dp_dwords = bin_ext_ptr
+                    ? bin_ext_ptr->binning_vs_dp_dwords
+                    : (ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u);
+                if (bin_ext_ptr && bin_ext_ptr->binning_vfd_attr_count > 0u) {
+                    ps.bin_vfd_active = true;
+                    ps.bin_vfd_attr_count =
+                        std::min<uint32_t>(bin_ext_ptr->binning_vfd_attr_count, 16u);
+                    std::memcpy(ps.bin_vfd_dst_regid, bin_ext_ptr->binning_vfd_dst_regid,
+                                sizeof(ps.bin_vfd_dst_regid));
+                } else {
+                    ps.bin_vfd_active = false;
+                    ps.bin_vfd_attr_count = 0u;
+                }
                 ps.last_pipe_valid = true;
                 ps.last_pipe_off = c.payload_offset;
                 ps.last_pipe_len = c.payload_bytes;
@@ -1162,6 +1184,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 NmVertexInputPayload vi{};
                 std::memcpy(&vi, cur_vi_ptr, sizeof(vi));
+                if (ps.binning_only && ps.bin_vfd_active) {
+                    const uint32_t n_ov = std::min<uint32_t>(vi.attr_count, ps.bin_vfd_attr_count);
+                    for (uint32_t i = 0u; i < n_ov; ++i) {
+                        vi.attrs[i].dst_regid = ps.bin_vfd_dst_regid[i];
+                    }
+                }
 
                 bool attrs_same = false;
                 uint16_t cur_instanced_mask = 0u;
@@ -1623,9 +1651,29 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     need_wfm, emit_pr);
             }
 
+            case NM_CMD_WAIT_FENCE:
+            case NM_CMD_SIGNAL_FENCE: {
+                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                if (ps.binning_only) {
+                    // Never flush/invalidate UCHE inside VSC BINNING_PASS (CP_SET_MODE=1,
+                    // VSC_BINNING_START..END) before VSC visibility streams are cleaned out.
+                    return NM_EMIT_OK;
+                }
+                if (c.opcode == NM_CMD_SIGNAL_FENCE && c.inline_args[0] == 0ULL) {
+                    return NM_EMIT_OK;
+                }
+                ps.indirect_wfm_done = false;
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(24u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                return dst_writer.emit_barrier(true, true, !record_only, false);
+            }
+
             case NM_CMD_BARRIER: {
-                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 if (ps.binning_only) return NM_EMIT_OK;
+                ps.indirect_wfm_done = false;
                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(16u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -1639,7 +1687,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             }
 
             default:
-                return NM_EMIT_ERR_INVALID_COMMAND_OPCODE;
+                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_COMMAND_OPCODE);
         }
     };
 
@@ -1809,6 +1857,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     uint32_t fb_fetch_barriers = 0u;
                     uint32_t gmem_fb_mask = 0u;
                     bool has_unsafe_mt_op = false;
+                    bool has_gmem_unhandled_op = false;
                     std::vector<NmResourceToken> pass_bos;
                     auto add_unique_bo = [&](const NmResourceToken &tok) {
                         if (tok.id == 0ULL) return;
@@ -1879,9 +1928,15 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     }
                                     break;
                                 case NM_CMD_WRITE_TIMESTAMP:
+                                    has_unsafe_mt_op = true;
+                                    has_gmem_unhandled_op = true;
+                                    break;
                                 case NM_CMD_SIGNAL_FENCE:
                                 case NM_CMD_WAIT_FENCE:
                                     has_unsafe_mt_op = true;
+                                    if (ic.inline_args[0] != 0ULL) {
+                                        has_gmem_unhandled_op = true;
+                                    }
                                     break;
                                 default:
                                     break;
@@ -1890,7 +1945,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         if (end_ci == hdr.command_count) {
                             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
                         }
-                        if (plan.total_tiles > 1u && (has_general_midpass_barrier || has_unsafe_mt_op)) {
+                        if (has_gmem_unhandled_op ||
+                            (plan.total_tiles > 1u && (has_general_midpass_barrier || has_unsafe_mt_op))) {
                             if (sysmem_fallback_ok) {
                                 rp.render_mode = NM_RENDER_MODE_SYSMEM;
                             } else {
@@ -1937,9 +1993,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                                             gmem_fb_desc_words, gmem_fb_tex_count)) {
                             if (sysmem_fallback_ok) {
                                 rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                batch_fb_sysmem_demoted += 1ULL;
                             } else {
                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
+                        } else {
+                            batch_fb_gmem_kept += 1ULL;
                         }
                     }
 
@@ -2442,6 +2501,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 
                         pstate = A830PassState{};
                         pass_oq = A830PassOqState{};
+                        batch_gmem_emitted += 1ULL;
+                        if (rp.sample_count > 1u) {
+                            batch_msaa_gmem_emitted += 1ULL;
+                        }
                         ci = end_ci;
                         break;
                     }
@@ -2583,6 +2646,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
 
                 st = writer.end_pass(pass_id);
                 if (st != NM_EMIT_OK) return st;
+                batch_sysmem_emitted += 1ULL;
                 pstate = A830PassState{};
                 pass_oq = A830PassOqState{};
                 break;
@@ -2700,8 +2764,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
-                    cs.half_regs > 63u || cs.branchstack > 63u) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    cs.half_regs > 63u || cs.branchstack > 64u) {
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 cs.shader_token = shader_desc.token;
                 const uint64_t default_blocks = (shader_desc.gpu_addr.size_bytes + 127ULL) / 128ULL;
@@ -3949,7 +4013,13 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         }
     }
 
-    return writer.finish(out);
+    NmEmitStatus finish_st = writer.finish(out);
+    if (finish_st == NM_EMIT_OK) {
+        record_a830_pass_emit_stats(batch_gmem_emitted, batch_sysmem_emitted,
+                                    batch_msaa_gmem_emitted, batch_fb_gmem_kept,
+                                    batch_fb_sysmem_demoted);
+    }
+    return finish_st;
 }
 
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch, uint64_t base_ib_va,

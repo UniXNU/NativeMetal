@@ -11,6 +11,13 @@
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a830_cabi.h"
 
+namespace nm::pm4 {
+// Update shared pass-mode & FB-fetch guard telemetry counters from the A830 emitter.
+void record_a830_pass_emit_stats(uint64_t gmem_emitted, uint64_t sysmem_emitted,
+                                 uint64_t msaa_gmem_emitted, uint64_t fb_gmem_kept,
+                                 uint64_t fb_sysmem_demoted);
+} // namespace nm::pm4
+
 namespace nm::pm4::a830 {
 
 // Adreno 830 hardware constants from Mesa 6faf5977 freedreno_devices.py (__info43) & A830Regs.h.

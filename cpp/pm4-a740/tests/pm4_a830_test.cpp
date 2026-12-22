@@ -4061,6 +4061,362 @@ void test_a830_fb_fetch_gmem_fallback_and_short_circuit(const char *rd_fb_path) 
                 fb_loads);
 }
 
+void test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics() {
+    constexpr uint64_t kGen = 0x5055ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 32768u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.max_relocs_per_ib = 512u;
+    cfg.max_segments = 16u;
+    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+    cfg.vsc_bo_va = 0x200000000ULL;
+    cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+
+    auto make_pipe = [](uint32_t vs_bs, uint32_t fs_bs) {
+        NmRenderPipelinePayload p{};
+        p.vs_va = 0x110000000ULL;
+        p.fs_va = 0x110010000ULL;
+        p.vs_instrlen = 4u;
+        p.fs_instrlen = 2848u;
+        p.vs_constlen_vec4s = 16u;
+        p.fs_constlen_vec4s = 384u;
+        p.vs_full_regs = 12u;
+        p.fs_full_regs = 48u;
+        p.vs_branchstack = vs_bs;
+        p.fs_branchstack = fs_bs;
+        p.vs_out_count = 1u;
+        p.mrt0_format = NM_FMT_BGRA8_UNORM;
+        p.color_write_mask = 0xFu;
+        return p;
+    };
+
+    // 1. BRANCHSTACK == 64 (Mesa ir3_shader_branchstack_hw max on A6xx/A7xx/A8xx) succeeds on
+    //    VS, FS, and CS + PSO SDS pre-compilation; 1-tile GMEM WAIT_FENCE / SIGNAL_FENCE emits
+    //    cleanly instead of returning INVALID_COMMAND_OPCODE (-9); pass emit stats increment.
+    {
+        NmRenderPipelinePayload p64 = make_pipe(64u, 64u);
+        uint32_t sds_words[512]{};
+        uint32_t sds_cnt = 0u;
+        assert(nm_pm4_a830_compile_pso_draw_state(
+                   &p64, nullptr, nullptr, nullptr, sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
+        assert(sds_cnt > 0u);
+        uint32_t bin_sds_cnt = 0u;
+        assert(nm_pm4_a830_compile_pso_draw_state_binning(
+                   &p64, nullptr, nullptr, nullptr, sds_words, 512u, &bin_sds_cnt) == NM_EMIT_OK);
+        assert(bin_sds_cnt > 0u);
+
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmResourceDescriptor> res;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+
+        // 1-tile GMEM pass (256x256 fits in 1 tile of 12 MiB GMEM) with fs_branchstack=64 + MTLFence
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = 256u;
+        rp.render_height = 256u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x140000000ULL;
+        rp.colors[0].size_bytes = 256ULL * 256ULL * 4ULL;
+        rp.colors[0].width = 256u;
+        rp.colors[0].height = 256u;
+        rp.colors[0].stride_bytes = 256u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        NmCommandRecord pp{};
+        pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        pp.pass_id = 1u;
+        pp.payload_offset = push_pl(&p64, sizeof(p64));
+        pp.payload_bytes = sizeof(p64);
+        cmds.push_back(pp);
+
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.pass_id = 1u;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = (3ULL << 32u);
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+
+        NmCommandRecord sf{};
+        sf.opcode = NM_CMD_SIGNAL_FENCE;
+        sf.pass_id = 1u;
+        cmds.push_back(sf);
+
+        NmCommandRecord wf{};
+        wf.opcode = NM_CMD_WAIT_FENCE;
+        wf.pass_id = 1u;
+        cmds.push_back(wf);
+
+        cmds.push_back(dr);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        // Compute pipeline with branchstack=64
+        res.push_back(make_res(77u, NM_RES_BUFFER, 0x150000000ULL, 512ULL, kGen));
+        const auto &cs_shader = res.back();
+
+        NmCommandRecord bcs{};
+        bcs.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bcs.resource_start = 0u;
+        bcs.resource_count = 1u;
+        bcs.inline_args[0] = cs_shader.gpu_addr.va;
+        bcs.inline_args[1] = 16ULL; // constlen
+        bcs.inline_args[2] = 16ULL; // full_regs
+        bcs.inline_args[3] = 0ULL;  // half_regs
+        bcs.inline_args[4] = 64ULL; // branchstack = 64
+        cmds.push_back(bcs);
+
+        NmCommandRecord dcs{};
+        dcs.opcode = NM_CMD_DISPATCH_COMPUTE;
+        dcs.inline_args[0] = 64ULL | (1ULL << 32u); // gx=64, gy=1
+        dcs.inline_args[1] = 1ULL;                  // gz=1
+        dcs.inline_args[2] = 64ULL | (1ULL << 32u); // lx=64, ly=1
+        dcs.inline_args[3] = 1ULL;                  // lz=1
+        dcs.inline_args[4] = 0ULL;
+        cmds.push_back(dcs);
+
+        nm_pm4_a740_reset_pass_emit_stats();
+        const auto batch = build_batch(kGen, cmds, res, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        NmPm4PassEmitStats pstats{};
+        nm_pm4_a740_get_pass_emit_stats(&pstats);
+        assert(pstats.gmem_emitted == 1ULL);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 2. BRANCHSTACK == 65 MUST still be rejected with NM_EMIT_ERR_INVALID_ARGUMENT and populate
+    //    nm_pm4_a740_last_error_detail() with the exact A830 failure site and command index.
+    {
+        NmRenderPipelinePayload p65 = make_pipe(0u, 65u);
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.render_width = 128u;
+        rp.render_height = 128u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x140000000ULL;
+        rp.colors[0].size_bytes = 128ULL * 128ULL * 4ULL;
+        rp.colors[0].width = 128u;
+        rp.colors[0].height = 128u;
+        rp.colors[0].stride_bytes = 128u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        NmCommandRecord pp{};
+        pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        pp.pass_id = 1u;
+        pp.payload_offset = push_pl(&p65, sizeof(p65));
+        pp.payload_bytes = sizeof(p65);
+        cmds.push_back(pp);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) ==
+               NM_EMIT_ERR_INVALID_ARGUMENT);
+        const char *detail = nm_pm4_a740_last_error_detail();
+        assert(detail != nullptr);
+        assert(std::strstr(detail, "ci=1 op=42") != nullptr);
+        assert(std::strstr(detail, "site=sysmem_3d_a830.cpp:") != nullptr);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 3. Multi-tile GMEM VSC BINNING_PASS remaps VFD dst_regid and VS driver params from
+    //    NmRenderPipelineBinningExtPayload (Bug #3B).
+    {
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = 2112u;
+        rp.render_height = 1536u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x160000000ULL;
+        rp.colors[0].size_bytes = 2112ULL * 1536ULL * 4ULL;
+        rp.colors[0].width = 2112u;
+        rp.colors[0].height = 1536u;
+        rp.colors[0].stride_bytes = 2112u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        NmRenderPipelinePayload p = make_pipe(2u, 2u);
+        NmRenderPipelineMrtExtPayload mrt{};
+        mrt.mrt_count = 1u;
+        mrt.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        mrt.mrts[0].color_write_mask = 0xFu;
+        mrt.fs_depth_regid = 0xFCu;
+        mrt.fs_smask_regid = 0xFCu;
+        NmRenderPipelineLinkageExtPayload link{};
+        link.fs_face_regid = 0xFCu;
+        link.fs_sample_id_regid = 0xFCu;
+        link.fs_sample_mask_in_regid = 0xFCu;
+        link.fs_coord_xy_regid = 0xFCu;
+        link.fs_coord_zw_regid = 0xFCu;
+        link.fs_stencilref_regid = 0xFCu;
+        for (int i = 0; i < 7; ++i) link.fs_ij_regid[i] = 0xFCu;
+        NmRenderPipelineExt2Payload ext2{};
+        ext2.vs_driver_param_offset_vec4 = 4u;
+        ext2.vs_driver_param_dwords = 4u;
+        NmRenderPipelineBinningExtPayload bin_ext{};
+        bin_ext.binning_sds_va = 0x170000000ULL;
+        bin_ext.binning_sds_dwords = 32u;
+        bin_ext.binning_vs_dp_offset = 10u; // distinct from render pass offset 4
+        bin_ext.binning_vs_dp_dwords = 4u;
+        bin_ext.binning_vfd_attr_count = 2u;
+        bin_ext.binning_vfd_dst_regid[0] = 0x0F04u; // r1.x (remapped from 0x0F00)
+        bin_ext.binning_vfd_dst_regid[1] = 0x00FCu; // stripped attribute
+
+        const uint32_t p_off = push_pl(&p, sizeof(p));
+        push_pl(&mrt, sizeof(mrt));
+        push_pl(&link, sizeof(link));
+        push_pl(&ext2, sizeof(ext2));
+        push_pl(&bin_ext, sizeof(bin_ext));
+        NmCommandRecord pp{};
+        pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        pp.pass_id = 1u;
+        pp.payload_offset = p_off;
+        pp.payload_bytes = static_cast<uint32_t>(
+            sizeof(p) + sizeof(mrt) + sizeof(link) + sizeof(ext2) + sizeof(bin_ext));
+        cmds.push_back(pp);
+
+        NmVertexInputPayload vi{};
+        vi.binding_count = 1u;
+        vi.attr_count = 2u;
+        vi.bindings[0].va = 0x180000000ULL;
+        vi.bindings[0].size_bytes = 256u;
+        vi.bindings[0].stride = 32u;
+        vi.attrs[0].buffer_index = 0u;
+        vi.attrs[0].offset = 0u;
+        vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+        vi.attrs[0].dst_regid = 0x0F00u;
+        vi.attrs[1].buffer_index = 0u;
+        vi.attrs[1].offset = 16u;
+        vi.attrs[1].vertex_format = NM_VTX_FMT_FLOAT4;
+        vi.attrs[1].dst_regid = 0x0F08u;
+        NmCommandRecord vc{};
+        vc.opcode = NM_CMD_SET_VERTEX_BUFFERS;
+        vc.pass_id = 1u;
+        vc.payload_offset = push_pl(&vi, sizeof(vi));
+        vc.payload_bytes = sizeof(vi);
+        cmds.push_back(vc);
+
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.pass_id = 1u;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = (3ULL << 32u);
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        // Verify remapped VFD_DECODE_DEST_REGID (0x04) and VS driver param dst_off (10) appear
+        // in the emitted stream (BINNING_PASS) alongside original render-pass values (0x00 and 4).
+        bool saw_bin_dp_off10 = false;
+        bool saw_bin_dest_reg4 = false;
+        const uint32_t expected_bin_dest0 = static_cast<uint32_t>(
+            A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0xFu, .regid = 0x04u).value);
+        auto scan_stream = [&](const uint32_t *w, uint32_t n) {
+            for (uint32_t i = 0u; i + 2u < n; ++i) {
+                if ((w[i] >> 28u) == 7u && (((w[i] >> 16u) & 0x7Fu) == CP_LOAD_STATE6_GEOM)) {
+                    const uint32_t st0 = w[i + 1u];
+                    const uint32_t dst_off = st0 & 0x3FFFu;
+                    const uint32_t blk = (st0 >> 18u) & 0xFu;
+                    if (blk == SB6_VS_SHADER && dst_off == 10u) {
+                        saw_bin_dp_off10 = true;
+                    }
+                }
+                if ((w[i] >> 28u) == 4u) {
+                    const uint32_t reg = (w[i] >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = w[i] & 0x7Fu;
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0) && cnt >= 1u &&
+                        w[i + 1u] == expected_bin_dest0) {
+                        saw_bin_dest_reg4 = true;
+                    }
+                }
+                if (w[i] == REG_A6XX_VFD_DEST_CNTL_INSTR(0) && w[i + 1u] == expected_bin_dest0) {
+                    saw_bin_dest_reg4 = true;
+                }
+            }
+        };
+        scan_stream(out.words, out.word_count);
+        scan_stream(out.ib2_words, out.ib2_word_count);
+        assert(saw_bin_dp_off10);
+        assert(saw_bin_dest_reg4);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    std::printf("PASS: test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics (branchstack=64/65, 1-tile fence, bin VFD/DP remap, failure site & pass telemetry)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4082,6 +4438,7 @@ int main(int argc, char **argv) {
     test_ubwc5_a830_layout_matrix();
     test_ubwc5_a830_full_and_export_rd(rd_ubwc);
     test_a830_fb_fetch_gmem_fallback_and_short_circuit(rd_fb);
-    std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 FB-fetch/fallback Gen8 assertions passed)\n");
+    test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics();
+    std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 FB-fetch/fallback/branchstack64 Gen8 assertions passed)\n");
     return 0;
 }

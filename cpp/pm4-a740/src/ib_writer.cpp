@@ -2719,7 +2719,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
-        state.half_regs > 63u || state.branchstack > 63u) {
+        state.half_regs > 63u || state.branchstack > 64u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {

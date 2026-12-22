@@ -842,8 +842,8 @@ public:
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state) {
         if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
             state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
-            state.half_regs > 63u || state.branchstack > 63u) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            state.half_regs > 63u || state.branchstack > 64u) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
         }
         uint32_t eff_stack_offset = state.pvtmem_stack_offset;
         if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u ||

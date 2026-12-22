@@ -8030,7 +8030,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
-                    cs.half_regs > 63u || cs.branchstack > 63u) {
+                    cs.half_regs > 63u || cs.branchstack > 64u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 cs.shader_token = shader_desc.token;
@@ -11141,6 +11141,26 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
     return emit_command_batch_opts(batch_bytes, batch_len, expected_as_generation, limits, 1, out);
 }
 
+void record_a830_pass_emit_stats(uint64_t gmem_emitted, uint64_t sysmem_emitted,
+                                 uint64_t msaa_gmem_emitted, uint64_t fb_gmem_kept,
+                                 uint64_t fb_sysmem_demoted) {
+    if (gmem_emitted > 0u) {
+        g_pm4_gmem_emitted.fetch_add(gmem_emitted, std::memory_order_relaxed);
+    }
+    if (sysmem_emitted > 0u) {
+        g_pm4_sysmem_emitted.fetch_add(sysmem_emitted, std::memory_order_relaxed);
+    }
+    if (msaa_gmem_emitted > 0u) {
+        g_pm4_msaa_gmem_emitted.fetch_add(msaa_gmem_emitted, std::memory_order_relaxed);
+    }
+    if (fb_gmem_kept > 0u) {
+        g_fb_guard_gmem_kept.fetch_add(fb_gmem_kept, std::memory_order_relaxed);
+    }
+    if (fb_sysmem_demoted > 0u) {
+        g_fb_guard_sysmem_demoted.fetch_add(fb_sysmem_demoted, std::memory_order_relaxed);
+    }
+}
+
 } // namespace nm::pm4
 
 namespace {
@@ -11224,6 +11244,20 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                     r.colors[0].load_action, r.colors[0].store_action, r.colors[0].stride_bytes,
                     r.has_depth_stencil, r.depth_stencil.pixel_format, r.depth_stencil.layout,
                     r.depth_stencil.load_action);
+            } else if (g_pm4_last_ci == 0u && g_pm4_last_op == 0u &&
+                       std::strcmp(g_pm4_last_tag, "none") == 0 &&
+                       (nm::pm4::g_emit_fail_site.file != nullptr ||
+                        nm::pm4::g_emit_fail_site.cur_cmd_index != UINT32_MAX)) {
+                const auto &fs = nm::pm4::g_emit_fail_site;
+                if (fs.file != nullptr) {
+                    std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+                        "ci=%u op=%u tag=a830 site=%s:%d",
+                        fs.cmd_index, fs.opcode, fs.file, fs.line);
+                } else {
+                    std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+                        "ci=%u op=%u tag=a830 no_site",
+                        fs.cur_cmd_index, fs.cur_opcode);
+                }
             } else {
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
                     "ci=%u op=%u tag=%s no_rp", g_pm4_last_ci, g_pm4_last_op, g_pm4_last_tag);
