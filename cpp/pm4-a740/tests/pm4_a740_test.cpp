@@ -19025,8 +19025,9 @@ int main(int argc, char **argv) {
         assert(res830.word_count > 0u && res830.segment_count == 1u);
         nm_pm4_a740_result_free(&res830);
 
-        // Phase 4: 12 MiB GMEM pass dispatches cleanly through top-level nm_pm4_a740_emit_batch for A830;
-        // Phase 5 Present scanout remains explicitly rejected.
+        // Phase 4-5: 12 MiB GMEM pass and Present scanout dispatch cleanly through top-level
+        // nm_pm4_a740_emit_batch for A830; genuinely unsupported A830 features (e.g. 8bpp STENCIL8
+        // UBWC) return UNSUPPORTED_FEATURE with both tag and emitter_a830.cpp fail site.
         std::vector<uint8_t> pl830_gmem(sizeof(rp830));
         std::memcpy(pl830_gmem.data(), &rp830, sizeof(rp830));
         NmCommandRecord bp830_gmem = bp830_sys;
@@ -19040,9 +19041,31 @@ int main(int argc, char **argv) {
         pres830.opcode = NM_CMD_PRESENT_SCANOUT;
         auto batch830_pres = build_batch(as_gen830, {pres830}, {}, {}, {}, {});
         assert(nm_pm4_a740_emit_batch(batch830_pres.data(), batch830_pres.size(), as_gen830, &cfg830, &res830) ==
+               NM_EMIT_OK);
+        assert(res830.word_count > 0u && res830.segment_count == 1u);
+        assert((res830.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
+        nm_pm4_a740_result_free(&res830);
+
+        NmRenderPassBeginPayload rp830_bad = rp830;
+        rp830_bad.has_depth_stencil = 1u;
+        rp830_bad.depth_stencil.va = 0x00000004b2000000ULL;
+        rp830_bad.depth_stencil.size_bytes = 256u * 1024u;
+        rp830_bad.depth_stencil.width = rp830.render_width;
+        rp830_bad.depth_stencil.height = rp830.render_height;
+        rp830_bad.depth_stencil.stride_bytes = 256u;
+        rp830_bad.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+        rp830_bad.depth_stencil.layout = NM_LAYOUT_UBWC_4;
+        rp830_bad.depth_stencil.sample_count = 1u;
+        rp830_bad.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp830_bad.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        std::vector<uint8_t> pl830_bad(sizeof(rp830_bad));
+        std::memcpy(pl830_bad.data(), &rp830_bad, sizeof(rp830_bad));
+        auto batch830_bad = build_batch(as_gen830, {bp830_gmem, ep830_sys}, {}, {}, {}, pl830_bad);
+        assert(nm_pm4_a740_emit_batch(batch830_bad.data(), batch830_bad.size(), as_gen830, &cfg830, &res830) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         assert(res830.word_count == 0u);
         assert(std::strstr(nm_pm4_a740_last_error_detail(), "a8xx_unsupported_feature") != nullptr);
+        assert(std::strstr(nm_pm4_a740_last_error_detail(), "site=emitter_a830.cpp:") != nullptr);
         nm_pm4_a740_result_free(&res830);
 
         // Unknown chips remain rejected with "unsupported_chip".

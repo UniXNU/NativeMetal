@@ -1200,9 +1200,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     const uint32_t eff_chip_id = limits.chip_id ? limits.chip_id : NM_ADRENO740_CHIP_ID;
     const NmGpuProfile *chip_profile = nm_gpu_profile_for_chip(eff_chip_id);
-    // Gen8 (Adreno 830): dispatch to the isolated Gen8 emitter, gating Sysmem 3D behind
-    // NM_GPU_SUPPORT_PM4_EMIT (Contract 7). GMEM, UBWC 5.0, and Present stay rejected in
-    // emitter_a830 until Phases 4-5.
+    // Gen8 (Adreno 830): dispatch to the isolated Gen8 emitter, gating 3D/GMEM/UBWC behind
+    // Contract 7 capability bits in NmGpuProfile.
     if (chip_profile && chip_profile->gpu_gen == NM_GPU_GEN_A8XX) {
         if (!nm_gpu_profile_supports(chip_profile, NM_GPU_SUPPORT_PM4_COMPUTE_BLIT)) {
             g_pm4_last_tag = "a8xx_pm4_not_implemented";
@@ -11204,6 +11203,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
     g_pm4_last_op = 0u;
     g_pm4_last_tag = "none";
     g_pm4_has_rp = false;
+    nm::pm4::emit_fail_reset();
 
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
     try {
@@ -11245,18 +11245,22 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                     r.has_depth_stencil, r.depth_stencil.pixel_format, r.depth_stencil.layout,
                     r.depth_stencil.load_action);
             } else if (g_pm4_last_ci == 0u && g_pm4_last_op == 0u &&
-                       std::strcmp(g_pm4_last_tag, "none") == 0 &&
+                       (std::strcmp(g_pm4_last_tag, "none") == 0 ||
+                        std::strcmp(g_pm4_last_tag, "a8xx_unsupported_feature") == 0) &&
                        (nm::pm4::g_emit_fail_site.file != nullptr ||
                         nm::pm4::g_emit_fail_site.cur_cmd_index != UINT32_MAX)) {
                 const auto &fs = nm::pm4::g_emit_fail_site;
+                const char *tag = (std::strcmp(g_pm4_last_tag, "none") == 0)
+                                      ? "a830"
+                                      : g_pm4_last_tag;
                 if (fs.file != nullptr) {
                     std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
-                        "ci=%u op=%u tag=a830 site=%s:%d",
-                        fs.cmd_index, fs.opcode, fs.file, fs.line);
+                        "ci=%u op=%u tag=%s site=%s:%d",
+                        fs.cmd_index, fs.opcode, tag, fs.file, fs.line);
                 } else {
                     std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
-                        "ci=%u op=%u tag=a830 no_site",
-                        fs.cur_cmd_index, fs.cur_opcode);
+                        "ci=%u op=%u tag=%s no_site",
+                        fs.cur_cmd_index, fs.cur_opcode, tag);
                 }
             } else {
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),

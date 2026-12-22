@@ -1808,6 +1808,13 @@ void test_sysmem_3d_full_and_export_rd(const char *rd_3d_path) {
         ep.pass_id = 3;
         ep.inline_args[0] = 3;
         cmds.push_back(ep);
+
+        // Trailing scanout present barrier (exercises NM_CMD_PRESENT_SCANOUT in rd_3d cffdump).
+        NmCommandRecord pres{};
+        pres.opcode = NM_CMD_PRESENT_SCANOUT;
+        pres.resource_start = 0;
+        pres.resource_count = 1;
+        cmds.push_back(pres);
     }
 
     const auto batch = build_batch(kGen, cmds, ress, {}, {}, payload);
@@ -1909,15 +1916,101 @@ void test_contract7_and_negative_validation() {
     NmPm4EmitConfig cfg{};
     cfg.chip_id = NM_ADRENO830_CHIP_ID;
 
-    // Contract 7: Scanout Present (Phase 5) remains explicitly rejected.
+    // Present scanout (CAMetalLayer / MTKView presentDrawable:) emits a full CCU/resolve/UCHE
+    // clean + WAIT_MEM_WRITES + WFI post-barrier, attaches the drawable BO ref, and avoids
+    // emitting a duplicate segment-end barrier. Also handles in-pass presentDrawable: before
+    // endEncoding by demoting backed GMEM passes cleanly to SYSMEM.
     {
+        NmResourceDescriptor drw{};
+        drw.token.id = 701ULL;
+        drw.token.generation = 1u;
+        drw.token.kind = NM_RES_TEXTURE_2D;
+        drw.gpu_addr.va = 0x118000000ULL;
+        drw.gpu_addr.address_space_generation = kGen;
+        drw.gpu_addr.size_bytes = 256u * 64u * 4u;
+        drw.gpu_addr.align_bytes = 4096u;
+        drw.width = 256u;
+        drw.height = 64u;
+        drw.stride_bytes = 256u * 4u;
+        drw.pixel_format = NM_FMT_BGRA8_UNORM;
+        drw.layout = NM_LAYOUT_LINEAR;
+
         NmCommandRecord c{};
         c.opcode = NM_CMD_PRESENT_SCANOUT;
-        const auto batch = build_batch(kGen, {c}, {}, {}, {}, {});
+        c.resource_start = 0u;
+        c.resource_count = 1u;
+        const auto batch = build_batch(kGen, {c}, {drw}, {}, {}, {});
         NmPm4SegmentedResult res{};
-        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) ==
-               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count == 1u && res.word_count > 0u);
+        assert((res.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
+        assert(res.bo_ref_count == 1u && res.bo_refs[0].id == 701ULL);
+        // Verify exact present barrier events (CCU_CLEAN_COLOR, CCU_RESOLVE_CLEAN, CACHE_CLEAN)
+        // plus CP_WAIT_MEM_WRITES & CP_WAIT_FOR_IDLE, with no duplicate trailing barrier.
+        const uint32_t *w = res.words;
+        const uint32_t nw = res.word_count;
+        uint32_t ccu_clean_cnt = 0u, ccu_resolve_cnt = 0u, cache_clean_cnt = 0u;
+        uint32_t wait_mem_cnt = 0u, wfi_cnt = 0u;
+        for (uint32_t i = 0u; i < nw; ) {
+            const uint32_t hdr = w[i];
+            if ((hdr >> 28u) == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if ((hdr >> 28u) == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x7FFFu;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < nw) {
+                    const uint32_t ev = w[i + 1u] & 0xFFu;
+                    if (ev == CCU_CLEAN_COLOR) ++ccu_clean_cnt;
+                    else if (ev == CCU_RESOLVE_CLEAN) ++ccu_resolve_cnt;
+                    else if (ev == CACHE_CLEAN) ++cache_clean_cnt;
+                } else if (op == CP_WAIT_MEM_WRITES) {
+                    ++wait_mem_cnt;
+                } else if (op == CP_WAIT_FOR_IDLE) {
+                    ++wfi_cnt;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        assert(ccu_clean_cnt == 1u && ccu_resolve_cnt == 1u && cache_clean_cnt == 1u);
+        assert(wait_mem_cnt == 1u && wfi_cnt >= 1u);
         nm_pm4_a740_result_free(&res);
+
+        // Also verify in-pass NM_CMD_PRESENT_SCANOUT inside a backed GMEM pass cleanly demotes
+        // to SYSMEM and succeeds (Metal allows [cb presentDrawable:] before [enc endEncoding]).
+        NmRenderPassBeginPayload rp_in{};
+        rp_in.color_count = 1u;
+        rp_in.render_width = 256u;
+        rp_in.render_height = 64u;
+        rp_in.sample_count = 1u;
+        rp_in.render_mode = NM_RENDER_MODE_GMEM;
+        rp_in.colors[0].va = drw.gpu_addr.va;
+        rp_in.colors[0].size_bytes = drw.gpu_addr.size_bytes;
+        rp_in.colors[0].width = 256u;
+        rp_in.colors[0].height = 64u;
+        rp_in.colors[0].stride_bytes = 256u * 4u;
+        rp_in.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp_in.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp_in.colors[0].sample_count = 1u;
+        rp_in.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp_in.colors[0].store_action = NM_STORE_ACTION_STORE;
+        std::vector<uint8_t> pl_in;
+        NmCommandRecord bp_in{};
+        bp_in.opcode = NM_CMD_BEGIN_PASS;
+        bp_in.pass_id = 1u;
+        bp_in.inline_args[0] = 1u;
+        append_payload(pl_in, &rp_in, sizeof(rp_in), &bp_in.payload_offset, &bp_in.payload_bytes);
+        NmCommandRecord ep_in{};
+        ep_in.opcode = NM_CMD_END_PASS;
+        ep_in.pass_id = 1u;
+        ep_in.inline_args[0] = 1u;
+        const auto in_pass_batch = build_batch(kGen, {bp_in, c, ep_in}, {drw}, {}, {}, pl_in);
+        NmPm4SegmentedResult res_in{};
+        assert(nm_pm4_a740_emit_batch(in_pass_batch.data(), in_pass_batch.size(), kGen, &cfg, &res_in) ==
+               NM_EMIT_OK);
+        assert(res_in.segment_count == 1u && res_in.word_count > 0u);
+        nm_pm4_a740_result_free(&res_in);
     }
 
     // Contract 7 (Phase 4): Public dispatcher (nm_pm4_a740_emit_batch with chip_id=A830)
@@ -1983,6 +2076,11 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
         assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        // Verify public dispatcher preserves both tag=a8xx_unsupported_feature and exact fail site.
+        const char *detail = nm_pm4_a740_last_error_detail();
+        assert(detail != nullptr);
+        assert(std::strstr(detail, "a8xx_unsupported_feature") != nullptr);
+        assert(std::strstr(detail, "site=emitter_a830.cpp:") != nullptr);
         nm_pm4_a740_result_free(&res);
     }
 
@@ -2097,6 +2195,13 @@ void test_contract7_and_negative_validation() {
         nm_pm4_a740_result_free(&res);
         assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), kGen, &cfg, &res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        // Verify public dispatcher preserves command opcode and tag=a8xx_unsupported_feature.
+        const char *detail = nm_pm4_a740_last_error_detail();
+        assert(detail != nullptr);
+        char expected_op[32]{};
+        std::snprintf(expected_op, sizeof(expected_op), "op=%u ", static_cast<unsigned>(NM_CMD_BEGIN_PASS));
+        assert(std::strstr(detail, "a8xx_unsupported_feature") != nullptr);
+        assert(std::strstr(detail, expected_op) != nullptr);
         nm_pm4_a740_result_free(&res);
     }
 

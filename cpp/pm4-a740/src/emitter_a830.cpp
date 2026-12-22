@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Independent Adreno 830 (Gen8 / 0x44050001) Compute + 2D Blit + Sysmem 3D PM4 Emitter (Phases 2-3).
+// Independent Adreno 830 (Gen8 / 0x44050001) Compute + 2D Blit + 3D + GMEM + UBWC 5.0 + Present PM4 Emitter.
 // Cross-checked against Mesa 6faf5977d56f (tu_cmd_buffer.cc, tu_pipeline.cc, tu_shader.cc,
 // tu_clear_blit.cc, tu_query_pool.cc, freedreno_gpu_event.h, freedreno_devices.py) and
 // Sm8750Gpu (A830HwInit.h, A830Regs.h, A830SelfTest.cpp).
@@ -1702,9 +1702,15 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_NOP:
                 break;
 
-            // Contract 7: Scanout present stays explicitly rejected until Phase 5.
-            case NM_CMD_PRESENT_SCANOUT:
-                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            case NM_CMD_PRESENT_SCANOUT: {
+                st = writer.ensure_budget(40u, n_bos + 1u, n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                if (st != NM_EMIT_OK) return st;
+                st = attach_refs_for(ci);
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_barrier(true, false, true, false);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
 
             // =========================================================================
             // Phase 3: Adreno 830 Gen8 Sysmem 3D Render Pass & Graphics Commands
@@ -1929,6 +1935,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     }
                                     break;
                                 case NM_CMD_WRITE_TIMESTAMP:
+                                case NM_CMD_PRESENT_SCANOUT:
                                     has_unsafe_mt_op = true;
                                     has_gmem_unhandled_op = true;
                                     break;
@@ -2000,6 +2007,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 const uint16_t op = commands[j].opcode;
                                 if (op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE ||
                                     op == NM_CMD_BARRIER || op == NM_CMD_WRITE_TIMESTAMP ||
+                                    op == NM_CMD_PRESENT_SCANOUT ||
                                     (op == NM_CMD_SET_VISIBILITY_RESULT &&
                                      commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED)) {
                                     return true;
