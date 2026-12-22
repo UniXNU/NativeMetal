@@ -715,18 +715,19 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                        bool src_ubwc = false, uint64_t src_flag_va = 0ULL,
                                        uint32_t src_tpl_flag_pitch_reg = 0u,
                                        bool dst_ubwc = false, uint64_t dst_flag_va = 0ULL,
-                                       uint32_t dst_flag_pitch_reg = 0u) -> NmEmitStatus {
+                                       uint32_t dst_flag_pitch_reg = 0u,
+                                       enum a6xx_rotation hw_rot = ROTATE_0) -> NmEmitStatus {
         const uint32_t marker = pack_a830_set_marker(RM6_BLIT2DSCALE);
         NmEmitStatus s = writer.emit_pkt7(CP_SET_MARKER, &marker, 1u);
         if (s != NM_EMIT_OK) return s;
         s = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
         if (s != NM_EMIT_OK) return s;
         s = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
-            .rotate = ROTATE_0, .color_format = hw_dst_fmt, .scissor = use_scissor,
+            .rotate = hw_rot, .color_format = hw_dst_fmt, .scissor = use_scissor,
             .mask = 0xFu, .ifmt = dst_ifmt, .raster_mode = TYPE_TILED));
         if (s != NM_EMIT_OK) return s;
         s = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
-            A8XX, .rotate = ROTATE_0, .color_format = hw_dst_fmt, .scissor = use_scissor,
+            A8XX, .rotate = hw_rot, .color_format = hw_dst_fmt, .scissor = use_scissor,
             .mask = 0xFu, .ifmt = dst_ifmt, .raster_mode = TYPE_TILED));
         if (s != NM_EMIT_OK) return s;
         s = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A8XX, .raw_copy = false, .type = A6XX_TEX_2D));
@@ -4227,6 +4228,15 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 uint16_t dst_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu);
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32u) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48u) & 0xFFFFu);
+                const uint32_t rot_mode =
+                    (static_cast<uint32_t>(cmd.flags) >> NM_CMD_FLAG_BLIT_ROTATE_SHIFT) & 3u;
+                enum a6xx_rotation hw_rot = ROTATE_0;
+                switch (rot_mode) {
+                    case 1u: hw_rot = ROTATE_90; break;
+                    case 2u: hw_rot = ROTATE_180; break;
+                    case 3u: hw_rot = ROTATE_270; break;
+                    default: hw_rot = ROTATE_0; break;
+                }
 
                 if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
                      src_layout != NM_LAYOUT_UBWC_4) ||
@@ -4247,6 +4257,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (s_alias != NM_FMT_NONE || d_alias != NM_FMT_NONE) {
                     if (s_alias == NM_FMT_NONE || d_alias == NM_FMT_NONE ||
                         s_alias != d_alias || sbw != dbw || sbh != dbh ||
+                        rot_mode != 0u ||
                         src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                     }
@@ -4255,6 +4266,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     width = (width + sbw - 1u) / sbw;
                     height = (height + sbh - 1u) / sbh;
                 }
+                const uint32_t dst_w = (rot_mode == 1u || rot_mode == 3u) ? height : width;
+                const uint32_t dst_h = (rot_mode == 1u || rot_mode == 3u) ? width : height;
 
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum adreno_2d_ifmt src_ifmt{}, dst_ifmt{};
@@ -4340,7 +4353,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     } else {
                         NmA830Ubwc5Layout dst_ubwc{};
                         st = nm_a830_validate_ubwc5_surface(
-                            dst_va, 0ULL, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc);
+                            dst_va, 0ULL, 0u, dst_w, dst_h, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t r = 0u; r < cmd.resource_count; ++r) {
                             const auto &res = resources[cmd.resource_start + r];
@@ -4373,12 +4386,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 st = emit_a830_a2d_copy_rect(
                     src_pixel_va, width, height, src_stride, 0u, 0u, width, height,
                     tpl_src_fmt, eff_src_swap, src_tile, src_srgb,
-                    dst_pixel_va, dst_stride, 0u, 0u, width, height,
+                    dst_pixel_va, dst_stride, 0u, 0u, dst_w, dst_h,
                     hw_dst_fmt, dst_swap, dst_tile, dst_srgb,
                     dst_ifmt, map_a830_a2d_half_precision(dst_fmt),
                     map_a830_a2d_output_ifmt(dst_fmt), false, false,
                     src_is_ubwc, src_flag_va, src_tpl_flag_pitch_reg,
-                    dst_is_ubwc, dst_flag_va, dst_flag_pitch_reg);
+                    dst_is_ubwc, dst_flag_va, dst_flag_pitch_reg, hw_rot);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }

@@ -1218,6 +1218,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn query_dpu_ubwc_scanout_mode(&mut self) -> Result<u32, XnuAdrenoError> {
+        if self.direct_abi {
+            return Ok(0);
+        }
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
@@ -7963,6 +7966,10 @@ mod tests {
         // Clean retire via `'FN'` page + BO free.
         let _ = b830.retire(f2).unwrap();
         b830.free_bo(bo.token).unwrap();
+
+        // Sm8750 direct ABI must short-circuit legacy QUERY-based DPU UBWC scanout probing.
+        assert_eq!(b830.query_dpu_ubwc_scanout_mode().unwrap(), 0);
+        assert_eq!(b830.device_info().chip_id, native_metal_schema::ADRENO830_CHIP_ID);
     }
 
     #[test]

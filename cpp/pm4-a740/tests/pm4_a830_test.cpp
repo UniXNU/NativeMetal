@@ -4962,7 +4962,64 @@ void test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(const char *rd
         assert(gw.emit_context_reg_bunch(bad_pair, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
-    std::printf("PASS: test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain (OPT-C 4->1 fusion, P2-clear negative, 3392x2400 GmemScissorClip 4->1 tile, VSC empty-tile skip, CONCURRENT_RESOLVE_MODE_2 0 tile-end WFI, sysmem_fast_chain 4->1 direct render & 0 depth CCU flush)\n");
+    // 7. A2D texture copy GPU rotation (90 deg: 128x64 -> 64x128) emits ROTATE_90 + swapped DEST_BR.
+    {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.flags = static_cast<uint16_t>(1u << NM_CMD_FLAG_BLIT_ROTATE_SHIFT);
+        c.inline_args[0] = 0x160000000ULL;
+        c.inline_args[1] = 0x160100000ULL;
+        c.inline_args[2] = 128ULL | (64ULL << 32u);
+        c.inline_args[3] = (128ULL * 4ULL) | ((64ULL * 4ULL) << 32u);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) |
+                           (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+        const auto batch = build_batch(kGen, {c}, {}, {}, {}, {});
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        const uint32_t rb_blt_reg = A6XX_RB_A2D_BLT_CNTL().reg;
+        const uint32_t rb_rot_mask = static_cast<uint32_t>(A6XX_RB_A2D_BLT_CNTL(.rotate = ROTATE_270).value);
+        const uint32_t rb_rot_exp = static_cast<uint32_t>(A6XX_RB_A2D_BLT_CNTL(.rotate = ROTATE_90).value);
+        const uint32_t gras_blt_reg = GRAS_A2D_BLT_CNTL(A8XX).reg;
+        const uint32_t gras_rot_mask = static_cast<uint32_t>(GRAS_A2D_BLT_CNTL(A8XX, .rotate = ROTATE_270).value);
+        const uint32_t gras_rot_exp = static_cast<uint32_t>(GRAS_A2D_BLT_CNTL(A8XX, .rotate = ROTATE_90).value);
+        const uint32_t dst_br_reg = GRAS_A2D_DEST_BR(A8XX).reg;
+        const uint32_t sc_br_reg = GRAS_A2D_SCISSOR_BR(A8XX).reg;
+        const uint32_t exp_br = static_cast<uint32_t>(GRAS_A2D_DEST_BR(A8XX, .x = 63u, .y = 127u).value);
+        const uint32_t exp_sc = static_cast<uint32_t>(GRAS_A2D_SCISSOR_BR(A8XX, .x = 63u, .y = 127u).value);
+        assert(rb_rot_mask != 0u && gras_rot_mask != 0u);
+        bool saw_rb_rot90 = false, saw_gras_rot90 = false, saw_dst_br = false, saw_sc_br = false;
+        for (uint32_t wi = 0u; wi < out.word_count;) {
+            const uint32_t w = out.words[wi];
+            const uint32_t type = w >> 28u;
+            if (type == 4u) {
+                const uint32_t reg0 = (w >> 8u) & 0x3FFFFu;
+                const uint32_t cnt = w & 0x7Fu;
+                for (uint32_t k = 0u; k < cnt && (wi + 1u + k) < out.word_count; ++k) {
+                    const uint32_t reg = reg0 + k;
+                    const uint32_t val = out.words[wi + 1u + k];
+                    if (reg == rb_blt_reg && (val & rb_rot_mask) == rb_rot_exp) {
+                        saw_rb_rot90 = true;
+                    }
+                    if (reg == gras_blt_reg && (val & gras_rot_mask) == gras_rot_exp) {
+                        saw_gras_rot90 = true;
+                    }
+                    if (reg == dst_br_reg && val == exp_br) saw_dst_br = true;
+                    if (reg == sc_br_reg && val == exp_sc) saw_sc_br = true;
+                }
+                wi += 1u + cnt;
+            } else if (type == 7u) {
+                wi += 1u + (w & 0x7FFFu);
+            } else {
+                ++wi;
+            }
+        }
+        assert(saw_rb_rot90 && saw_gras_rot90 && saw_dst_br && saw_sc_br);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    std::printf("PASS: test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain (OPT-C 4->1 fusion, P2-clear negative, 3392x2400 GmemScissorClip 4->1 tile, VSC empty-tile skip, CONCURRENT_RESOLVE_MODE_2 0 tile-end WFI, sysmem_fast_chain 4->1 direct render & 0 depth CCU flush, A2D ROTATE_90)\n");
 }
 
 } // namespace
