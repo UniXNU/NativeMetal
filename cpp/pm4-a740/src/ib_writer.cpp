@@ -1525,6 +1525,46 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          (dst_has_non_ccu &&
           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
+    // PR #93 (5c36b052) opt-in A840 A/B optimization: when no CCU or CP_MEM writes need flushing,
+    // destination is strictly SP stages, and no UBWC resource is involved, all consumers read from
+    // shared L2 UCHE coherently (only WFI + CP_CCHE_INVALIDATE needed). Default OFF until silicon-
+    // verified on OPD2513 A840; enable with NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=1 (killable
+    // via NATIVE_METAL_DISABLE_FAST_SYNC=1 or NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=0).
+    static const bool sA840SpOnlyNoCcuBarrier = []() {
+        const char *e = getenv("NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    const bool has_dirty_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
+    const bool dst_has_non_sp =
+        (dst_stages == 0u) || ((dst_stages & ~kShaderStages) != 0u);
+    const bool sp_only_no_ccu_barrier =
+        sA840SpOnlyNoCcuBarrier && is_a840() && fast_ccu &&
+        !want_ccu_clean && !has_dirty_cp_mem && !dst_has_non_sp &&
+        ((resource_hints & 2u) == 0u);
+    if (sp_only_no_ccu_barrier) {
+        g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
+        g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
+        g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
+        if (barrier_wfi_done_ && barrier_cche_invalidated_) {
+            return NM_EMIT_OK;
+        }
+        struct ScopedBarrierEmit {
+            bool &flag;
+            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+            ~ScopedBarrierEmit() { flag = false; }
+        } scoped_guard(in_barrier_emit_);
+        if (!barrier_wfi_done_) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_wfi_done_ = true;
+        }
+        if (!barrier_cche_invalidated_) {
+            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_cche_invalidated_ = true;
+        }
+        return NM_EMIT_OK;
+    }
     // Mesa tu_cmd_buffer.cc:10298 ubwc_coherency_quirk: CACHE_CLEAN ONLY when a shader stage
     // (or generic src_stages==0) actually wrote UCHE/storage images — NEVER on pure COLOR/DEPTH -> FRAGMENT
     // or when UCHE is already clean since the last shader/blit write!
@@ -1798,6 +1838,28 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
 }
 
 NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
+    // PR #93 (5c36b052) opt-in A840 A/B optimization: Mesa adreno_pm4.xml defines
+    // SUBPASS_FENCE = 0x35 for A7XX-. Default OFF until silicon-verified on OPD2513 A840;
+    // enable with NATIVE_METAL_A840_SUBPASS_FENCE=1 (killable via NM_A840_NO_SUBPASS_FENCE=1
+    // or NATIVE_METAL_DISABLE_FAST_SYNC=1).
+    static const bool sA840SubpassFence = []() {
+        const char *en = getenv("NATIVE_METAL_A840_SUBPASS_FENCE");
+        const char *dis = getenv("NM_A840_NO_SUBPASS_FENCE");
+        if (dis && dis[0] != '\0' && dis[0] != '0') return false;
+        return en && en[0] == '1' && en[1] == '\0';
+    }();
+    const bool has_dirty_uche =
+        (dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u;
+    if (sA840SubpassFence && is_a840() && !fast_sync_disabled() && !has_dirty_uche) {
+        static constexpr uint32_t kSubpassFenceEvent = 0x35u;
+        const auto ev0 = CP_EVENT_WRITE7_0(
+            .event = static_cast<enum vgt_event_type>(kSubpassFenceEvent),
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    }
     // OPT-NM1: On-chip GMEM RB -> TPL1/UCHE framebuffer-fetch coherency barrier
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): RB writes GMEM directly through CCU in GMEM
     // mode, so TPL1 reading TILE6_2 @ GMEM_BASE needs only WFI + UCHE invalidate + WFI (zero DDR flush!).
