@@ -158,7 +158,9 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+#include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a830.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+#include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a830.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 
 struct NMV2Lock {
@@ -803,7 +805,8 @@ static const char *nm_v2_system_air_cache_dir(void) {
 #endif
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-    if (disableEnv && disableEnv[0] == '1') {
+    if ((disableEnv && disableEnv[0] == '1') ||
+        access("/private/var/ngpu/debug/no-system-cache", F_OK) == 0) {
         sState.store(-1, std::memory_order_release);
         return nullptr;
     }
@@ -1161,11 +1164,6 @@ static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
     const BOOL lowClientDefault = nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_CLIENT_LOW_PRIORITY_DEFAULT);
     if (outFg) *outFg = isCompositor ? 0u : (lowClientDefault ? 2u : 1u);
     if (outBg) *outBg = isCompositor ? 0u : 3u;
-}
-static inline void nm_v2_default_gpu_priorities(bool isCompositor,
-                                                uint32_t *outFg,
-                                                uint32_t *outBg) {
-    nm_v2_default_gpu_priorities_for_chip(isCompositor, NM_ADRENO740_CHIP_ID, outFg, outBg);
 }
 
 // Chip/platform-aware scheduled-time CAMetalDrawable presentation policy:
@@ -1639,15 +1637,25 @@ static inline BOOL nm_v2_compute_pvtmem_layout_for_chip(uint32_t chipId,
     // Chip-aware GPU priority defaults: compositor (WindowServer/backboardd) gets High
     // (foreground=0, background=0 -> Ring 0), while normal client apps get Normal
     // (A740: foreground=1, A750: foreground=2) and Disabled/background (background=3 -> Ring 1).
+    // On Adreno 830 (Gen8 / Sm8750Gpu direct ABI), selector 17 is DisplayHold (not priority),
+    // and OPD2413 DPU scanout requires linear uncompressed surfaces (disable Apple FBC/AFBC).
     NmV2DeviceInfo initInfo{};
     (void)nm_v2_device_get_info(_dev, &initInfo);
     const uint32_t chipId = initInfo.chip_id ? initInfo.chip_id : NM_ADRENO740_CHIP_ID;
-    const char *prog = getprogname();
-    const bool isCompositor =
-        (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    uint32_t fgPrio = 1u, bgPrio = 3u;
-    nm_v2_default_gpu_priorities_for_chip(isCompositor, chipId, &fgPrio, &bgPrio);
-    (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
+    if (nm_v2_gpu_profile(chipId)->gpu_gen >= NM_GPU_GEN_A8XX) {
+        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse,
+                                 kCFPreferencesCurrentApplication);
+        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
+                                 kCFPreferencesCurrentApplication);
+    } else {
+        const char *prog = getprogname();
+        const bool isCompositor =
+            (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
+        uint32_t fgPrio = 1u, bgPrio = 3u;
+        nm_v2_default_gpu_priorities_for_chip(isCompositor, chipId, &fgPrio, &bgPrio);
+        (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
+    }
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -1715,8 +1723,18 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
 }
 
-// Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+// Check publish marker beside or inside the bundle (Link Contract §1.2) and live kill-switch.
 static BOOL nm_check_publish_marker(void) {
+    // Explicit env override for standalone CLI harness & host unit tests.
+    const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
+    if (env && env[0] == '1') {
+        return YES;
+    }
+    // Live kill-switch on OPD2413 Data volume: immediately prevents Metal device registration
+    // without touching the sealed root/project image.
+    if (access("/private/var/ngpu/debug/disable-native-metal-v2", F_OK) == 0) {
+        return NO;
+    }
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
@@ -1726,18 +1744,19 @@ static BOOL nm_check_publish_marker(void) {
     // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString *resMarker = [[bundleDir stringByAppendingPathComponent:@"Contents/Resources"]
+        stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
 #else
     // Flat iOS bundle: .../GPUBundles/NativeAdrenoMetal.bundle/NativeAdrenoMetal
     NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    NSString *resMarker = [bundleDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
 #endif
-    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
-    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
-    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
+    if (access(resMarker.fileSystemRepresentation, F_OK) == 0) {
         return YES;
     }
-    // Also honor explicit env override for standalone CLI harness testing on macOS.
-    const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
-    return (env && env[0] == '1') ? YES : NO;
+    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+    return (access(marker.fileSystemRepresentation, F_OK) == 0) ? YES : NO;
 }
 
 // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
@@ -2353,6 +2372,13 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
     return clamped;
 }
 
+static inline int nm_v2_dpu_ubwc_scanout_mode_for_chip(uint32_t chipId, NmV2Device *dev) {
+    if (!nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT)) {
+        return 0;
+    }
+    return nm_v2_dpu_ubwc_scanout_mode(dev);
+}
+
 static bool nm_v2_trace_dpu_ios() {
     static const bool enabled=[] {
         const char *s=getenv("NATIVE_METAL_LOG_DPU_IOS");
@@ -2881,8 +2907,20 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
     const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
     return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
 }
+static std::atomic<bool> gNmWsDisplayHoldEnabled{false};
+static std::atomic<bool> gNmWsFrameHasUnticketedAsync{false};
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
+static BOOL nm_v2_ws_any_a830_device(NmV2Device **outDev);
+
+static inline void nm_v2_ws_refresh_display_hold_enabled(void) {
+    static const bool sEnvNoHold = []() {
+        const char *e = getenv("NATIVE_METAL_NO_DISPLAY_HOLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool fileNoHold = (access("/private/var/ngpu/debug/no-display-hold", F_OK) == 0);
+    gNmWsDisplayHoldEnabled.store(!sEnvNoHold && !fileNoHold, std::memory_order_release);
+}
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
@@ -2920,6 +2958,7 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
     const bool haveBegin = (begin && method_getNumberOfArguments(begin) == 4);
     if (haveBegin) {
+        nm_v2_ws_refresh_display_hold_enabled();
         static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
         method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -2927,6 +2966,8 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                      std::memory_order_relaxed);
             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+            nm_v2_ws_refresh_display_hold_enabled();
+            gNmWsFrameHasUnticketedAsync.store(false, std::memory_order_release);
             gNmWsInExternalUpdate.store(true, std::memory_order_release);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
@@ -2942,7 +2983,18 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
-            nm_v2_ws_drain_pending_submits();
+            NmV2Device *a830Dev = nullptr;
+            if (nm_v2_ws_any_a830_device(&a830Dev) && a830Dev) {
+                const bool holdMode =
+                    gNmWsDisplayHoldEnabled.load(std::memory_order_acquire) &&
+                    !gNmWsFrameHasUnticketedAsync.load(std::memory_order_acquire);
+                if (!holdMode) {
+                    nm_v2_ws_drain_pending_submits();
+                    (void)nm_v2_device_display_hold(a830Dev, NM_V2_DISPLAY_HOLD_NOTE_SYNC, 0ULL, nullptr);
+                }
+            } else {
+                nm_v2_ws_drain_pending_submits();
+            }
             gNmWsInExternalUpdate.store(false, std::memory_order_release);
             if (prof) {
                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
@@ -9723,7 +9775,8 @@ nmv2_ios_root_unlocked:
         // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
         // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
         uint32_t nullTex[16]{};
-        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+        (void)nm_pack_null_texture_descriptor_for_chip(chipId, nullTex);
         uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
             memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
@@ -9739,11 +9792,12 @@ nmv2_ios_root_unlocked:
             !_tier2SmpHeap.cpu_ptr) {
             return NO;
         }
-        // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
+        // Fill all sampler slots (especially reserved slot 0) with a valid default sampler
         // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
         uint32_t nullSmp[16]{};
         const NmA740SamplerDescParams nullSmpParams{};
-        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+        (void)nm_pack_sampler_descriptor_for_chip(chipId, &nullSmpParams, nullSmp);
         uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
             memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
@@ -9760,10 +9814,11 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+    const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
     BOOL texZeroed = NO;
     uint32_t nullTex[16]{};
     if (!_tier2TexRetireQueue.empty()) {
-        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        (void)nm_pack_null_texture_descriptor_for_chip(chipId, nullTex);
     }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
@@ -9782,7 +9837,7 @@ nmv2_ios_root_unlocked:
     uint32_t nullSmp[16]{};
     if (!_tier2SmpRetireQueue.empty()) {
         const NmA740SamplerDescParams nullSmpParams{};
-        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        (void)nm_pack_sampler_descriptor_for_chip(chipId, &nullSmpParams, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
@@ -9831,7 +9886,7 @@ nmv2_ios_root_unlocked:
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
                 uint32_t nullTex[16]{};
-                (void)nm_a740_pack_null_texture_descriptor(nullTex);
+                (void)nm_pack_null_texture_descriptor_for_chip(_devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID, nullTex);
                 memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
                 nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                                 _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -9874,7 +9929,7 @@ nmv2_ios_root_unlocked:
             } else {
                 uint32_t nullSmp[16]{};
                 const NmA740SamplerDescParams nullSmpParams{};
-                (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+                (void)nm_pack_sampler_descriptor_for_chip(_devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID, &nullSmpParams, nullSmp);
                 memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
                 nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                                 _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -11948,7 +12003,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
     sp.lod_max_clamp = lodMax;
     sp.lod_bias = bias;
     NMV2SamplerState *o = [[NMV2SamplerState alloc] init];
-    if (nm_a740_pack_sampler_descriptor(&sp, o->_a740Descriptor) != NM_EMIT_OK) return sampler;
+    if (nm_pack_sampler_descriptor_for_chip(nm_v2_device_chip_id(src->_device, nil), &sp, o->_a740Descriptor) != NM_EMIT_OK) return sampler;
     o->_device = src->_device;
     o->_params = sp;
     o->_hasParams = YES;
@@ -12916,6 +12971,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _directWaitDeadlineNs;
     double _profSubmitT0;
     std::vector<NMV2ProfDispatch> _profDispatches;
+    std::atomic<uint64_t> _displayHoldTicket;
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
@@ -16912,11 +16968,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             }
             if (isX32Stencil8View || isD32PlaneView) {
                 const uint32_t sCnt = nm_v2_tex_hw_sample_count(self);
+                const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
                 NmA740Ubwc4Layout d32U{};
                 uint64_t stOff = 0ULL;
                 NmA740Tiled63Layout s8L{};
-                if (nm_a740_compute_ubwc4_layout((uint32_t)viewW, (uint32_t)viewH, NM_FMT_DEPTH32_FLOAT, sCnt, 1u, 1u, &d32U) != NM_EMIT_OK ||
-                    nm_a740_compute_d32s8_stencil_plane_ubwc((uint32_t)viewW, (uint32_t)viewH, sCnt, &stOff, &s8L) != NM_EMIT_OK) {
+                if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)viewW, (uint32_t)viewH, NM_FMT_DEPTH32_FLOAT, sCnt, 1u, 1u, &d32U) != NM_EMIT_OK ||
+                    nm_compute_d32s8_stencil_plane_ubwc_for_chip(chipId, (uint32_t)viewW, (uint32_t)viewH, sCnt, &stOff, &s8L) != NM_EMIT_OK) {
                     return nil;
                 }
                 if (isD32PlaneView) {
@@ -17147,9 +17204,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev) return nil;
     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
     NmA740Ubwc4Layout ubwc{};
-    if (nm_a740_compute_ubwc4_layout((uint32_t)_desc.width, (uint32_t)_desc.height, fmt,
-                                     1u, 1u, (uint32_t)depth, &ubwc) != NM_EMIT_OK) {
+    if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)_desc.width, (uint32_t)_desc.height, fmt,
+                                        1u, 1u, (uint32_t)depth, &ubwc) != NM_EMIT_OK) {
         return nil;
     }
     const uint64_t slicePxOff = (uint64_t)ubwc.pixel_offset + (uint64_t)zSlice * (uint64_t)ubwc.pixel_layer_size;
@@ -17328,7 +17386,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
     // must never write the shared cache while another thread copies it.
     uint32_t localDesc[16];
-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
+    const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+    if (nm_pack_texture_descriptor_ex_for_chip(chipId, &p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
         return NO;
     }
     uint8_t expected = 0u;
@@ -17404,7 +17463,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     } else {
         return NO;
     }
-    return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
+    return nm_pack_texture_descriptor_ex_for_chip(nm_v2_device_chip_id(_device, _backendBox), &p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
 }
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocTex);
@@ -18049,8 +18108,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
              (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
             NmA740Ubwc4Layout ubwc{};
-            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                             fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
+            if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height,
+                                                fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
                 return NM_LAYOUT_UBWC_4;
             }
         }
@@ -18077,9 +18136,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
          (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnlyMip))) {
         NmA740Ubwc4MipLayout ubwcMip{};
-        if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                             fmt, 1u, (uint32_t)mips, (uint32_t)slices,
-                                             &ubwcMip) == NM_EMIT_OK) {
+        if (nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height,
+                                                fmt, 1u, (uint32_t)mips, (uint32_t)slices,
+                                                &ubwcMip) == NM_EMIT_OK) {
             return NM_LAYOUT_UBWC_4;
         }
     }
@@ -18199,8 +18258,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
         nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedAllowed)) {
         NmA740Ubwc4Layout ubwc{};
-        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                         fmt, 1u, 1u, (uint32_t)slices, &ubwc) == NM_EMIT_OK) {
+        if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height,
+                                            fmt, 1u, 1u, (uint32_t)slices, &ubwc) == NM_EMIT_OK) {
             return NM_LAYOUT_UBWC_4;
         }
     }
@@ -18303,9 +18362,9 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                 nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
             if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
                 if (slices > 1) {
-                    if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                         1u, 1u, (uint32_t)slices,
-                                                         &ubwcMipLayout) != NM_EMIT_OK) {
+                    if (nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                            1u, 1u, (uint32_t)slices,
+                                                            &ubwcMipLayout) != NM_EMIT_OK) {
                         return nil;
                     }
                     layout = NM_LAYOUT_UBWC_4;
@@ -18316,8 +18375,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                     hasUbwcMip = YES;
                 } else {
                     NmA740Ubwc4Layout ubwc{};
-                    if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                     1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
+                    if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                        1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
                         return nil;
                     }
                     layout = NM_LAYOUT_UBWC_4;
@@ -18341,9 +18400,9 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         }
     } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         if (mips > 1 || slices > 1) {
-            if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                 1u, (uint32_t)mips, (uint32_t)slices,
-                                                 &ubwcMipLayout) != NM_EMIT_OK) {
+            if (nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                    1u, (uint32_t)mips, (uint32_t)slices,
+                                                    &ubwcMipLayout) != NM_EMIT_OK) {
                 return nil;
             }
             layout = NM_LAYOUT_UBWC_4;
@@ -18354,8 +18413,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
             hasUbwcMip = YES;
         } else {
             NmA740Ubwc4Layout ubwc{};
-            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                             1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
+            if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
                 return nil;
             }
             layout = NM_LAYOUT_UBWC_4;
@@ -19300,12 +19359,15 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                                             BOOL inRenderPass = NO,
                                             uint32_t declaredUboBytes = 0u,
                                             uint64_t *outBoundSize = nullptr) {
+    const uint32_t uboChipId = cmdBuf
+        ? nm_v2_state_chip_id(nm_v2_cb_device_state(cmdBuf))
+        : nm_v2_device_chip_id(buf->_device, buf->_backendBox);
     const uint64_t va = buf->_res.gpu_va + offset;
     if ((va & 15ULL) == 0ULL) {
         *outBoundRes = buf->_res;
         if (outBoundOffset) *outBoundOffset = offset;
         if (outBoundSize) *outBoundSize = sz;
-        return outSlotDwords ? nm_a740_pack_ubo_descriptor(va, sz, outSlotDwords) : NM_EMIT_OK;
+        return outSlotDwords ? nm_pack_ubo_descriptor_for_chip(uboChipId, va, sz, outSlotDwords) : NM_EMIT_OK;
     }
     if (!cmdBuf || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -19386,7 +19448,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                 if (outBoundOffset) *outBoundOffset = hitOff;
                 if (outBoundSize) *outBoundSize = (uint64_t)copyBytes;
                 return outSlotDwords
-                    ? nm_a740_pack_ubo_descriptor(hitRes.gpu_va + hitOff, (uint64_t)copyBytes, outSlotDwords)
+                    ? nm_pack_ubo_descriptor_for_chip(uboChipId, hitRes.gpu_va + hitOff, (uint64_t)copyBytes, outSlotDwords)
                     : NM_EMIT_OK;
             }
         }
@@ -19593,7 +19655,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
             if (outBoundOffset) *outBoundOffset = gpuStageOff;
             if (outBoundSize) *outBoundSize = (uint64_t)copyBytes;
             return outSlotDwords
-                ? nm_a740_pack_ubo_descriptor(gpuStage->_res.gpu_va + gpuStageOff, (uint64_t)copyBytes, outSlotDwords)
+                ? nm_pack_ubo_descriptor_for_chip(uboChipId, gpuStage->_res.gpu_va + gpuStageOff, (uint64_t)copyBytes, outSlotDwords)
                 : NM_EMIT_OK;
         }
         // Path 2 (#510 P1 #4/#5/#8): Inside a render pass (or sub-dword alignment) when `buf` was NOT
@@ -19627,7 +19689,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
             if (outBoundOffset) *outBoundOffset = 0ULL;
             if (outBoundSize) *outBoundSize = (uint64_t)copyBytes;
             return outSlotDwords
-                ? nm_a740_pack_ubo_descriptor(deferredStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords)
+                ? nm_pack_ubo_descriptor_for_chip(uboChipId, deferredStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords)
                 : NM_EMIT_OK;
         }
         // Inside an open render pass where `buf` was written in THIS SAME batch, we cannot safely
@@ -19670,7 +19732,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
     if (outBoundOffset) *outBoundOffset = stageOff;
     if (outBoundSize) *outBoundSize = (uint64_t)copyBytes;
     return outSlotDwords
-        ? nm_a740_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords)
+        ? nm_pack_ubo_descriptor_for_chip(uboChipId, staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords)
         : NM_EMIT_OK;
 }
 
@@ -21013,7 +21075,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             sp.lod_max_clamp = is.lod_max;
             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
             outSlot.slot = is.desc_slot;
-            if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+            if (nm_pack_sampler_descriptor_for_chip(nm_v2_state_chip_id(st), &sp, outSlot.dwords) == NM_EMIT_OK) {
                 fn->_inlineSamplerCount += 1;
             }
         }
@@ -24405,7 +24467,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (priority == 3 || priority > 5) return NO;
     _gpuPriority = priority;
     NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
+    if (st && st->_dev && nm_v2_gpu_profile(nm_v2_state_chip_id(st))->gpu_gen < NM_GPU_GEN_A8XX) {
         nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
     }
     return YES;
@@ -24419,7 +24481,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (priority > 5) return NO;
     _bgPriority = priority;
     NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
+    if (st && st->_dev && nm_v2_gpu_profile(nm_v2_state_chip_id(st))->gpu_gen < NM_GPU_GEN_A8XX) {
         nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
     }
     return YES;
@@ -24430,7 +24492,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     _gpuPriority = priority;
     _bgPriority = bgPriority;
     NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
+    if (st && st->_dev && nm_v2_gpu_profile(nm_v2_state_chip_id(st))->gpu_gen < NM_GPU_GEN_A8XX) {
         nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
     }
     return YES;
@@ -24854,6 +24916,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
     cb->_directWaitState.store(0u, std::memory_order_relaxed);
+    cb->_displayHoldTicket.store(0ULL, std::memory_order_relaxed);
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
@@ -24914,6 +24977,30 @@ static void nm_v2_ws_drain_pending_submits(void) {
     for (NMV2CommandQueue *q in queues) {
         [q _waitForPendingSubmissions];
     }
+}
+
+static BOOL nm_v2_ws_any_a830_device(NmV2Device **outDev) {
+    if (outDev) *outDev = nullptr;
+    NSArray<NMV2CommandQueue *> *queues = nil;
+    os_unfair_lock_lock(&gNmWsQueuesLock);
+    if (gNmWsQueues && gNmWsQueues.count > 0) {
+        queues = [gNmWsQueues allObjects];
+    }
+    os_unfair_lock_unlock(&gNmWsQueuesLock);
+    for (NMV2CommandQueue *q in queues) {
+        NMV2DeviceState *st = nm_v2_state(q->_device);
+        if (st && st->_dev && nm_v2_gpu_profile(nm_v2_state_chip_id(st))->gpu_gen >= NM_GPU_GEN_A8XX) {
+            if (outDev) *outDev = st->_dev;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static inline BOOL nm_v2_ws_display_hold_active_for_state(NMV2DeviceState *st) {
+    if (!st || !st->_dev || !nm_v2_is_window_server_proc()) return NO;
+    if (nm_v2_gpu_profile(nm_v2_state_chip_id(st))->gpu_gen < NM_GPU_GEN_A8XX) return NO;
+    return gNmWsDisplayHoldEnabled.load(std::memory_order_acquire) ? YES : NO;
 }
 
 static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
@@ -26867,11 +26954,50 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [self _startCompletedDeliveryOnQueue:cbQ];
     }
 }
+- (BOOL)_acquireDisplayHoldTicketIfNeeded {
+    if (_displayHoldTicket.load(std::memory_order_acquire) != 0ULL) return YES;
+    NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
+    if (!nm_v2_ws_display_hold_active_for_state(st)) return NO;
+    BOOL alreadyCommitted = NO;
+    NMV2_LOCK(self) {
+        alreadyCommitted = _committedFlag;
+    }
+    if (alreadyCommitted) return YES;
+    uint64_t ticket = 0ULL;
+    if (nm_v2_device_display_hold(st->_dev, NM_V2_DISPLAY_HOLD_TAKE_OR_END, 0ULL, &ticket) != NM_V2_OK ||
+        ticket == 0ULL) {
+        return NO;
+    }
+    uint64_t expected = 0ULL;
+    if (!_displayHoldTicket.compare_exchange_strong(expected, ticket, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        (void)nm_v2_device_display_hold(st->_dev, NM_V2_DISPLAY_HOLD_ABANDON, ticket, nullptr);
+    }
+    return YES;
+}
+- (void)_releaseDisplayHoldTicketCommitted:(BOOL)committed {
+    const uint64_t ticket = _displayHoldTicket.exchange(0ULL, std::memory_order_acq_rel);
+    if (ticket == 0ULL) return;
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (!dev) return;
+    const uint32_t op = committed ? NM_V2_DISPLAY_HOLD_TAKE_OR_END : NM_V2_DISPLAY_HOLD_ABANDON;
+    (void)nm_v2_device_display_hold(dev, op, ticket, nullptr);
+}
 - (void)_executeCommitOnSubmitQueue {
     [self _executeCommitOnSubmitQueueWithCoalesced:nil];
 }
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
     NM_CPUPROF_SCOPE(kNmProfCommit);
+    struct NMV2DisplayHoldAbandonGuard {
+        __unsafe_unretained NMV2CommandBuffer *leader;
+        __unsafe_unretained NSArray<NMV2CommandBuffer *> *followers;
+        ~NMV2DisplayHoldAbandonGuard() {
+            [leader _releaseDisplayHoldTicketCommitted:NO];
+            for (NMV2CommandBuffer *f in followers) {
+                [f _releaseDisplayHoldTicketCommitted:NO];
+            }
+        }
+    } displayHoldGuard{self, coalescedFollowers};
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
@@ -27468,6 +27594,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
             }
+        }
+    }
+
+    // Release any Adreno 830 WindowServer DisplayHold ticket immediately after kernel SUBMIT
+    // (before notifying scheduled/completion waiters) so NativeGopDisplay binds the submitted
+    // ring fence and wakes immediately without waiting for CPU callback queues.
+    {
+        const BOOL holdCommitted =
+            (!hasExistingError && commitRc == NM_V2_OK &&
+             (submittedFence != 0ULL || lastAsyncSegFence != 0ULL));
+        [self _releaseDisplayHoldTicketCommitted:holdCommitted];
+        for (NMV2CommandBuffer *f in coalescedFollowers) {
+            [f _releaseDisplayHoldTicketCommitted:holdCommitted];
         }
     }
 
@@ -28102,7 +28241,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 }
             }
             if (p.isSsbo == 3u) {
-                // v322: Promoted Tier-2 ArgBuf Texture: copy immutable 64B A6XX_TEX_CONST from _tier2TexHeap.
+                // v322: Promoted Tier-2 ArgBuf Texture: copy immutable 64B TEX_CONST from _tier2TexHeap.
                 // Never leave all-zero FMT6_NONE in dstDesc on nil (0) or OOB slot handles.
                 const uint32_t texSlot = (uint32_t)va;
                 if (va < 65536ULL && texSlot > 0u && tpSt && tpSt->_tier2TexHeap.cpu_ptr) {
@@ -28110,12 +28249,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2TexHeap.cpu_ptr + (uint64_t)texSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    (void)nm_a740_pack_null_texture_descriptor(dstDesc);
+                    (void)nm_pack_null_texture_descriptor_for_chip(nm_v2_state_chip_id(tpSt), dstDesc);
                 }
                 continue;
             }
             if (p.isSsbo == 4u) {
-                // v322: Promoted Tier-2 ArgBuf Sampler: copy immutable 64B A6XX_TEX_SAMP from _tier2SmpHeap.
+                // v322: Promoted Tier-2 ArgBuf Sampler: copy immutable 64B TEX_SAMP from _tier2SmpHeap.
                 const uint32_t smpSlot = (uint32_t)va;
                 if (va < 4096ULL && smpSlot > 0u && tpSt && tpSt->_tier2SmpHeap.cpu_ptr) {
                     memcpy(dstDesc,
@@ -28123,7 +28262,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
                     const NmA740SamplerDescParams nullSmpParams{};
-                    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, dstDesc);
+                    (void)nm_pack_sampler_descriptor_for_chip(nm_v2_state_chip_id(tpSt), &nullSmpParams, dstDesc);
                 }
                 continue;
             }
@@ -28142,23 +28281,22 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 continue;
             }
+            const uint32_t tpChipId = nm_v2_state_chip_id(tpSt);
             if (p.isSsbo == 2u) {
-                // Pure-i8 promoted Tier-2 ArgBuf buffer: pack as 1D FMT6_8_UINT A6XX_TEX_BUFFER
-                // descriptor (elem_size=1, STARTOFFSETTEXELS = va & 0x3F supports any 1B alignment!)
-                // for single-instruction `isam.1d (u32)(x)` through 32 KiB/SP TP L1 cache.
+                // Pure-i8 promoted Tier-2 ArgBuf buffer: pack as 1D FMT6_8_UINT TEX_BUFFER
+                // descriptor for single-instruction `isam.1d (u32)(x)` through TP L1 cache.
                 leaseTargetInBatch(patchBatch, live.res);
                 const uint64_t remain = std::min<uint64_t>(live.remain, kMaxU8BufBytes);
-                if (nm_a740_pack_buffer_u8_descriptor(va, remain, dstDesc) != NM_EMIT_OK) {
+                if (nm_pack_buffer_u8_descriptor_for_chip(tpChipId, va, remain, dstDesc) != NM_EMIT_OK) {
                     memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 }
             } else if (p.isSsbo == 1u) {
                 // Promoted read-only as=1 dynamic-index Tier-2 ArgBuf storage buffer: pack as
-                // 1D FMT6_16_UINT TPL1/LSU descriptor (supporting any 2B-aligned VA via hardware
-                // STARTOFFSETTEXELS without CPU staging, bounds-clamped to live BO end).
+                // 1D FMT6_16_UINT TPL1/LSU descriptor bounds-clamped to live BO end.
                 if ((va & 1ULL) == 0ULL) {
                     leaseTargetInBatch(patchBatch, live.res);
                     const uint64_t remain = std::min<uint64_t>(live.remain, kMaxSsboBytes);
-                    if (nm_a740_pack_buffer_descriptor(va, remain, dstDesc) != NM_EMIT_OK) {
+                    if (nm_pack_buffer_descriptor_for_chip(tpChipId, va, remain, dstDesc) != NM_EMIT_OK) {
                         memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                     }
                 } else {
@@ -28170,12 +28308,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 }
             } else if ((va & 0xFULL) == 0ULL) {
-                // Pack as hardware A6XX_UBO_0/1 clamped to min(live.remain, 524,272 B) so promoted
+                // Pack as hardware UBO_0/1 clamped to min(live.remain, 524,272 B) so promoted
                 // Tier-2 ArgBuf pointers execute via ldc.k (preamble c[]) and ldc.4 (Constant Cache)
                 // with exact hardware bounds protection and active BO lease retention.
                 leaseTargetInBatch(patchBatch, live.res);
                 const uint64_t uboBytes = std::min<uint64_t>(live.remain, kMaxUboBytes);
-                if (nm_a740_pack_ubo_descriptor(va, uboBytes, dstDesc) != NM_EMIT_OK) {
+                if (nm_pack_ubo_descriptor_for_chip(tpChipId, va, uboBytes, dstDesc) != NM_EMIT_OK) {
                     memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 }
             } else {
@@ -28184,7 +28322,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 uint64_t stageVa = 0ULL;
                 uint64_t stageSz = 0ULL;
                 if (stageUnalignedUbo(patchBatch, va, p.maxBytes, live, stageVa, stageSz) &&
-                    nm_a740_pack_ubo_descriptor(stageVa, stageSz, dstDesc) == NM_EMIT_OK) {
+                    nm_pack_ubo_descriptor_for_chip(tpChipId, stageVa, stageSz, dstDesc) == NM_EMIT_OK) {
                     // staged cleanly!
                 } else {
                     static std::atomic<uint32_t> sUnalignedUboWarns{0u};
@@ -28490,6 +28628,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        if (isWs && !preferInline && wsInExtUpdate) {
+            if (![self _acquireDisplayHoldTicketIfNeeded]) {
+                gNmWsFrameHasUnticketedAsync.store(true, std::memory_order_release);
+            }
+        }
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
@@ -28564,6 +28707,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             _error == nil);
             }
             if (canAsync) {
+                if (![self _acquireDisplayHoldTicketIfNeeded]) {
+                    gNmWsFrameHasUnticketedAsync.store(true, std::memory_order_release);
+                }
                 if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                     gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                 }
@@ -28968,7 +29114,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         tex->_wsUbwcCandidate = NO;
         return;
     }
-    if (nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2) return;
+    const uint32_t chipId = nm_v2_state_chip_id(st);
+    if (nm_v2_dpu_ubwc_scanout_mode_for_chip(chipId, st->_dev) < 2) return;
     static NMV2Lock sWsUbwcPromoteLock;
     static std::atomic<uint32_t> sWsUbwcLogCount{0u};
     NMV2_LOCK_RAW(sWsUbwcPromoteLock) {
@@ -28979,7 +29126,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         const uint32_t h = (uint32_t)baseTex->_desc.height;
         const uint32_t bpr = (uint32_t)baseTex->_bytesPerRow;
         NmA740Ubwc4Layout ubwcLayout{};
-        if (nm_a740_compute_ubwc4_layout(w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK ||
+        if (nm_compute_ubwc_layout_for_chip(chipId, w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK ||
             ubwcLayout.total_bo_bytes > (32ULL<<20) ||
             (bpr & 63u) != 0u || bpr < w * 4u || bpr > ubwcLayout.pixel_pitch) {
             baseTex->_wsUbwcCandidate = NO;
@@ -30483,6 +30630,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     return enc;
 }
 - (void)dealloc {
+    [self _releaseDisplayHoldTicketCommitted:NO];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -34594,6 +34742,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     };
 
     if (needCsBindless) {
+        const uint32_t csChipId = nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf));
         const uint32_t activeBufMask = (_csBufMask >> openClShift) & csReflBufMask;
         static const bool sLogCsDisp = []() {
             const char *e = getenv("NATIVE_METAL_LOG_CS_SLOTS");
@@ -34759,7 +34908,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff,
                                                   NO, _pipeline->_uboSlotSizes[slot])
-                        : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                        : nm_pack_buffer_descriptor_for_chip(csChipId, va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -34822,10 +34971,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const BOOL csPackTbSlot = !csUseReflFilter || (((_pipeline->_directBindlessBufMask >> slot) & 1u) != 0u);
                 if (csPackTbSlot && boundTbRes.gpu_va != 0 && sz > 0) {
                     const NmEmitStatus pst = isUbo
-                        ? nm_a740_pack_ubo_descriptor(tbVa, sz,
-                                                      slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
-                        : nm_a740_pack_buffer_descriptor(tbVa, sz,
-                                                         slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                        ? nm_pack_ubo_descriptor_for_chip(csChipId, tbVa, sz,
+                                                          slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                        : nm_pack_buffer_descriptor_for_chip(csChipId, tbVa, sz,
+                                                             slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -34904,8 +35053,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
                 return;
             }
-            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va + vaOff, tableBytes,
-                                            slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+            if (nm_pack_ubo_descriptor_for_chip(csChipId, vaBo->_res.gpu_va + vaOff, tableBytes,
+                                                slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
                 NMV2_LOCK(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
                                                     @"compute buffer VA table UBO descriptor pack failed");
@@ -37139,13 +37288,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     if (packBufSlot) {
                         const uint32_t declUboSz = (uboSlotSizes && slot < kNMV2MaxComputeBufferSlots)
                             ? uboSlotSizes[slot] : 0u;
+                        const uint32_t gfxChipId = nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf));
                         const NmEmitStatus pst = (isUbo && chosenBuf)
                             ? nm_v2_pack_ubo_or_stage(_cmdBuf, chosenBuf, chosenOff, sz,
                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
                                                       nullptr, YES, declUboSz)
                             : (isUbo
-                                ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
-                                : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+                                ? nm_pack_ubo_descriptor_for_chip(gfxChipId, va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                                : nm_pack_buffer_descriptor_for_chip(gfxChipId, va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
                         if (pst != NM_EMIT_OK) {
                             [self _recordError:NM_V2_ERR_INVALID_ARG
                                        message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
@@ -37203,8 +37353,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     [self _recordError:NM_V2_ERR_BACKEND message:@"graphics buffer VA table staging BO alloc failed"];
                     return NO;
                 }
-                if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va + vaOff, sizeof(vaTable),
-                                                slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                if (nm_pack_ubo_descriptor_for_chip(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)),
+                                                    vaBo->_res.gpu_va + vaOff, sizeof(vaTable),
+                                                    slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
                     [self _recordError:NM_V2_ERR_BACKEND message:@"graphics buffer VA table UBO descriptor pack failed"];
                     return NO;
                 }
@@ -39769,8 +39920,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areBarycentricCoordsSupported { return YES; }
-- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+- (BOOL)areBarycentricCoordsSupported { return NO; }
+- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
@@ -39822,7 +39973,13 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
-- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
+- (BOOL)supportsExtendedXR10Formats {
+    if (nm_v2_is_window_server_proc() &&
+        nm_v2_gpu_profile(nm_v2_state_chip_id(nm_v2_state(self)))->gpu_gen >= NM_GPU_GEN_A8XX) {
+        return NO;
+    }
+    return NM_V2_ADVERTISE_EXTENDED_XR10;
+}
 - (BOOL)supportsExtendedYUVFormats { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
@@ -40893,8 +41050,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
           (sharedRtUbwcDefault || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
           !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
     if (ubwcEligible &&
-        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                     (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
+        nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                        (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
         NmV2ResourceInfo info{};
         uint64_t poolEpoch = 0ULL;
         const BOOL poolEligible = (layers == 1 && !skipPrivPool &&
@@ -40967,9 +41124,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             NmA740Ubwc4MipLayout depthArrayUbwcMip{};
             BOOL hasDepthArrayUbwcMip = NO;
             if (isDepthArrayUbwc && layers > 1) {
-                if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                     1u, 1u, (uint32_t)layers,
-                                                     &depthArrayUbwcMip) != NM_EMIT_OK ||
+                if (nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                        1u, 1u, (uint32_t)layers,
+                                                        &depthArrayUbwcMip) != NM_EMIT_OK ||
                     nm_v2_resource_set_ubwc_explicit(st->_dev, info.token_id,
                                                      info.gpu_va + depthArrayUbwcMip.base.pixel_offset,
                                                      info.gpu_va,
@@ -41191,9 +41348,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
             nm_v2_is_bc_format(fmt) == 0u &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
-            nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                             1u, (uint32_t)mips, (uint32_t)layers,
-                                             &ubwcMip) == NM_EMIT_OK) {
+            nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                1u, (uint32_t)mips, (uint32_t)layers,
+                                                &ubwcMip) == NM_EMIT_OK) {
             NmV2ResourceInfo info{};
             const uint32_t mipUbwcGpuMask = isPrivOrMem ? texGpuMaskNoCpu : texGpuMask;
             int32_t arc = nm_v2_resource_alloc_ex(
@@ -42002,10 +42159,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
         //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
         //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
+        const uint32_t iosChipId = nm_v2_state_chip_id(st);
         const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
         const BOOL geomUbwcScanoutEligible =
-            (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+            (nm_v2_chip_has_feature(iosChipId, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) &&
+             ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
              bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
              desc.width==IOSurfaceGetWidth(iosurface) && desc.height==IOSurfaceGetHeight(iosurface));
@@ -42020,14 +42179,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         uint32_t dbgPairedId = 0u, dbgNewCompId = 0u;
         BOOL dbgProdElig = NO, dbgFitsInPlace = NO;
         if (geomUbwcScanoutEligible &&
-            nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                         fmt, 1u, 1u, 1u, &ubwcScanoutLayout) == NM_EMIT_OK &&
+            nm_compute_ubwc_layout_for_chip(iosChipId, (uint32_t)desc.width, (uint32_t)desc.height,
+                                            fmt, 1u, 1u, 1u, &ubwcScanoutLayout) == NM_EMIT_OK &&
             bpr >= desc.width * 4u &&
             bpr <= ubwcScanoutLayout.pixel_pitch &&
             ubwcScanoutLayout.total_bo_bytes <= (32ULL<<20)) {
             const uint32_t ubwcPitch = ubwcScanoutLayout.pixel_pitch;
             const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
-            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode(st->_dev);
+            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode_for_chip(iosChipId, st->_dev);
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                        surfFourCC == 0x42475241u /* 'BGRA' */);
@@ -42267,8 +42426,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             const uint32_t sample = samples.fetch_add(1u,std::memory_order_relaxed);
             if (sample<48u) {
                 NmA740Ubwc4Layout possible{};
-                const int result=nm_a740_compute_ubwc4_layout((uint32_t)desc.width,(uint32_t)desc.height,
-                                                              fmt,1,1,1,&possible);
+                const int result=nm_compute_ubwc_layout_for_chip(iosChipId, (uint32_t)desc.width,(uint32_t)desc.height,
+                                                                 fmt,1,1,1,&possible);
                 fprintf(stderr,"DPU_IOS sid=%u %lux%lu pitch=%zu size=%zu fourcc=%#x planes=%zu fmt=%u "
                                "usage=%#lx ro=%d base_slack=%llu plane_slack=%llu eligible=%d ubwc=%d "
                                "layout_rc=%d compressed_pitch=%u required=%llu\n",
@@ -43080,8 +43239,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
         if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
             NmA740Ubwc4Layout ubwc{};
-            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                             1u, 1u, (uint32_t)slices, &ubwc) == NM_EMIT_OK) {
+            if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                1u, 1u, (uint32_t)slices, &ubwc) == NM_EMIT_OK) {
                 return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
             }
         }
@@ -43096,16 +43255,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         if (mips > 1 || slices > 1) {
             NmA740Ubwc4MipLayout ubwcMip{};
-            if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                 1u, (uint32_t)mips, (uint32_t)slices,
-                                                 &ubwcMip) == NM_EMIT_OK) {
+            if (nm_compute_ubwc_mip_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                    1u, (uint32_t)mips, (uint32_t)slices,
+                                                    &ubwcMip) == NM_EMIT_OK) {
                 return MTLSizeAndAlign{ (NSUInteger)ubwcMip.base.total_bo_bytes, 4096u };
             }
             return MTLSizeAndAlign{ 0, 4096u };
         }
         NmA740Ubwc4Layout ubwc{};
-        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                         1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
+        if (nm_compute_ubwc_layout_for_chip(chipId, (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
             return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
         }
     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
@@ -47615,7 +47774,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         sp.lod_max_clamp = descriptor.lodMaxClamp;
         s->_label = [descriptor.label copy];
     }
-    if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {
+    if (nm_pack_sampler_descriptor_for_chip(nm_v2_state_chip_id(nm_v2_state(self)), &sp, s->_a740Descriptor) != NM_EMIT_OK) {
         return nil;
     }
     s->_params = sp;
@@ -48205,6 +48364,9 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
     if (!state) return 0u;
     const uint32_t prev = state->_devInfo.chip_id;
     state->_devInfo.chip_id = chipId;
+    const uint32_t eff = chipId ? chipId : NM_ADRENO740_CHIP_ID;
+    state->_devInfo.gpu_core_count =
+        (nm_v2_gpu_profile(eff)->gpu_gen >= NM_GPU_GEN_A8XX) ? 12u : 8u;
     return prev;
 }
 
@@ -48216,7 +48378,7 @@ extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device) 
 extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
                                                        uint32_t *outFg,
                                                        uint32_t *outBg) {
-    nm_v2_default_gpu_priorities(isCompositor ? true : false, outFg, outBg);
+    nm_v2_default_gpu_priorities_for_chip(isCompositor ? true : false, NM_ADRENO740_CHIP_ID, outFg, outBg);
 }
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES

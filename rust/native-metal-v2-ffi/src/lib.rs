@@ -7784,8 +7784,16 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
         } else {
             Vec::new()
         };
+        let chip_id = {
+            let candidate = driver_feature_bits as u32;
+            if native_metal_schema::gpu_profile_for_chip(candidate).is_some() {
+                candidate
+            } else {
+                ADRENO740_CHIP_ID
+            }
+        };
         let key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id,
             compiler_rev: rev_str.to_string(),
             shader_abi,
             shader_content_hash: sh,

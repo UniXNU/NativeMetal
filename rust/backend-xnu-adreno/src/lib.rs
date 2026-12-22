@@ -23,7 +23,7 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, as_bytes_mut, device_flags, manifest_flags, map_flag,
+    access_flags, as_bytes, as_bytes_mut, bo_alloc_flags, device_flags, manifest_flags, map_flag,
     map_perm, method, params_flags, status_page, NativeAdrenoAbiBoAlloc,
     NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
     NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
@@ -2156,6 +2156,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let bo_coherent = self.owned_is_coherent()
             && !(private_noncoh && req.visibility.cpu_access_mask == 0 && aligned_sz >= 65536);
         let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
+        let gpu_private = no_cpu_map && self.gpu_private_supported();
         Ok(PreparedOwnedBoAlloc {
             req: *req,
             iova,
@@ -2165,6 +2166,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             owned_is_coherent: bo_coherent,
             is_ubwc: req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16,
             no_cpu_map,
+            gpu_private,
             ubwc_flag_bytes,
         })
     }
@@ -4463,6 +4465,7 @@ pub struct PreparedOwnedBoAlloc {
     pub owned_is_coherent: bool,
     pub is_ubwc: bool,
     pub no_cpu_map: bool,
+    pub gpu_private: bool,
     pub ubwc_flag_bytes: usize,
 }
 
@@ -4542,7 +4545,11 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     let alloc_req = NativeAdrenoAbiBoAlloc {
         bytes: prep.aligned_sz,
         align_log2,
-        contiguous: 0,
+        contiguous: if prep.gpu_private {
+            bo_alloc_flags::GPU_PRIVATE
+        } else {
+            bo_alloc_flags::ORDINARY
+        },
     };
     let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
     if let Err(e) = crate::transport::iokit::call_tunnel_raw(
@@ -5568,11 +5575,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     None
                 };
 
+                let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
                 let align_log2 = align.trailing_zeros().clamp(12, 24);
                 let alloc_req = NativeAdrenoAbiBoAlloc {
                     bytes: aligned_sz,
                     align_log2,
-                    contiguous: 0,
+                    contiguous: if no_cpu_map && self.gpu_private_supported() {
+                        bo_alloc_flags::GPU_PRIVATE
+                    } else {
+                        bo_alloc_flags::ORDINARY
+                    },
                 };
                 let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
                 self.transport.call_tunnel(
@@ -5580,7 +5592,6 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     as_bytes(&alloc_req),
                     as_bytes_mut(&mut alloc_rep),
                 )?;
-                let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
                 let (opt_ptr, opt_tok) = if no_cpu_map {
                     (None, None)
                 } else {

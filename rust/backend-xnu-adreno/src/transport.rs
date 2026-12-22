@@ -418,33 +418,10 @@ pub mod iokit {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
 
-            let mut probe_hdr = [0u8; 8];
-            probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
-            probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
-
-            let mut last_kr: IoReturn = -1;
-            if let Some(selector) = discover_tunnel_selector(|s| {
-                let st = unsafe {
-                    IOConnectCallStructMethod(
-                        connect,
-                        s,
-                        probe_hdr.as_ptr(),
-                        probe_hdr.len(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                    )
-                };
-                last_kr = st;
-                st
-            }) {
-                return Ok(Self {
-                    connect,
-                    channel: TransportChannel::Tunnel { selector },
-                });
-            }
-
-            // No 'NTNL' tunnel selector admitted: probe Sm8750Gpu direct IOKit ABI
-            // (selector 1 = QUERY, 0B in -> 24B NativeAdrenoAbiParams with abi_version == 2).
+            // Probe Sm8750Gpu direct IOKit ABI FIRST (selector 1 = QUERY, 0B in -> 24B
+            // NativeAdrenoAbiParams with abi_version == 2). This avoids 256 rejected selector
+            // probes on every macOS process launch on Adreno 830 / Sm8750Gpu while remaining a
+            // harmless rejected call on A740/A750 'NTNL' tunnel drivers.
             let mut direct_params = NativeAdrenoAbiParams::default();
             let mut direct_len = size_of::<NativeAdrenoAbiParams>();
             let dkr: IoReturn = unsafe {
@@ -464,6 +441,31 @@ pub mod iokit {
                 return Ok(Self {
                     connect,
                     channel: TransportChannel::Direct,
+                });
+            }
+
+            let mut probe_hdr = [0u8; 8];
+            probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+            probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
+
+            let mut last_kr: IoReturn = dkr;
+            if let Some(selector) = discover_tunnel_selector(|s| {
+                let st = unsafe {
+                    IOConnectCallStructMethod(
+                        connect,
+                        s,
+                        probe_hdr.as_ptr(),
+                        probe_hdr.len(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                last_kr = st;
+                st
+            }) {
+                return Ok(Self {
+                    connect,
+                    channel: TransportChannel::Tunnel { selector },
                 });
             }
 

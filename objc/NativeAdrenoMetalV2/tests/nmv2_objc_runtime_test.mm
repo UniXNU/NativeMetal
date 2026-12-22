@@ -325,8 +325,9 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
     NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
-    NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
-    NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
+    // Contract 7 honesty: air.barycentric_coord lowering is not implemented yet.
+    NMV2_CAP_CHECK(!getBool("areBarycentricCoordsSupported"));
+    NMV2_CAP_CHECK(!getBool("supportsShaderBarycentricCoordinates"));
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
@@ -5941,6 +5942,45 @@ static void test_phase0_adreno830_gpu_profile_and_device_metadata(id<MTLDevice> 
     const uint32_t a830VsFlags = nm_v2_host_test_air_compile_flags(dev, NO, 1u);
     assert((a830VsFlags & NM_AIR_FLAG_SINGLE_SAMPLE) == 0u);
     assert((a830VsFlags & NM_AIR_FLAG_ALLOW_FP16) != 0u);
+    SEL coreSel = sel_registerName("gpuCoreCount");
+    const NSUInteger a830Cores = ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, coreSel);
+    assert(a830Cores == 12u);
+    assert([dev areBarycentricCoordsSupported] == NO);
+    assert([dev supportsShaderBarycentricCoordinates] == NO);
+
+    // 3. Verify Phase 5 Adreno 830 descriptor packing, UBWC 5.0 SNORM private RT allocation,
+    //    and chip-dispatched pipeline cache key digests.
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.sAddressMode = MTLSamplerAddressModeRepeat;
+    sd.tAddressMode = MTLSamplerAddressModeMirrorRepeat;
+    sd.maxAnisotropy = 4;
+    id<MTLSamplerState> a830Smp = [dev newSamplerStateWithDescriptor:sd];
+    assert(a830Smp != nil);
+
+    MTLTextureDescriptor *snormDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Snorm
+                                                           width:128
+                                                          height:128
+                                                       mipmapped:NO];
+    snormDesc.storageMode = MTLStorageModePrivate;
+    snormDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> a830SnormTex = [dev newTextureWithDescriptor:snormDesc];
+    assert(a830SnormTex != nil);
+
+    uint8_t h0[32] = {1}, h1[32] = {2}, h2[32] = {3}, h3[32] = {4};
+    uint8_t dig740[16]{}, dig830[16]{};
+    assert(nm_v2_pipeline_cache_key_digest_ex("rev1", 2u, h0, h1, nullptr, 0u, 1u,
+                                              nullptr, 0u, h2, h3,
+                                              (uint64_t)NM_ADRENO740_CHIP_ID | (1ULL << 32), 0u,
+                                              dig740) == NM_V2_OK);
+    assert(nm_v2_pipeline_cache_key_digest_ex("rev1", 2u, h0, h1, nullptr, 0u, 1u,
+                                              nullptr, 0u, h2, h3,
+                                              (uint64_t)NM_ADRENO830_CHIP_ID | (1ULL << 32), 0u,
+                                              dig830) == NM_V2_OK);
+    assert(memcmp(dig740, dig830, 16u) != 0);
 
     // Restore original chip_id & env vars so subsequent tests observe default A740 state.
     (void)nm_v2_host_test_set_chip_id(dev, origChip);

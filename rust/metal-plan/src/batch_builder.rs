@@ -4445,6 +4445,7 @@ impl CommandPlan {
                 self.max_ib_relocs,
             );
         }
+        let plan_chip_id = self.chip_id;
         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                 if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
@@ -4453,8 +4454,13 @@ impl CommandPlan {
                             & native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND)
                             == 0
                         || !crate::layout::ubwc_external_scanout_ok(desc)
-                        || crate::layout::validate_explicit_ubwc4_surface(desc, samples, meta)
-                            .is_none()
+                        || crate::layout::validate_explicit_ubwc_surface_for_chip(
+                            plan_chip_id,
+                            desc,
+                            samples,
+                            meta,
+                        )
+                        .is_none()
                     {
                         note_reject_detail(format!(
                             "ubwc_explicit tok={} allow={} cap=0x{:x} fmt={} {}x{} stride={} sz={} samp={} px={:#x} fl={:#x} fp={} fls={}",
@@ -4474,8 +4480,9 @@ impl CommandPlan {
                         ));
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
-                } else if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch)
-                    || crate::layout::validate_ubwc4_surface(desc, samples).is_none()
+                } else if !crate::layout::ubwc_eligible_for_chip(plan_chip_id, desc, allow_ubwc_batch)
+                    || crate::layout::validate_ubwc_surface_for_chip(plan_chip_id, desc, samples)
+                        .is_none()
                 {
                     note_reject_detail(format!(
                         "ubwc_implicit tok={} allow={} cap=0x{:x} fmt={} {}x{} stride={} sz={} va={:#x} samp={}",
@@ -5431,8 +5438,11 @@ impl CommandPlan {
                                 // NOT stride_bytes * logical height!
                                 let (res_va, res_array_pitch, res_flags) =
                                     if let Some(meta) = res_explicit_ubwc {
-                                        crate::layout::validate_explicit_ubwc4_surface(
-                                            &res_desc, 1, meta,
+                                        crate::layout::validate_explicit_ubwc_surface_for_chip(
+                                            plan_chip_id,
+                                            &res_desc,
+                                            1,
+                                            meta,
                                         )
                                         .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                         let delta = (meta.pixel_va - meta.flag_va) as u32;
@@ -5454,7 +5464,11 @@ impl CommandPlan {
                                     } else if res_desc.layout
                                         == native_metal_schema::ImageLayout::Ubwc4 as u16
                                     {
-                                        let ap = crate::layout::validate_ubwc4_surface(&res_desc, 1)
+                                        let ap = crate::layout::validate_ubwc_surface_for_chip(
+                                            plan_chip_id,
+                                            &res_desc,
+                                            1,
+                                        )
                                             .map(|u| u.pixel_layer_size)
                                             .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                         (res_desc.gpu_addr.va, ap, 0u32)
@@ -5485,8 +5499,11 @@ impl CommandPlan {
                             }
                             // C1-P0.2: Tiled6_3 and UBWC_4 color attachments must use hardware layer_size!
                             let (color_va, color_array_pitch) = if let Some(meta) = color_explicit_ubwc {
-                                crate::layout::validate_explicit_ubwc4_surface(
-                                    &rdesc, samples, meta,
+                                crate::layout::validate_explicit_ubwc_surface_for_chip(
+                                    plan_chip_id,
+                                    &rdesc,
+                                    samples,
+                                    meta,
                                 )
                                 .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                 att_flags |= native_metal_schema::attachment_flags::HAS_EXPLICIT_UBWC
@@ -5507,7 +5524,11 @@ impl CommandPlan {
                             } else if rdesc.layout
                                 == native_metal_schema::ImageLayout::Ubwc4 as u16
                             {
-                                let ap = crate::layout::validate_ubwc4_surface(&rdesc, samples)
+                                let ap = crate::layout::validate_ubwc_surface_for_chip(
+                                    plan_chip_id,
+                                    &rdesc,
+                                    samples,
+                                )
                                     .map(|u| u.pixel_layer_size)
                                     .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                 (rdesc.gpu_addr.va, ap)
@@ -5626,7 +5647,11 @@ impl CommandPlan {
                                 let d32s8_ubwc_ok = rdesc.pixel_format
                                     == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
                                     && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                    && crate::layout::validate_ubwc4_surface(&rdesc, samples)
+                                    && crate::layout::validate_ubwc_surface_for_chip(
+                                        plan_chip_id,
+                                        &rdesc,
+                                        samples,
+                                    )
                                         .is_some();
                                 let tiled63_ok = rdesc.layout
                                     == native_metal_schema::ImageLayout::Tiled6_3 as u16
@@ -5657,8 +5682,11 @@ impl CommandPlan {
                                 rp.stencil_flags & !native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
                             };
                             let (ds_va, ds_array_pitch) = if let Some(meta) = ds_explicit_ubwc {
-                                crate::layout::validate_explicit_ubwc4_surface(
-                                    &rdesc, samples, meta,
+                                crate::layout::validate_explicit_ubwc_surface_for_chip(
+                                    plan_chip_id,
+                                    &rdesc,
+                                    samples,
+                                    meta,
                                 )
                                 .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                 ds_flags |= native_metal_schema::attachment_flags::HAS_EXPLICIT_UBWC
@@ -5679,7 +5707,11 @@ impl CommandPlan {
                             } else if rdesc.layout
                                 == native_metal_schema::ImageLayout::Ubwc4 as u16
                             {
-                                let ap = crate::layout::validate_ubwc4_surface(&rdesc, samples)
+                                let ap = crate::layout::validate_ubwc_surface_for_chip(
+                                    plan_chip_id,
+                                    &rdesc,
+                                    samples,
+                                )
                                     .map(|u| u.pixel_layer_size)
                                     .unwrap_or_else(|| rdesc.stride_bytes.saturating_mul(rdesc.height));
                                 (rdesc.gpu_addr.va, ap)
@@ -5757,7 +5789,11 @@ impl CommandPlan {
                                 let st_d32s8_ubwc_ok = st_rdesc.pixel_format
                                     == PixelFormat::Depth32FloatStencil8 as u16
                                     && st_rdesc.layout == ImageLayout::Ubwc4 as u16
-                                    && crate::layout::validate_ubwc4_surface(&st_rdesc, samples)
+                                    && crate::layout::validate_ubwc_surface_for_chip(
+                                        plan_chip_id,
+                                        &st_rdesc,
+                                        samples,
+                                    )
                                         .is_some();
                                 let st_tiled63_ok = st_rdesc.layout == ImageLayout::Tiled6_3 as u16
                                     && crate::layout::validate_tiled63_surface(&st_rdesc, samples)
@@ -5902,7 +5938,12 @@ impl CommandPlan {
                                 let sep_ubwc_ok = st_d.pixel_format
                                     == PixelFormat::Depth32FloatStencil8 as u16
                                     && st_d.layout == ImageLayout::Ubwc4 as u16
-                                    && crate::layout::validate_ubwc4_surface(&st_d, samples).is_some();
+                                    && crate::layout::validate_ubwc_surface_for_chip(
+                                        plan_chip_id,
+                                        &st_d,
+                                        samples,
+                                    )
+                                    .is_some();
                                 let sep_t63_ok = st_d.layout == ImageLayout::Tiled6_3 as u16
                                     && crate::layout::validate_tiled63_surface(&st_d, samples).is_some();
                                 st_d.gpu_addr.va == 0 || (!sep_ubwc_ok && !sep_t63_ok)
@@ -6182,7 +6223,11 @@ impl CommandPlan {
                                         && ds_layout
                                             == native_metal_schema::ImageLayout::Ubwc4 as u16
                                     {
-                                        crate::layout::validate_ubwc4_surface(ds_desc, samples)
+                                        crate::layout::validate_ubwc_surface_for_chip(
+                                            plan_chip_id,
+                                            ds_desc,
+                                            samples,
+                                        )
                                             .is_some()
                                     } else {
                                         crate::layout::validate_tiled63_surface(ds_desc, samples)
@@ -6203,7 +6248,11 @@ impl CommandPlan {
                                             as u16
                                         && st_desc.layout
                                             == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                        && crate::layout::validate_ubwc4_surface(st_desc, samples)
+                                        && crate::layout::validate_ubwc_surface_for_chip(
+                                            plan_chip_id,
+                                            st_desc,
+                                            samples,
+                                        )
                                             .is_some();
                                     let sep_t63_ok = st_desc.layout
                                         == native_metal_schema::ImageLayout::Tiled6_3 as u16
@@ -10092,12 +10141,15 @@ fn eval_gmem_eligible_for_fusion(
         if rdesc.layout == ImageLayout::Ubwc4 as u16 {
             if let Some(meta) = color_explicit_ubwc {
                 if !allow_ubwc_batch
-                    || crate::layout::validate_explicit_ubwc4_surface(&rdesc, samples, meta).is_none()
+                    || crate::layout::validate_explicit_ubwc_surface_for_chip(
+                        chip_id, &rdesc, samples, meta,
+                    )
+                    .is_none()
                 {
                     return None;
                 }
-            } else if !crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
-                || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none()
+            } else if !crate::layout::ubwc_eligible_for_chip(chip_id, &rdesc, allow_ubwc_batch)
+                || crate::layout::validate_ubwc_surface_for_chip(chip_id, &rdesc, samples).is_none()
             {
                 return None;
             }
@@ -10122,12 +10174,15 @@ fn eval_gmem_eligible_for_fusion(
             if rd.layout == ImageLayout::Ubwc4 as u16 {
                 if let Some(meta) = registry.explicit_ubwc(rd.token.id) {
                     if !allow_ubwc_batch
-                        || crate::layout::validate_explicit_ubwc4_surface(&rd, 1, meta).is_none()
+                        || crate::layout::validate_explicit_ubwc_surface_for_chip(
+                            chip_id, &rd, 1, meta,
+                        )
+                        .is_none()
                     {
                         return None;
                     }
-                } else if !crate::layout::ubwc_eligible(&rd, allow_ubwc_batch)
-                    || crate::layout::validate_ubwc4_surface(&rd, 1).is_none()
+                } else if !crate::layout::ubwc_eligible_for_chip(chip_id, &rd, allow_ubwc_batch)
+                    || crate::layout::validate_ubwc_surface_for_chip(chip_id, &rd, 1).is_none()
                 {
                     return None;
                 }
@@ -10158,13 +10213,15 @@ fn eval_gmem_eligible_for_fusion(
         if rdesc.layout == ImageLayout::Ubwc4 as u16 {
             if let Some(meta) = ds_explicit_ubwc {
                 if !allow_ubwc_batch
-                    || crate::layout::validate_explicit_ubwc4_surface(&rdesc, samples, meta)
-                        .is_none()
+                    || crate::layout::validate_explicit_ubwc_surface_for_chip(
+                        chip_id, &rdesc, samples, meta,
+                    )
+                    .is_none()
                 {
                     return None;
                 }
-            } else if !crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
-                || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none()
+            } else if !crate::layout::ubwc_eligible_for_chip(chip_id, &rdesc, allow_ubwc_batch)
+                || crate::layout::validate_ubwc_surface_for_chip(chip_id, &rdesc, samples).is_none()
             {
                 return None;
             }
