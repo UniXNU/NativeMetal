@@ -1348,7 +1348,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_options sh_opts{};
-    if (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) {
+    // Gen8 (A8XX) has no double threadsize (dual-wave dispatch replaces THREAD128); ir3 itself
+    // never checks supports_double_threadsize, so lock IR3_SINGLE_ONLY up front matching Turnip
+    // and keeping spill/W128 retries off.
+    if (!compiler->info->props.supports_double_threadsize ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size folds to
         // immediate 64 instead of reading unpopulated IR3_DP_FS(subgroup_size) driver params.
         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
