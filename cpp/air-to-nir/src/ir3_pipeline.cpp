@@ -11170,6 +11170,234 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
     return any_progress;
 }
 
+// Metal 3.0 32-bit float atomics (`atomic_float`: fadd / fmin / fmax) CAS loop lowering.
+// Adreno A6xx/A7xx/A8xx ir3_a6xx.c:emit_atomic() only implements integer atomics natively.
+// Lower 32-bit nir_atomic_op_{fadd,fmin,fmax} across SSBO, global, shared, and image atomics
+// into bitwise cmpxchg CAS loops before ir3_finalize_nir so all Adreno chips support Metal 3.0
+// atomic_float while preserving exact IEEE 754 / Metal 3.0 NaN and signed-zero semantics.
+// Non-32-bit float atomics (e.g. f16/f64) remain unlowered and fail closed at the R5 guard.
+bool lower_float_atomics_to_cas(nir_shader *nir) {
+    bool any_changed = false;
+    nir_foreach_function_impl (impl, nir) {
+        std::vector<nir_intrinsic_instr *> work;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_shared_atomic:
+                    case nir_intrinsic_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic:
+                        break;
+                    default:
+                        continue;
+                }
+                if (intr->def.bit_size != 32u || intr->def.num_components != 1u) continue;
+                const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                if (aop == nir_atomic_op_fadd || aop == nir_atomic_op_fmin ||
+                    aop == nir_atomic_op_fmax) {
+                    work.push_back(intr);
+                }
+            }
+        }
+        if (work.empty()) continue;
+        any_changed = true;
+
+        for (nir_intrinsic_instr *intr : work) {
+            nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+            const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+            nir_def *val_u32 = nullptr;
+            nir_def *init_u32 = nullptr;
+
+            switch (intr->intrinsic) {
+                case nir_intrinsic_ssbo_atomic: {
+                    nir_def *buf = intr->src[0].ssa;
+                    nir_def *off = intr->src[1].ssa;
+                    val_u32 = intr->src[2].ssa;
+                    struct _nir_load_ssbo_indices ld_idx{};
+                    ld_idx.access = static_cast<enum gl_access_qualifier>(
+                        nir_intrinsic_access(intr) | ACCESS_COHERENT);
+                    ld_idx.align_mul = 4u;
+                    ld_idx.align_offset = 0u;
+                    init_u32 = _nir_build_load_ssbo(&b, 1, 32, buf, off, ld_idx);
+                    break;
+                }
+                case nir_intrinsic_global_atomic: {
+                    nir_def *addr = intr->src[0].ssa;
+                    val_u32 = intr->src[1].ssa;
+                    struct _nir_load_global_indices gld_idx{};
+                    gld_idx.access = static_cast<enum gl_access_qualifier>(
+                        nir_intrinsic_access(intr) | ACCESS_COHERENT);
+                    gld_idx.align_mul = 4u;
+                    gld_idx.align_offset = 0u;
+                    init_u32 = _nir_build_load_global(&b, 1, 32, addr, gld_idx);
+                    break;
+                }
+                case nir_intrinsic_shared_atomic: {
+                    nir_def *sh_off = intr->src[0].ssa;
+                    val_u32 = intr->src[1].ssa;
+                    struct _nir_load_shared_indices sld_idx{};
+                    sld_idx.base = nir_intrinsic_base(intr);
+                    sld_idx.align_mul = 4u;
+                    sld_idx.align_offset = 0u;
+                    init_u32 = _nir_build_load_shared(&b, 1, 32, sh_off, sld_idx);
+                    break;
+                }
+                case nir_intrinsic_image_atomic: {
+                    nir_def *img = intr->src[0].ssa;
+                    nir_def *coord = intr->src[1].ssa;
+                    nir_def *sample = intr->src[2].ssa;
+                    val_u32 = intr->src[3].ssa;
+                    struct _nir_image_atomic_indices ridx{};
+                    ridx.image_dim = nir_intrinsic_image_dim(intr);
+                    ridx.image_array = nir_intrinsic_image_array(intr);
+                    ridx.format = nir_intrinsic_format(intr);
+                    ridx.access = nir_intrinsic_access(intr);
+                    ridx.atomic_op = nir_atomic_op_ior;
+                    init_u32 = _nir_build_image_atomic(&b, 32, img, coord, sample,
+                                                       nir_imm_int(&b, 0), ridx);
+                    break;
+                }
+                case nir_intrinsic_bindless_image_atomic: {
+                    nir_def *img = intr->src[0].ssa;
+                    nir_def *coord = intr->src[1].ssa;
+                    nir_def *sample = intr->src[2].ssa;
+                    val_u32 = intr->src[3].ssa;
+                    struct _nir_bindless_image_atomic_indices ridx{};
+                    ridx.image_dim = nir_intrinsic_image_dim(intr);
+                    ridx.image_array = nir_intrinsic_image_array(intr);
+                    ridx.format = nir_intrinsic_format(intr);
+                    ridx.access = nir_intrinsic_access(intr);
+                    ridx.atomic_op = nir_atomic_op_ior;
+                    init_u32 = _nir_build_bindless_image_atomic(&b, 32, img, coord, sample,
+                                                                nir_imm_int(&b, 0), ridx);
+                    break;
+                }
+                default:
+                    continue;
+            }
+
+            nir_variable *cur_var =
+                nir_local_variable_create(impl, glsl_uint_type(), "nm_fatom_cur");
+            nir_store_var(&b, cur_var, init_u32, 0x1u);
+
+            nir_loop *loop = nir_push_loop(&b);
+            {
+                nir_def *cur_u32 = nir_load_var(&b, cur_var);
+                nir_def *next_u32 = nullptr;
+                if (aop == nir_atomic_op_fadd) {
+                    const uint32_t saved_fp = b.fp_math_ctrl;
+                    b.fp_math_ctrl = nir_fp_exact;
+                    next_u32 = nir_fadd(&b, cur_u32, val_u32);
+                    b.fp_math_ctrl = saved_fp;
+                } else {
+                    // IEEE 754 minNum / maxNum + signed-zero tie-break:
+                    //   min(-0.0, +0.0) = -0.0, max(-0.0, +0.0) = +0.0;
+                    //   if val is NaN keep cur; if cur is NaN & !val_nan take val.
+                    // Use bitwise exponent/mantissa checks for NaN so fast-math
+                    // nir_opt_algebraic cannot fold fneu(x, x) away.
+                    nir_def *cur_abs = nir_iand_imm(&b, cur_u32, 0x7FFFFFFFu);
+                    nir_def *val_abs = nir_iand_imm(&b, val_u32, 0x7FFFFFFFu);
+                    nir_def *cur_nan = nir_ult(&b, nir_imm_int(&b, 0x7F800000u), cur_abs);
+                    nir_def *val_nan = nir_ult(&b, nir_imm_int(&b, 0x7F800000u), val_abs);
+                    const uint32_t saved_fp = b.fp_math_ctrl;
+                    b.fp_math_ctrl = nir_fp_exact;
+                    nir_def *val_wins = (aop == nir_atomic_op_fmin)
+                                            ? nir_flt(&b, val_u32, cur_u32)
+                                            : nir_flt(&b, cur_u32, val_u32);
+                    b.fp_math_ctrl = saved_fp;
+                    nir_def *pick_val =
+                        nir_iand(&b, nir_inot(&b, val_nan), nir_ior(&b, val_wins, cur_nan));
+                    next_u32 = nir_bcsel(&b, pick_val, val_u32, cur_u32);
+                    nir_def *both_zero = nir_ieq_imm(&b, nir_ior(&b, cur_abs, val_abs), 0u);
+                    nir_def *zero_tie = (aop == nir_atomic_op_fmin)
+                                            ? nir_ior(&b, cur_u32, val_u32)
+                                            : nir_iand(&b, cur_u32, val_u32);
+                    next_u32 = nir_bcsel(&b, both_zero, zero_tie, next_u32);
+
+                    // Early exit when memory already satisfies fmin/fmax (avoids write contention
+                    // and terminates immediately on NaN without pointless cmpxchg).
+                    nir_if *no_chg = nir_push_if(&b, nir_ieq(&b, next_u32, cur_u32));
+                    nir_jump(&b, nir_jump_break);
+                    nir_pop_if(&b, no_chg);
+                }
+
+                nir_def *prev_u32 = nullptr;
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_ssbo_atomic: {
+                        struct _nir_ssbo_atomic_swap_indices sw_idx{};
+                        sw_idx.access = nir_intrinsic_access(intr);
+                        sw_idx.atomic_op = nir_atomic_op_cmpxchg;
+                        prev_u32 = _nir_build_ssbo_atomic_swap(
+                            &b, 32, intr->src[0].ssa, intr->src[1].ssa, cur_u32, next_u32, sw_idx);
+                        break;
+                    }
+                    case nir_intrinsic_global_atomic: {
+                        struct _nir_global_atomic_swap_indices gsw_idx{};
+                        gsw_idx.atomic_op = nir_atomic_op_cmpxchg;
+                        prev_u32 = _nir_build_global_atomic_swap(
+                            &b, 32, intr->src[0].ssa, cur_u32, next_u32, gsw_idx);
+                        break;
+                    }
+                    case nir_intrinsic_shared_atomic: {
+                        struct _nir_shared_atomic_swap_indices ssw_idx{};
+                        ssw_idx.base = nir_intrinsic_base(intr);
+                        ssw_idx.atomic_op = nir_atomic_op_cmpxchg;
+                        prev_u32 = _nir_build_shared_atomic_swap(
+                            &b, 32, intr->src[0].ssa, cur_u32, next_u32, ssw_idx);
+                        break;
+                    }
+                    case nir_intrinsic_image_atomic: {
+                        struct _nir_image_atomic_swap_indices sw_idx{};
+                        sw_idx.image_dim = nir_intrinsic_image_dim(intr);
+                        sw_idx.image_array = nir_intrinsic_image_array(intr);
+                        sw_idx.format = nir_intrinsic_format(intr);
+                        sw_idx.access = nir_intrinsic_access(intr);
+                        sw_idx.atomic_op = nir_atomic_op_cmpxchg;
+                        prev_u32 = _nir_build_image_atomic_swap(
+                            &b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+                            cur_u32, next_u32, sw_idx);
+                        break;
+                    }
+                    case nir_intrinsic_bindless_image_atomic: {
+                        struct _nir_bindless_image_atomic_swap_indices sw_idx{};
+                        sw_idx.image_dim = nir_intrinsic_image_dim(intr);
+                        sw_idx.image_array = nir_intrinsic_image_array(intr);
+                        sw_idx.format = nir_intrinsic_format(intr);
+                        sw_idx.access = nir_intrinsic_access(intr);
+                        sw_idx.atomic_op = nir_atomic_op_cmpxchg;
+                        prev_u32 = _nir_build_bindless_image_atomic_swap(
+                            &b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+                            cur_u32, next_u32, sw_idx);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+
+                // Bitwise integer equality guarantees termination even when cur_u32 is NaN.
+                nir_if *done = nir_push_if(&b, nir_ieq(&b, prev_u32, cur_u32));
+                nir_jump(&b, nir_jump_break);
+                nir_push_else(&b, done);
+                nir_store_var(&b, cur_var, prev_u32, 0x1u);
+                nir_pop_if(&b, done);
+            }
+            nir_pop_loop(&b, loop);
+
+            nir_def *old_val = nir_load_var(&b, cur_var);
+            nir_def_rewrite_uses(&intr->def, old_val);
+            nir_instr_remove(&intr->instr);
+        }
+        nir_progress(true, impl, nir_metadata_none);
+    }
+    if (any_changed) {
+        nir_lower_vars_to_ssa(nir);
+    }
+    return any_changed;
+}
+
 } // namespace
 #endif
 
@@ -11296,6 +11524,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_dce(s);
         }
         opt_sink_loop_sfu_into_if(s);
+        lower_float_atomics_to_cas(s);
         lower_ssbo_sub16_and_unaligned(s);
         mark_nonuniform_bindless_accesses(s);
         if (!legacy_v34_mode() && compiler->gen < 8u) {

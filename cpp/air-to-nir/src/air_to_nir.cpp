@@ -6531,6 +6531,11 @@ private:
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
         }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
+        }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_indices idx{};
@@ -6929,12 +6934,13 @@ private:
             }
             const bool is_cmpxchg = starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_");
             const bool is_signed = contains(name, ".s.");
+            const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
             nir_atomic_op aop = nir_atomic_op_iadd;
             if (starts_with(name, "air.atomic_exchange_")) aop = nir_atomic_op_xchg;
-            else if (contains(name, "_add_")) aop = nir_atomic_op_iadd;
-            else if (contains(name, "_sub_")) aop = nir_atomic_op_iadd;
-            else if (contains(name, "_min_")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
-            else if (contains(name, "_max_")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
+            else if (contains(name, "_add_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+            else if (contains(name, "_sub_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+            else if (contains(name, "_min_")) aop = is_fp ? nir_atomic_op_fmin : (is_signed ? nir_atomic_op_imin : nir_atomic_op_umin);
+            else if (contains(name, "_max_")) aop = is_fp ? nir_atomic_op_fmax : (is_signed ? nir_atomic_op_imax : nir_atomic_op_umax);
             else if (contains(name, "_and_")) aop = nir_atomic_op_iand;
             else if (contains(name, "_or_")) aop = nir_atomic_op_ior;
             else if (contains(name, "_xor_")) aop = nir_atomic_op_ixor;

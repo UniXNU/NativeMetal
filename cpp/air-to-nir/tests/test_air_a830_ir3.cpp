@@ -836,6 +836,139 @@ bool test_live_pvtmem_spill_qctdd10982019_and_cache(ChipCompiler &c740, ChipComp
     return true;
 }
 
+bool test_live_float_atomics_cas_lowering(const ChipCompiler &c740,
+                                          const ChipCompiler &c750,
+                                          const ChipCompiler &c830,
+                                          const std::string &dump_dir) {
+    // Test Metal 3.0 32-bit atomic_float CAS loop lowering across device (SSBO) and
+    // threadgroup (shared) memory for fadd, fsub, fmin, and fmax on A740, A750, and A830.
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+    const uint32_t tp_tg = mb.t_ptr(tf32, 3);
+
+    const uint32_t fn_add_g = mb.add_func("air.atomic.global.add.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+    const uint32_t fn_sub_g = mb.add_func("air.atomic.global.sub.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+    const uint32_t fn_min_g = mb.add_func("air.atomic.global.min.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+    const uint32_t fn_max_g = mb.add_func("air.atomic.global.max.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+    const uint32_t fn_add_l = mb.add_func("air.atomic.local.add.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+    const uint32_t fn_min_l = mb.add_func("air.atomic.local.min.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+    const uint32_t fn_max_l = mb.add_func("air.atomic.local.max.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+
+    const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_tg, ti32});
+    const uint32_t fn_id = mb.add_func("a830_atomic_float_cas_cs", fn_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+    const uint32_t cf15 = mb.add_const_float(tf32, 1.5f);
+    const uint32_t cf05 = mb.add_const_float(tf32, 0.5f);
+
+    mb.begin_func_body(fn_id, 1);
+    const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+    auto gep = [&](uint32_t base, uint32_t idx, uint32_t ptr_t) -> uint32_t {
+        AirInst g{};
+        g.kind = InstKind::Gep;
+        g.type_id = ptr_t;
+        g.aux_type_id = tf32;
+        g.operands = {base, idx};
+        return mb.emit(fn_id, 0, g);
+    };
+    auto call2 = [&](uint32_t callee_fidx, uint32_t a0, uint32_t a1) -> uint32_t {
+        AirInst c{};
+        c.kind = InstKind::Call;
+        c.type_id = tf32;
+        c.callee_val_id = mb.mod.functions[callee_fidx].value_id;
+        c.operands = {a0, a1};
+        return mb.emit(fn_id, 0, c);
+    };
+
+    // Device (SSBO) fadd / fsub / fmin / fmax + Threadgroup (shared) fadd / fmin / fmax
+    const uint32_t r0 = call2(fn_add_g, gep(args[0], c0, tp_dev), cf15);
+    const uint32_t r1 = call2(fn_sub_g, gep(args[0], c1, tp_dev), cf05);
+    const uint32_t r2 = call2(fn_min_g, gep(args[0], c2, tp_dev), cf05);
+    const uint32_t r3 = call2(fn_max_g, gep(args[0], c3, tp_dev), cf15);
+    const uint32_t t0 = call2(fn_add_l, gep(args[2], c0, tp_tg), cf15);
+    const uint32_t t1 = call2(fn_min_l, gep(args[2], c1, tp_tg), cf05);
+    const uint32_t t2 = call2(fn_max_l, gep(args[2], c2, tp_tg), cf15);
+
+    // Store returned old values so dead-code elimination keeps every single atomic loop live.
+    auto store_out = [&](uint32_t slot, uint32_t val) {
+        AirInst st{};
+        st.kind = InstKind::Store;
+        st.type_id = tv;
+        st.operands = {gep(args[1], slot, tp_dev), val};
+        st.alignment = 4;
+        mb.emit(fn_id, 0, st, false);
+    };
+    store_out(c0, r0);
+    store_out(c1, r1);
+    store_out(c2, r2);
+    store_out(c3, r3);
+    store_out(mb.add_const_int(ti32, 4), t0);
+    store_out(mb.add_const_int(ti32, 5), t1);
+    store_out(mb.add_const_int(ti32, 6), t2);
+
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    mb.emit(fn_id, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fn_id].value_id;
+    ep.func_name = "a830_atomic_float_cas_cs";
+    ep.reqd_workgroup_size[0] = 64u;
+    ep.reqd_workgroup_size[1] = 1u;
+    ep.reqd_workgroup_size[2] = 1u;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 3),
+        make_buf_arg(1, 1, 1, 3),
+        make_buf_arg(2, 0, 3, 3, 256u, 4u),
+        make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+    };
+
+    LoweringOptions opts{};
+    opts.bindless = true;
+    opts.capture_disasm = true;
+
+    LoweringResult r740 = compile_air_entry_to_ir3(c740.ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult r750 = compile_air_entry_to_ir3(c750.ir3, NM_AIR_CHIP_ADRENO_750, mb.mod, ep, opts);
+    LoweringResult r830 = compile_air_entry_to_ir3(c830.ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+
+    if (!check(r740.status == NM_AIR_OK && r750.status == NM_AIR_OK && r830.status == NM_AIR_OK,
+               "atomic_float fadd/fsub/fmin/fmax (device+threadgroup) compiles on A740/A750/A830")) {
+        std::fprintf(stderr, "  st740=%d(%s) st750=%d(%s) st830=%d(%s)\n",
+                     r740.status, r740.error_detail.c_str(),
+                     r750.status, r750.error_detail.c_str(),
+                     r830.status, r830.error_detail.c_str());
+        return false;
+    }
+
+    // Verify IR3 disassembly emits hardware cmpxchg loops for both SSBO/global and shared memory.
+    const bool has_global_cas = (r830.disasm_text.find("atomic.b.cmpxchg") != std::string::npos ||
+                                 r830.disasm_text.find("atomic.cmpxchg.g") != std::string::npos);
+    const bool has_shared_cas = (r830.disasm_text.find("atomic.cmpxchg") != std::string::npos &&
+                                 (r830.disasm_text.find(".l ") != std::string::npos ||
+                                  r830.disasm_text.find("cmpxchg.l") != std::string::npos));
+    const bool has_fp_alu = (r830.disasm_text.find("add.f") != std::string::npos &&
+                             r830.disasm_text.find("cmps.f.lt") != std::string::npos);
+    if (!check(has_global_cas && has_shared_cas && has_fp_alu,
+               "A830 atomic_float CAS disassembly contains global + local cmpxchg and FP ALU")) {
+        std::fprintf(stderr, "  disasm:\n%s\n", r830.disasm_text.c_str());
+        return false;
+    }
+    if (!check(dump_bin_if_requested(dump_dir, "a830_atomic_float_cas.ir3.bin", r830.ir3_bytes),
+               "dump a830_atomic_float_cas.ir3.bin")) {
+        return false;
+    }
+    std::printf("[PASS] Metal 3.0 atomic_float CAS lowering (A740=%zuB A750=%zuB A830=%zuB, global+local cmpxchg)\n",
+                r740.ir3_bytes.size(), r750.ir3_bytes.size(), r830.ir3_bytes.size());
+    return true;
+}
+
 #endif // NM_AIR_HAS_MESA
 
 } // namespace
@@ -868,6 +1001,7 @@ int main(int argc, char **argv) {
     if (!test_live_compute_ubo_ssbo_fp16(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_vs_fs_texture_sampler_and_link(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_pvtmem_spill_qctdd10982019_and_cache(c740, c750, c830, dump_dir)) ++failures;
+    if (!test_live_float_atomics_cas_lowering(c740, c750, c830, dump_dir)) ++failures;
 
     c740.destroy();
     c750.destroy();

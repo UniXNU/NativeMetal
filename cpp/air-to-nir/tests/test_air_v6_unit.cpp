@@ -4532,8 +4532,9 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
                     res.reflection.fs_primid_loc);
     }
 
-    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
-    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
+    // Part B: Metal 3.0 32-bit FP atomic (AtomicRmw FAdd f32) lowers cleanly via CAS loop,
+    // while unsupported 16-bit FP atomic (half) still fails closed with
+    // NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -4562,12 +4563,49 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
 
         LoweringOptions opts{};
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
-            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_OK (32-bit float CAS lowering), got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
-        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
+        std::printf("[PASS] r5_fp_atomic_cs: 32-bit FP atomic lowered to CAS loop (%zu bytes)\n",
+                    res.ir3_bytes.size());
+    }
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tp_dev = mb.t_ptr(tf16, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp16_atomic_cs", fn_t, false);
+        const uint32_t c1h = mb.add_const_float(tf16, 1.0f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf16; gep.operands = {args[0], args[1]};
+        const uint32_t ptr = mb.emit(fn_id, 0, gep);
+        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd f16 -> unsupported */
+        armw.type_id = tf16; armw.operands = {ptr, c1h};
+        (void)mb.emit(fn_id, 0, armw);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp16_atomic_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] r5_fp16_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp16_atomic_cs: unsupported 16-bit FP atomic fails closed (%s)\n",
+                    res.error_detail.c_str());
     }
 
     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
