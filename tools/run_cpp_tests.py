@@ -745,6 +745,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
         rd_3d = td_path / "a830_sysmem_3d.rd"
         rd_gmem = td_path / "a830_gmem_vsc_lrz.rd"
         rd_ubwc = td_path / "a830_ubwc5.rd"
+        rd_fb = td_path / "a830_fb_fetch.rd"
         cmd = [
             "g++",
             "-std=c++20",
@@ -773,7 +774,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc)], check=True)
+        subprocess.run([str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_fb)], check=True)
 
         if GOLDEN_CFFDUMP.is_file():
             env = os.environ.copy()

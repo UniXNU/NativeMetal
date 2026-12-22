@@ -556,6 +556,60 @@ public:
         return emit_wfi();
     }
 
+    // On-chip GMEM tile FB-fetch barrier: invalidate UCHE (TPL1 reads GMEM through UCHE)
+    // without flushing CCU to SYSMEM mid-tile (zero DDR roundtrip).
+    NmEmitStatus emit_gmem_fb_fetch_barrier() {
+        NmEmitStatus st = emit_wfi();
+        if (st != NM_EMIT_OK) return st;
+        st = emit_event(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+        return emit_wfi();
+    }
+
+    // Load 1..8 non-bindless SB6_FS_TEX descriptors from the IB2 descriptor tail for
+    // Metal [[color(0..7)]] framebuffer fetch (exact 9-dword Mesa 6faf5977 tu_cmd_buffer.cc:3011-3023).
+    NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex) {
+        if (!segment_open_ || batch_.segments.empty() || num_tex == 0u || num_tex > 8u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint32_t desc_words = num_tex * 16u;
+        if (static_cast<uint64_t>(ib2_desc_word_offset) + desc_words > batch_.ib2_words.size()) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const uint32_t seg_idx = static_cast<uint32_t>(batch_.segments.size() - 1u);
+        const uint32_t state0 =
+            CP_LOAD_STATE6_0_DST_OFF(0u) |
+            CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+            CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+            CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
+            CP_LOAD_STATE6_0_NUM_UNIT(num_tex);
+        const uint32_t load_patch_off = batch_.segments.back().word_count + 2u;
+        const uint32_t load_payload[3] = {state0, 0u, 0u};
+        NmEmitStatus st = emit_pkt7(CP_LOAD_STATE6_FRAG, load_payload, 3u);
+        if (st != NM_EMIT_OK) return st;
+
+        NmPm4Ib2Patch load_patch{};
+        load_patch.segment_index = seg_idx;
+        load_patch.ib1_word_offset = load_patch_off;
+        load_patch.ib2_word_offset = ib2_desc_word_offset;
+        load_patch.ib2_word_count = desc_words;
+        batch_.ib2_patches.push_back(load_patch);
+
+        const uint32_t base_patch_off = batch_.segments.back().word_count + 1u;
+        const uint32_t zero_qw[2] = {0u, 0u};
+        st = emit_pkt4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, zero_qw, 2u);
+        if (st != NM_EMIT_OK) return st;
+
+        NmPm4Ib2Patch base_patch{};
+        base_patch.segment_index = seg_idx;
+        base_patch.ib1_word_offset = base_patch_off;
+        base_patch.ib2_word_offset = ib2_desc_word_offset;
+        base_patch.ib2_word_count = desc_words;
+        batch_.ib2_patches.push_back(base_patch);
+
+        return emit_reg32(A6XX_SP_PS_TSIZE(.sp_ps_tsize = num_tex));
+    }
+
     // Turnip 0029-turnip-darwin-sysmem-feedback-flush.patch + Mesa a7xx_gen3/a830
     // `ubwc_coherency_quirk`: clean CCU color/depth, clean + invalidate UCHE (required for
     // UBWC UAV-write -> texture-read coherency), clean blit cache, and drain writes + WFI + WFM.

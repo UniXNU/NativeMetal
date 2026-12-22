@@ -2124,7 +2124,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        bool disable_sample_counter,
                                        const NmRenderPassAttachmentDesc *sep_stencil,
                                        bool emit_a2d_scissor,
-                                       A830GmemTileCondSkip *partial_cond_skip) {
+                                       A830GmemTileCondSkip *partial_cond_skip,
+                                       bool fb_fetch_active) {
     if (rp.render_width == 0u || rp.render_height == 0u ||
         plan.resolve_w_aligned == 0u || plan.resolve_h_aligned == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2365,6 +2366,18 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             st = writer.emit_event(CCU_END_RESOLVE_GROUP);
             if (st != NM_EMIT_OK) return st;
         }
+        if (fb_fetch_active) {
+            if (emitted_uncond_clear || emitted_cond) {
+                st = writer.emit_event(CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+                if (st != NM_EMIT_OK) return st;
+            }
+            st = writer.emit_event(CACHE_INVALIDATE7);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_wfi();
+            if (st != NM_EMIT_OK) return st;
+        }
         if (disable_sample_counter) {
             st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false));
             if (st != NM_EMIT_OK) return st;
@@ -2507,6 +2520,22 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
     }
     if (emitted_clear || (emitted_load && !(any_conflict && has_any_clear))) {
         st = writer.emit_event(CCU_END_RESOLVE_GROUP);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // OPT-NM1 Turnip Guard #1: After GMEM BLIT_EVENT_LOAD/CLEAR and before draw #0 on every tile,
+    // clean CCU resolve writes and invalidate UCHE so TPL1 never sees stale lines from the
+    // previous tile's GMEM offset when reading [[color(0..7)]] through TILE6_2.
+    if (fb_fetch_active) {
+        if (emitted_clear || emitted_load) {
+            st = writer.emit_event(CCU_RESOLVE_CLEAN);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = writer.emit_event(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_wfi();
         if (st != NM_EMIT_OK) return st;
     }
 

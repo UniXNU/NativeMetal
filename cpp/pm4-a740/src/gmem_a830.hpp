@@ -120,7 +120,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        bool disable_sample_counter = false,
                                        const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
                                        bool emit_a2d_scissor = false,
-                                       A830GmemTileCondSkip *partial_cond_skip = nullptr);
+                                       A830GmemTileCondSkip *partial_cond_skip = nullptr,
+                                       bool fb_fetch_active = false);
 
 NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          const NmRenderPassBeginPayload &rp,
