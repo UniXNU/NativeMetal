@@ -264,6 +264,8 @@ public:
         }
         active_pass_id_ = pass_id;
         pass_unsplittable_ = unsplittable;
+        pass_has_depth_ = true;
+        pass_has_uav_write_ = true;
         return NM_EMIT_OK;
     }
 
@@ -273,7 +275,32 @@ public:
         }
         active_pass_id_ = 0u;
         pass_unsplittable_ = false;
+        pass_has_depth_ = false;
+        pass_has_uav_write_ = false;
         return NM_EMIT_OK;
+    }
+
+    void set_pass_dirty_profile(bool has_depth, bool has_uav_write) {
+        pass_has_depth_ = has_depth;
+        pass_has_uav_write_ = has_uav_write;
+    }
+
+    [[nodiscard]] bool sysmem_fast_chain() const { return sysmem_fast_chain_; }
+    [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
+    void set_sysmem_fast_chain(bool enabled, uint32_t gras_sc) {
+        sysmem_fast_chain_ = enabled;
+        sysmem_fast_gras_sc_ = gras_sc;
+    }
+    void set_sysmem_fast_gras_sc(uint32_t gras_sc) { sysmem_fast_gras_sc_ = gras_sc; }
+    void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
+
+    [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
+    void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
+    void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
+
+    [[nodiscard]] bool dirty_ccu_depth() const { return dirty_ccu_depth_; }
+    [[nodiscard]] bool any_dirty() const {
+        return dirty_ccu_ || dirty_ccu_depth_ || dirty_blit_ || dirty_uche_ || dirty_cp_mem_;
     }
 
     // Legal pass-boundary pre-split: if an open segment already contains earlier commands and
@@ -456,20 +483,30 @@ public:
             case CP_EXEC_CS:
             case CP_EXEC_CS_INDIRECT:
                 dirty_uche_ = true;
+                has_prior_work_ = true;
+                sysmem_fast_chain_ = false;
                 break;
             case CP_BLIT:
                 dirty_ccu_ = true;
                 dirty_blit_ = true;
+                has_prior_work_ = true;
+                sysmem_fast_chain_ = false;
                 break;
             case CP_DRAW_INDX_OFFSET:
             case CP_DRAW_INDIRECT_MULTI:
                 dirty_ccu_ = true;
-                dirty_ccu_depth_ = true;
-                dirty_uche_ = true;
+                if (!in_pass() || pass_has_depth_) {
+                    dirty_ccu_depth_ = true;
+                }
+                if (!in_pass() || pass_has_uav_write_) {
+                    dirty_uche_ = true;
+                }
+                has_prior_work_ = true;
                 break;
             case CP_MEM_WRITE:
             case CP_MEM_TO_MEM:
                 dirty_cp_mem_ = true;
+                has_prior_work_ = true;
                 break;
             default:
                 break;
@@ -482,8 +519,12 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         for (size_t i = 0u; i < count; ++i) {
-            if (pairs[i].first == 0u || pairs[i].first > 0xFFFFu ||
-                is_reg_write_protected(pairs[i].first)) {
+            const uint32_t reg = pairs[i].first;
+            // A2D blit-domain registers (0x8400..0x85FF, e.g. GRAS_A2D_SCISSOR_TL/BR 0x8507..0x8508)
+            // are non-context registers on Gen8 and hang the CP if packed into CP_CONTEXT_REG_BUNCH.
+            if (reg == 0u || reg > 0xFFFFu ||
+                (reg >= 0x8400u && reg <= 0x85FFu) ||
+                is_reg_write_protected(reg)) {
                 return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
             }
         }
@@ -514,8 +555,18 @@ public:
         return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u);
     }
 
-    void mark_ccu_depth_dirty() { dirty_ccu_depth_ = true; }
-    void mark_ccu_color_dirty() { dirty_ccu_ = true; }
+    void mark_ccu_depth_dirty() {
+        dirty_ccu_depth_ = true;
+        has_prior_work_ = true;
+    }
+    void mark_ccu_color_dirty() {
+        dirty_ccu_ = true;
+        has_prior_work_ = true;
+    }
+    void mark_uche_dirty() {
+        dirty_uche_ = true;
+        has_prior_work_ = true;
+    }
 
     NmEmitStatus emit_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                               bool clean_depth = false) {
@@ -547,6 +598,81 @@ public:
             dirty_uche_ = false;
         }
         if (invalidate_reads) {
+            st = emit_event(CACHE_INVALIDATE7);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+        if (st != NM_EMIT_OK) return st;
+        dirty_cp_mem_ = false;
+        return emit_wfi();
+    }
+
+    // Domain-aware inter-pass barrier for A830: skips Depth CCU flush/invalidate on color-only
+    // passes, skips all 5 CCU events on pure Compute/SP barriers when CCU/Blit are clean, and
+    // elides redundant back-to-back full flushes immediately following a GMEM epilogue when no
+    // untracked explicit barrier is requested. Respects A830 ubwc_coherency_quirk whenever
+    // UCHE or UBWC writes are active.
+    NmEmitStatus emit_barrier_ex(bool flush_writes, bool invalidate_reads,
+                                 uint32_t src_stages, uint32_t dst_stages,
+                                 uint32_t resource_hints) {
+        (void)dst_stages;
+        const bool is_explicit_untracked = (resource_hints & 128u) != 0u;
+        const bool has_ubwc_hint = (resource_hints & 2u) != 0u;
+        const bool any_ccu_dirty = dirty_ccu_ || dirty_ccu_depth_ || dirty_blit_;
+        if (has_prior_work_ && !any_dirty() && !is_explicit_untracked) {
+            // Prior pass/epilogue already flushed & invalidated all dirty cache domains.
+            return NM_EMIT_OK;
+        }
+        // Preserve conservative full barrier when no prior work was observed in this segment
+        // (e.g. standalone barrier batches or cross-submit explicit barriers).
+        if (!has_prior_work_ || is_explicit_untracked) {
+            return emit_barrier(flush_writes || !invalidate_reads,
+                                invalidate_reads || !flush_writes,
+                                true,
+                                true);
+        }
+        constexpr uint32_t kSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
+        const bool pure_sp_src =
+            (src_stages != 0u) && ((src_stages & ~kSpStages) == 0u) && !any_ccu_dirty;
+        const bool do_clean_ccu = !pure_sp_src && (dirty_ccu_ || dirty_blit_ || dirty_ccu_depth_);
+        const bool do_clean_depth = dirty_ccu_depth_;
+        const bool do_flush_uche =
+            (flush_writes || !invalidate_reads) &&
+            (dirty_uche_ || has_ubwc_hint || (src_stages == 0u && !do_clean_ccu));
+        const bool do_inv_reads = invalidate_reads || !flush_writes;
+
+        NmEmitStatus st = NM_EMIT_OK;
+        if (do_clean_ccu) {
+            if (dirty_ccu_ || dirty_blit_) {
+                st = emit_event(CCU_CLEAN_COLOR);
+                if (st != NM_EMIT_OK) return st;
+                st = emit_event(CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+            }
+            if (do_clean_depth) {
+                st = emit_event(CCU_CLEAN_DEPTH);
+                if (st != NM_EMIT_OK) return st;
+            }
+            if (do_inv_reads) {
+                if (dirty_ccu_ || dirty_blit_) {
+                    st = emit_event(CCU_INVALIDATE_COLOR);
+                    if (st != NM_EMIT_OK) return st;
+                }
+                if (do_clean_depth) {
+                    st = emit_event(CCU_INVALIDATE_DEPTH);
+                    if (st != NM_EMIT_OK) return st;
+                }
+            }
+            dirty_ccu_ = false;
+            dirty_ccu_depth_ = false;
+            dirty_blit_ = false;
+        }
+        if (do_flush_uche) {
+            st = emit_event(CACHE_CLEAN);
+            if (st != NM_EMIT_OK) return st;
+            dirty_uche_ = false;
+        }
+        if (do_inv_reads) {
             st = emit_event(CACHE_INVALIDATE7);
             if (st != NM_EMIT_OK) return st;
         }
@@ -1043,6 +1169,10 @@ private:
         dirty_blit_ = false;
         dirty_uche_ = false;
         dirty_cp_mem_ = false;
+        has_prior_work_ = false;
+        sysmem_fast_chain_ = false;
+        sysmem_fast_gras_sc_ = 0u;
+        sysmem_mrt_dirty_mask_ = 0xFFu;
 
         if (!limits_.emit_ib1_preamble) {
             return NM_EMIT_OK;
@@ -1188,6 +1318,12 @@ private:
     bool dirty_blit_ = false;
     bool dirty_uche_ = false;
     bool dirty_cp_mem_ = false;
+    bool has_prior_work_ = false;
+    bool pass_has_depth_ = false;
+    bool pass_has_uav_write_ = false;
+    bool sysmem_fast_chain_ = false;
+    uint32_t sysmem_fast_gras_sc_ = 0u;
+    uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
 };
 
 } // namespace nm::pm4::a830

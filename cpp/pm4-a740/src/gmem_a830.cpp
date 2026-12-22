@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -2113,6 +2114,64 @@ NmEmitStatus emit_a830_binning_pass_end(Gen8IbWriter &writer,
     return writer.emit_reg32(VPC_SO_OVERRIDE(A8XX, .disable = true));
 }
 
+struct A830GmemResolveRects {
+    struct Rect {
+        uint32_t x0 = 0u;
+        uint32_t y0 = 0u;
+        uint32_t x2 = 0u;
+        uint32_t y2 = 0u;
+    };
+    Rect mem;
+    Rect clr;
+};
+
+static bool a830_gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
+                                    const NmA740GmemTilePlan &plan,
+                                    const A830GmemClipRect *clip,
+                                    A830GmemResolveRects &out) {
+    if (rp.render_width == 0u || rp.render_height == 0u ||
+        plan.resolve_w_aligned == 0u || plan.resolve_h_aligned == 0u) {
+        return false;
+    }
+    if (clip == nullptr) {
+        out.mem = {0u, 0u, plan.resolve_w_aligned - 1u, plan.resolve_h_aligned - 1u};
+        out.clr = {0u, 0u, rp.render_width - 1u, rp.render_height - 1u};
+        return true;
+    }
+    if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1 ||
+        (clip->x0 % NM_A830_GMEM_ALIGN_W) != 0u || (clip->x1 % NM_A830_GMEM_ALIGN_W) != 0u ||
+        (clip->y0 % NM_A830_GMEM_ALIGN_H) != 0u || (clip->y1 % NM_A830_GMEM_ALIGN_H) != 0u ||
+        clip->x1 > plan.resolve_w_aligned || clip->y1 > plan.resolve_h_aligned ||
+        clip->x0 >= rp.render_width || clip->y0 >= rp.render_height) {
+        return false;
+    }
+    out.mem = {clip->x0, clip->y0, clip->x1 - 1u, clip->y1 - 1u};
+    out.clr = {clip->x0, clip->y0,
+               std::min(clip->x1, rp.render_width) - 1u,
+               std::min(clip->y1, rp.render_height) - 1u};
+    return true;
+}
+
+static bool a830_need_tile_end_wfi(uint32_t cp_blit_store_mask,
+                                   uint32_t cp_blit_resolve_mask,
+                                   bool disable_sample_counter,
+                                   bool fb_fetch_active) {
+    // Sm8750Gpu A830HwInit.h programs RB_CCU_CNTL = 0x68 (CONCURRENT_RESOLVE_MODE_2 |
+    // CONCURRENT_UNRESOLVE_MODE_FULL). Omitting per-tile CP_WAIT_FOR_IDLE lets Tile T's
+    // BLIT_EVENT_STORE overlap Tile T+1's BLIT_EVENT_LOAD/CLEAR and 3D shading across all 6 CCUs.
+    // NATIVE_METAL_TILE_END_WFI: 0=skip all eligible (default), 1=always WFI, 2=WFI on FB-fetch.
+    static const int sTileEndWfiMode = []() -> int {
+        const char *e = std::getenv("NATIVE_METAL_TILE_END_WFI");
+        if (!e || e[0] == '\0') return 0;
+        return std::atoi(e);
+    }();
+    return cp_blit_store_mask != 0u ||
+           cp_blit_resolve_mask != 0u ||
+           disable_sample_counter ||
+           (sTileEndWfiMode == 1) ||
+           (sTileEndWfiMode == 2 && fb_fetch_active);
+}
+
 NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        const NmRenderPassBeginPayload &rp,
                                        const NmA740GmemTilePlan &plan,
@@ -2125,16 +2184,12 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        const NmRenderPassAttachmentDesc *sep_stencil,
                                        bool emit_a2d_scissor,
                                        A830GmemTileCondSkip *partial_cond_skip,
-                                       bool fb_fetch_active) {
-    if (rp.render_width == 0u || rp.render_height == 0u ||
-        plan.resolve_w_aligned == 0u || plan.resolve_h_aligned == 0u) {
+                                       bool fb_fetch_active,
+                                       const A830GmemClipRect *clip) {
+    A830GmemResolveRects rects{};
+    if (!a830_gmem_resolve_rects(rp, plan, clip, rects)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-
-    const uint32_t mem_x2 = plan.resolve_w_aligned - 1u;
-    const uint32_t mem_y2 = plan.resolve_h_aligned - 1u;
-    const uint32_t clr_x2 = rp.render_width - 1u;
-    const uint32_t clr_y2 = rp.render_height - 1u;
 
     // 1. RM6_BIN_RENDER_START | A8XX_CP_SET_MARKER_0_USES_GMEM (0x80).
     const uint32_t m_start = pack_a830_set_marker(RM6_BIN_RENDER_START, true);
@@ -2165,8 +2220,12 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     if (emit_a2d_scissor) {
-        const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A8XX, .x = x1, .y = y1);
-        const auto a2d_br = GRAS_A2D_SCISSOR_BR(A8XX, .x = x2, .y = y2);
+        const uint32_t ax1 = clip ? std::max(x1, rects.clr.x0) : x1;
+        const uint32_t ay1 = clip ? std::max(y1, rects.clr.y0) : y1;
+        const uint32_t ax2 = clip ? std::min(x2, rects.clr.x2) : x2;
+        const uint32_t ay2 = clip ? std::min(y2, rects.clr.y2) : y2;
+        const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A8XX, .x = ax1, .y = ay1);
+        const auto a2d_br = GRAS_A2D_SCISSOR_BR(A8XX, .x = std::max(ax1, ax2), .y = std::max(ay1, ay2));
         const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
         st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2u);
         if (st != NM_EMIT_OK) return st;
@@ -2253,7 +2312,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                 uint32_t cvals[4]{};
                 nm_a740_pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
                 st = emit_a830_resolve_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                             i, A830ResolveAspect::Color, cvals, 0u, 0u, clr_x2, clr_y2);
+                                             i, A830ResolveAspect::Color, cvals,
+                                             rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_uncond_clear = true;
             }
@@ -2267,7 +2327,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                 uint32_t dvals[4]{};
                 nm_a740_pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
                 st = emit_a830_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                             0x8u, A830ResolveAspect::Depth, dvals, 0u, 0u, clr_x2, clr_y2);
+                                             0x8u, A830ResolveAspect::Depth, dvals,
+                                             rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_uncond_clear = true;
             }
@@ -2278,7 +2339,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                 if (s_load == NM_LOAD_ACTION_CLEAR && att_stores(s_store)) {
                     const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
                     st = emit_a830_resolve_clear(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                                 0x9u, A830ResolveAspect::Stencil, svals, 0u, 0u, clr_x2, clr_y2);
+                                                 0x9u, A830ResolveAspect::Stencil, svals,
+                                                 rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_uncond_clear = true;
                 }
@@ -2311,14 +2373,15 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             if (ci.load_action == NM_LOAD_ACTION_LOAD) {
                 st = emit_a830_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                                 rp.sample_count, i, A830ResolveAspect::Color, BLIT_EVENT_LOAD,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_cond = true;
             } else if (ci.load_action == NM_LOAD_ACTION_CLEAR && !att_stores(ci.store_action)) {
                 uint32_t cvals[4]{};
                 nm_a740_pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
                 st = emit_a830_resolve_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                             i, A830ResolveAspect::Color, cvals, 0u, 0u, clr_x2, clr_y2);
+                                             i, A830ResolveAspect::Color, cvals,
+                                             rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_cond = true;
             }
@@ -2331,14 +2394,15 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                 if (ds.load_action == NM_LOAD_ACTION_LOAD) {
                     st = emit_a830_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                                     rp.sample_count, 0x8u, A830ResolveAspect::Depth, BLIT_EVENT_LOAD,
-                                                    0u, 0u, mem_x2, mem_y2);
+                                                    rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_cond = true;
                 } else if (ds.load_action == NM_LOAD_ACTION_CLEAR && !att_stores(ds.store_action)) {
                     uint32_t dvals[4]{};
                     nm_a740_pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
                     st = emit_a830_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                                 0x8u, A830ResolveAspect::Depth, dvals, 0u, 0u, clr_x2, clr_y2);
+                                                 0x8u, A830ResolveAspect::Depth, dvals,
+                                                 rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_cond = true;
                 }
@@ -2350,13 +2414,14 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                 if (s_load == NM_LOAD_ACTION_LOAD) {
                     st = emit_a830_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                                     rp.sample_count, 0x9u, A830ResolveAspect::Stencil, BLIT_EVENT_LOAD,
-                                                    0u, 0u, mem_x2, mem_y2);
+                                                    rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_cond = true;
                 } else if (s_load == NM_LOAD_ACTION_CLEAR && !att_stores(s_store)) {
                     const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
                     st = emit_a830_resolve_clear(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                                 0x9u, A830ResolveAspect::Stencil, svals, 0u, 0u, clr_x2, clr_y2);
+                                                 0x9u, A830ResolveAspect::Stencil, svals,
+                                                 rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_cond = true;
                 }
@@ -2446,7 +2511,7 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
         if (ci.load_action == NM_LOAD_ACTION_LOAD || color_preload[i]) {
             st = emit_a830_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                             rp.sample_count, i, A830ResolveAspect::Color, BLIT_EVENT_LOAD,
-                                            0u, 0u, mem_x2, mem_y2);
+                                            rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_load = true;
         }
@@ -2458,7 +2523,7 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
         if (!is_s8_only && (ds.load_action == NM_LOAD_ACTION_LOAD || depth_preload)) {
             st = emit_a830_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                             rp.sample_count, 0x8u, A830ResolveAspect::Depth, BLIT_EVENT_LOAD,
-                                            0u, 0u, mem_x2, mem_y2);
+                                            rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_load = true;
         }
@@ -2469,7 +2534,7 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             if (s_load == NM_LOAD_ACTION_LOAD || stencil_preload) {
                 st = emit_a830_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                                 rp.sample_count, 0x9u, A830ResolveAspect::Stencil, BLIT_EVENT_LOAD,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_load = true;
             }
@@ -2488,7 +2553,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             uint32_t cvals[4]{};
             nm_a740_pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
             st = emit_a830_resolve_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                         i, A830ResolveAspect::Color, cvals, 0u, 0u, clr_x2, clr_y2);
+                                         i, A830ResolveAspect::Color, cvals,
+                                         rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_clear = true;
         }
@@ -2501,7 +2567,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             uint32_t dvals[4]{};
             nm_a740_pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
             st = emit_a830_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                         0x8u, A830ResolveAspect::Depth, dvals, 0u, 0u, clr_x2, clr_y2);
+                                         0x8u, A830ResolveAspect::Depth, dvals,
+                                         rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_clear = true;
         }
@@ -2512,7 +2579,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
             if (s_load == NM_LOAD_ACTION_CLEAR) {
                 const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
                 st = emit_a830_resolve_clear(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                             0x9u, A830ResolveAspect::Stencil, svals, 0u, 0u, clr_x2, clr_y2);
+                                             0x9u, A830ResolveAspect::Stencil, svals,
+                                             rects.clr.x0, rects.clr.y0, rects.clr.x2, rects.clr.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_clear = true;
             }
@@ -2559,13 +2627,13 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          bool hw_vsc_active,
                                          bool disable_sample_counter,
                                          const NmRenderPassAttachmentDesc *sep_stencil,
-                                         A830GmemTileCondSkip *partial_cond_skip) {
-    if (rp.render_width == 0u || rp.render_height == 0u ||
-        plan.resolve_w_aligned == 0u || plan.resolve_h_aligned == 0u) {
+                                         A830GmemTileCondSkip *partial_cond_skip,
+                                         const A830GmemClipRect *clip,
+                                         bool fb_fetch_active) {
+    A830GmemResolveRects rects{};
+    if (!a830_gmem_resolve_rects(rp, plan, clip, rects)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t mem_x2 = plan.resolve_w_aligned - 1u;
-    const uint32_t mem_y2 = plan.resolve_h_aligned - 1u;
 
     NmEmitStatus st = NM_EMIT_OK;
     if (partial_cond_skip != nullptr && partial_cond_skip->cond_dwords_idx != UINT32_MAX) {
@@ -2619,7 +2687,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
             if (ci.load_action == NM_LOAD_ACTION_CLEAR) {
                 st = emit_a830_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                                 rp.sample_count, i, A830ResolveAspect::Color, BLIT_EVENT_STORE,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_uncond = true;
             } else {
@@ -2635,7 +2703,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                 if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
                     st = emit_a830_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                                     rp.sample_count, 0x8u, A830ResolveAspect::Depth, BLIT_EVENT_STORE,
-                                                    0u, 0u, mem_x2, mem_y2);
+                                                    rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                     if (st != NM_EMIT_OK) return st;
                     emitted_uncond = true;
                 } else {
@@ -2650,7 +2718,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                     if (s_load == NM_LOAD_ACTION_CLEAR) {
                         st = emit_a830_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                                         rp.sample_count, 0x9u, A830ResolveAspect::Stencil, BLIT_EVENT_STORE,
-                                                        0u, 0u, mem_x2, mem_y2);
+                                                        rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                         if (st != NM_EMIT_OK) return st;
                         emitted_uncond = true;
                     } else {
@@ -2682,7 +2750,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                     ci.load_action == NM_LOAD_ACTION_CLEAR) continue;
                 st = emit_a830_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                                 rp.sample_count, i, A830ResolveAspect::Color, BLIT_EVENT_STORE,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
             }
             if (rp.has_depth_stencil) {
@@ -2693,7 +2761,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                     ds.load_action != NM_LOAD_ACTION_CLEAR) {
                     st = emit_a830_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                                     rp.sample_count, 0x8u, A830ResolveAspect::Depth, BLIT_EVENT_STORE,
-                                                    0u, 0u, mem_x2, mem_y2);
+                                                    rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                     if (st != NM_EMIT_OK) return st;
                 }
                 if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil) {
@@ -2703,7 +2771,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                     if (s_store == NM_STORE_ACTION_STORE && s_load != NM_LOAD_ACTION_CLEAR) {
                         st = emit_a830_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                                         rp.sample_count, 0x9u, A830ResolveAspect::Stencil, BLIT_EVENT_STORE,
-                                                        0u, 0u, mem_x2, mem_y2);
+                                                        rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                         if (st != NM_EMIT_OK) return st;
                     }
                 }
@@ -2712,8 +2780,10 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
             if (st != NM_EMIT_OK) return st;
             writer.patch_word(cs_dw_idx, writer.word_count() - cs_start_wc);
         }
-        st = writer.emit_wfi();
-        if (st != NM_EMIT_OK) return st;
+        if (a830_need_tile_end_wfi(0u, 0u, disable_sample_counter, fb_fetch_active)) {
+            st = writer.emit_wfi();
+            if (st != NM_EMIT_OK) return st;
+        }
         const uint32_t m_end = pack_a830_set_marker(RM6_BIN_RENDER_END, false);
         return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1u);
     }
@@ -2739,7 +2809,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
             } else {
                 st = emit_a830_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
                                                 rp.sample_count, i, A830ResolveAspect::Color, BLIT_EVENT_STORE,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_g1 = true;
             }
@@ -2762,13 +2832,15 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
             } else if (!do_store) {
                 st = emit_a830_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                                 rp.sample_count, 1u, i, A830ResolveAspect::Color,
-                                                BLIT_EVENT_STORE, 0u, 0u, mem_x2, mem_y2);
+                                                BLIT_EVENT_STORE,
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_g1 = true;
             } else if (rp.color_count == 1u) {
                 st = emit_a830_resolve_mem_blit(writer, resolve_colors[0], plan.color_gmem_offset[0],
                                                 rp.sample_count, 1u, 1u, A830ResolveAspect::Color,
-                                                BLIT_EVENT_STORE, 0u, 0u, mem_x2, mem_y2);
+                                                BLIT_EVENT_STORE,
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_g1 = true;
             } else {
@@ -2785,7 +2857,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
         if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
             st = emit_a830_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
                                             rp.sample_count, 0x8u, A830ResolveAspect::Depth, BLIT_EVENT_STORE,
-                                            0u, 0u, mem_x2, mem_y2);
+                                            rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
             if (st != NM_EMIT_OK) return st;
             emitted_g1 = true;
         }
@@ -2796,7 +2868,7 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
             if (s_store == NM_STORE_ACTION_STORE) {
                 st = emit_a830_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                                 rp.sample_count, 0x9u, A830ResolveAspect::Stencil, BLIT_EVENT_STORE,
-                                                0u, 0u, mem_x2, mem_y2);
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_g1 = true;
             }
@@ -2815,7 +2887,8 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                 (cp_blit_resolve_mask & (1u << i)) == 0u) {
                 st = emit_a830_resolve_mem_blit(writer, resolve_colors[i], plan.color_gmem_offset[i],
                                                 rp.sample_count, 1u, i, A830ResolveAspect::Color,
-                                                BLIT_EVENT_STORE, 0u, 0u, mem_x2, mem_y2);
+                                                BLIT_EVENT_STORE,
+                                                rects.mem.x0, rects.mem.y0, rects.mem.x2, rects.mem.y2);
                 if (st != NM_EMIT_OK) return st;
             }
         }
@@ -2840,8 +2913,11 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
         }
     }
 
-    st = writer.emit_wfi();
-    if (st != NM_EMIT_OK) return st;
+    if (a830_need_tile_end_wfi(cp_blit_store_mask, cp_blit_resolve_mask,
+                               disable_sample_counter, fb_fetch_active)) {
+        st = writer.emit_wfi();
+        if (st != NM_EMIT_OK) return st;
+    }
     const uint32_t m_end = pack_a830_set_marker(RM6_BIN_RENDER_END, false);
     return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1u);
 }
@@ -2857,8 +2933,10 @@ NmEmitStatus emit_a830_gmem_pass_epilogue(Gen8IbWriter &writer, bool lrz_active)
         if (st != NM_EMIT_OK) return st;
     }
 
-    st = writer.emit_barrier(true, true, true, true);
+    st = writer.emit_barrier(true, true, true, lrz_active || writer.dirty_ccu_depth());
     if (st != NM_EMIT_OK) return st;
+    writer.invalidate_sysmem_fast_chain();
+    writer.reset_sysmem_mrt_dirty_mask();
 
     const uint32_t skip_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1u);

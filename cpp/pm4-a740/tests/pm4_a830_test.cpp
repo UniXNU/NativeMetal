@@ -25,6 +25,7 @@
 #include "pm4_a740/pm4_a830_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/ubwc_a830.h"
+#include "../src/gen8_ib_writer.hpp"
 
 namespace {
 
@@ -2687,6 +2688,15 @@ void test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(const char *rd_gmem_path) {
         cmds.push_back(ep);
     }
 
+    // Separate Pass 1 and Pass 2 with a barrier so Pass 2 explicitly exercises cross-pass
+    // LRZ tracker reuse rather than fusing into Pass 1 via OPT-C.
+    {
+        NmCommandRecord bar{};
+        bar.opcode = NM_CMD_BARRIER;
+        bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        cmds.push_back(bar);
+    }
+
     // Pass 2 (LOAD + cross-pass LRZ tracker reuse + partial_cond_skip)
     {
         NmCommandRecord bp{};
@@ -4417,6 +4427,544 @@ void test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics() {
     std::printf("PASS: test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics (branchstack=64/65, 1-tile fence, bin VFD/DP remap, failure site & pass telemetry)\n");
 }
 
+void test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(const char *rd_opt_path) {
+    constexpr uint64_t kGen = 8306ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 65536u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+    cfg.max_segments = 8u;
+    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+    cfg.vsc_bo_va = 0x1A0000000ULL;
+    cfg.vsc_bo_bytes = NM_A830_VSC_MIN_BO_BYTES;
+
+    auto make_simple_pipe = [&](uint32_t fs_flags = 0u) -> NmRenderPipelinePayload {
+        NmRenderPipelinePayload p{};
+        p.vs_va = 0x110000000ULL;
+        p.fs_va = 0x110010000ULL;
+        p.vs_instrlen = 4u;
+        p.fs_instrlen = 4u;
+        p.vs_constlen_vec4s = 16u;
+        p.fs_constlen_vec4s = 16u;
+        p.vs_full_regs = 12u;
+        p.fs_full_regs = 12u;
+        p.vs_branchstack = 2u;
+        p.fs_branchstack = 2u;
+        p.vs_out_count = 1u;
+        p.mrt0_format = NM_FMT_BGRA8_UNORM;
+        p.color_write_mask = 0xFu;
+        p.fs_flags = fs_flags;
+        return p;
+    };
+
+    auto count_markers_and_events = [&](const NmPm4SegmentedResult &out,
+                                        uint32_t &bin_starts,
+                                        uint32_t &bin_ends,
+                                        uint32_t &direct_renders,
+                                        uint32_t &lrz_q_invs,
+                                        uint32_t &wfi_before_bin_end,
+                                        uint32_t &cond_reg_execs,
+                                        uint32_t &ccu_clean_colors,
+                                        uint32_t &ccu_clean_depths) {
+        bin_starts = bin_ends = direct_renders = lrz_q_invs = 0u;
+        wfi_before_bin_end = cond_reg_execs = ccu_clean_colors = ccu_clean_depths = 0u;
+        const uint32_t *w = out.words;
+        const uint32_t n = out.word_count;
+        uint32_t prev_pkt7_op = 0xFFu;
+        for (uint32_t i = 0u; i < n;) {
+            const uint32_t h = w[i];
+            const uint32_t type = h >> 28u;
+            if (type == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                const uint32_t cnt = h & 0x7FFFu;
+                if (op == CP_SET_MARKER && cnt >= 1u && i + 1u < n) {
+                    const uint32_t mode = w[i + 1u] & 0xFu;
+                    if (mode == RM6_BIN_RENDER_START) ++bin_starts;
+                    if (mode == RM6_BIN_RENDER_END) {
+                        ++bin_ends;
+                        if (prev_pkt7_op == CP_WAIT_FOR_IDLE) ++wfi_before_bin_end;
+                    }
+                    if (mode == RM6_DIRECT_RENDER) ++direct_renders;
+                } else if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < n) {
+                    const uint32_t ev = w[i + 1u] & 0xFFu;
+                    if (ev == LRZ_Q_CACHE_INVALIDATE) ++lrz_q_invs;
+                    if (ev == CCU_CLEAN_COLOR) ++ccu_clean_colors;
+                    if (ev == CCU_CLEAN_DEPTH) ++ccu_clean_depths;
+                } else if (op == CP_COND_REG_EXEC) {
+                    ++cond_reg_execs;
+                }
+                prev_pkt7_op = op;
+                i += 1u + cnt;
+            } else if (type == 4u) {
+                const uint32_t cnt = h & 0x7Fu;
+                prev_pkt7_op = 0xFFu;
+                i += 1u + cnt;
+            } else {
+                prev_pkt7_op = 0xFFu;
+                ++i;
+            }
+        }
+    };
+
+    // 1. A830 OPT-C GMEM Render Pass Fusion (4 passes on 1024x1024 UBWC5: Clear+Store then
+    //    3x Load+Store, 1 draw each, matching pass_fusion_plain_1k): MUST fuse into ONE single
+    //    1-tile GMEM pass (1 bin_start, 1 bin_end, 1 gmem emitted, 0 sysmem emitted) AND export
+    //    .rd for Mesa 6faf5977 cffdump!
+    {
+        NmA830Ubwc5Layout u5{};
+        assert(nm_a830_compute_ubwc5_layout(1024u, 1024u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u5) == NM_EMIT_OK);
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        const NmRenderPipelinePayload pipe = make_simple_pipe(0u);
+        for (uint32_t pid = 1u; pid <= 4u; ++pid) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.render_width = 1024u;
+            rp.render_height = 1024u;
+            rp.color_count = 1u;
+            rp.sample_count = 1u;
+            rp.colors[0].va = 0x160000000ULL;
+            rp.colors[0].size_bytes = u5.total_bo_bytes;
+            rp.colors[0].width = 1024u;
+            rp.colors[0].height = 1024u;
+            rp.colors[0].stride_bytes = u5.pixel_pitch;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+            rp.colors[0].load_action = (pid == 1u) ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_LOAD;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.pass_id = pid;
+            bp.inline_args[0] = pid;
+            bp.payload_offset = push_pl(&rp, sizeof(rp));
+            bp.payload_bytes = sizeof(rp);
+            cmds.push_back(bp);
+
+            NmCommandRecord pp{};
+            pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            pp.pass_id = pid;
+            pp.payload_offset = push_pl(&pipe, sizeof(pipe));
+            pp.payload_bytes = sizeof(pipe);
+            cmds.push_back(pp);
+
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = (3ULL << 32u);
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        }
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        nm_pm4_a740_reset_pass_emit_stats();
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        NmPm4PassEmitStats stats{};
+        nm_pm4_a740_get_pass_emit_stats(&stats);
+        assert(stats.gmem_emitted == 1ULL);
+        assert(stats.sysmem_emitted == 0ULL);
+
+        uint32_t bstarts = 0u, bends = 0u, directs = 0u, lrz_q = 0u, wfi_end = 0u;
+        uint32_t conds = 0u, ccu_c = 0u, ccu_d = 0u;
+        count_markers_and_events(out, bstarts, bends, directs, lrz_q, wfi_end, conds, ccu_c, ccu_d);
+        assert(bstarts == 1u && bends == 1u);
+        // Hardware CONCURRENT_RESOLVE_MODE_2: zero per-tile WFI before RM6_BIN_RENDER_END!
+        assert(wfi_end == 0u);
+        const ScanStats sc = scan_a830_ib_stream(out.words, out.word_count);
+        assert(!sc.saw_a7xx_v2_reg_bug);
+        assert(sc.draw_indx_offset_count == 4u);
+        if (rd_opt_path) {
+            assert(nm_pm4_a830_write_rd(&out, 0x220000000ULL, rd_opt_path) == NM_EMIT_OK);
+        }
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 2. OPT-C Negative Guard: P2 with CLEAR must NEVER fuse into P1 (must emit 2 GMEM passes).
+    {
+        NmA830Ubwc5Layout u5{};
+        assert(nm_a830_compute_ubwc5_layout(1024u, 1024u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u5) == NM_EMIT_OK);
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        const NmRenderPipelinePayload pipe = make_simple_pipe(0u);
+        for (uint32_t pid = 1u; pid <= 2u; ++pid) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.render_width = 1024u;
+            rp.render_height = 1024u;
+            rp.color_count = 1u;
+            rp.sample_count = 1u;
+            rp.colors[0].va = 0x160000000ULL;
+            rp.colors[0].size_bytes = u5.total_bo_bytes;
+            rp.colors[0].width = 1024u;
+            rp.colors[0].height = 1024u;
+            rp.colors[0].stride_bytes = u5.pixel_pitch;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR; // P2 clears -> cannot fuse!
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.pass_id = pid;
+            bp.inline_args[0] = pid;
+            bp.payload_offset = push_pl(&rp, sizeof(rp));
+            bp.payload_bytes = sizeof(rp);
+            cmds.push_back(bp);
+
+            NmCommandRecord pp{};
+            pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            pp.pass_id = pid;
+            pp.payload_offset = push_pl(&pipe, sizeof(pipe));
+            pp.payload_bytes = sizeof(pipe);
+            cmds.push_back(pp);
+
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = (3ULL << 32u);
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+        }
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        nm_pm4_a740_reset_pass_emit_stats();
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        NmPm4PassEmitStats stats{};
+        nm_pm4_a740_get_pass_emit_stats(&stats);
+        assert(stats.gmem_emitted == 2ULL);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 3. A830 GmemScissorClip + VSC empty-tile skip on 3392x2400 UBWC5 FB-fetch pass (Liquid Glass):
+    //    Full surface is 4 tiles; a 128x128 scissor in the top-left corner MUST clip to 1 tile
+    //    (1 bin_start / 1 bin_end instead of 4) and tighten RB_RESOLVE_CNTL_2!
+    {
+        NmA830Ubwc5Layout u5{};
+        assert(nm_a830_compute_ubwc5_layout(3392u, 2400u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u5) == NM_EMIT_OK);
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = 3392u;
+        rp.render_height = 2400u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x170000000ULL;
+        rp.colors[0].size_bytes = u5.total_bo_bytes;
+        rp.colors[0].width = 3392u;
+        rp.colors[0].height = 2400u;
+        rp.colors[0].stride_bytes = u5.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        NmA740GmemTilePlan full_plan{};
+        assert(nm_a830_plan_gmem_tiles_mrt_ex(&rp, nullptr, 0u, nullptr, &full_plan) == NM_EMIT_OK);
+        assert(full_plan.total_tiles >= 4u);
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        // Bind FB-fetch pipeline (reads [[color(0)]])
+        const NmRenderPipelinePayload pipe = make_simple_pipe(1u << 8u);
+        NmCommandRecord pp{};
+        pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        pp.pass_id = 1u;
+        pp.payload_offset = push_pl(&pipe, sizeof(pipe));
+        pp.payload_bytes = sizeof(pipe);
+        cmds.push_back(pp);
+
+        NmViewportScissorPayload vp{};
+        vp.viewport_index = 0u;
+        vp.viewport_count = 1u;
+        vp.origin_x = 0.0f; vp.origin_y = 0.0f; vp.width = 3392.0f; vp.height = 2400.0f;
+        vp.znear = 0.0f; vp.zfar = 1.0f;
+        vp.scissor_x = 32u; vp.scissor_y = 16u; vp.scissor_w = 128u; vp.scissor_h = 128u;
+        NmCommandRecord vpc{};
+        vpc.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        vpc.pass_id = 1u;
+        vpc.payload_offset = push_pl(&vp, sizeof(vp));
+        vpc.payload_bytes = sizeof(vp);
+        cmds.push_back(vpc);
+
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.pass_id = 1u;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = (3ULL << 32u);
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        uint32_t bstarts = 0u, bends = 0u, directs = 0u, lrz_q = 0u, wfi_end = 0u;
+        uint32_t conds = 0u, ccu_c = 0u, ccu_d = 0u;
+        count_markers_and_events(out, bstarts, bends, directs, lrz_q, wfi_end, conds, ccu_c, ccu_d);
+        assert(bstarts == 1u && bends == 1u);
+        assert(wfi_end == 0u);
+        const ScanStats sc = scan_a830_ib_stream(out.words, out.word_count);
+        assert(!sc.saw_a7xx_v2_reg_bug);
+        // Verify zero non-context A2D blit registers (0x8400..0x85FF) inside CP_CONTEXT_REG_BUNCH!
+        for (uint32_t wi = 0u; wi < out.word_count;) {
+            const uint32_t w = out.words[wi];
+            const uint32_t type = w >> 28u;
+            if (type == 7u) {
+                const uint32_t opc = (w >> 16u) & 0x7Fu;
+                const uint32_t cnt = w & 0x7FFFu;
+                if (opc == static_cast<uint32_t>(CP_CONTEXT_REG_BUNCH)) {
+                    for (uint32_t k = 0u; k + 1u < cnt && (wi + 1u + k) < out.word_count; k += 2u) {
+                        const uint32_t reg = out.words[wi + 1u + k];
+                        assert(!(reg >= 0x8400u && reg <= 0x85FFu));
+                    }
+                }
+                wi += 1u + cnt;
+            } else if (type == 4u) {
+                const uint32_t cnt = w & 0x7Fu;
+                wi += 1u + cnt;
+            } else {
+                ++wi;
+            }
+        }
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 4. Multi-tile FB-fetch LOAD+STORE WITHOUT scissor: MUST activate VSC full empty-tile skip
+    //    (CP_COND_REG_EXEC count == total_tiles) while keeping wfi_before_bin_end == 0!
+    {
+        NmA830Ubwc5Layout u5{};
+        assert(nm_a830_compute_ubwc5_layout(3392u, 2400u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u5) == NM_EMIT_OK);
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.render_width = 3392u;
+        rp.render_height = 2400u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x170000000ULL;
+        rp.colors[0].size_bytes = u5.total_bo_bytes;
+        rp.colors[0].width = 3392u;
+        rp.colors[0].height = 2400u;
+        rp.colors[0].stride_bytes = u5.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        NmA740GmemTilePlan full_plan{};
+        assert(nm_a830_plan_gmem_tiles_mrt_ex(&rp, nullptr, 0u, nullptr, &full_plan) == NM_EMIT_OK);
+
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = 1u;
+        bp.inline_args[0] = 1u;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        const NmRenderPipelinePayload pipe = make_simple_pipe(1u << 8u);
+        NmCommandRecord pp{};
+        pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        pp.pass_id = 1u;
+        pp.payload_offset = push_pl(&pipe, sizeof(pipe));
+        pp.payload_bytes = sizeof(pipe);
+        cmds.push_back(pp);
+
+        NmCommandRecord dr{};
+        dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+        dr.pass_id = 1u;
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = (3ULL << 32u);
+        dr.inline_args[2] = 1ULL;
+        cmds.push_back(dr);
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        uint32_t bstarts = 0u, bends = 0u, directs = 0u, lrz_q = 0u, wfi_end = 0u;
+        uint32_t conds = 0u, ccu_c = 0u, ccu_d = 0u;
+        count_markers_and_events(out, bstarts, bends, directs, lrz_q, wfi_end, conds, ccu_c, ccu_d);
+        assert(bstarts == full_plan.total_tiles);
+        assert(conds == full_plan.total_tiles);
+        assert(wfi_end == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 5. A830 sysmem_fast_chain + domain-aware inter-pass barrier:
+    //    4 consecutive 1x single-MRT color-only SYSMEM passes with inter-pass color-only barriers
+    //    MUST emit ONLY 1 RM6_DIRECT_RENDER, ONLY 1 LRZ_Q_CACHE_INVALIDATE, and ZERO
+    //    CCU_CLEAN_DEPTH events!
+    {
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        auto push_pl = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl.insert(pl.end(), b, b + bytes);
+            return off;
+        };
+        const NmRenderPipelinePayload pipe = make_simple_pipe(0u);
+        for (uint32_t pid = 1u; pid <= 4u; ++pid) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.render_width = 512u;
+            rp.render_height = 512u;
+            rp.color_count = 1u;
+            rp.sample_count = 1u;
+            rp.colors[0].va = 0x180000000ULL + static_cast<uint64_t>(pid) * 0x200000ULL;
+            rp.colors[0].size_bytes = 512ULL * 512ULL * 4ULL;
+            rp.colors[0].width = 512u;
+            rp.colors[0].height = 512u;
+            rp.colors[0].stride_bytes = 512u * 4u;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.pass_id = pid;
+            bp.inline_args[0] = pid;
+            bp.payload_offset = push_pl(&rp, sizeof(rp));
+            bp.payload_bytes = sizeof(rp);
+            cmds.push_back(bp);
+
+            NmCommandRecord pp{};
+            pp.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            pp.pass_id = pid;
+            pp.payload_offset = push_pl(&pipe, sizeof(pipe));
+            pp.payload_bytes = sizeof(pipe);
+            cmds.push_back(pp);
+
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+            dr.pass_id = pid;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            dr.inline_args[1] = (3ULL << 32u);
+            dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.pass_id = pid;
+            ep.inline_args[0] = pid;
+            cmds.push_back(ep);
+
+            if (pid < 4u) {
+                NmCommandRecord br{};
+                br.opcode = NM_CMD_BARRIER;
+                br.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                br.inline_args[0] = NM_STAGE_FRAGMENT;
+                br.inline_args[1] = NM_STAGE_FRAGMENT;
+                cmds.push_back(br);
+            }
+        }
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        uint32_t bstarts = 0u, bends = 0u, directs = 0u, lrz_q = 0u, wfi_end = 0u;
+        uint32_t conds = 0u, ccu_c = 0u, ccu_d = 0u;
+        count_markers_and_events(out, bstarts, bends, directs, lrz_q, wfi_end, conds, ccu_c, ccu_d);
+        assert(directs == 1u);
+        assert(lrz_q == 1u);
+        assert(ccu_c >= 3u);
+        assert(ccu_d == 0u); // Zero Depth CCU cleans on color-only SYSMEM passes!
+        const ScanStats sc = scan_a830_ib_stream(out.words, out.word_count);
+        assert(!sc.saw_a7xx_v2_reg_bug);
+        // Verify zero non-context A2D blit registers (0x8400..0x85FF) inside CP_CONTEXT_REG_BUNCH!
+        for (uint32_t wi = 0u; wi < out.word_count;) {
+            const uint32_t w = out.words[wi];
+            const uint32_t type = w >> 28u;
+            if (type == 7u) {
+                const uint32_t opc = (w >> 16u) & 0x7Fu;
+                const uint32_t cnt = w & 0x7FFFu;
+                if (opc == static_cast<uint32_t>(CP_CONTEXT_REG_BUNCH)) {
+                    for (uint32_t k = 0u; k + 1u < cnt && (wi + 1u + k) < out.word_count; k += 2u) {
+                        const uint32_t reg = out.words[wi + 1u + k];
+                        assert(!(reg >= 0x8400u && reg <= 0x85FFu));
+                    }
+                }
+                wi += 1u + cnt;
+            } else if (type == 4u) {
+                const uint32_t cnt = w & 0x7Fu;
+                wi += 1u + cnt;
+            } else {
+                ++wi;
+            }
+        }
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 6. Negative guard: Gen8IbWriter::emit_context_reg_bunch MUST reject A2D blit regs (0x8507).
+    {
+        nm::pm4::IbLimits wlim{};
+        nm::pm4::a830::Gen8IbWriter gw(wlim);
+        const std::pair<uint32_t, uint32_t> bad_pair[1] = {{0x8507u, 0u}};
+        assert(gw.emit_context_reg_bunch(bad_pair, 1u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    std::printf("PASS: test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain (OPT-C 4->1 fusion, P2-clear negative, 3392x2400 GmemScissorClip 4->1 tile, VSC empty-tile skip, CONCURRENT_RESOLVE_MODE_2 0 tile-end WFI, sysmem_fast_chain 4->1 direct render & 0 depth CCU flush)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4426,6 +4974,7 @@ int main(int argc, char **argv) {
     const char *rd_gmem = (argc >= 5) ? argv[4] : nullptr;
     const char *rd_ubwc = (argc >= 6) ? argv[5] : nullptr;
     const char *rd_fb = (argc >= 7) ? argv[6] : nullptr;
+    const char *rd_opt = (argc >= 8) ? argv[7] : nullptr;
     test_cp_protect_and_pvtmem_helpers();
     test_full_compute_and_blit(full_rd);
     test_auto_segmentation_state_restore(split_rd);
@@ -4439,6 +4988,7 @@ int main(int argc, char **argv) {
     test_ubwc5_a830_full_and_export_rd(rd_ubwc);
     test_a830_fb_fetch_gmem_fallback_and_short_circuit(rd_fb);
     test_a830_branchstack64_1tile_fence_bin_vfd_and_diagnostics();
-    std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 FB-fetch/fallback/branchstack64 Gen8 assertions passed)\n");
+    test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(rd_opt);
+    std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

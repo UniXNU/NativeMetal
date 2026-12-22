@@ -48,6 +48,23 @@ struct A830GmemTileCondSkip {
     uint32_t cond_start_wc = 0u;
 };
 
+struct A830GmemClipRect {
+    uint32_t x0 = 0u;
+    uint32_t y0 = 0u;
+    uint32_t x1 = 0u;
+    uint32_t y1 = 0u;
+};
+
+inline bool a830_gmem_tile_hits_clip(const NmA740GmemTilePlan &plan,
+                                     const A830GmemClipRect &clip,
+                                     uint32_t tx,
+                                     uint32_t ty) {
+    const uint32_t tx0 = tx * plan.bin_w;
+    const uint32_t ty0 = ty * plan.bin_h;
+    return tx0 < clip.x1 && (tx0 + plan.bin_w) > clip.x0 &&
+           ty0 < clip.y1 && (ty0 + plan.bin_h) > clip.y0;
+}
+
 // Emit Mesa tu6_emit_bin_size<A8XX>: GRAS_SC_BIN_CNTL + RB_CNTL + 13-reg CRB
 // (TPL1/TPL1_A2D/SP_BIN_SIZE + RB_MRT_GMEM_DIMENSION[0..7] + RB_DEPTH/STENCIL_GMEM_DIMENSION)
 // + RB_RESOLVE_CNTL_3.
@@ -121,7 +138,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
                                        bool emit_a2d_scissor = false,
                                        A830GmemTileCondSkip *partial_cond_skip = nullptr,
-                                       bool fb_fetch_active = false);
+                                       bool fb_fetch_active = false,
+                                       const A830GmemClipRect *clip = nullptr);
 
 NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          const NmRenderPassBeginPayload &rp,
@@ -131,7 +149,9 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          bool hw_vsc_active = false,
                                          bool disable_sample_counter = false,
                                          const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
-                                         A830GmemTileCondSkip *partial_cond_skip = nullptr);
+                                         A830GmemTileCondSkip *partial_cond_skip = nullptr,
+                                         const A830GmemClipRect *clip = nullptr,
+                                         bool fb_fetch_active = false);
 
 // Emit A830 GMEM pass epilogue: LRZ flush/disable, full CCU/UCHE barrier, restore Sysmem
 // RB_CCU_CACHE_CNTL (0x087009F0), 9-reg Sysmem VPC/PC carveouts, RB_BUFFER_CNTL(sysmem),

@@ -12,12 +12,21 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
 
 namespace nm::pm4::a830 {
 namespace {
+
+bool a830_sysmem_fast_chain_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_FAST_CHAIN");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
 
 float linear_to_srgb_f32(float c) {
     if (!(c > 0.0f)) return 0.0f;
@@ -1746,6 +1755,92 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
         if (st != NM_EMIT_OK) return st;
     }
 
+    // Fast-chain consecutive 1x single-MRT color-only non-layered SYSMEM passes:
+    // skip ~240 dwords of static SYSMEM state, 7 unused MRT writes, CP_SET_MARKER,
+    // CP_SKIP_IB2_ENABLE_GLOBAL, and LRZ_Q_CACHE_INVALIDATE when already in direct-render mode.
+    const bool sysmem_fast_chain_state_ok =
+        !a830_sysmem_fast_chain_disabled() &&
+        !pl.has_depth_stencil && (samples == 1u) &&
+        (pl.reserved <= 1u) &&
+        (pl.color_count == 1u) && (pl.colors[0].pixel_format != NM_FMT_NONE);
+    const bool use_fast_chain =
+        sysmem_fast_chain_state_ok &&
+        !emitted_a2d_clear && !gen_color_clear &&
+        (writer.sysmem_mrt_dirty_mask() == 1u) &&
+        writer.sysmem_fast_chain();
+    if (use_fast_chain) {
+        const auto gras_sc_fc = GRAS_SC_CNTL(
+            A8XX,
+            .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+            .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB,
+            .sequenced_thread_distribution = DIST_SCREEN_COORD,
+        );
+        if (static_cast<uint32_t>(gras_sc_fc.value) != writer.sysmem_fast_gras_sc()) {
+            NmEmitStatus fst = writer.emit_reg32(gras_sc_fc);
+            if (fst != NM_EMIT_OK) return fst;
+            writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc_fc.value));
+        }
+        const auto win_tl_fc = GRAS_SC_WINDOW_SCISSOR_TL(A8XX, .x = 0u, .y = 0u);
+        const auto win_br_fc = GRAS_SC_WINDOW_SCISSOR_BR(
+            A8XX, .x = pl.render_width - 1u, .y = pl.render_height - 1u);
+        // GRAS_A2D_SCISSOR_TL/BR (0x8507..0x8508) are usage="blit" non-context registers on A8XX
+        // and MUST be emitted via Type-4 packet, NEVER inside CP_CONTEXT_REG_BUNCH!
+        const auto a2d_tl_fc = GRAS_A2D_SCISSOR_TL(A8XX, .x = 0u, .y = 0u);
+        const auto a2d_br_fc = GRAS_A2D_SCISSOR_BR(
+            A8XX, .x = pl.render_width - 1u, .y = pl.render_height - 1u);
+        const uint32_t a2d_sc_fc[2] = {
+            static_cast<uint32_t>(a2d_tl_fc.value), static_cast<uint32_t>(a2d_br_fc.value)};
+        NmEmitStatus a2d_st = writer.emit_pkt4(a2d_tl_fc.reg, a2d_sc_fc, 2u);
+        if (a2d_st != NM_EMIT_OK) return a2d_st;
+        const auto cl_arr_fc = GRAS_CL_ARRAY_SIZE(A8XX, .gras_cl_array_size = 0u);
+        const auto &att0 = pl.colors[0];
+        enum a3xx_color_swap sw0{};
+        enum adreno_2d_ifmt ifmt0{};
+        bool srgb0 = false;
+        const auto hw_fmt0 = map_a830_pixel_format(att0.pixel_format, sw0, ifmt0, srgb0);
+        const auto tile0 =
+            (att0.layout == NM_LAYOUT_TILED_6_3 || color_is_ubwc[0]) ? TILE6_3 : TILE6_LINEAR;
+        const enum a3xx_color_swap eff_sw0 = (tile0 != TILE6_LINEAR) ? WZYX : sw0;
+        const auto info0 = RB_MRT_BUF_INFO(
+            A8XX, 0, .color_format = hw_fmt0, .color_tile_mode = tile0,
+            .color_swap = eff_sw0, .losslesscompen = color_is_ubwc[0]);
+        const auto pitch0 = A6XX_RB_MRT_PITCH(0, .rb_mrt_pitch = att0.stride_bytes);
+        const uint32_t arr_pitch0 = color_is_ubwc[0]
+            ? color_ubwc[0].pixel_layer_size
+            : ((att0.layout == NM_LAYOUT_TILED_6_3)
+                   ? (att0.array_pitch_bytes ? att0.array_pitch_bytes : color_tiled[0].layer_size)
+                   : (att0.array_pitch_bytes ? att0.array_pitch_bytes : (att0.stride_bytes * att0.height)));
+        const auto apitch0 = A6XX_RB_MRT_ARRAY_PITCH(0, .rb_mrt_array_pitch = arr_pitch0);
+        const auto base0 = pack_A6XX_RB_MRT_BASE(0, {.qword = color_pixel_va[0]});
+        const auto gmem0 = A6XX_RB_MRT_BASE_GMEM(0, .dword = 0u);
+        const auto cflag_addr0 = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(
+            0, {.qword = color_is_ubwc[0] ? color_flag_va[0] : 0ULL});
+        const auto cflag_pitch0 = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
+            0, .dword = color_is_ubwc[0] ? color_ubwc[0].flag_pitch_reg_val : 0u);
+        const auto lrz_mrt0_fc = GRAS_LRZ_MRT_BUFFER_INFO_0(A8XX, .color_format = hw_fmt0);
+        const std::pair<uint32_t, uint32_t> fc_bunch[] = {
+            {cl_arr_fc.reg, static_cast<uint32_t>(cl_arr_fc.value)},
+            {win_tl_fc.reg, static_cast<uint32_t>(win_tl_fc.value)},
+            {win_br_fc.reg, static_cast<uint32_t>(win_br_fc.value)},
+            {info0.reg, static_cast<uint32_t>(info0.value)},
+            {pitch0.reg, static_cast<uint32_t>(pitch0.value)},
+            {apitch0.reg, static_cast<uint32_t>(apitch0.value)},
+            {base0.reg, static_cast<uint32_t>(base0.value & 0xFFFFFFFFu)},
+            {base0.reg + 1u, static_cast<uint32_t>((base0.value >> 32u) & 0xFFFFFFFFu)},
+            {gmem0.reg, static_cast<uint32_t>(gmem0.value)},
+            {cflag_addr0.reg, static_cast<uint32_t>(cflag_addr0.value & 0xFFFFFFFFu)},
+            {cflag_addr0.reg + 1u, static_cast<uint32_t>((cflag_addr0.value >> 32u) & 0xFFFFFFFFu)},
+            {cflag_pitch0.reg, static_cast<uint32_t>(cflag_pitch0.value)},
+            {lrz_mrt0_fc.reg, static_cast<uint32_t>(lrz_mrt0_fc.value)},
+        };
+        writer.mark_ccu_color_dirty();
+        NmEmitStatus fst = writer.emit_context_reg_bunch(fc_bunch, sizeof(fc_bunch) / sizeof(fc_bunch[0]));
+        if (fst != NM_EMIT_OK) return fst;
+        return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
+    }
+    writer.invalidate_sysmem_fast_chain();
+
     // 2. Mesa 6faf5977 tu6_sysmem_render_begin<A8XX> sequence:
     //    window scissor -> A2D scissor -> window offsets -> bin size (A8XX 13+ regs) ->
     //    VFD_RENDER_MODE -> RB_BUFFER_CNTL(0x3ff) -> RB_CLEAR_TARGET(SYSMEM) ->
@@ -2159,9 +2254,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
     push_b(cl_arr.reg, static_cast<uint32_t>(cl_arr.value));
 
     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
+    uint8_t active_mrt_mask = 0u;
+    const uint8_t prev_dirty_mrt_mask = writer.sysmem_mrt_dirty_mask();
     for (uint32_t i = 0u; i < 8u; ++i) {
         const bool active = (i < pl.color_count && pl.colors[i].pixel_format != NM_FMT_NONE);
         if (active) {
+            active_mrt_mask |= static_cast<uint8_t>(1u << i);
             writer.mark_ccu_color_dirty();
             const auto &att = pl.colors[i];
             enum a3xx_color_swap sw{};
@@ -2197,7 +2295,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
             push_b(cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu));
             push_b(cflag_addr.reg + 1u, static_cast<uint32_t>((cflag_addr.value >> 32u) & 0xFFFFFFFFu));
             push_b(cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value));
-        } else {
+        } else if ((prev_dirty_mrt_mask & (1u << i)) != 0u) {
             const auto info = RB_MRT_BUF_INFO(A8XX, i, .dword = 0u);
             const auto pitch = A6XX_RB_MRT_PITCH(i, .dword = 0u);
             const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .dword = 0u);
@@ -2222,13 +2320,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
     st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
+    writer.set_sysmem_mrt_dirty_mask(active_mrt_mask);
+    if (sysmem_fast_chain_state_ok && (active_mrt_mask == 1u)) {
+        writer.set_sysmem_fast_chain(true, static_cast<uint32_t>(gras_sc.value));
+    }
+
     return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
 }
 
 NmEmitStatus emit_sysmem_render_pass_end(Gen8IbWriter &writer) {
-    const uint32_t skip_ib2_off = 0u;
-    NmEmitStatus st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1u);
-    if (st != NM_EMIT_OK) return st;
+    if (!writer.sysmem_fast_chain() || a830_sysmem_fast_chain_disabled()) {
+        const uint32_t skip_ib2_off = 0u;
+        NmEmitStatus st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1u);
+        if (st != NM_EMIT_OK) return st;
+    }
     return writer.emit_disable_all_draw_states();
 }
 
