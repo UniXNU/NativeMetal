@@ -105,10 +105,10 @@ mod tests {
         assert!(p830.has_feature(gpu_feature_flags::PREAMBLE_CONSTS_DEFAULT));
         assert!(p830.has_feature(gpu_feature_flags::DUAL_WAVE_DISPATCH));
         assert!(p830.has_feature(gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE));
-        assert!(!p830.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT));
-        // Contract 7 (Phase 4): A830 AIR->IR3, Compute/Blit, Sysmem 3D, 12 MiB GMEM binning,
-        // UBWC 5.0 direct surfaces, and XNU submit are verified on OPD2413; SCANOUT_UBWC_DIRECT
-        // stays OFF until Phase 6.
+        assert!(p830.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT));
+        // Contract 7 (Phase 6): A830 AIR->IR3, Compute/Blit, Sysmem 3D, 12 MiB GMEM binning,
+        // UBWC 5.0 direct surfaces, XNU submit, and DPU 12.0 UBWC 5.0 scanout are enabled
+        // (runtime-gated on Sm8750Gpu QUERY bits 11:10).
         assert!(is_known_adreno_chip(ADRENO830_CHIP_ID));
         assert!(is_supported_adreno_chip(ADRENO830_CHIP_ID));
         assert!(p830.supports_air_ir3());

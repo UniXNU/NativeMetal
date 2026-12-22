@@ -1218,14 +1218,79 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn query_dpu_ubwc_scanout_mode(&mut self) -> Result<u32, XnuAdrenoError> {
-        if self.direct_abi {
-            return Ok(0);
-        }
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
         let mode = (p.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK;
         Ok(if mode <= 2 { mode } else { 0 })
+    }
+
+    /// Rebinds an imported BGRA8 scanout IOSurface BO in-place between `ImageLayout::Linear`
+    /// and `ImageLayout::Ubwc4` (used for live DPU UBWC 5.0 <-> Linear mode toggles without
+    /// unmapping or reallocating the underlying IOSurface).
+    pub fn rebind_external_scanout_layout(
+        &mut self,
+        token: NmResourceToken,
+        new_layout: u16,
+    ) -> Result<(), XnuAdrenoError> {
+        let want_ubwc = match new_layout {
+            x if x == native_metal_schema::ImageLayout::Linear as u16 => false,
+            x if x == native_metal_schema::ImageLayout::Ubwc4 as u16 => true,
+            _ => {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "rebind_external_scanout_layout only supports Linear or Ubwc4",
+                ));
+            }
+        };
+        let bo = self.bos.get_mut(&token.id).ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.token != token
+            || !bo.is_imported
+            || bo.descriptor.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
+        {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "rebind_external_scanout_layout requires a live ExternalIoSurface BO",
+            ));
+        }
+        let is_bgra8 = bo.descriptor.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
+            || bo.descriptor.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
+        if !is_bgra8 {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "rebind_external_scanout_layout requires BGRA8 pixel format",
+            ));
+        }
+        if want_ubwc {
+            let scanout_ubwc_ok = self
+                .gpu_profile
+                .has_feature(native_metal_schema::gpu_feature_flags::SCANOUT_UBWC_DIRECT);
+            let Some(u) = scanout_ubwc_ok
+                .then(|| {
+                    metal_plan::compute_ubwc_layout_for_chip(
+                        self.gpu_profile.chip_id,
+                        bo.descriptor.width,
+                        bo.descriptor.height,
+                        bo.descriptor.pixel_format,
+                        1,
+                        1,
+                        1,
+                    )
+                })
+                .flatten()
+                .filter(|u| {
+                    u.pixel_pitch == bo.descriptor.stride_bytes && bo.size_bytes >= u.total_bo_bytes
+                })
+            else {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "rebind_external_scanout_layout UBWC geometry/size check failed",
+                ));
+            };
+            let _ = u;
+            bo.descriptor.visibility.capability_flags |=
+                visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        } else {
+            bo.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        }
+        bo.descriptor.layout = new_layout;
+        Ok(())
     }
 
     pub fn pooled_ib_count(&self) -> usize {
@@ -2387,6 +2452,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             want_gpu_ro,
             want_rw_coherent_import,
             import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
+            direct_abi: self.direct_abi,
             base_vis_flags: imp_flags,
             import_ubwc_layout,
         })
@@ -4685,6 +4751,7 @@ pub struct PreparedHostImport {
     pub want_gpu_ro: bool,
     pub want_rw_coherent_import: bool,
     pub import_uncached_probe: bool,
+    pub direct_abi: bool,
     pub base_vis_flags: u32,
     pub import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
 }
@@ -4916,7 +4983,7 @@ pub fn execute_prepared_host_import_tunnel_raw(
 
     let effective_gpu_ro = (mapped_permissions & map_perm::WRITE) == 0;
     if let Some(u) = prep.import_ubwc_layout {
-        if !effective_gpu_ro {
+        if !effective_gpu_ro && !prep.direct_abi {
             let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
             text[0..4].copy_from_slice(b"UBW4");
             text[4..8].copy_from_slice(&(u.pixel_offset as u32).to_le_bytes());
@@ -5926,7 +5993,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         };
         let effective_gpu_ro = is_imported && (mapped_permissions & map_perm::WRITE) == 0;
         if let Some(u) = import_ubwc_layout {
-            if !effective_gpu_ro {
+            if !effective_gpu_ro && !self.direct_abi {
                 let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
                 text[0..4].copy_from_slice(b"UBW4");
                 text[4..8].copy_from_slice(&(u.pixel_offset as u32).to_le_bytes());
@@ -7967,9 +8034,62 @@ mod tests {
         let _ = b830.retire(f2).unwrap();
         b830.free_bo(bo.token).unwrap();
 
-        // Sm8750 direct ABI must short-circuit legacy QUERY-based DPU UBWC scanout probing.
+        // Sm8750 direct ABI queries live DPU UBWC 5.0 scanout mode from QUERY flags bits 11:10:
+        // older kernels leave those bits 0 (fail-closed linear), while Phase 6 kernels advertise 2.
+        assert_eq!(b830.query_dpu_ubwc_scanout_mode().unwrap(), 0);
+        b830.transport_mut().params_flags |= 2u32 << params_flags::DPU_UBWC_MODE_SHIFT;
+        assert_eq!(b830.query_dpu_ubwc_scanout_mode().unwrap(), 2);
+        b830.transport_mut().params_flags &=
+            !(params_flags::DPU_UBWC_MODE_MASK << params_flags::DPU_UBWC_MODE_SHIFT);
         assert_eq!(b830.query_dpu_ubwc_scanout_mode().unwrap(), 0);
         assert_eq!(b830.device_info().chip_id, native_metal_schema::ADRENO830_CHIP_ID);
+
+        // Verify live in-place ExternalIoSurface UBWC 5.0 <-> Linear layout rebind on 3392x2400 '&BGA'.
+        let u5 = metal_plan::compute_ubwc_layout_for_chip(
+            native_metal_schema::ADRENO830_CHIP_ID,
+            3392,
+            2400,
+            native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(u5.pixel_pitch, 13568);
+        assert_eq!(u5.flag_pitch, 256);
+        assert_eq!(u5.pixel_offset, 0x26000);
+        assert_eq!(u5.total_bo_bytes, 0x01f3_4000);
+        let imp = b830
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+                size_bytes: 33_128_448,
+                align_bytes: 4096,
+                pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                layout: native_metal_schema::ImageLayout::Ubwc4 as u16,
+                width: 3392,
+                height: 2400,
+                stride_bytes: 13568,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: Some(0x1_4000_0000),
+            })
+            .unwrap();
+        assert_eq!(imp.layout, native_metal_schema::ImageLayout::Ubwc4 as u16);
+        b830.rebind_external_scanout_layout(
+            imp.token,
+            native_metal_schema::ImageLayout::Linear as u16,
+        )
+        .unwrap();
+        b830.rebind_external_scanout_layout(
+            imp.token,
+            native_metal_schema::ImageLayout::Ubwc4 as u16,
+        )
+        .unwrap();
+        b830.free_bo(imp.token).unwrap();
     }
 
     #[test]

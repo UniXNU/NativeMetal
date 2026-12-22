@@ -4199,6 +4199,49 @@ pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
     })
 }
 
+/// Rebinds an idle external BGRA8 scanout IOSurface BO and its live child views in-place
+/// between `ImageLayout::Linear` and `ImageLayout::Ubwc4` during runtime DPU mode switches.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_rebind_scanout_layout(
+    dev: *mut NmV2Device,
+    root_id: u64,
+    root_gen: u32,
+    root_kind: u16,
+    root_flags: u16,
+    new_layout: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || root_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let want_ubwc = match new_layout {
+            x if x == ImageLayout::Linear as u16 => false,
+            x if x == ImageLayout::Ubwc4 as u16 => true,
+            _ => return NM_V2_ERR_INVALID_ARG,
+        };
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        d.drain_pending_heap_ops(&mut g);
+        let tok = NmResourceToken {
+            id: root_id,
+            generation: root_gen,
+            kind: root_kind,
+            flags: root_flags,
+        };
+        if let Err(e) = g.backend.rebind_external_scanout_layout(tok, new_layout) {
+            g.last_error = format!("rebind_external_scanout_layout: {e:?}");
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if let Err(e) = g.registry.rebind_scanout_subtree_layout(root_id, new_layout, want_ubwc) {
+            g.last_error = format!("rebind_scanout_subtree_layout: {e:?}");
+            return NM_V2_ERR_PLAN;
+        }
+        NM_V2_OK
+    })
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 fn finish_unlocked_bo_frees(
     d: &NmV2Device,
@@ -21432,31 +21475,134 @@ mod tests {
             NM_V2_OK
         );
 
-        // External UBWC IOSurface import MUST be rejected on A830 (SCANOUT_UBWC_DIRECT == OFF).
-        let u5_bgra = metal_plan::compute_ubwc_layout_for_chip(
+        // External UBWC 5.0 IOSurface import on A830 (SCANOUT_UBWC_DIRECT == ON):
+        // - Valid 3392x2400 BGRA8 '&BGA' layout (33,128,448 B >= 32,718,848 B) MUST succeed
+        //   and support live in-place Linear <-> UBWC 5.0 rebind (including child views).
+        // - Undersized or wrong-stride UBWC external imports MUST be rejected.
+        let u5_scan = metal_plan::compute_ubwc_layout_for_chip(
             ADRENO830_CHIP_ID,
-            256,
-            256,
+            3392,
+            2400,
             PixelFormat::Bgra8Unorm as u16,
             1,
             1,
             1,
         )
         .unwrap();
-        let mut backing = vec![0u8; u5_bgra.total_bo_bytes as usize];
+        assert_eq!(u5_scan.pixel_pitch, 13568);
+        assert_eq!(u5_scan.flag_pitch, 256);
+        assert_eq!(u5_scan.pixel_offset, 0x26000);
+        assert_eq!(u5_scan.total_bo_bytes, 0x01f3_4000);
+        let mut scan_backing = vec![0u8; 33_128_448];
+        let mut scan_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                scan_backing.len() as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                scan_backing.as_mut_ptr() as u64,
+                &mut scan_imp,
+            ),
+            NM_V2_OK
+        );
+        let mut scan_view = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev830,
+                scan_imp.token_id,
+                scan_imp.token_generation,
+                scan_imp.token_kind,
+                scan_imp.token_flags,
+                ResourceKind::ExternalIoSurface as u16,
+                ImageLayout::Ubwc4 as u16,
+                0,
+                scan_imp.size_bytes,
+                PixelFormat::Bgra8UnormSrgb as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                &mut scan_view,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_rebind_scanout_layout(
+                dev830,
+                scan_imp.token_id,
+                scan_imp.token_generation,
+                scan_imp.token_kind,
+                scan_imp.token_flags,
+                ImageLayout::Linear as u16,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_rebind_scanout_layout(
+                dev830,
+                scan_imp.token_id,
+                scan_imp.token_generation,
+                scan_imp.token_kind,
+                scan_imp.token_flags,
+                ImageLayout::Ubwc4 as u16,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev830,
+                scan_view.token_id,
+                scan_view.token_generation,
+                scan_view.token_kind,
+                scan_view.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev830,
+                scan_imp.token_id,
+                scan_imp.token_generation,
+                scan_imp.token_kind,
+                scan_imp.token_flags,
+            ),
+            NM_V2_OK
+        );
+
         let mut bad_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
         assert_ne!(
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                u5_bgra.total_bo_bytes,
+                u5_scan.total_bo_bytes - 4096,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Ubwc4 as u16,
-                256,
-                256,
-                u5_bgra.pixel_pitch,
-                backing.as_mut_ptr() as u64,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                scan_backing.as_mut_ptr() as u64,
+                &mut bad_imp,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                scan_backing.len() as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch - 256,
+                scan_backing.as_mut_ptr() as u64,
                 &mut bad_imp,
             ),
             NM_V2_OK

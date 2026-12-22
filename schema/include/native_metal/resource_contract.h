@@ -506,12 +506,11 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
                    NM_GPU_FEAT_CONCURRENT_BINNING | NM_GPU_FEAT_STRICT_UCHE_CLEAN_BEFORE_INV |
                    NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT | NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT |
                    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
-                   NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
-                   NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
-        /* Contract 7 (Phase 4): AIR->IR3, Gen8 Compute/2D Blit, Sysmem 3D, 12 MiB GMEM binning,
-         * UBWC 5.0 direct surfaces, and Sm8750Gpu XNU submit verified via Mesa 6faf5977 cffdump
-         * and live OPD2413 SHA-256 hardware smoke. NM_GPU_FEAT_SCANOUT_UBWC_DIRECT stays OFF
-         * until Phase 6 (DPU 12.0 UBWC 5.0 direct scanout). */
+                   NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS | NM_GPU_FEAT_SCANOUT_UBWC_DIRECT |
+                   NM_GPU_FEAT_DUAL_WAVE_DISPATCH | NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
+        /* Contract 7 (Phase 6): AIR->IR3, Gen8 Compute/2D Blit, Sysmem 3D, 12 MiB GMEM binning,
+         * UBWC 5.0 direct surfaces, Sm8750Gpu XNU submit, and DPU 12.0 UBWC 5.0 direct scanout
+         * (runtime-gated on Sm8750Gpu QUERY bits 11:10; fail-closed linear on older kernels). */
         (uint32_t)(NM_GPU_SUPPORT_PROFILE_KNOWN | NM_GPU_SUPPORT_AIR_IR3 |
                    NM_GPU_SUPPORT_PM4_EMIT | NM_GPU_SUPPORT_PM4_COMPUTE_BLIT |
                    NM_GPU_SUPPORT_XNU_SUBMIT | NM_GPU_SUPPORT_GMEM_PLAN |

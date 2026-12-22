@@ -1102,6 +1102,39 @@ impl ResourceRegistry {
         Ok(())
     }
 
+    /// Rebinds an idle external scanout root resource and all of its live child views
+    /// between `ImageLayout::Linear` and `ImageLayout::Ubwc4` during runtime DPU mode toggles.
+    pub fn rebind_scanout_subtree_layout(
+        &mut self,
+        root_id: u64,
+        new_layout: u16,
+        ubwc_approved: bool,
+    ) -> Result<(), ResourceError> {
+        let Some(root) = self.resources.get(&root_id) else {
+            return Err(ResourceError::InvalidToken);
+        };
+        if root.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(root.descriptor.token));
+        }
+        let root_tok = root.root_token;
+        for r in self.resources.values_mut() {
+            if r.state != ResourceLifecycleState::Live || r.root_token != root_tok {
+                continue;
+            }
+            r.descriptor.layout = new_layout;
+            r.explicit_ubwc = None;
+            r.needs_ubwc_flag_init = false;
+            if ubwc_approved {
+                r.descriptor.visibility.capability_flags |=
+                    native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            } else {
+                r.descriptor.visibility.capability_flags &=
+                    !native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn explicit_ubwc(&self, token_id: u64) -> Option<ExplicitUbwcMeta> {
         self.resources.get(&token_id).and_then(|r| r.explicit_ubwc)
