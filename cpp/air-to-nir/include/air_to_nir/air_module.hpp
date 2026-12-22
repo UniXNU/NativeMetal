@@ -206,6 +206,8 @@ enum class AirArgKind : uint8_t {
     InstanceId,
     BaseVertex,
     BaseInstance,
+    AmplificationId,
+    AmplificationCount,
     Position,
     VertexInput,
     FragmentInput,
