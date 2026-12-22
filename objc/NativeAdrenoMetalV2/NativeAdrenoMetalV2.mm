@@ -34106,7 +34106,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const uint64_t sz = _boundSizes[encSlot]
                     ? _boundSizes[encSlot]
                     : ((b->_length > off) ? (b->_length - off) : 0ULL);
-                if (sz > 134217728ULL) { // > 128 MiB: route to 64-bit GlobalAddr via VA table
+                if (sz > 268435452ULL) { // > 256 MiB - 4B (A7xx FMT6_16_UINT SSBO 27-bit elem limit): route to 64-bit GlobalAddr
                     largeBufMask |= (1u << slot);
                 }
             }
