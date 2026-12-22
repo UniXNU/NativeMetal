@@ -380,6 +380,9 @@ private:
     bool start() {
         pthread_attr_t attr;
         if (pthread_attr_init(&attr) != 0) return false;
+        // Submit worker executes Rust `prepare_batch_impl` + PM4 emission; reserve 2 MiB
+        // (demand-paged) instead of macOS's 512 KiB secondary pthread default.
+        (void)pthread_attr_setstacksize(&attr, 2u << 20);
         (void)pthread_attr_set_qos_class_np(&attr, qos_, 0);
         (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         // The thread keeps the executor alive until it exits.
@@ -1208,7 +1211,7 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     }
     return nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT);
 }
-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+static inline __attribute__((unused)) BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
     return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
 }
 
