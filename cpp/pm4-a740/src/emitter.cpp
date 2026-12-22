@@ -7392,18 +7392,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                 }
                 writer.set_diag_barrier_tag(2u);
-                st = writer.emit_a740_barrier(true, true, true);
+                // Producer MTLEvent/MTLSharedEvent signal (event_va != 0) only needs to flush dirty
+                // writes and drain the pipeline (clean-only), keeping L2 UCHE / CCU read caches hot.
+                st = writer.emit_a740_barrier(true, event_va == 0ULL, true);
                 if (st != NM_EMIT_OK) return st;
                 if (event_va != 0ULL) {
-                    const uint32_t mw_pkt[4] = {
-                        static_cast<uint32_t>(event_va & 0xFFFFFFFFu),
-                        static_cast<uint32_t>((event_va >> 32u) & 0xFFFFFFFFu),
-                        static_cast<uint32_t>(event_val & 0xFFFFFFFFu),
-                        static_cast<uint32_t>((event_val >> 32u) & 0xFFFFFFFFu),
-                    };
-                    st = writer.emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
-                    if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                    st = writer.emit_event_signal_write(event_va, event_val);
                     if (st != NM_EMIT_OK) return st;
                 }
                 break;

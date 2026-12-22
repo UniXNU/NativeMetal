@@ -293,6 +293,9 @@ public:
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+    // Write a 64-bit event signal value via CP_MEM_WRITE + CP_WAIT_MEM_WRITES without resetting
+    // barrier_wfi_done_ / cache-flush tracking (caller already drained GPU writes before signaling).
+    NmEmitStatus emit_event_signal_write(uint64_t event_va, uint64_t event_val);
     // Mesa Turnip tu_clear_blit.cc:5401-5411 exact SYSMEM A2D clear sync:
     // flushes CCU color (+ CCU depth if ds_cleared) and invalidates only the cleared CCU domain(s)
     // with a single WFI — ZERO CACHE_CLEAN and ZERO CACHE_INVALIDATE7 (keeps L2 UCHE hot).

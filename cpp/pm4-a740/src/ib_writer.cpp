@@ -1153,6 +1153,23 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
     return emit_a740_barrier_ex(flush_writes, invalidate_reads, clean_ccu, 0u, 0u, 0u);
 }
 
+NmEmitStatus IbWriter::emit_event_signal_write(uint64_t event_va, uint64_t event_val) {
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    const uint32_t mw_pkt[4] = {
+        static_cast<uint32_t>(event_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((event_va >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(event_val & 0xFFFFFFFFu),
+        static_cast<uint32_t>((event_val >> 32u) & 0xFFFFFFFFu),
+    };
+    NmEmitStatus st = emit_pkt7(CP_MEM_WRITE, mw_pkt, 4);
+    if (st != NM_EMIT_OK) return st;
+    return emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+}
+
 NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
     if (fast_sync_disabled()) {
         return emit_a740_barrier(true, true, true);
@@ -1652,6 +1669,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         ((invalidate_reads && (!fast_ccu || dst_has_non_ccu)) || ubwc_quirk_needs_inv) &&
         (did_clean || !barrier_uche_invalidated_);
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+        g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
         return NM_EMIT_OK;
     }
 
