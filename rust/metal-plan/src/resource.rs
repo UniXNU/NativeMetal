@@ -1102,6 +1102,23 @@ impl ResourceRegistry {
         Ok(())
     }
 
+    /// Read-only precheck verifying that `root_id` is a live root `ExternalIoSurface`
+    /// eligible for in-place scanout layout rebinding before backend state is mutated.
+    pub fn can_rebind_scanout_subtree_layout(&self, root_id: u64) -> Result<(), ResourceError> {
+        let Some(root) = self.resources.get(&root_id) else {
+            return Err(ResourceError::InvalidToken);
+        };
+        if root.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(root.descriptor.token));
+        }
+        if root.root_token != root.descriptor.token
+            || root.descriptor.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
+        {
+            return Err(ResourceError::InvalidToken);
+        }
+        Ok(())
+    }
+
     /// Rebinds an idle external scanout root resource and all of its live child views
     /// between `ImageLayout::Linear` and `ImageLayout::Ubwc4` during runtime DPU mode toggles.
     pub fn rebind_scanout_subtree_layout(
@@ -1110,13 +1127,8 @@ impl ResourceRegistry {
         new_layout: u16,
         ubwc_approved: bool,
     ) -> Result<(), ResourceError> {
-        let Some(root) = self.resources.get(&root_id) else {
-            return Err(ResourceError::InvalidToken);
-        };
-        if root.state != ResourceLifecycleState::Live {
-            return Err(ResourceError::ResourceNotLive(root.descriptor.token));
-        }
-        let root_tok = root.root_token;
+        self.can_rebind_scanout_subtree_layout(root_id)?;
+        let root_tok = self.resources[&root_id].root_token;
         for r in self.resources.values_mut() {
             if r.state != ResourceLifecycleState::Live || r.root_token != root_tok {
                 continue;

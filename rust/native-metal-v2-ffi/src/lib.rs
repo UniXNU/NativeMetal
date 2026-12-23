@@ -4199,6 +4199,49 @@ pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
     })
 }
 
+fn rebind_scanout_layout_inner<FPre, FReg, FRestore>(
+    g: &mut DeviceInner,
+    tok: NmResourceToken,
+    new_layout: u16,
+    want_ubwc: bool,
+    precheck: FPre,
+    rebind_registry: FReg,
+    restore_backend: FRestore,
+) -> i32
+where
+    FPre: FnOnce(&ResourceRegistry, u64) -> Result<(), metal_plan::ResourceError>,
+    FReg: FnOnce(&mut ResourceRegistry, u64, u16, bool) -> Result<(), metal_plan::ResourceError>,
+    FRestore: FnOnce(
+        &mut XnuAdrenoBackend<ActiveTransport>,
+        NmResourceToken,
+        u16,
+        u32,
+    ) -> Result<(), backend_xnu_adreno::XnuAdrenoError>,
+{
+    if let Err(e) = precheck(&g.registry, tok.id) {
+        g.last_error = format!("can_rebind_scanout_subtree_layout: {e:?}");
+        return NM_V2_ERR_PLAN;
+    }
+    let (prev_layout, prev_caps) = match g.backend.rebind_external_scanout_layout(tok, new_layout) {
+        Ok(prev) => prev,
+        Err(e) => {
+            g.last_error = format!("rebind_external_scanout_layout: {e:?}");
+            return NM_V2_ERR_INVALID_ARG;
+        }
+    };
+    if let Err(e) = rebind_registry(&mut g.registry, tok.id, new_layout, want_ubwc) {
+        if let Err(rb_err) = restore_backend(&mut g.backend, tok, prev_layout, prev_caps) {
+            g.last_error = format!(
+                "rebind_scanout_subtree_layout failed ({e:?}) and backend rollback failed ({rb_err:?})"
+            );
+            return NM_V2_ERR_FAULT;
+        }
+        g.last_error = format!("rebind_scanout_subtree_layout: {e:?}");
+        return NM_V2_ERR_PLAN;
+    }
+    NM_V2_OK
+}
+
 /// Rebinds an idle external BGRA8 scanout IOSurface BO and its live child views in-place
 /// between `ImageLayout::Linear` and `ImageLayout::Ubwc4` during runtime DPU mode switches.
 #[unsafe(no_mangle)]
@@ -4230,21 +4273,15 @@ pub extern "C" fn nm_v2_resource_rebind_scanout_layout(
             kind: root_kind,
             flags: root_flags,
         };
-        let (prev_layout, prev_caps) = match g.backend.rebind_external_scanout_layout(tok, new_layout) {
-            Ok(prev) => prev,
-            Err(e) => {
-                g.last_error = format!("rebind_external_scanout_layout: {e:?}");
-                return NM_V2_ERR_INVALID_ARG;
-            }
-        };
-        if let Err(e) = g.registry.rebind_scanout_subtree_layout(root_id, new_layout, want_ubwc) {
-            let _ = g
-                .backend
-                .restore_external_scanout_layout(tok, prev_layout, prev_caps);
-            g.last_error = format!("rebind_scanout_subtree_layout: {e:?}");
-            return NM_V2_ERR_PLAN;
-        }
-        NM_V2_OK
+        rebind_scanout_layout_inner(
+            &mut g,
+            tok,
+            new_layout,
+            want_ubwc,
+            |reg, id| reg.can_rebind_scanout_subtree_layout(id),
+            |reg, id, lay, ubwc| reg.rebind_scanout_subtree_layout(id, lay, ubwc),
+            |be, t, prev_l, prev_c| be.restore_external_scanout_layout(t, prev_l, prev_c),
+        )
     })
 }
 
@@ -21742,6 +21779,81 @@ mod tests {
             assert_eq!(after.1, ubwc_before_caps);
             g.backend.free_bo(ubwc_tok).unwrap();
         }
+
+        // Case 3: Precheck passes, Step 1 mutates backend, Step 2 fails -> backend rolls back cleanly (NM_V2_ERR_PLAN).
+        let mut live_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev830,
+                ResourceKind::ExternalIoSurface as u16,
+                scan_backing.len() as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                3392,
+                2400,
+                u5_scan.pixel_pitch,
+                scan_backing.as_mut_ptr() as u64,
+                &mut live_imp,
+            ),
+            NM_V2_OK
+        );
+        let live_tok = NmResourceToken {
+            id: live_imp.token_id,
+            generation: live_imp.token_generation,
+            kind: live_imp.token_kind,
+            flags: live_imp.token_flags,
+        };
+        {
+            let d = unsafe { &*dev830 };
+            let mut g = d.inner.lock().unwrap();
+            let (before_lay, before_caps) = g.backend.bo_layout_and_caps(live_tok.id).unwrap();
+            assert_eq!(before_lay, ImageLayout::Linear as u16);
+
+            let rc_rb_ok = rebind_scanout_layout_inner(
+                &mut g,
+                live_tok,
+                ImageLayout::Ubwc4 as u16,
+                true,
+                |reg, id| reg.can_rebind_scanout_subtree_layout(id),
+                |_reg, _id, _lay, _ubwc| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
+                |be, t, pl, pc| be.restore_external_scanout_layout(t, pl, pc),
+            );
+            assert_eq!(rc_rb_ok, NM_V2_ERR_PLAN);
+            let after_ok = g.backend.bo_layout_and_caps(live_tok.id).unwrap();
+            assert_eq!(after_ok, (before_lay, before_caps));
+
+            // Case 4: Step 2 fails AND backend rollback ALSO fails -> fatal NM_V2_ERR_FAULT propagated.
+            let rc_rb_fail = rebind_scanout_layout_inner(
+                &mut g,
+                live_tok,
+                ImageLayout::Ubwc4 as u16,
+                true,
+                |reg, id| reg.can_rebind_scanout_subtree_layout(id),
+                |_reg, _id, _lay, _ubwc| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
+                |_be, _t, _pl, _pc| {
+                    Err(backend_xnu_adreno::XnuAdrenoError::InvalidArgument(
+                        "injected rollback failure",
+                    ))
+                },
+            );
+            assert_eq!(rc_rb_fail, NM_V2_ERR_FAULT);
+            assert!(g.last_error.contains("rollback failed"));
+            // Restore backend cleanly before teardown.
+            g.backend
+                .restore_external_scanout_layout(live_tok, before_lay, before_caps)
+                .unwrap();
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev830,
+                live_imp.token_id,
+                live_imp.token_generation,
+                live_imp.token_kind,
+                live_imp.token_flags,
+            ),
+            NM_V2_OK
+        );
 
         nm_v2_device_destroy(dev830);
     }
