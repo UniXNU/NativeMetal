@@ -3,13 +3,35 @@
 """Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
-GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
+
+def _find_cffdump() -> Path | None:
+    for env_key in ("NM_CFFDUMP", "CFFDUMP"):
+        val = os.environ.get(env_key)
+        if val:
+            return Path(val)
+    on_path = shutil.which("cffdump")
+    if on_path:
+        return Path(on_path)
+    return None
+
+
+def _find_golden_ir3_dir() -> Path | None:
+    for env_key in ("NM_GOLDEN_IR3_DIR", "GOLDEN_IR3_DIR"):
+        val = os.environ.get(env_key)
+        if val:
+            return Path(val)
+    return None
+
+
+GOLDEN_CFFDUMP = _find_cffdump()
+GOLDEN_IR3_DIR = _find_golden_ir3_dir()
 
 
 def run_compiler_shim_tests(repo_root: Path) -> None:
@@ -33,7 +55,7 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
         ]
         subprocess.run(cmd, check=True)
         run_args = [str(bin_path)]
-        if GOLDEN_IR3_DIR.is_dir():
+        if GOLDEN_IR3_DIR is not None and GOLDEN_IR3_DIR.is_dir():
             run_args.append(str(GOLDEN_IR3_DIR))
         subprocess.run(run_args, check=True)
 
@@ -110,8 +132,16 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             check=True,
         )
 
-        if not GOLDEN_CFFDUMP.is_file():
-            raise SystemExit(f"Missing cffdump binary at {GOLDEN_CFFDUMP}")
+        if GOLDEN_CFFDUMP is None or not GOLDEN_CFFDUMP.is_file():
+            if os.environ.get("NM_REQUIRE_CFFDUMP") == "1":
+                raise SystemExit(
+                    "Missing cffdump binary (set NM_CFFDUMP/CFFDUMP or add cffdump to PATH)"
+                )
+            print(
+                "PASS: pm4_a740_test ASan/UBSan passed "
+                "(SKIP: cffdump packet cross-check; set NM_CFFDUMP to enable)"
+            )
+            return
 
         # Cross-check full Compute + Blit .rd packet-by-packet with cffdump!
         p_full = subprocess.run(

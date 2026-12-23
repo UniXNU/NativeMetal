@@ -1,0 +1,99 @@
+name: pr-checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-guard:
+    name: pr-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_macos: ${{ steps.guard.outputs.run_macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run PR guard checks
+        id: guard
+        run: python3 .github/scripts/pr_guard.py
+
+  native-metal-linux:
+    name: native-metal-linux
+    needs: pr-guard
+    if: needs.pr-guard.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Syntax-check Python tooling
+        run: |
+          python3 -m py_compile \
+            .github/scripts/pr_guard.py \
+            tools/verify_schemas.py \
+            tools/verify_mesa_pin.py \
+            tools/run_cpp_tests.py \
+            tools/run_objc_tests.py \
+            tools/verify_rust_cpp_e2e.py \
+            tools/generate_rd_manifest.py
+
+      - name: Verify schemas and cross-language layouts
+        run: python3 tools/verify_schemas.py
+
+      - name: Verify pinned Mesa register headers
+        run: python3 tools/verify_mesa_pin.py
+
+      - name: Run C++ ASan/UBSan unit tests and C11 ABI header check
+        run: python3 tools/run_cpp_tests.py
+
+      - name: Cargo check workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo test workspace
+        run: cargo test --workspace
+
+  native-metal-macos:
+    name: native-metal-macos
+    needs: pr-guard
+    if: needs.pr-guard.result == 'success' && needs.pr-guard.outputs.run_macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run NativeAdrenoMetalV2 ObjC++ host runtime tests
+        run: python3 tools/run_objc_tests.py
