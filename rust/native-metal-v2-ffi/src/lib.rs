@@ -848,13 +848,13 @@ pub struct NmV2Device {
     status_page_ptr: Option<usize>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
-    pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
+    pending_cpu_writes: FastMutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
     /// W8: Dedicated leaf lock for `CommandPlan` recycling so `nm_v2_batch_create` and `checkin_plan`
     /// NEVER contend with `inner` (`prepare` / `submit` / `wait_fence` / `resource_alloc`).
-    plan_pool: Mutex<Vec<CommandPlan>>,
+    plan_pool: FastMutex<Vec<CommandPlan>>,
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-    lrz_tracker: Mutex<NmPm4LrzTracker>,
+    lrz_tracker: FastMutex<NmPm4LrzTracker>,
     /// Phase 3 submission serializer (strictly ordered BEFORE `inner` so Phase 3 can release
     /// `inner` during `dc cvac` cache cleaning without breaking FIFO submit/coherency ordering).
     submit_lock: Mutex<()>,
@@ -1022,9 +1022,89 @@ impl NmV2Device {
     }
 }
 
+/// Zero-syscall inline atomic lock for short/uncontended critical sections (`NmV2CommandBatch::plan`,
+/// `plan_pool`, `pending_cpu_writes`, `lrz_tracker`). Avoids ~1,200 `pthread_mutex_lock/unlock` dyld
+/// calls/frame on `ws_main_thread` and render threads.
+struct FastMutex<T> {
+    locked: std::sync::atomic::AtomicBool,
+    data: std::cell::UnsafeCell<T>,
+}
+unsafe impl<T: Send> Send for FastMutex<T> {}
+unsafe impl<T: Send> Sync for FastMutex<T> {}
+
+struct FastMutexGuard<'a, T> {
+    lock: &'a FastMutex<T>,
+}
+impl<T> std::ops::Deref for FastMutexGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+impl<T> std::ops::DerefMut for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+impl<T> Drop for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+impl<T> FastMutex<T> {
+    #[inline(always)]
+    const fn new(val: T) -> Self {
+        Self {
+            locked: std::sync::atomic::AtomicBool::new(false),
+            data: std::cell::UnsafeCell::new(val),
+        }
+    }
+    #[inline(always)]
+    fn lock(&self) -> Result<FastMutexGuard<'_, T>, ()> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Ok(FastMutexGuard { lock: self });
+        }
+        self.lock_slow()
+    }
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) -> Result<FastMutexGuard<'_, T>, ()> {
+        let mut spins = 0u32;
+        loop {
+            while self.locked.load(Ordering::Relaxed) {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(FastMutexGuard { lock: self });
+            }
+        }
+    }
+    #[allow(dead_code)]
+    #[inline(always)]
+    fn into_inner(self) -> Result<T, ()> {
+        Ok(self.data.into_inner())
+    }
+}
+
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
-    plan: Mutex<CommandPlan>,
+    plan: FastMutex<CommandPlan>,
 }
 
 fn guard_ffi<F>(f: F) -> i32
@@ -1073,10 +1153,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         queue_id,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         status_page_ptr,
-        pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
-        plan_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_PLANS)),
+        pending_cpu_writes: FastMutex::new(Vec::with_capacity(64)),
+        plan_pool: FastMutex::new(Vec::with_capacity(MAX_POOLED_PLANS)),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+        lrz_tracker: FastMutex::new(NmPm4LrzTracker::default()),
         submit_lock: Mutex::new(()),
         inner: Mutex::new(DeviceInner {
             backend,
@@ -3287,7 +3367,7 @@ pub extern "C" fn nm_v2_batch_create(
         let plan = d.checkout_plan(bid);
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
-            plan: Mutex::new(plan),
+            plan: FastMutex::new(plan),
         });
         unsafe {
             *out_batch = Box::into_raw(batch);
@@ -9559,6 +9639,46 @@ fn batch_commit_impl(
     })
 }
 
+// Default 0 on passively-cooled A840 tablets: busy-spinning Oryon V3 Prime cores on every
+// fence wait pushes CpuPTempDeciC >100C under sustained GPU-bound load. Still opt-in via
+// NM_V2_WAIT_SPIN_US=<us> (capped at MAX_WAIT_SPIN_US).
+const DEFAULT_WAIT_SPIN_US: u64 = 0;
+const MAX_WAIT_SPIN_US: u64 = 500;
+
+#[allow(dead_code)]
+fn parse_wait_spin_budget_ns(env_val: Option<&str>) -> u64 {
+    let us = env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WAIT_SPIN_US)
+        .min(MAX_WAIT_SPIN_US);
+    us.saturating_mul(1000)
+}
+
+#[allow(dead_code)]
+fn remaining_timeout_after_spin(timeout_ns: u64, elapsed_ns: u64) -> u64 {
+    if timeout_ns == 0 {
+        0
+    } else {
+        timeout_ns.saturating_sub(elapsed_ns).max(1)
+    }
+}
+
+#[allow(dead_code)]
+fn status_page_can_spin(flags: u32, submitted: u32, fence_u32: u32) -> bool {
+    (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+        && (flags & backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE) != 0
+        && (submitted.wrapping_sub(fence_u32) as i32) >= 0
+}
+
+#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+fn wait_spin_budget_ns() -> u64 {
+    static SPIN_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SPIN_NS.get_or_init(|| {
+        let val = std::env::var("NM_V2_WAIT_SPIN_US").ok();
+        parse_wait_spin_budget_ns(val.as_deref())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_wait_fence(
     dev: *mut NmV2Device,
@@ -9576,8 +9696,9 @@ pub extern "C" fn nm_v2_wait_fence(
 
         // On macOS Tunnel mode, avoid acquiring `d.inner.lock()` BEFORE kernel wait:
         // 1) 0-lock fast return if `retired_fence >= fence_value` (already retired by an earlier CB).
-        // 2) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
-        //    or immediately sleep in `wait_fence_tunnel_raw` without blocking `submit`/`alloc` threads.
+        // 2) Lock-free RO status-page peek + short bounded spin (`NM_V2_WAIT_SPIN_US`) to skip
+        //    kernel `WAIT_FENCE` when HW retires quickly, or sleep in `wait_fence_tunnel_raw`
+        //    without blocking `submit`/`alloc` threads.
         // 3) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         {
@@ -9587,12 +9708,14 @@ pub extern "C" fn nm_v2_wait_fence(
             if let Some((connect, selector)) = d.wait_fence_handle {
                 let mut hw_already_retired = false;
                 let mut hw_retired_u64 = fence_value;
+                let mut kernel_timeout_ns = timeout_ns;
                 if fence_value <= u32::MAX as u64 {
                     if let Some(sp_ptr) = d.status_page_ptr {
+                        let f32v = fence_value as u32;
+                        let mut can_spin = false;
                         if let Some((flags, submitted, global_retired, max_ring_retired)) =
                             XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
                         {
-                            let f32v = fence_value as u32;
                             if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
                                 && (submitted.wrapping_sub(f32v) as i32) >= 0
                             {
@@ -9604,6 +9727,43 @@ pub extern "C" fn nm_v2_wait_fence(
                                     && (max_ring_retired.wrapping_sub(f32v) as i32) < 0
                                 {
                                     return NM_V2_ERR_TIMEOUT;
+                                } else if timeout_ns > 0 && status_page_can_spin(flags, submitted, f32v) {
+                                    can_spin = true;
+                                }
+                            }
+                        }
+                        if !hw_already_retired && can_spin {
+                            let spin_ns = wait_spin_budget_ns().min(timeout_ns);
+                            if spin_ns > 0 {
+                                let spin_limit = std::time::Duration::from_nanos(spin_ns);
+                                let t0 = std::time::Instant::now();
+                                let mut iters: u32 = 0;
+                                loop {
+                                    if let Some((flags, submitted, global_retired, _)) =
+                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                                    {
+                                        if !status_page_can_spin(flags, submitted, f32v) {
+                                            break;
+                                        }
+                                        if (global_retired.wrapping_sub(f32v) as i32) >= 0 {
+                                            hw_already_retired = true;
+                                            hw_retired_u64 = u64::from(global_retired).max(fence_value);
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                    iters = iters.wrapping_add(1);
+                                    if (iters & 7) == 0 && t0.elapsed() >= spin_limit {
+                                        break;
+                                    }
+                                    core::hint::spin_loop();
+                                }
+                                if !hw_already_retired && timeout_ns > 0 {
+                                    let elapsed_ns =
+                                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                    kernel_timeout_ns =
+                                        remaining_timeout_after_spin(timeout_ns, elapsed_ns);
                                 }
                             }
                         }
@@ -9614,7 +9774,7 @@ pub extern "C" fn nm_v2_wait_fence(
                         connect,
                         selector,
                         fence_value,
-                        timeout_ns,
+                        kernel_timeout_ns,
                     ) {
                         Ok(()) => {
                             if let Some(sp_ptr) = d.status_page_ptr {
@@ -16903,5 +17063,39 @@ mod tests {
             );
         }
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn fast_mutex_basic_lock_and_into_inner() {
+        let m = FastMutex::new(41u32);
+        {
+            let mut g = m.lock().unwrap();
+            *g += 1;
+        }
+        assert_eq!(m.into_inner().unwrap(), 42);
+    }
+
+    #[test]
+    fn wait_spin_budget_timeout_and_status_page_guards() {
+        use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
+
+        assert_eq!(parse_wait_spin_budget_ns(None), 0);
+        assert_eq!(parse_wait_spin_budget_ns(Some("0")), 0);
+        assert_eq!(parse_wait_spin_budget_ns(Some(" 120 ")), 120_000);
+        assert_eq!(parse_wait_spin_budget_ns(Some("9999")), 500_000);
+        assert_eq!(parse_wait_spin_budget_ns(Some("not-a-number")), 0);
+
+        assert_eq!(remaining_timeout_after_spin(100_000, 15_000), 85_000);
+        assert_eq!(remaining_timeout_after_spin(10_000, 50_000), 1);
+        assert_eq!(remaining_timeout_after_spin(1, 1), 1);
+        assert_eq!(remaining_timeout_after_spin(0, 50_000), 0);
+
+        assert!(!status_page_can_spin(0, 10, 10));
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE | FLAG_POISONED, 10, 10));
+        assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 10, 10));
+
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, 9, 10));
+        assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
+        assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
     }
 }
