@@ -6441,6 +6441,9 @@ impl CommandPlan {
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
+                    if (bw > 1 || bh > 1) && (origin_x % bw != 0 || origin_y % bh != 0) {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
                     let eff_stride = if dst_tex_stride > 0 { dst_tex_stride } else { dst_desc.stride_bytes };
@@ -6456,6 +6459,12 @@ impl CommandPlan {
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    if (bw > 1 || bh > 1)
+                        && (copy_by > 1 || src_bytes_per_row > 0)
+                        && u64::from(src_bytes_per_row) < row_bytes
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -6588,6 +6597,9 @@ impl CommandPlan {
                     if bpp == 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
+                    if (bw > 1 || bh > 1) && (origin_x % bw != 0 || origin_y % bh != 0) {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
                     let eff_stride = if src_tex_stride > 0 { src_tex_stride } else { src_desc.stride_bytes };
@@ -6603,6 +6615,12 @@ impl CommandPlan {
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    if (bw > 1 || bh > 1)
+                        && (copy_by > 1 || dst_bytes_per_row > 0)
+                        && u64::from(dst_bytes_per_row) < row_bytes
+                    {
+                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -6713,12 +6731,14 @@ impl CommandPlan {
                 } => {
                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
-                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+                    // Contract 7: reject UBWC/tiled/depth/block-compressed mipmap generation honestly.
                     if desc.layout != ImageLayout::Linear as u16
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16
                         || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+                        || crate::layout::block_width(desc.pixel_format) > 1
+                        || crate::layout::block_height(desc.pixel_format) > 1
                     {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }

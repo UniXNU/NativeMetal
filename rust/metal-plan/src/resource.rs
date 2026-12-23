@@ -294,9 +294,10 @@ pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
-    /// Direct-mapped 64-slot `(key, mask)` fast cache avoiding FxHashMap lookups on repeated compute/draw buffers.
+    /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding FxHashMap lookups on repeated
+    /// compute/draw buffers (fits in 4 KiB L1D and handles WindowServer's 400+ active leases with minimal collisions).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 64],
+    recent: [((u64, u32), u32); 256],
 }
 
 impl Default for ResourceLeaseSet {
@@ -305,7 +306,7 @@ impl Default for ResourceLeaseSet {
             leases: FxHashMap::default(),
             tx_active: false,
             tx_undo: Vec::new(),
-            recent: [((0, 0), 0); 64],
+            recent: [((0, 0), 0); 256],
         }
     }
 }
@@ -316,13 +317,13 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 64],
+            recent: [((0, 0), 0); 256],
         }
     }
 
     #[inline(always)]
     fn recent_slot(key: (u64, u32)) -> usize {
-        ((key.0 ^ (key.0 >> 6)) as usize) & 63
+        ((key.0 ^ (key.0 >> 8)) as usize) & 255
     }
 
     #[inline(always)]
@@ -409,7 +410,7 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 64];
+        self.recent = [((0, 0), 0); 256];
     }
 
     pub fn begin_tx(&mut self) {
@@ -424,7 +425,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 64];
+        self.recent = [((0, 0), 0); 256];
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {
