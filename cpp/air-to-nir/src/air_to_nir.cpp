@@ -6934,16 +6934,6 @@ private:
             }
             const bool is_cmpxchg = starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_");
             const bool is_signed = contains(name, ".s.");
-            const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
-            nir_atomic_op aop = nir_atomic_op_iadd;
-            if (starts_with(name, "air.atomic_exchange_")) aop = nir_atomic_op_xchg;
-            else if (contains(name, "_add_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
-            else if (contains(name, "_sub_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
-            else if (contains(name, "_min_")) aop = is_fp ? nir_atomic_op_fmin : (is_signed ? nir_atomic_op_imin : nir_atomic_op_umin);
-            else if (contains(name, "_max_")) aop = is_fp ? nir_atomic_op_fmax : (is_signed ? nir_atomic_op_imax : nir_atomic_op_umax);
-            else if (contains(name, "_and_")) aop = nir_atomic_op_iand;
-            else if (contains(name, "_or_")) aop = nir_atomic_op_ior;
-            else if (contains(name, "_xor_")) aop = nir_atomic_op_ixor;
 
             nir_def *coord = args[1].ssa;
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
@@ -6967,6 +6957,7 @@ private:
             // pass an optional spatial texel-offset vector (matching coord's spatial component count,
             // often 16-bit) before the <4 x i32>/<4 x i64> data vector.
             if (data_idx + 1u < args.size() && args[data_idx].ssa && args[data_idx + 1u].ssa &&
+                !is_fp_type(args[data_idx].type_id) &&
                 args[data_idx].ssa->num_components == spatial_c &&
                 args[data_idx + 1u].ssa->num_components == 4 &&
                 args[data_idx + 1u].ssa->bit_size >= 32) {
@@ -6985,13 +6976,38 @@ private:
                 coord = nir_vec(&b_, lanes, ncomp);
                 ++data_idx;
             }
+            const bool is_fp = contains(name, ".f32") || contains(name, ".f16") || contains(name, ".f64") ||
+                               contains(name, ".v4f32") || contains(name, ".v4f16") ||
+                               (data_idx < args.size() && is_fp_type(args[data_idx].type_id)) ||
+                               is_fp_type(color_tid);
+            nir_atomic_op aop = nir_atomic_op_iadd;
+            if (starts_with(name, "air.atomic_exchange_")) aop = nir_atomic_op_xchg;
+            else if (contains(name, "_add_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+            else if (contains(name, "_sub_")) aop = is_fp ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+            else if (contains(name, "_min_")) aop = is_fp ? nir_atomic_op_fmin : (is_signed ? nir_atomic_op_imin : nir_atomic_op_umin);
+            else if (contains(name, "_max_")) aop = is_fp ? nir_atomic_op_fmax : (is_signed ? nir_atomic_op_imax : nir_atomic_op_umax);
+            else if (contains(name, "_and_")) aop = nir_atomic_op_iand;
+            else if (contains(name, "_or_")) aop = nir_atomic_op_ior;
+            else if (contains(name, "_xor_")) aop = nir_atomic_op_ixor;
+            else if (!is_cmpxchg) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported texture atomic op: " + name);
+            }
+            if (tex_ptr.kind == PtrKind::Texture) {
+                for (auto &b : meta_.bindings) {
+                    if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == tex_ptr.desc_slot) {
+                        b.access |= NM_AIR_ACCESS_WRITE;
+                    }
+                }
+            }
             if (coord->num_components < 4) coord = resize_vec(coord, 4);
             nir_def *sample0 = nir_imm_int(&b_, 0);
             nir_def *h = opts_.bindless ? make_tex_bindless_handle(tex_ptr)
                                         : nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index));
             auto atomic_pipe_format = [&](uint32_t bits) -> enum pipe_format {
-                if (bits == 32u) return is_signed ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT;
-                if (bits == 64u) return is_signed ? PIPE_FORMAT_R64_SINT : PIPE_FORMAT_R64_UINT;
+                if (bits == 32u) return is_fp ? PIPE_FORMAT_R32_UINT
+                                              : (is_signed ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT);
+                if (bits == 64u) return is_fp ? PIPE_FORMAT_R64_UINT
+                                              : (is_signed ? PIPE_FORMAT_R64_SINT : PIPE_FORMAT_R64_UINT);
                 return PIPE_FORMAT_NONE;
             };
             nir_def *old_scalar = nullptr;
@@ -7029,7 +7045,16 @@ private:
                 if (afmt == PIPE_FORMAT_NONE) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
                 }
-                if (contains(name, "_sub_")) val_s = nir_ineg(&b_, val_s);
+                if (contains(name, "_sub_")) {
+                    if (is_fp) {
+                        const auto saved_fp = b_.fp_math_ctrl;
+                        b_.fp_math_ctrl = nir_fp_exact;
+                        val_s = nir_fneg(&b_, val_s);
+                        b_.fp_math_ctrl = saved_fp;
+                    } else {
+                        val_s = nir_ineg(&b_, val_s);
+                    }
+                }
                 if (opts_.bindless) {
                     struct _nir_bindless_image_atomic_indices aidx{};
                     aidx.image_dim = dim;
@@ -8070,12 +8095,23 @@ private:
                 }
             }
             if (args.size() >= 2 && args[1].ssa) {
-                const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
+                const bool is_fp = contains(name, ".f32") || contains(name, ".f16") ||
+                                   contains(name, ".f64") || is_fp_type(args[1].type_id);
                 const bool is_s = contains(name, ".s.");
                 nir_def *val = args[1].ssa;
                 std::string op_str;
                 if (contains(name, ".add.")) op_str = "add";
-                else if (contains(name, ".sub.")) { op_str = "add"; val = is_fp ? nir_fneg(&b_, val) : nir_ineg(&b_, val); }
+                else if (contains(name, ".sub.")) {
+                    op_str = "add";
+                    if (is_fp) {
+                        const auto saved_fp = b_.fp_math_ctrl;
+                        b_.fp_math_ctrl = nir_fp_exact;
+                        val = nir_fneg(&b_, val);
+                        b_.fp_math_ctrl = saved_fp;
+                    } else {
+                        val = nir_ineg(&b_, val);
+                    }
+                }
                 else if (contains(name, ".xchg.") || contains(name, ".exchange.")) op_str = "xchg";
                 else if (contains(name, ".and.")) op_str = "and";
                 else if (contains(name, ".or."))  op_str = "or";
@@ -10338,8 +10374,14 @@ private:
                 };
                 if (inst.opcode >= 15) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported AtomicRmw op");
                 nir_def *val = vv.ssa;
-                if (inst.opcode == 2) val = nir_ineg(&b_, val);
-                else if (inst.opcode == 12) val = nir_fneg(&b_, val);
+                if (inst.opcode == 2) {
+                    val = nir_ineg(&b_, val);
+                } else if (inst.opcode == 12) {
+                    const auto saved_fp = b_.fp_math_ctrl;
+                    b_.fp_math_ctrl = nir_fp_exact;
+                    val = nir_fneg(&b_, val);
+                    b_.fp_math_ctrl = saved_fp;
+                }
                 nir_def *old = nullptr;
                 if (!lower_atomic_rmw(pv.ptr, kMap[inst.opcode], val, false, old)) return false;
                 res.ssa = old;

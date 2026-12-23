@@ -4700,6 +4700,232 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         std::printf("[PASS] r5_fp16_atomic_cs: unsupported 16-bit FP atomic fails closed (%s)\n",
                     res.error_detail.c_str());
     }
+    // Verify texture/image 32-bit atomic_fetch_sub uses float negation (nir_fneg), never integer
+    // two's-complement negation (nir_ineg), for both constant 1.0f (-1.0f = 0xbf800000, never
+    // -0x3f800000 = 0xc0800000 = -4.0f) and dynamic float operands, while f16 texture atomics fail closed.
+    {
+        // Part 1: Constant 1.0f texture atomic_fetch_sub (.f32)
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_tex_sub = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.f32",
+            mb.t_fn(tv4f, {tp_tex, tv2i, tv4f}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp_atomic_tex_sub_const_cs",
+            mb.t_fn(tv, {tp_tex, tp_dev, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4f;
+        ins.operands = {cz4, cf1, c0};
+        const uint32_t v1 = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4f;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub].value_id;
+        call.operands = {args[0], args[2], v1};
+        const uint32_t old4 = mb.emit(fn_id, 0, call);
+        AirInst ext{};
+        ext.kind = InstKind::ExtractElement; ext.type_id = tf32;
+        ext.operands = {old4, c0};
+        const uint32_t old0 = mb.emit(fn_id, 0, ext);
+        AirInst gid_x{};
+        gid_x.kind = InstKind::ExtractElement; gid_x.type_id = ti32;
+        gid_x.operands = {args[2], c0};
+        const uint32_t gx = mb.emit(fn_id, 0, gid_x);
+        AirInst gep{};
+        gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf32;
+        gep.operands = {args[1], gx};
+        const uint32_t dst = mb.emit(fn_id, 0, gep);
+        AirInst st{};
+        st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst, old0};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_tex_sub_const_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_buf_arg(1, 0, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        const bool has_neg1 = (res.nir_text.find("0xbf800000") != std::string::npos ||
+                               res.nir_text.find("-1.0") != std::string::npos);
+        const bool has_bad_ineg = (res.nir_text.find("0xc0800000") != std::string::npos ||
+                                   res.nir_text.find("ineg") != std::string::npos);
+        const bool has_cas_nir = (res.nir_text.find("cmpxchg") != std::string::npos);
+        const bool has_cas_dis = (res.disasm_text.find("cmpxchg") != std::string::npos &&
+                                  res.disasm_text.find("add.f") != std::string::npos);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !has_neg1 || has_bad_ineg || !has_cas_nir || !has_cas_dis) {
+            std::fprintf(stderr,
+                         "[FAIL] r5_fp_atomic_tex_sub_const_cs: st=%d err=%s has_neg1=%d bad_ineg=%d cas_nir=%d cas_dis=%d\nNIR:\n%s\nDISASM:\n%s\n",
+                         res.status, res.error_detail.c_str(), (int)has_neg1, (int)has_bad_ineg,
+                         (int)has_cas_nir, (int)has_cas_dis, res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_tex_sub_const_cs: texture f32 atomic_fetch_sub(1.0f) uses -1.0f (0xbf800000), not nir_ineg (-4.0f)\n");
+    }
+    {
+        // Part 2: Dynamic float operand texture atomic_fetch_sub (.v4f32 spelling)
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_tex_sub = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.v4f32",
+            mb.t_fn(tv4f, {tp_tex, tv2i, tv4f}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp_atomic_tex_sub_dyn_cs",
+            mb.t_fn(tv, {tp_tex, tp_dev, tp_dev, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gid_x{};
+        gid_x.kind = InstKind::ExtractElement; gid_x.type_id = ti32;
+        gid_x.operands = {args[3], c0};
+        const uint32_t gx = mb.emit(fn_id, 0, gid_x);
+        AirInst gep_in{};
+        gep_in.kind = InstKind::Gep; gep_in.type_id = tp_dev; gep_in.aux_type_id = tf32;
+        gep_in.operands = {args[1], gx};
+        const uint32_t src_p = mb.emit(fn_id, 0, gep_in);
+        AirInst ld{};
+        ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {src_p}; ld.alignment = 4;
+        const uint32_t dyn_f = mb.emit(fn_id, 0, ld);
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4f;
+        ins.operands = {cz4, dyn_f, c0};
+        const uint32_t v_dyn = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4f;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub].value_id;
+        call.operands = {args[0], args[3], v_dyn};
+        const uint32_t old4 = mb.emit(fn_id, 0, call);
+        AirInst ext{};
+        ext.kind = InstKind::ExtractElement; ext.type_id = tf32;
+        ext.operands = {old4, c0};
+        const uint32_t old0 = mb.emit(fn_id, 0, ext);
+        AirInst gep_out{};
+        gep_out.kind = InstKind::Gep; gep_out.type_id = tp_dev; gep_out.aux_type_id = tf32;
+        gep_out.operands = {args[2], gx};
+        const uint32_t dst_p = mb.emit(fn_id, 0, gep_out);
+        AirInst st{};
+        st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst_p, old0};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_tex_sub_dyn_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_buf_arg(1, 0, 1), make_buf_arg(2, 1, 1), make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        const bool has_fneg = (res.nir_text.find("fneg") != std::string::npos);
+        const bool has_ineg = (res.nir_text.find("ineg") != std::string::npos);
+        const bool has_cas_nir = (res.nir_text.find("cmpxchg") != std::string::npos);
+        const bool has_cas_dis = (res.disasm_text.find("cmpxchg") != std::string::npos &&
+                                  res.disasm_text.find("add.f") != std::string::npos);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !has_fneg || has_ineg || !has_cas_nir || !has_cas_dis) {
+            std::fprintf(stderr,
+                         "[FAIL] r5_fp_atomic_tex_sub_dyn_cs: st=%d err=%s has_fneg=%d has_ineg=%d cas_nir=%d cas_dis=%d\nNIR:\n%s\nDISASM:\n%s\n",
+                         res.status, res.error_detail.c_str(), (int)has_fneg, (int)has_ineg,
+                         (int)has_cas_nir, (int)has_cas_dis, res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_tex_sub_dyn_cs: dynamic texture f32 atomic_fetch_sub uses nir_fneg + cmpxchg CAS\n");
+    }
+    {
+        // Part 3: Texture f16 atomic_fetch_sub must stay R5 fail-closed
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t fn_tex_sub16 = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.f16",
+            mb.t_fn(tv4h, {tp_tex, tv2i, tv4h}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp16_atomic_tex_sub_cs",
+            mb.t_fn(tv, {tp_tex, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1h = mb.add_const_half_bits(tf16, 0x3C00u);
+        const uint32_t cz4 = mb.add_const_null(tv4h);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4h;
+        ins.operands = {cz4, c1h, c0};
+        const uint32_t v1h = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4h;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub16].value_id;
+        call.operands = {args[0], args[1], v1h};
+        (void)mb.emit(fn_id, 0, call);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp16_atomic_tex_sub_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] r5_fp16_atomic_tex_sub_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp16_atomic_tex_sub_cs: unsupported 16-bit texture FP atomic fails closed (%s)\n",
+                    res.error_detail.c_str());
+    }
 
     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
     {
