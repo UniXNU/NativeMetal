@@ -2559,6 +2559,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return strcmp(p, "WindowServer") == 0 ||
                                strcmp(p, "loginwindow") == 0 ||
                                strcmp(p, "Dock") == 0 ||
+                               strcmp(p, "DockHelper") == 0 ||
+                               strcmp(p, "com.apple.dock.extra") == 0 ||
+                               strcmp(p, "com.apple.dock.external.extra.arm64") == 0 ||
                                strcmp(p, "ControlCenter") == 0 ||
                                strcmp(p, "SystemUIServer") == 0 ||
                                strcmp(p, "NotificationCenter") == 0 ||
