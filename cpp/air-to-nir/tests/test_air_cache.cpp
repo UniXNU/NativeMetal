@@ -743,6 +743,71 @@ int main(int argc, char **argv) {
         std::printf("[PASS] nm_air_shader_clone + 8-thread concurrent nm_air_compile & atomic cache I/O verified\n");
     }
 
+    // 7. In-memory NMAC blob encode/decode (MTLBinaryArchive stage codec) + tamper/cross-chip rejection
+    {
+        NmAirCompileRequest breq{};
+        breq.metallib_bytes = bnd.data();
+        breq.metallib_size = bnd.size();
+        breq.function_name = "solid_fs";
+        breq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+        NmAirCacheKey bkey{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &breq, &bkey) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: blob compute_key failed\n");
+            return 1;
+        }
+        NmAirCompiledShader orig{};
+        if (nm_air_compile(comp, &breq, &orig) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: blob compile failed\n");
+            return 1;
+        }
+        uint8_t *blob = nullptr;
+        size_t blob_sz = 0;
+        if (nm_air_cache_encode_blob(&bkey, &orig, &blob, &blob_sz) != NM_AIR_CACHE_STORED ||
+            !blob || blob_sz < 128u) {
+            std::fprintf(stderr, "FAIL: nm_air_cache_encode_blob failed\n");
+            nm_air_shader_free(&orig);
+            return 1;
+        }
+        NmAirCompiledShader dec{};
+        if (nm_air_cache_decode_blob(blob, blob_sz, NM_AIR_CHIP_ADRENO_740, &bkey, &dec) != NM_AIR_CACHE_HIT ||
+            !compare_shaders_exact(orig, dec, "encode_decode_blob")) {
+            std::fprintf(stderr, "FAIL: nm_air_cache_decode_blob roundtrip failed\n");
+            nm_air_cache_free_blob(blob);
+            nm_air_shader_free(&dec);
+            nm_air_shader_free(&orig);
+            return 1;
+        }
+        nm_air_shader_free(&dec);
+        // Cross-chip mismatch MUST fail
+        if (nm_air_cache_decode_blob(blob, blob_sz, NM_AIR_CHIP_ADRENO_750, &bkey, &dec) != NM_AIR_CACHE_ERR_MISMATCH) {
+            std::fprintf(stderr, "FAIL: decode_blob did not reject cross-chip mismatch\n");
+            nm_air_cache_free_blob(blob);
+            nm_air_shader_free(&dec);
+            nm_air_shader_free(&orig);
+            return 1;
+        }
+        // Truncation MUST fail
+        if (nm_air_cache_decode_blob(blob, blob_sz - 1u, NM_AIR_CHIP_ADRENO_740, &bkey, &dec) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: decode_blob did not reject truncated blob\n");
+            nm_air_cache_free_blob(blob);
+            nm_air_shader_free(&dec);
+            nm_air_shader_free(&orig);
+            return 1;
+        }
+        // Bit flip MUST fail
+        blob[blob_sz - 1u] ^= 0xFFu;
+        if (nm_air_cache_decode_blob(blob, blob_sz, NM_AIR_CHIP_ADRENO_740, &bkey, &dec) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: decode_blob did not reject bit-flipped blob\n");
+            nm_air_cache_free_blob(blob);
+            nm_air_shader_free(&dec);
+            nm_air_shader_free(&orig);
+            return 1;
+        }
+        nm_air_cache_free_blob(blob);
+        nm_air_shader_free(&orig);
+        std::printf("[PASS] nm_air_cache_encode_blob / nm_air_cache_decode_blob roundtrip & tamper/cross-chip checks\n");
+    }
+
     nm_air_compiler_destroy(comp);
     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
     return 0;
