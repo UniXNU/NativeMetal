@@ -29494,6 +29494,70 @@ static inline void nm_v2_a830_restore_iosurface_tag(IOSurfaceRef surf, uint32_t 
     }
 }
 
+static inline void nm_v2_a830_taint_ubwc_surface(NMV2Texture *baseTex,
+                                                 NMV2Texture *tex,
+                                                 uint32_t chipId,
+                                                 const char *reason,
+                                                 int32_t rc) {
+    if (!baseTex) return;
+    baseTex->_a830InPlaceUbwcEligible = NO;
+    if (tex) tex->_a830InPlaceUbwcEligible = NO;
+    if (baseTex->_iosurface) {
+        // Clear UBWC tag on quarantine so DPU / gop-shot never interpret unrecovered memory as UBWC 5.0.
+        IOSurfaceRemoveValue(baseTex->_iosurface, nm_v2_ubwc_inplace_tag_key(chipId));
+    }
+    if (baseTex->_iosurfaceRoot && baseTex->_layout == NM_LAYOUT_LINEAR) {
+        baseTex->_iosurfaceRoot->_isUbwc4 = NO;
+    }
+    baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
+    if (tex) tex->_cachedA740DescState.store(0u, std::memory_order_release);
+    fprintf(stderr,
+            "[NativeMetalV2] A830 UBWC sync FATAL (%s sid=%u rc=%d); disabling future UBWC toggles on surface\n",
+            reason ? reason : "unknown",
+            baseTex->_iosurface ? unsigned(IOSurfaceGetID(baseTex->_iosurface)) : 0u,
+            rc);
+}
+
+static inline BOOL nm_v2_a830_init_ubwc_flag_plane(IOSurfaceRef surf, uint64_t flagTotalBytes) {
+    if (!surf || flagTotalBytes == 0ULL) return NO;
+    if (IOSurfaceLock(surf, 0, nullptr) != kIOReturnSuccess) return NO;
+    void *initBase = IOSurfaceGetBaseAddress(surf);
+    const size_t initAlloc = IOSurfaceGetAllocSize(surf);
+    const BOOL ok = (initBase != nullptr && flagTotalBytes <= (uint64_t)initAlloc);
+    if (ok) {
+        memset(initBase, 0x1F, (size_t)flagTotalBytes);
+    }
+    IOSurfaceUnlock(surf, 0, nullptr);
+    return ok;
+}
+
+static inline BOOL nm_v2_a830_submit_sync_blit(id<MTLCommandQueue> syncQueue,
+                                               id<MTLTexture> srcTex,
+                                               id<MTLTexture> dstTex,
+                                               uint32_t w,
+                                               uint32_t h,
+                                               NSUInteger *outStatus) {
+    if (outStatus) *outStatus = 0;
+    if (!syncQueue || !srcTex || !dstTex) return NO;
+    id<MTLCommandBuffer> blitCb = [syncQueue commandBuffer];
+    id<MTLBlitCommandEncoder> blitEnc = blitCb ? [blitCb blitCommandEncoder] : nil;
+    if (!blitCb || !blitEnc) return NO;
+    [blitEnc copyFromTexture:srcTex
+                 sourceSlice:0
+                 sourceLevel:0
+                sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(w, h, 1)
+                   toTexture:dstTex
+            destinationSlice:0
+            destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blitEnc endEncoding];
+    [blitCb commit];
+    [blitCb waitUntilCompleted];
+    if (outStatus) *outStatus = (NSUInteger)blitCb.status;
+    return (blitCb.status == MTLCommandBufferStatusCompleted);
+}
+
 static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
                                               NMV2Texture *tex,
                                               MTLLoadAction loadAction) {
@@ -29633,27 +29697,20 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
             st->_dev, root->_res.token_id, root->_res.token_generation,
             root->_res.token_kind, root->_res.token_flags, wantLayout);
         if (rebindRc != NM_V2_OK) {
+            if (rebindRc == NM_V2_ERR_FAULT) {
+                nm_v2_a830_taint_ubwc_surface(baseTex, tex, chipId, "rebind_fault", rebindRc);
+            }
             return;
         }
 
         if (wantUbwc) {
-            if (IOSurfaceLock(baseTex->_iosurface, 0, nullptr) != kIOReturnSuccess) {
-                (void)nm_v2_resource_rebind_scanout_layout(
+            if (!nm_v2_a830_init_ubwc_flag_plane(baseTex->_iosurface, ubwcLayout.flag_total_bytes)) {
+                const int32_t rbRc = nm_v2_resource_rebind_scanout_layout(
                     st->_dev, root->_res.token_id, root->_res.token_generation,
                     root->_res.token_kind, root->_res.token_flags, oldLayout);
-                return;
-            }
-            void *initBase = IOSurfaceGetBaseAddress(baseTex->_iosurface);
-            const size_t initAlloc = IOSurfaceGetAllocSize(baseTex->_iosurface);
-            const BOOL flagInitOk = (initBase != nullptr && ubwcLayout.flag_total_bytes <= (uint64_t)initAlloc);
-            if (flagInitOk) {
-                memset(initBase, 0x1F, (size_t)ubwcLayout.flag_total_bytes);
-            }
-            IOSurfaceUnlock(baseTex->_iosurface, 0, nullptr);
-            if (!flagInitOk) {
-                (void)nm_v2_resource_rebind_scanout_layout(
-                    st->_dev, root->_res.token_id, root->_res.token_generation,
-                    root->_res.token_kind, root->_res.token_flags, oldLayout);
+                if (rbRc != NM_V2_OK) {
+                    nm_v2_a830_taint_ubwc_surface(baseTex, tex, chipId, "flag_init_rollback_rebind", rbRc);
+                }
                 return;
             }
             IOSurfaceSetValue(baseTex->_iosurface, nm_v2_ubwc_inplace_tag_key(chipId), kCFBooleanTrue);
@@ -29671,37 +29728,34 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
         tex->_cachedA740DescState.store(0u, std::memory_order_release);
 
         if (scratchTex && syncQueue) {
-            id<MTLCommandBuffer> restoreCb = [syncQueue commandBuffer];
-            id<MTLBlitCommandEncoder> restoreEnc = restoreCb ? [restoreCb blitCommandEncoder] : nil;
-            BOOL restoreOk = NO;
-            if (restoreCb && restoreEnc) {
-                [restoreEnc copyFromTexture:scratchTex
-                                sourceSlice:0
-                                sourceLevel:0
-                               sourceOrigin:MTLOriginMake(0, 0, 0)
-                                 sourceSize:MTLSizeMake(w, h, 1)
-                                  toTexture:baseTex
-                           destinationSlice:0
-                           destinationLevel:0
-                          destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [restoreEnc endEncoding];
-                [restoreCb commit];
-                [restoreCb waitUntilCompleted];
-                restoreOk = (restoreCb.status == MTLCommandBufferStatusCompleted);
-            }
+            NSUInteger restoreStatus = 0;
+            const BOOL restoreOk = nm_v2_a830_submit_sync_blit(
+                syncQueue, scratchTex, baseTex, w, h, &restoreStatus);
             if (!restoreOk) {
                 fprintf(stderr,
                         "[NativeMetalV2] A830 UBWC sync restore blit failed (sid=%u status=%lu); rolling back to layout=%u\n",
                         unsigned(IOSurfaceGetID(baseTex->_iosurface)),
-                        (unsigned long)(restoreCb ? restoreCb.status : 0),
+                        (unsigned long)restoreStatus,
                         unsigned(oldLayout));
-                (void)nm_v2_resource_wait_idle(
+                const int32_t rbWaitRc = nm_v2_resource_wait_idle(
                     st->_dev, root->_res.token_id, root->_res.token_generation,
                     root->_res.token_kind, root->_res.token_flags,
                     2000ULL * 1000ULL * 1000ULL);
-                (void)nm_v2_resource_rebind_scanout_layout(
+                if (rbWaitRc != NM_V2_OK) {
+                    nm_v2_a830_taint_ubwc_surface(baseTex, tex, chipId, "rollback_wait_idle", rbWaitRc);
+                    return;
+                }
+                const int32_t rbRebindRc = nm_v2_resource_rebind_scanout_layout(
                     st->_dev, root->_res.token_id, root->_res.token_generation,
                     root->_res.token_kind, root->_res.token_flags, oldLayout);
+                if (rbRebindRc != NM_V2_OK) {
+                    nm_v2_a830_taint_ubwc_surface(baseTex, tex, chipId, "rollback_rebind", rbRebindRc);
+                    return;
+                }
+                if (oldUbwc && !nm_v2_a830_init_ubwc_flag_plane(baseTex->_iosurface, ubwcLayout.flag_total_bytes)) {
+                    nm_v2_a830_taint_ubwc_surface(baseTex, tex, chipId, "rollback_flag_reinit", NM_V2_ERR_FAULT);
+                    return;
+                }
                 nm_v2_a830_restore_iosurface_tag(baseTex->_iosurface, chipId, oldUbwc);
                 root->_isUbwc4 = oldRootUbwc4;
                 baseTex->_layout = oldLayout;
@@ -29709,6 +29763,15 @@ static void nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
                 baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
                 tex->_layout = oldLayout;
                 tex->_cachedA740DescState.store(0u, std::memory_order_release);
+
+                // Secondary pixel restore: wantUbwc flag-plane memset (or partial failed blit)
+                // overwrote the backing buffer, so restore the saved scratchTex pixels back into
+                // oldLayout; quarantine the surface if secondary recovery also fails.
+                NSUInteger secStatus = 0;
+                if (!nm_v2_a830_submit_sync_blit(syncQueue, scratchTex, baseTex, w, h, &secStatus)) {
+                    nm_v2_a830_taint_ubwc_surface(
+                        baseTex, tex, chipId, "secondary_pixel_restore", (int32_t)secStatus);
+                }
             }
         }
     }
@@ -48849,6 +48912,13 @@ extern "C" BOOL nm_v2_host_test_exercise_a830_ubwc_sync(id<MTLDevice> device,
                 !root->_isUbwc4 &&
                 tex->_a830UbwcLastCbSeq.load(std::memory_order_acquire) == cb2->_seqId &&
                 IOSurfaceCopyValue(surf, CFSTR("Sm8750Ubwc5")) == nullptr);
+
+    // 3. Fatal taint/quarantine path (#1/#3): quarantining a surface clears _a830InPlaceUbwcEligible
+    // and strips Sm8750Ubwc5 so future toggles are safe no-ops.
+    IOSurfaceSetValue(surf, CFSTR("Sm8750Ubwc5"), kCFBooleanTrue);
+    nm_v2_a830_taint_ubwc_surface(tex, tex, NM_ADRENO830_CHIP_ID, "host_test_fault", NM_V2_ERR_FAULT);
+    ok = ok && !tex->_a830InPlaceUbwcEligible &&
+         IOSurfaceCopyValue(surf, CFSTR("Sm8750Ubwc5")) == nullptr;
 
     // Release our test-only IOSurface cleanly before tex dealloc.
     CFRelease(surf);
