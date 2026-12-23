@@ -2715,34 +2715,36 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
-        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
-        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+        // R16-2 / PR#100: 256-slot direct-mapped generation-stamped L1 cache in PrepareScratch.
+        if scratch.ensure_res_dm.len() != 256 {
+            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
+            scratch.ensure_res_gen = 0;
+        }
+        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
+        if scratch.ensure_res_gen == 0 {
+            scratch.ensure_res_dm.fill((0, 0, 0, 0));
+            scratch.ensure_res_gen = 1;
+        }
+        let ensure_res_dm = &mut scratch.ensure_res_dm;
+        let ensure_res_cur_gen = scratch.ensure_res_gen;
         let mut ensure_res = |tok: NmResourceToken,
                               resources: &mut Vec<NmResourceDescriptor>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             let key = (tok.id, tok.generation);
-            if key.0 != 0 {
-                if last_res0.0 == key {
-                    return Ok(last_res0.1);
-                }
-                if last_res1.0 == key {
-                    core::mem::swap(&mut last_res0, &mut last_res1);
-                    return Ok(last_res0.1);
-                }
+            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
+            let ent = &mut ensure_res_dm[slot];
+            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
+                return Ok(ent.2);
             }
-            if let Some(&idx) = map.get(&key) {
-                last_res1 = last_res0;
-                last_res0 = (key, idx);
-                return Ok(idx);
-            }
-            let managed = registry.get_live(tok)?;
-            let idx = resources.len() as u32;
-            resources.push(managed.descriptor);
-            map.insert(key, idx);
-            last_res1 = last_res0;
-            last_res0 = (key, idx);
+            let idx = if let Some(&i) = map.get(&key) { i } else {
+                let managed = registry.get_live(tok)?;
+                let i = resources.len() as u32;
+                resources.push(managed.descriptor);
+                map.insert(key, i);
+                i
+            };
+            if key.0 != 0 { *ent = (key.0, key.1, idx, ensure_res_cur_gen); }
             Ok(idx)
         };
 
@@ -3346,8 +3348,18 @@ impl CommandPlan {
         let hoist_att_domains = &mut scratch.hoist_att_domains;
         let hoist_seen = &mut scratch.hoist_seen;
         let hoist_targets = &mut scratch.hoist_targets;
-        let pass_read_synced = &mut scratch.pass_read_synced;
-        pass_read_synced.clear();
+        let pass_read_synced_gen = &mut scratch.pass_read_synced_gen;
+        let pass_read_synced_cur_gen = &mut scratch.pass_read_synced_cur_gen;
+        let bump_pass_read_synced = |v: &mut Vec<u32>, cur: &mut u32| {
+            *cur = cur.wrapping_add(1);
+            if *cur == 0 { v.fill(0); *cur = 1; }
+        };
+        let mark_pass_read_synced = |v: &mut Vec<u32>, cur: u32, ridx: u32| -> bool {
+            let i = ridx as usize;
+            if i >= v.len() { v.resize(i + 1, 0); }
+            if v[i] == cur { false } else { v[i] = cur; true }
+        };
+        bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
         struct OpDiagGuard<'a> {
             ops: &'a [PlannedOp],
             idx: usize,
@@ -3388,7 +3400,7 @@ impl CommandPlan {
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
                     cur_pass_vis_buf_size = 0;
-                    pass_read_synced.clear();
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
                     let mut pay_off = 0u32;
@@ -4602,7 +4614,7 @@ impl CommandPlan {
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
                     cur_pass_vis_buf_size = 0;
-                    pass_read_synced.clear();
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
                     let PlannedRenderPipeline {
@@ -5135,7 +5147,7 @@ impl CommandPlan {
                     if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
+                    if cur_pass_id == 0 || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, ridx) {
                         emit_barrier_if_needed(
                             hazards,
                             &mut commands,
@@ -5151,7 +5163,7 @@ impl CommandPlan {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         ref_indices.push((idx, access));
                         if (access & ACCESS_WRITE) != 0 {
-                            pass_read_synced.clear();
+                            bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                             emit_barrier_if_needed(
                                 hazards,
                                 &mut commands,
@@ -5161,7 +5173,7 @@ impl CommandPlan {
                                 stage_mask::VERTEX | stage_mask::FRAGMENT,
                                 access,
                             );
-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
+                        } else if cur_pass_id == 0 || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, idx) {
                             emit_barrier_if_needed(
                                 hazards,
                                 &mut commands,
@@ -6908,7 +6920,7 @@ impl CommandPlan {
                     cs_buf_only,
                     cs_non_ubwc,
                 } => {
-                    pass_read_synced.clear();
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let mut bflags = base_flags;
                     if flush_cache {
                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
@@ -7237,7 +7249,10 @@ pub struct PrepareScratch {
     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
+    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
+    ensure_res_gen: u32,
+    pass_read_synced_gen: Vec<u32>,
+    pass_read_synced_cur_gen: u32,
     ext2_relocs: Vec<(u32, u64)>,
     vb_relocs: Vec<(u32, u64, u64)>,
     ref_indices: Vec<(u32, u32)>,
@@ -7282,9 +7297,9 @@ impl PrepareScratch {
             self.hoist_seen.shrink_to(512);
         }
         clear_and_cap(&mut self.hoist_targets);
-        self.pass_read_synced.clear();
-        if self.pass_read_synced.capacity() > 4096 {
-            self.pass_read_synced.shrink_to(512);
+        if self.pass_read_synced_gen.capacity() > 4096 {
+            self.pass_read_synced_gen = Vec::new();
+            self.pass_read_synced_cur_gen = 0;
         }
         clear_and_cap(&mut self.ext2_relocs);
         clear_and_cap(&mut self.vb_relocs);

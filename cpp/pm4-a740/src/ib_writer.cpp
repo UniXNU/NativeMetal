@@ -1593,7 +1593,8 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // via NATIVE_METAL_DISABLE_FAST_SYNC=1 or NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=0).
     static const bool sA840SpOnlyNoCcuBarrier = []() {
         const char *e = getenv("NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER");
-        return e && e[0] == '1' && e[1] == '\0';
+        if (e && e[0] == '0' && e[1] == '\0') return false;
+        return true;
     }();
     const bool has_dirty_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
     const bool dst_has_non_sp =
@@ -1909,7 +1910,8 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *en = getenv("NATIVE_METAL_A840_SUBPASS_FENCE");
         const char *dis = getenv("NM_A840_NO_SUBPASS_FENCE");
         if (dis && dis[0] != '\0' && dis[0] != '0') return false;
-        return en && en[0] == '1' && en[1] == '\0';
+        if (en && en[0] == '0' && en[1] == '\0') return false;
+        return true;
     }();
     const bool has_dirty_uche =
         (dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u;
