@@ -1343,6 +1343,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 if (same_pipe && pstate.last_pipe_rast_clobbered &&
+                    !pstate.last_vi_valid && !pstate.last_pf_valid &&
                     sds_va != 0ULL && !mask_unbound &&
                     dst_writer.is_a840() && !a840_keep_dyn_pipe_reload()) {
                     if (!record_only) {
@@ -1576,6 +1577,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_vi_off = c.payload_offset;
                     pstate.last_vi_len = c.payload_bytes;
                     pstate.dyn_pipe_cache.invalidate_slot(10u);
+                    pstate.dyn_pipe_cache.invalidate_slot(11u);
                 }
                 return rs;
             }

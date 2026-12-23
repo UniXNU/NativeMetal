@@ -3953,7 +3953,11 @@ bool a840_keep_bindless_const_reload() {
 bool a840_keep_dyn_pipe_reload() {
     static const bool s_keep = []() {
         const char *e = std::getenv("NM_A840_KEEP_DYN_PIPE_RELOAD");
-        return (e != nullptr && e[0] != '\0' && e[0] != '0');
+        // Default true on A840: dyn_pipe_cache / rast_only triggers CP hang
+        // (cp[0]=0xec0405, cp[2]=0xe80004) in 3DMark Steel Nomad with zero FPS gain.
+        // Set NM_A840_KEEP_DYN_PIPE_RELOAD=0 only to re-enable for debugging.
+        if (e == nullptr || e[0] == '\0') return true;
+        return e[0] != '0';
     }();
     return s_keep;
 }
