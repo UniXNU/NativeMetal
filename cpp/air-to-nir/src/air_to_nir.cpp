@@ -3871,6 +3871,7 @@ private:
                 get_vec_info(tid, nc, bs, fp);
                 const uint32_t loc = arg.has_location_index ? arg.location_index : next_vert_attr;
                 next_vert_attr = std::max(next_vert_attr, loc + 1);
+                meta_.vertex_float_input_by_slot[VERT_ATTRIB_GENERIC0 + loc] = fp ? 1u : 0u;
                 // On Adreno A6XX/A7XX, VFD_DEST_CNTL_INSTR has no HALF_PRECISION bit — VFD always
                 // unpacks vertex attributes into 32-bit full registers (rN.c). Always load 32-bit
                 // in NIR and narrow to the target AIR type afterwards (v8 / #403).

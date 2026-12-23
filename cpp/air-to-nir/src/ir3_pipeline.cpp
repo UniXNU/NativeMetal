@@ -12986,6 +12986,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     for (unsigned i = 0; i < v->inputs_count; ++i) {
         NmAirIoSlot slot{};
         slot.slot = v->inputs[i].slot;
+        if (auto it = res.meta.vertex_float_input_by_slot.find(slot.slot);
+            it != res.meta.vertex_float_input_by_slot.end()) {
+            slot.float_input = it->second;
+        }
         slot.regid = v->inputs[i].regid;
         slot.inloc = v->inputs[i].inloc;
         slot.compmask = v->inputs[i].compmask;

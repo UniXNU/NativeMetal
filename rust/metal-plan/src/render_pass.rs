@@ -341,6 +341,7 @@ pub struct VertexAttributeSpec {
     pub buffer_index: u32,
     pub offset: u32,
     pub format: VertexFormat,
+    /// Packed register (0..7), component mask (8..11), float-input flag (12).
     pub dst_regid: u32,
 }
 

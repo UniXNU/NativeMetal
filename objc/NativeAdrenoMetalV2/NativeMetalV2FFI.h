@@ -408,7 +408,7 @@ typedef struct NmV2VertexAttrDesc {
     uint32_t buffer_index;
     uint32_t offset;
     uint32_t vertex_format;
-    uint32_t dst_regid;
+    uint32_t dst_regid; /* register [7:0], compmask [11:8], float input [12] */
 } NmV2VertexAttrDesc;
 
 typedef struct NmV2ViewportScissorEntry {
