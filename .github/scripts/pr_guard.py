@@ -19,14 +19,6 @@ ALLOW_LARGE_LABEL = "allow-large-pr"
 EXCLUDED_COUNT_PREFIXES = ("cpp/pm4-a740/third_party/",)
 EXCLUDED_COUNT_FILES = {"Cargo.lock"}
 
-MACOS_CHECK_PREFIXES = (
-    "objc/",
-    "rust/native-metal-v2-ffi/",
-    "cpp/pm4-a740/",
-    "schema/",
-)
-MACOS_CHECK_FILES = {"tools/run_objc_tests.py"}
-
 SOURCE_EXTS = {".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".mm", ".rs", ".py", ".sh"}
 SPDX_TOKEN = "SPDX-License-Identifier: BSD-2-Clause-Patent"
 
@@ -66,17 +58,6 @@ HIGH_IMPACT_RULES = [
 
 def is_excluded_generated(path: str) -> bool:
     return path in EXCLUDED_COUNT_FILES or path.startswith(EXCLUDED_COUNT_PREFIXES)
-
-
-def needs_macos_check(paths: set[str] | list[str]) -> bool:
-    return any(p in MACOS_CHECK_FILES or p.startswith(MACOS_CHECK_PREFIXES) for p in paths)
-
-
-def write_output(key: str, value: str) -> None:
-    out_path = os.environ.get("GITHUB_OUTPUT")
-    if out_path:
-        with open(out_path, "a", encoding="utf-8") as fh:
-            fh.write(f"{key}={value}\n")
 
 
 def classify_file(path: str) -> str:
@@ -214,19 +195,11 @@ def main() -> int:
         labels.update(x.strip() for x in args.labels.split(",") if x.strip())
 
     if not base or not head:
-        event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-        run_macos = event_name == "workflow_dispatch"
-        write_output("run_macos", "true" if run_macos else "false")
-        print(
-            f"pr-guard: no pull request base/head context (event={event_name or 'local'}); "
-            f"skipping PR diff checks (run_macos={str(run_macos).lower()})."
-        )
+        print("pr-guard: no pull request base/head context; skipping PR diff checks.")
         return 0
 
     statuses = parse_name_status(base, head)
     numstat = parse_numstat(base, head)
-    run_macos = needs_macos_check(statuses.keys())
-    write_output("run_macos", "true" if run_macos else "false")
 
     counts = {k: 0 for k in ("prod", "tests", "generated", "docs_ci")}
     lines_add = {k: 0 for k in counts}
@@ -307,8 +280,6 @@ def main() -> int:
         f"| Docs / CI | {counts['docs_ci']} | +{lines_add['docs_ci']} | -{lines_del['docs_ci']} |",
         f"| Generated / third_party / lock (excluded from file limit) | {counts['generated']} | +{lines_add['generated']} | -{lines_del['generated']} |",
         f"| **Counted toward limit** | **{counted_files} / {MAX_FILES_HARD}** | - | - |",
-        "",
-        f"- **macOS ObjC++ check (`native-metal-macos`)**: {'triggered (matching paths modified)' if run_macos else 'skipped (no changes under `objc/`, `rust/native-metal-v2-ffi/`, `cpp/pm4-a740/`, `schema/`, or `tools/run_objc_tests.py`)'}",
         "",
     ]
 
