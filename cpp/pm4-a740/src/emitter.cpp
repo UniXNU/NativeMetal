@@ -2834,6 +2834,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                             (rp_pixels >= 200000ULL) &&
                                             !any_load &&
                                             has_linear_store_color;
+                                    } else if (sA840GmemEnv == 3) {
+                                        // Phase C A840 2..4-tile GMEM + HW VSC (non-desktop 3D only):
+                                        // 1-tile LINEAR no-load passes OR 2..4-tile transient-depth /
+                                        // cleared UBWC/TILED 3D passes backed by HW VSC visibility culling.
+                                        const bool a840_1tile_linear =
+                                            (plan.total_tiles == 1u) &&
+                                            (early_draw_count >= 1u) &&
+                                            (rp_pixels >= 200000ULL) &&
+                                            !any_load &&
+                                            has_linear_store_color;
+                                        const bool a840_mt_vsc =
+                                            (plan.total_tiles >= 2u && plan.total_tiles <= 4u) &&
+                                            !hw_vsc_disabled() &&
+                                            limits.vsc_bo_va != 0ULL &&
+                                            limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+                                            !has_indirect_draw &&
+                                            early_draw_count >= 4u &&
+                                            early_draw_count <= 2048u &&
+                                            (has_transient_depth ||
+                                             (has_tiled_or_ubwc && any_clear && !any_load));
+                                        want_a840_1tile = a840_1tile_linear || a840_mt_vsc;
                                     } else {
                                         want_a840_1tile =
                                             (plan.total_tiles == 1u) &&
@@ -4022,7 +4043,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // when scissor_clip.active is true (full-screen or sub-rect draw scissors).
                         NmA740VscPlan vsc_plan{};
                         const bool vsc_bo_ready =
-                            !NM_IS_ADRENO840_CHIP_ID(limits.chip_id) &&
                             !hw_vsc_disabled() &&
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;

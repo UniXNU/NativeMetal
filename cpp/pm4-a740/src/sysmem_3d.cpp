@@ -3543,6 +3543,10 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
         const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);
         st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
         if (st != NM_EMIT_OK) return st;
+        if (is_a840) {
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
     } else {
         // Cross-pass reuse (Mesa tu_lrz_tiling_begin reuse + tu_lrz_before_sysmem_br errata fix):
         // LRZ buffer + fast-clear metadata were flushed by the producer pass; re-program
@@ -3837,16 +3841,17 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
         return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
     }
     lrz.valid = false;
+    const auto ev_flush = CP_EVENT_WRITE7_0(
+        .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+    const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
+    st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_flush, 1);
+    if (st != NM_EMIT_OK) return st;
+    // Reset LRZ control registers strictly AFTER end-of-pass LRZ_FLUSH_INVALIDATE (prevents A8xx hangs).
     st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
-    if (st != NM_EMIT_OK) return st;
-    const auto ev_flush = CP_EVENT_WRITE7_0(
-        .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
-    const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
-    return writer.emit_pkt7(CP_EVENT_WRITE7, &w_flush, 1);
+    return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
 }
 
 NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
