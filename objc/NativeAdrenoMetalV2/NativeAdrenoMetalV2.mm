@@ -627,6 +627,41 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         return NO;
     };
 
+#if !TARGET_OS_OSX
+    // On iOS, prefer bundle-scoped Metal shader cache and process-private NSTemporaryDirectory()
+    // before top-level DARWIN_USER_CACHE_DIR or ~/Library/Caches to avoid Seatbelt denials in
+    // containerized/system apps (e.g. Camera, widgets) whose HOME is /var/mobile.
+    if (darwinCache.length > 0 && metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+        if (bundleId.length > 0) {
+            NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
+                                      stringByAppendingPathComponent:@"com.apple.metal"]
+                                     stringByAppendingPathComponent:subName];
+            if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+        }
+        NSString *rootMetal = [[darwinCache stringByAppendingPathComponent:@"com.apple.metal"]
+                               stringByAppendingPathComponent:subName];
+        if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
+    }
+    NSString *iosTmp = NSTemporaryDirectory();
+    if (iosTmp.length > 0) {
+        NSString *dir = [iosTmp stringByAppendingPathComponent:subName];
+        if (tryDir(dir, nullptr, NO)) return dir;
+        if (allowTempItemsFallback) {
+            NSString *tiDir = [[iosTmp stringByAppendingPathComponent:@"TemporaryItems"]
+                               stringByAppendingPathComponent:subName];
+            if (tryDir(tiDir, nullptr, NO)) return tiDir;
+        }
+    }
+    if (darwinCache.length > 0 && ![darwinCache hasPrefix:@"/private/var/mobile/Library/Caches"] &&
+        ![darwinCache hasPrefix:@"/var/mobile/Library/Caches"]) {
+        NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+        if (tryDir(topDir, nullptr, NO)) return topDir;
+    }
+    if (geteuid() == 0) {
+        NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+        if (tryDir(varTmp, nullptr, NO)) return varTmp;
+    }
+#else
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
     if (darwinCache.length > 0) {
         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
@@ -669,6 +704,7 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     }
     NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
     if (tryDir(varTmp, nullptr, NO)) return varTmp;
+#endif
 
     if (nm_v2_log_cache_enabled()) {
         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",

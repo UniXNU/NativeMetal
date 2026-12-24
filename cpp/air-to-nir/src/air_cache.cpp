@@ -290,7 +290,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
-#ifdef F_FULLFSYNC
+#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
     return ::fsync(fd) == 0;
