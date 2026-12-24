@@ -650,6 +650,7 @@ public:
         }
         in_static_init_ = false;
 
+        cs_simd32_ = entry_.stage == AirStage::Compute && cs_simd32_enabled();
         scan_entry_uses_sgm(*entry_fn);
         if (func_uses_sgm_) {
             meta_.uses_subgroups = true;
@@ -713,6 +714,9 @@ public:
             meta_.bindings.push_back(mb);
         }
 
+        // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
+        if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
+
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
@@ -738,6 +742,7 @@ private:
     uint32_t dynamic_cf_depth_ = 0;
     bool in_static_init_ = false;
     bool func_uses_sgm_ = false;
+    bool cs_simd32_ = false;
     struct LocalPtrSlot {
         nir_variable *base_id_var = nullptr;
         nir_variable *offset_var = nullptr;
@@ -2791,6 +2796,50 @@ private:
         return et.kind == TypeKind::Opaque && contains(et.name, "simdgroup_event");
     }
 
+    // Apple GPUs always run 32-wide compute SIMD-groups, and MPS / MPSGraph kernels hardcode that
+    // (e.g. one partial result per 32 threads in threadgroup memory). Adreno waves are 64 or 128
+    // wide, so every compute kernel sees each wave as 2 or 4 virtual 32-lane SIMD-groups. Compute
+    // subgroup kernels dispatch linearly, so lanes [32k, 32k + 32) are consecutive thread indices.
+    bool simd32() const { return func_uses_sgm_ || cs_simd32_; }
+
+    static bool cs_simd32_enabled() {
+        static const bool s = []() {
+            const char *e = std::getenv("NM_AIR_CS_SIMD32");
+            return !e || e[0] != '0';
+        }();
+        return s && !legacy_v34_mode();
+    }
+
+    // Runs a full-wave reduce/scan once per virtual SIMD-group, with the other lanes holding the
+    // identity, and keeps the result of the caller's own group.
+    nir_def *simd32_masked(nir_op rop, nir_def *c, const std::function<nir_def *(nir_def *)> &wave_op) {
+        const nir_const_value id = nir_alu_binop_identity(rop, c->bit_size);
+        nir_def *identity = nir_build_imm(&b_, 1, c->bit_size, &id);
+        nir_def *group = nir_ushr_imm(&b_, nir_load_subgroup_invocation(&b_), 5);
+        const uint32_t groups = compiler_->info->props.supports_double_threadsize ? 4u : 2u;
+        nir_def *res = nullptr;
+        for (uint32_t g = 0; g < groups; ++g) {
+            nir_def *mine = nir_ieq_imm(&b_, group, g);
+            nir_def *r = wave_op(nir_bcsel(&b_, mine, c, identity));
+            res = res ? nir_bcsel(&b_, mine, r, res) : r;
+        }
+        return res;
+    }
+
+    // 32-bit ballot of the caller's virtual SIMD-group.
+    nir_def *simd32_ballot(nir_def *cond) {
+        nir_def *wave = _nir_build_ballot(&b_, 4, 32, cond);
+        return nir_vector_extract(&b_, wave, nir_ushr_imm(&b_, nir_load_subgroup_invocation(&b_), 5));
+    }
+
+    nir_def *simd32_first_lane() {
+        return nir_find_lsb(&b_, simd32_ballot(nir_imm_true(&b_)));
+    }
+
+    nir_def *simd32_vote_all(nir_def *cond) {
+        return simd32() ? nir_ieq_imm(&b_, simd32_ballot(nir_inot(&b_, cond)), 0) : _nir_build_vote_all(&b_, 1, cond);
+    }
+
     void scan_entry_uses_sgm(const AirFunction &entry_fn) {
         if (!cur_mod_) return;
         std::vector<const AirFunction *> work{&entry_fn};
@@ -3799,27 +3848,27 @@ private:
             case AirArgKind::ThreadIndexInSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
+                    simd32() ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
                                    : nir_load_subgroup_invocation(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupIndexInThreadgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
+                    simd32() ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
                                    : nir_load_subgroup_id(&b_),
                     tid);
                 break;
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_imm_int(&b_, 32)
+                    simd32() ? nir_imm_int(&b_, 32)
                                    : nir_load_subgroup_size(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
-                if (func_uses_sgm_) {
+                if (simd32()) {
                     nir_def *wgs = nir_load_workgroup_size(&b_);
                     nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
                                             nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
@@ -7751,7 +7800,7 @@ private:
             decode_air_barrier_args(is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, modes, sem, mscope);
             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
             if (modes != 0 && sem != 0 && mscope > SCOPE_INVOCATION) {
-                idx.memory_scope = (is_simd && func_uses_sgm_ && mscope < SCOPE_WORKGROUP)
+                idx.memory_scope = (is_simd && simd32() && mscope < SCOPE_WORKGROUP)
                                        ? SCOPE_WORKGROUP
                                        : mscope;
                 idx.memory_semantics = sem;
@@ -8762,10 +8811,6 @@ private:
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const bool is_quad = starts_with(op, "air.quad_");
-            if (!is_quad && func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             const bool is_fp = contains(op, "f32") || contains(op, "f16");
             const bool is_s = contains(op, ".s.");
             nir_op rop = nir_op_iadd;
@@ -8779,7 +8824,10 @@ private:
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
             ridx.cluster_size = is_quad ? 4u : 0u;
-            out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
+            auto reduce = [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); };
+            out.ssa = apply_per_comp(v, [&](nir_def *c) {
+                return (!is_quad && simd32()) ? simd32_masked(rop, c, reduce) : reduce(c);
+            });
             return true;
         }
         // 2. Subgroup prefix scans: simd_prefix_{inclusive,exclusive}_{sum,product}
@@ -8787,10 +8835,6 @@ private:
              starts_with(op, "air.simd_prefix_exclusive_sum.") ||
              starts_with(op, "air.simd_prefix_inclusive_product.") ||
              starts_with(op, "air.simd_prefix_exclusive_product.")) && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const bool is_inc = contains(op, "_inclusive_");
@@ -8801,11 +8845,13 @@ private:
             if (is_inc) {
                 struct _nir_inclusive_scan_indices sidx{};
                 sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
+                auto scan = [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); };
+                out.ssa = apply_per_comp(v, [&](nir_def *c) { return simd32() ? simd32_masked(rop, c, scan) : scan(c); });
             } else {
                 struct _nir_exclusive_scan_indices sidx{};
                 sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
+                auto scan = [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); };
+                out.ssa = apply_per_comp(v, [&](nir_def *c) { return simd32() ? simd32_masked(rop, c, scan) : scan(c); });
             }
             return true;
         }
@@ -8817,14 +8863,14 @@ private:
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            if (func_uses_sgm_) lane = sgm_mask_lane(lane);
+            if (simd32()) lane = sgm_mask_lane(lane);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *delta = as_u32(a1());
-            if (func_uses_sgm_) {
+            if (simd32()) {
                 nir_def *hw = nir_load_subgroup_invocation(&b_);
                 nir_def *tgt = sgm_mask_lane(nir_iadd(&b_, nir_iand_imm(&b_, hw, 31), delta));
                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
@@ -8836,7 +8882,7 @@ private:
         if (starts_with(op, "air.simd_shuffle_up.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *delta = as_u32(a1());
-            if (func_uses_sgm_) {
+            if (simd32()) {
                 nir_def *hw = nir_load_subgroup_invocation(&b_);
                 nir_def *tgt = sgm_mask_lane(nir_isub(&b_, nir_iand_imm(&b_, hw, 31), delta));
                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
@@ -8848,7 +8894,7 @@ private:
         if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *mask = as_u32(a1());
-            if (func_uses_sgm_) mask = nir_iand_imm(&b_, mask, 31);
+            if (simd32()) mask = nir_iand_imm(&b_, mask, 31);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
         }
@@ -8859,7 +8905,7 @@ private:
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *d = as_u32(a1());
             nir_def *target = nullptr;
-            if (func_uses_sgm_) {
+            if (simd32()) {
                 nir_def *sg = nir_iand_imm(&b_, inv, 31);
                 target = sgm_mask_lane(is_down ? nir_iadd(&b_, sg, d) : nir_isub(&b_, sg, d));
             } else {
@@ -8872,7 +8918,7 @@ private:
         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            if (func_uses_sgm_) {
+            if (simd32()) {
                 nir_def *tgt = sgm_mask_lane(lane);
                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
             } else {
@@ -8881,65 +8927,48 @@ private:
             return true;
         }
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
+            if (simd32()) {
+                nir_def *first = sgm_mask_lane(simd32_first_lane());
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, first); });
+            } else {
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
+            }
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
         if (op == "air.simd_all" && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
+            out.ssa = simd32_vote_all(cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
+            out.ssa = simd32() ? nir_ine_imm(&b_, simd32_ballot(cond), 0) : _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, cond);
+            out.ssa = simd32() ? nir_u2uN(&b_, simd32_ballot(cond), dbs) : _nir_build_ballot(&b_, 1, dbs, cond);
             return true;
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+            out.ssa = simd32() ? nir_u2uN(&b_, simd32_ballot(nir_imm_true(&b_)), dbs)
+                               : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
             return true;
         }
         if (op == "air.simd_is_first") {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
-            out.ssa = _nir_build_elect(&b_, 1);
+            out.ssa = simd32() ? nir_ieq(&b_, nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31), simd32_first_lane())
+                               : _nir_build_elect(&b_, 1);
             return true;
         }
         if (op == "air.simd_is_helper_thread") {
@@ -8952,22 +8981,20 @@ private:
             return true;
         }
         if (starts_with(op, "air.is_uniform.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
+            nir_def *first_lane = simd32() ? sgm_mask_lane(simd32_first_lane()) : nullptr;
             nir_def *v = a0();
             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
             nir_def *all_eq = nullptr;
             for (unsigned ci = 0; ci < nc; ++ci) {
                 nir_def *c = nir_channel(&b_, v, ci);
                 if (c->bit_size == 1) c = nir_b2i32(&b_, c);
-                nir_def *first = _nir_build_read_first_invocation(&b_, c);
+                nir_def *first = first_lane ? _nir_build_shuffle(&b_, c, first_lane)
+                                            : _nir_build_read_first_invocation(&b_, c);
                 nir_def *eq = nir_ieq(&b_, c, first);
                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
             }
-            nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
+            nir_def *voted = simd32_vote_all(all_eq ? all_eq : nir_imm_true(&b_));
             uint32_t dnc = 1, dbs = 1; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
@@ -8976,7 +9003,7 @@ private:
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
             out.ssa = cast_sysval_to_type(
-                func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
+                simd32() ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
                 inst.type_id);
             return true;
         }

@@ -5408,6 +5408,63 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
     return true;
 }
 
+// Compute kernels see 32-lane SIMD-groups on every chip (MPS hardcodes 32): reductions run once per virtual
+// SIMD-group of the wave, votes and first-lane tests stay inside it, and the reflection reports it.
+bool test_compute_simd32_subgroups(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+    const uint32_t fidx = mb.add_func("simd32_cs", mb.t_fn(tv, {tp_i32, ti32, ti32}), false);
+    const uint32_t f_sum = mb.add_func("air.simd_sum.u.i32", mb.t_fn(ti32, {ti32}), true);
+    const uint32_t f_first = mb.add_func("air.simd_is_first", mb.t_fn(ti1, {}), true);
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst sum{}; sum.kind = InstKind::Call; sum.type_id = ti32;
+    sum.callee_val_id = mb.mod.functions[f_sum].value_id; sum.operands = {args[1]};
+    const uint32_t vs = mb.emit(fidx, 0, sum);
+    AirInst first{}; first.kind = InstKind::Call; first.type_id = ti1;
+    first.callee_val_id = mb.mod.functions[f_first].value_id;
+    const uint32_t vf = mb.emit(fidx, 0, first);
+    AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {vf}; // zext
+    const uint32_t vz = mb.emit(fidx, 0, z);
+    AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = ti32; a0.operands = {vs, vz};
+    const uint32_t s0 = mb.emit(fidx, 0, a0);
+    AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = ti32; a1.operands = {s0, args[2]};
+    const uint32_t s1 = mb.emit(fidx, 0, a1);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], s1};
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "simd32_cs";
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 4),
+        make_sys_arg(1, AirArgKind::ThreadIndexInSimdgroup),
+        make_sys_arg(2, AirArgKind::SimdgroupIndexInThreadgroup),
+    };
+    LoweringOptions opts;
+    opts.capture_nir = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    size_t reduces = 0;
+    for (size_t at = res.nir_text.find("@reduce"); at != std::string::npos; at = res.nir_text.find("@reduce", at + 1))
+        ++reduces;
+    const bool flags_ok = (res.reflection.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) &&
+                          (res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !flags_ok || reduces < 2 ||
+        res.nir_text.find("@elect") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] compute simd32: st=%d flags=0x%x reduces=%zu err=%s\n", res.status,
+                     res.reflection.flags, reduces, res.error_detail.c_str());
+        if (std::getenv("NM_AIR_TEST_VERBOSE")) std::fprintf(stderr, "%s\n", res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] compute subgroup ops use virtual 32-lane SIMD-groups (%zu reduces)\n", reduces);
+    return true;
+}
 // 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection
 bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
     auto run_case = [&](const std::string &asm_str, const std::string &constr_str,
@@ -8125,6 +8182,7 @@ int main() {
     if (!test_air_mad_intrinsics(ir3)) ++failures;
     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
+    if (!test_compute_simd32_subgroups(ir3)) ++failures;
     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
     if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
