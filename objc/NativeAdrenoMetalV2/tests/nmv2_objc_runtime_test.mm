@@ -5508,6 +5508,10 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
                                                                                          mipmapped:NO];
             yDesc.usage = MTLTextureUsageShaderRead;
             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
         }
         MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                        width:yw
