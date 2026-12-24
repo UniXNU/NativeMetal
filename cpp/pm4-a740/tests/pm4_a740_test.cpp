@@ -208,6 +208,44 @@ void test_standalone_scanout() {
     }
 }
 
+// Adreno 830 (A8XX register layout) and unknown chips must be refused, never emitted with A7XX
+// register offsets; Adreno 740/750 keep emitting the same batch.
+void test_unsupported_chip_rejected() {
+    constexpr uint64_t gen = 1, base = 0x100100000ull;
+    auto surface = make_res(1, NM_RES_EXTERNAL_IOSURFACE, base, 3026944, gen,
+                            NM_FMT_BGRA8_UNORM, 1024, 724, 4096, NM_LAYOUT_LINEAR);
+    surface.visibility.capability_flags = NM_VIS_SCANOUT_COMPATIBLE;
+    NmCommandRecord present{};
+    present.opcode = NM_CMD_PRESENT_SCANOUT;
+    present.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    present.resource_count = 1;
+    present.inline_args[0] = base;
+    present.inline_args[1] = 1024;
+    present.inline_args[2] = 724;
+    present.inline_args[3] = 4096;
+    present.inline_args[4] = NM_FMT_BGRA8_UNORM;
+    const auto blob = build_batch(gen, {present}, {surface}, {{0, 0, 0, base, 1, 0}}, {}, {});
+    // Bring-up builds (NM_PM4_ENABLE_A8XX) emit Adreno 830; everywhere else it is refused.
+    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_ADRENO830_CHIP_ID,
+                                UINT32_C(0x12345678), UINT32_C(0)}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        nm::pm4::SegmentedBatch output;
+        assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(output.words.empty() && output.segments.empty());
+    }
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        nm::pm4::SegmentedBatch output;
+        assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) == NM_EMIT_OK);
+        assert(!output.words.empty());
+    }
+    std::printf("PASS: %s chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n",
+                NM_PM4_ENABLE_A8XX ? "unknown" : "A830/unknown");
+}
+
 void test_compute_and_blit_full_rd(const char *rd_out_path) {
     const uint64_t as_gen = 1;
     std::vector<NmResourceDescriptor> ress = {
@@ -935,6 +973,31 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     pso.vs_out_reg[0] = 0x00000F00u;
     pso.vs_vpc_dst[0] = 0x00000004u;
     auto [pso_off, pso_sz] = push_pod(pso);
+
+    // ir3_shader_branchstack_hw() is align(MIN2(branchstack, max_branchstack = 64), 2) and BRANCHSTACK
+    // is a 7-bit field: a shader at the divergence cap reports exactly 64 and must be accepted (macOS
+    // WindowServer has such a fragment shader); anything above is not an ir3 value.
+    {
+        std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
+        for (const uint32_t chip : chips) {
+            for (const uint32_t bs : {64u, 65u}) {
+                for (const bool fs : {false, true}) {
+                    nm::pm4::IbLimits lim{8192, 64, 128, 16};
+                    lim.chip_id = chip;
+                    nm::pm4::IbWriter bw(lim);
+                    assert(bw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+                    NmRenderPipelinePayload p = pso;
+                    (fs ? p.fs_branchstack : p.vs_branchstack) = bs;
+                    const NmEmitStatus bst = nm::pm4::emit_render_pipeline_state(bw, p);
+                    if ((bst == NM_EMIT_OK) != (bs == 64u)) {
+                        std::fprintf(stderr, "branchstack chip=0x%x %s=%u: status %d\n", chip, fs ? "fs" : "vs", bs,
+                                     static_cast<int>(bst));
+                        assert(false);
+                    }
+                }
+            }
+        }
+    }
 
     NmViewportScissorPayload vp{};
     vp.origin_x = 0.0f;
@@ -16029,6 +16092,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 int main(int argc, char **argv) {
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+    test_unsupported_chip_rejected();
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;

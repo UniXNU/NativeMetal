@@ -95,6 +95,11 @@ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 constexpr uint32_t NM_CS_REFLECT_USES_SUBGROUPS = 1u << 9;
 constexpr uint32_t NM_CS_REFLECT_WRITES_3D_IMG  = 1u << 10;
 
+// Largest SP_*_CNTL_0.BRANCHSTACK value ir3 emits: ir3_shader_branchstack_hw() is
+// align(MIN2(branchstack, compiler->max_branchstack = 64), 2), so 64 is valid (the field is 7 bits).
+// A shader whose divergence depth reaches the cap reports exactly 64.
+constexpr uint32_t NM_MAX_BRANCHSTACK_HW = 64u;
+
 struct PersistentComputeState {
     bool valid = false;
     uint64_t shader_va = 0;
@@ -684,6 +689,8 @@ public:
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    // Adreno 830: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
+    [[nodiscard]] bool is_a8xx() const { return limits_.chip_id == NM_ADRENO830_CHIP_ID; }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
@@ -728,6 +735,14 @@ private:
                                     uint32_t new_relocs, uint32_t segment_kind_flag,
                                     uint32_t extra_ib2_dwords);
     NmEmitStatus open_segment(bool is_continuation);
+    // Per-register-layout bodies of the public methods of the same name (ib_writer.cpp); the
+    // non-template methods pick the instantiation with NM_CHIP_DISPATCH.
+    template <chip CHIP> NmEmitStatus open_segment_for(bool is_continuation);
+    template <chip CHIP> NmEmitStatus ensure_a740_3d_static_init_for();
+    template <chip CHIP> NmEmitStatus emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_threads);
+    template <chip CHIP> NmEmitStatus emit_compute_pipeline_state_for(const PersistentComputeState &state);
+    template <chip CHIP>
+    NmEmitStatus sync_compute_threadsize_for(bool thread128, uint32_t wg_tile_height, int wg_rast_z_first);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
     NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
         size_t cap = batch_.words.capacity();

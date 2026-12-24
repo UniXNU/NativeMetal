@@ -24,6 +24,26 @@ using namespace nm::air;
 
 namespace {
 
+// Chip every test compiles / keys for, chosen once in main() from NM_AIR_TEST_CHIP=740|750|830.
+// Default 740: the expected ISA/disasm patterns below were written against Adreno 740.
+uint32_t g_test_chip = NM_AIR_CHIP_ADRENO_740;
+
+bool select_test_chip() {
+    const char *e = std::getenv("NM_AIR_TEST_CHIP");
+    if (e == nullptr || e[0] == '\0' || std::strcmp(e, "740") == 0) {
+        g_test_chip = NM_AIR_CHIP_ADRENO_740;
+    } else if (std::strcmp(e, "750") == 0) {
+        g_test_chip = NM_AIR_CHIP_ADRENO_750;
+    } else if (std::strcmp(e, "830") == 0) {
+        g_test_chip = NM_AIR_CHIP_ADRENO_830;
+    } else {
+        std::fprintf(stderr, "NM_AIR_TEST_CHIP must be 740, 750 or 830 (got '%s')\n", e);
+        return false;
+    }
+    std::printf("test_air_v6_unit: chip 0x%08x\n", g_test_chip);
+    return true;
+}
+
 struct ModBuilder {
     AirModule mod;
 
@@ -271,7 +291,7 @@ bool test_b1_p0_2_shared_atomic_base(struct ir3_compiler *ir3) {
     LoweringOptions opts;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.reflection.shared_size_bytes < 512u) {
         std::fprintf(stderr, "[FAIL] B1-P0.2 tg2_atomic_cs: st=%d shared=%u err=%s\n",
                      res.status, res.reflection.shared_size_bytes, res.error_detail.c_str());
@@ -359,7 +379,7 @@ bool test_b1_p0_3_select_ptr_and_null(struct ir3_compiler *ir3) {
         make_sys_arg(3, AirArgKind::ThreadPosInGrid),
     };
     LoweringOptions opts;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] B1-P0.3 sel_ptr_null_cs: st=%d err=%s\n", res.status, res.error_detail.c_str());
         return false;
@@ -456,7 +476,7 @@ bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
 
     LoweringOptions opts;
     opts.capture_nir = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] B1-P0.4 tex3way_phi_fs: st=%d err=%s\n", res.status, res.error_detail.c_str());
         return false;
@@ -531,7 +551,7 @@ bool test_b1_p0_5_multi_exit_helper_ptr(struct ir3_compiler *ir3) {
         make_sys_arg(3, AirArgKind::ThreadPosInGrid),
     };
     LoweringOptions opts;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || res.meta.bindings.size() < 3u) {
         std::fprintf(stderr, "[FAIL] B1-P0.5 helper_ptr_ret_cs: st=%d binds=%zu err=%s\n",
                      res.status, res.meta.bindings.size(), res.error_detail.c_str());
@@ -628,7 +648,7 @@ bool test_b1_p0_6_nested_struct_array_phi(struct ir3_compiler *ir3) {
         make_sys_arg(1, AirArgKind::ThreadPosInGrid),
     };
     LoweringOptions opts;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] B1-P0.6 nested_agg_phi_cs: st=%d err=%s\n", res.status, res.error_detail.c_str());
         return false;
@@ -679,7 +699,7 @@ bool test_b1_p0_7_narrow_fb_fetch(struct ir3_compiler *ir3) {
         ep.outputs = {out0};
 
         LoweringOptions opts;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || res.meta.fb_fetch_mask != 1u) {
             std::fprintf(stderr, "[FAIL] B1-P0.7 %s: st=%d fb_mask=0x%x err=%s\n",
                          fname.c_str(), res.status, res.meta.fb_fetch_mask, res.error_detail.c_str());
@@ -813,7 +833,7 @@ bool test_b1_p0_8_irreducible_scc(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_nir = true;
-        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        out_res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     };
 
     LoweringResult r0, r1, r2;
@@ -900,7 +920,7 @@ bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3) {
         make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
     };
     LoweringOptions opts;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.reflection.cs_wgid_constid != 0xFCu) {
         std::fprintf(stderr, "[FAIL] B2-P0.2 cs_dp_no_wgid: st=%d wgid=0x%x (expected 0xfc) err=%s\n",
                      res.status, res.reflection.cs_wgid_constid, res.error_detail.c_str());
@@ -941,7 +961,7 @@ bool test_p2_unknown_atomic_reject(struct ir3_compiler *ir3) {
         make_sys_arg(1, AirArgKind::ThreadPosInGrid),
     };
     LoweringOptions opts;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
         std::fprintf(stderr, "[FAIL] P2 unknown atomic op was not rejected as UNSUPPORTED_INTRINSIC (st=%d)\n", res.status);
         return false;
@@ -991,7 +1011,7 @@ bool test_v8_half_vs_io_and_flat_fs(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.allow_fp16 = true;
         opts.capture_disasm = true;
-        vs_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        vs_res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (vs_res.status != NM_AIR_OK || vs_res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] v8 half4_io_vs compile failed: st=%d err=%s\n",
                          vs_res.status, vs_res.error_detail.c_str());
@@ -1044,7 +1064,7 @@ bool test_v8_half_vs_io_and_flat_fs(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.allow_fp16 = true;
         opts.capture_disasm = true;
-        fs_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        fs_res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (fs_res.status != NM_AIR_OK || fs_res.disasm_text.find("flat.b") == std::string::npos ||
             fs_res.disasm_text.find("cov.f32f16") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] v8 flat_half4_fs expected flat.b + cov.f32f16 (st=%d err=%s)\n%s\n",
@@ -1217,7 +1237,7 @@ bool test_v8_sample_lod_bias_and_inline_smp_dedup(struct ir3_compiler *ir3) {
     lt.entry_name = "linked_helper_bias";
     opts.linked_functions["linked_helper_bias"] = lt;
 
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK ||
         res.disasm_text.find("saml") == std::string::npos ||
         res.disasm_text.find("samb") == std::string::npos ||
@@ -1288,7 +1308,7 @@ bool test_v8_branch_local_ptr_and_cond_ctor_fc(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t stib_n = 0, p = 0;
         while ((p = res.disasm_text.find("stib", p)) != std::string::npos) { ++stib_n; p += 4; }
         if (res.status != NM_AIR_OK || stib_n < 2u) {
@@ -1396,7 +1416,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        out_res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         return out_res.status == NM_AIR_OK &&
                out_res.disasm_text.find("ldib.b.typed.1d") == std::string::npos &&
                out_res.disasm_text.find("stib.b.typed.1d") == std::string::npos;
@@ -1521,7 +1541,7 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.capture_nir = true;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] v10 const-buf #1a entry args compile failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -1626,7 +1646,7 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_nir = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] v10 const-buf #1b argbuf compile failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -1760,7 +1780,7 @@ bool test_v10_median3_intrinsics(struct ir3_compiler *ir3) {
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
         res.nir_text.find("fmin") == std::string::npos ||
         res.nir_text.find("fmax") == std::string::npos ||
@@ -1846,7 +1866,7 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 3u) {
@@ -1920,7 +1940,7 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 2u) {
@@ -1958,7 +1978,7 @@ bool test_v10_local_alloca_dyn_ptr_load_and_store(struct ir3_compiler *ir3) {
         ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
         ep.inputs = {make_buf_arg(0, 0, 1)};
         LoweringOptions opts;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK) {
             std::fprintf(stderr, "[FAIL] v10 alloca-ptr #3c expected a constant-null load to lower to zero, got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -2045,7 +2065,7 @@ bool test_v10_ptr_prepass_extensions(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 3u) {
@@ -2138,7 +2158,7 @@ bool test_v10_ptr_prepass_extensions(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         // Argbuf at buffer(1), field id(1) -> desc_slot = 256 + 1*32 + 1 = 289 (0x121)
@@ -2219,7 +2239,7 @@ bool test_v10_ptr_prepass_extensions(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 3u) {
@@ -2265,7 +2285,7 @@ bool test_get_num_samples(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.raster_sample_count = sc;
         opts.capture_nir = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         const std::string needle = "load_const (" + std::to_string(sc);
         const std::string hex_needle = "0x" + std::to_string(sc) + ")";
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
@@ -2309,7 +2329,7 @@ bool compile_cabi_expect(NmAirCompiler *comp, const NmAirCompileRequest &req, Nm
 bool test_sibling_mtlb_visible_functions() {
     using namespace nm_test_fixture;
     NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+    if (nm_air_compiler_create(g_test_chip, &comp) != NM_AIR_OK || !comp) {
         std::fprintf(stderr, "[FAIL] sibling-mtlb nm_air_compiler_create failed\n");
         return false;
     }
@@ -2388,7 +2408,7 @@ bool test_sibling_mtlb_visible_functions() {
             r.metallib_size = m.size();
             r.linked_functions = lf;
             r.linked_function_count = lf ? 1u : 0u;
-            return nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r, &k) == NM_AIR_OK;
+            return nm_air_cache_compute_key(g_test_chip, &r, &k) == NM_AIR_OK;
         };
         NmAirLinkedFunction ov{};
         ov.symbol_name = "ColorConvert_f32";
@@ -2460,7 +2480,7 @@ bool test_linked_fn_itanium_and_specialized_names() {
 
     using namespace nm_test_fixture;
     NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+    if (nm_air_compiler_create(g_test_chip, &comp) != NM_AIR_OK || !comp) {
         std::fprintf(stderr, "[FAIL] itanium nm_air_compiler_create failed\n");
         return false;
     }
@@ -2686,7 +2706,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
             fb.size = 1;
             fb.data[0] = 0;
             opts.func_constants[0u] = fb;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
                 std::fprintf(stderr, "[FAIL] sccp #1a cyclic FC=false dead ColorConvert_f32 failed: st=%d err=%s\n",
                              res.status, res.error_detail.c_str());
@@ -2702,7 +2722,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
             fb.size = 1;
             fb.data[0] = 1;
             opts.func_constants[0u] = fb;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             if (res.status != NM_AIR_ERR_MISSING_LINKED_FUNCTION ||
                 res.error_detail.find("ColorConvert_f32.MTL_VISIBLE_FN_REF") == std::string::npos ||
                 res.error_detail.find("fc_n=1") == std::string::npos ||
@@ -2799,7 +2819,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
             fb.size = 1;
             fb.data[0] = 0;
             opts.func_constants[1u] = fb;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
                 res.nir_text.find("loop {") != std::string::npos) {
                 std::fprintf(stderr, "[FAIL] sccp #2a dead loop inside FC=false failed or kept loop: st=%d err=%s\n",
@@ -2815,7 +2835,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
             fb.size = 1;
             fb.data[0] = 1;
             opts.func_constants[1u] = fb;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             if (res.status != NM_AIR_ERR_MISSING_LINKED_FUNCTION ||
                 res.error_detail.find("is_dag=0") == std::string::npos ||
                 res.error_detail.find("live_bbs=3/3") == std::string::npos) {
@@ -2916,7 +2936,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
         fb.size = 1;
         fb.data[0] = 0;
         opts.func_constants[0u] = fb;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] sccp #3 inlined cyclic helper FC=false failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -3009,7 +3029,7 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
             fb.size = 1;
             fb.data[0] = fc_on;
             opts.func_constants[0u] = fb;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             const NmAirStatus want = fc_on ? NM_AIR_ERR_MISSING_LINKED_FUNCTION : NM_AIR_OK;
             if (res.status != want || (want == NM_AIR_OK && res.ir3_bytes.empty())) {
                 std::fprintf(stderr, "[FAIL] sccp #4 loop-carried FC phi (fc=%u): st=%d (want %d) err=%s\n",
@@ -3046,7 +3066,7 @@ bool test_fc_harvest_log() {
     }
 
     NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+    if (nm_air_compiler_create(g_test_chip, &comp) != NM_AIR_OK || !comp) {
         std::fprintf(stderr, "[FAIL] fc-harvest nm_air_compiler_create failed\n");
         return false;
     }
@@ -3229,7 +3249,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         uint32_t tex_binds = 0;
         for (const auto &b : res.meta.bindings) {
             if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot >= 32u && b.desc_slot <= 34u) ++tex_binds;
@@ -3331,7 +3351,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] res-array #b by-value texture array + i64 handle copy: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -3419,7 +3439,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
@@ -3496,7 +3516,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 2u) {
@@ -3593,7 +3613,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.disasm_text.find("sam") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] res-array #e LocalAlloca->LocalAlloca memcpy: st=%d err=%s\n%s\n",
                          res.status, res.error_detail.c_str(), res.disasm_text.c_str());
@@ -3646,7 +3666,7 @@ bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
     ep.outputs = {o0};
     LoweringOptions opts;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     uint32_t tex_binds = 0;
     for (const auto &b : res.meta.bindings) {
         if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == 32u) ++tex_binds;
@@ -3714,7 +3734,7 @@ bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.capture_disasm = true;
         opts.capture_nir = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK ||
             res.disasm_text.find("shps") == std::string::npos ||
             res.disasm_text.find("stc.") == std::string::npos ||
@@ -3760,7 +3780,7 @@ bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK ||
             res.disasm_text.find("isam.v") == std::string::npos ||
             res.disasm_text.find("ldib") != std::string::npos) {
@@ -3814,7 +3834,7 @@ bool test_readonly_ssbo_can_reorder(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK ||
             res.disasm_text.find("ldib") == std::string::npos ||
             res.disasm_text.find("isam.v") == std::string::npos) {
@@ -4100,7 +4120,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
         opts.allow_fp16 = true;
         opts.bindless = true;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.disasm_text.empty() ||
             std::strstr(res.disasm_text.c_str(), "a0.x") != nullptr ||
             res.reflection.max_waves == 0u) {
@@ -4174,7 +4194,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
         opts.allow_fp16 = true;
         opts.bindless = true;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.disasm_text.empty() ||
             std::strstr(res.disasm_text.c_str(), "a0.x") != nullptr) {
             std::fprintf(stderr, "[FAIL] v19 #2 dynamic local array: st=%d err=%s\n%s\n",
@@ -4232,7 +4252,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
         opts.allow_fp16 = true;
         opts.bindless = true;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK ||
             (res.reflection.flags & NM_AIR_REFL_CS_HAS_BARRIER) == 0u ||
             res.reflection.max_waves == 0u) {
@@ -4317,7 +4337,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         ep_ok.reqd_workgroup_size[0] = 64; ep_ok.reqd_workgroup_size[1] = 1; ep_ok.reqd_workgroup_size[2] = 1;
         ep_ok.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
         LoweringOptions opts{};
-        LoweringResult rok = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_ok, opts);
+        LoweringResult rok = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep_ok, opts);
         if (rok.status != NM_AIR_OK) {
             std::fprintf(stderr, "[FAIL] r3 bf16 unused sibling blocked clean fp32 kernel: st=%d err=%s\n",
                          rok.status, rok.error_detail.c_str());
@@ -4329,7 +4349,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         ep_bad.func_name = "bf16_constvec_fpext_cs";
         // With NM_AIR_ENABLE_BF16=0 kill-switch, BF16 ConstDataSeq -> fpext must fail closed.
         setenv("NM_AIR_ENABLE_BF16", "0", 1);
-        LoweringResult rbad = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_bad, opts);
+        LoweringResult rbad = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep_bad, opts);
         unsetenv("NM_AIR_ENABLE_BF16");
         if (rbad.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
             std::fprintf(stderr, "[FAIL] r3 bf16 ConstDataSeq->fpext (BF16=0) did not fail closed: st=%d err=%s\n",
@@ -4337,7 +4357,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
             return false;
         }
         // With software BF16 lowering enabled (default), ConstDataSeq -> fpext lowers cleanly.
-        LoweringResult rok_bf16 = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_bad, opts);
+        LoweringResult rok_bf16 = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep_bad, opts);
         if (rok_bf16.status != NM_AIR_OK || rok_bf16.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] r3 bf16 software lowering failed: st=%d err=%s\n",
                          rok_bf16.status, rok_bf16.error_detail.c_str());
@@ -4374,7 +4394,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
             ep_intr.func_val_id = mb_intr.mod.functions[k_f].value_id;
             ep_intr.func_name = "bf16_unsup_sin_cs";
             ep_intr.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
-            LoweringResult r_intr = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb_intr.mod, ep_intr, opts);
+            LoweringResult r_intr = compile_air_entry_to_ir3(ir3, g_test_chip, mb_intr.mod, ep_intr, opts);
             if (r_intr.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
                 std::fprintf(stderr, "[FAIL] r3 bf16 unsupported intrinsic did not fail closed: st=%d err=%s\n",
                              r_intr.status, r_intr.error_detail.c_str());
@@ -4417,7 +4437,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
         ep.inputs = {tg_arg, make_buf_arg(1, 0, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
         LoweringOptions opts{};
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.reflection.shared_size_bytes != 0u) {
             std::fprintf(stderr, "[FAIL] r3 single dyn [[threadgroup(0)]] expected shared_size=0, got st=%d shared=%u err=%s\n",
                          res.status, res.reflection.shared_size_bytes, res.error_detail.c_str());
@@ -4466,7 +4486,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         ep.outputs = {o0};
 
         LoweringOptions opts{};
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK) {
             std::fprintf(stderr, "[FAIL] r5_primid_fs compile failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -4521,7 +4541,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         ep.outputs = {o0};
 
         LoweringOptions opts{};
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.reflection.fs_primid_loc == 0xFFu ||
             res.reflection.fs_primid_loc < 4u) {
             std::fprintf(stderr, "[FAIL] r5_smooth_plus_primid_fs st=%d primid_loc=%u err=%s\n",
@@ -4561,7 +4581,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
 
         LoweringOptions opts{};
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
             std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -4584,7 +4604,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         orig.ir3_byte_count = sizeof(dummy_ir3);
         orig.reflection.binary_bytes = sizeof(dummy_ir3);
         orig.reflection.stage = NM_AIR_STAGE_FRAGMENT;
-        orig.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
+        orig.reflection.chip_id = g_test_chip;
         orig.reflection.fs_primid_loc = 4u;
         orig.reflection.fs_viewid_loc = 0xFFu;
         orig.reflection.constlen_vec4s = 1u;
@@ -4635,7 +4655,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
 
         // 1. HIT via allow_mmap=0 (index-only + pread)
         NmAirCompiledShader loaded{};
-        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &key, 0, &loaded) != NM_AIR_CACHE_HIT) {
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), g_test_chip, &key, 0, &loaded) != NM_AIR_CACHE_HIT) {
             std::fprintf(stderr, "[FAIL] r5 pack pread HIT failed\n");
             return false;
         }
@@ -4655,7 +4675,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
             std::snprintf(miss_key.hex + i * 2, 3, "%02x", miss_key.bytes[i]);
         }
         miss_key.hex[NM_AIR_CACHE_KEY_HEX_LEN - 1] = '\0';
-        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &miss_key, 0, &loaded) != NM_AIR_CACHE_MISS) {
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), g_test_chip, &miss_key, 0, &loaded) != NM_AIR_CACHE_MISS) {
             std::fprintf(stderr, "[FAIL] r5 pack pread MISS check failed\n");
             return false;
         }
@@ -4665,7 +4685,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
             std::fprintf(stderr, "[FAIL] r5 pack truncate failed\n");
             return false;
         }
-        if (nm_air_cache_load_pack_ex(pack_path.c_str(), NM_AIR_CHIP_ADRENO_740, &key, 0, &loaded) != NM_AIR_CACHE_ERR_CORRUPT) {
+        if (nm_air_cache_load_pack_ex(pack_path.c_str(), g_test_chip, &key, 0, &loaded) != NM_AIR_CACHE_ERR_CORRUPT) {
             std::fprintf(stderr, "[FAIL] r5 pack truncated pread expected CORRUPT\n");
             return false;
         }
@@ -4740,7 +4760,7 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
     opts.tier2_argbuf = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] v21 tier2 argbuf compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -4825,7 +4845,7 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] v22 fp16 derivatives compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -5030,7 +5050,7 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_air_mad_intrinsics failed st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -5165,7 +5185,7 @@ bool test_v23_abs_diff_signed_and_unsigned_all_widths(struct ir3_compiler *ir3) 
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
         res.nir_text.find("umax") == std::string::npos ||
         res.nir_text.find("umin") == std::string::npos ||
@@ -5285,7 +5305,7 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
 
         LoweringOptions opts;
         opts.capture_nir = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, mb.mod.entries[0], opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, mb.mod.entries[0], opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
             !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ||
             !(res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR)) {
@@ -5322,7 +5342,7 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
             make_sys_arg(2, AirArgKind::QuadgroupsPerThreadgroup),
         };
         LoweringOptions opts;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
             !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ||
             !(res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR)) {
@@ -5386,7 +5406,7 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
         ep.outputs = {out0};
 
         LoweringOptions opts;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
             !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)) {
             std::fprintf(stderr, "[FAIL] v23 quad fragment compile failed: st=%d flags=0x%x err=%s\n",
@@ -5396,7 +5416,7 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
 
         // Compute-only QuadgroupIndexInThreadgroup in FS must fail cleanly with NM_AIR_ERR_UNSUPPORTED_STAGE.
         ep.inputs[1] = make_sys_arg(1, AirArgKind::QuadgroupIndexInThreadgroup);
-        LoweringResult bad = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult bad = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (bad.status != NM_AIR_ERR_UNSUPPORTED_STAGE) {
             std::fprintf(stderr, "[FAIL] v23 expected NM_AIR_ERR_UNSUPPORTED_STAGE for FS QuadgroupIndexInThreadgroup, got %d\n",
                          bad.status);
@@ -5491,7 +5511,7 @@ bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
         ep.outputs = {o0};
 
         LoweringOptions opts{};
-        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        return compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     };
 
     const LoweringResult ok_res = run_case("", "", false, false);
@@ -5886,7 +5906,7 @@ static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
 
     LoweringOptions opts{};
     opts.capture_nir = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] pr71 undef-phi-cycle compile failed: st=%d err=%s\n%s\n",
                      res.status, res.error_detail.c_str(), res.nir_text.c_str());
@@ -6018,22 +6038,22 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
     r_oob.ubo_spec_count = NM_AIR_MAX_UBO_DIV_SPECS + 1u;
 
     NmAirCacheKey ka{}, kb{}, kd{}, k_ign{};
-    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_a, &ka) != NM_AIR_OK ||
-        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_b, &kb) != NM_AIR_OK ||
+    if (nm_air_cache_compute_key(g_test_chip, &r_a, &ka) != NM_AIR_OK ||
+        nm_air_cache_compute_key(g_test_chip, &r_b, &kb) != NM_AIR_OK ||
         std::memcmp(ka.bytes, kb.bytes, sizeof(ka.bytes)) != 0) {
         std::fprintf(stderr, "[FAIL] ubo_spec cache key not order-invariant\n");
         return false;
     }
-    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_diff_val, &kd) != NM_AIR_OK ||
+    if (nm_air_cache_compute_key(g_test_chip, &r_diff_val, &kd) != NM_AIR_OK ||
         std::memcmp(ka.bytes, kd.bytes, sizeof(ka.bytes)) == 0) {
         std::fprintf(stderr, "[FAIL] ubo_spec cache key did not distinguish value\n");
         return false;
     }
-    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_dup, &k_ign) != NM_AIR_ERR_INVALID_ARGUMENT) {
+    if (nm_air_cache_compute_key(g_test_chip, &r_dup, &k_ign) != NM_AIR_ERR_INVALID_ARGUMENT) {
         std::fprintf(stderr, "[FAIL] cache key failed to reject duplicate ubo_spec (slot, offset)\n");
         return false;
     }
-    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_oob, &k_ign) != NM_AIR_ERR_INVALID_ARGUMENT) {
+    if (nm_air_cache_compute_key(g_test_chip, &r_oob, &k_ign) != NM_AIR_ERR_INVALID_ARGUMENT) {
         std::fprintf(stderr, "[FAIL] cache key failed to reject ubo_spec_count > MAX\n");
         return false;
     }
@@ -6050,7 +6070,7 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
     NmAirCompiledShader src{};
     src.ir3_bytes = fake_ir3;
     src.ir3_byte_count = sizeof(fake_ir3);
-    src.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
+    src.reflection.chip_id = g_test_chip;
     src.reflection.stage = NM_AIR_STAGE_COMPUTE;
     src.reflection.sizedwords = 8;
     src.reflection.binary_bytes = sizeof(fake_ir3);
@@ -6063,7 +6083,7 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
     NmAirCacheStatus st_store = nm_air_cache_store(dir, &ka, &src);
     NmAirCompiledShader loaded{};
     NmAirCacheStatus st_load = (st_store == NM_AIR_CACHE_STORED)
-        ? nm_air_cache_load(dir, NM_AIR_CHIP_ADRENO_740, &ka, &loaded)
+        ? nm_air_cache_load(dir, g_test_chip, &ka, &loaded)
         : st_store;
     // Cleanup temp cache file & directory
     {
@@ -6269,7 +6289,7 @@ static bool test_v24_opencl_constant_ptr_not_truncated(struct ir3_compiler *ir3)
 
     LoweringOptions opts;
     opts.allow_fp16 = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_v24 compile failed st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -6358,7 +6378,7 @@ static bool test_v25_global_addr_buffer_mask(struct ir3_compiler *ir3) {
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.global_addr_buffer_mask = 0x1u;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, mb.mod.entries[0], opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, mb.mod.entries[0], opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_v25 compile failed st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -6398,8 +6418,8 @@ static bool test_v25_global_addr_buffer_mask(struct ir3_compiler *ir3) {
     NmAirCompileRequest r1 = r0;
     r1.global_addr_buffer_mask = 0x20u;
     NmAirCacheKey k0{}, k1{};
-    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r0, &k0) != NM_AIR_OK ||
-        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r1, &k1) != NM_AIR_OK ||
+    if (nm_air_cache_compute_key(g_test_chip, &r0, &k0) != NM_AIR_OK ||
+        nm_air_cache_compute_key(g_test_chip, &r1, &k1) != NM_AIR_OK ||
         std::memcmp(k0.bytes, k1.bytes, sizeof(k0.bytes)) == 0) {
         std::fprintf(stderr, "[FAIL] test_v25 cache key did not distinguish global_addr_buffer_mask\n");
         return false;
@@ -6411,7 +6431,7 @@ static bool test_v25_global_addr_buffer_mask(struct ir3_compiler *ir3) {
 
 static bool test_v26_cabi_max_const_and_dup_ubo_spec_guard() {
     NmAirCompiler *cc = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &cc) != NM_AIR_OK || !cc) {
+    if (nm_air_compiler_create(g_test_chip, &cc) != NM_AIR_OK || !cc) {
         std::fprintf(stderr, "[FAIL] test_v26 nm_air_compiler_create failed\n");
         return false;
     }
@@ -6480,7 +6500,7 @@ static bool test_v26_disjoint_ior_and_narrow_rw_bindings(struct ir3_compiler *ir
 
     LoweringOptions opts{};
     opts.capture_nir = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_v26_disjoint_ior compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -6550,7 +6570,7 @@ static bool test_v26_ubo_div_spec_and_wgs_div_spec(struct ir3_compiler *ir3) {
     // Unspecialized compile: must reflect idiv_ubo_slots={0}, idiv_ubo_offsets={0} and CS_WGS_IDIV.
     LoweringOptions opts0{};
     opts0.capture_nir = true;
-    LoweringResult r0 = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts0);
+    LoweringResult r0 = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts0);
     if (r0.status != NM_AIR_OK ||
         r0.reflection.idiv_ubo_count != 1u ||
         r0.reflection.idiv_ubo_slots[0] != 0u ||
@@ -6570,7 +6590,7 @@ static bool test_v26_ubo_div_spec_and_wgs_div_spec(struct ir3_compiler *ir3) {
     opts1.local_size_override[1] = 1;
     opts1.local_size_override[2] = 1;
     opts1.ubo_specs.push_back(LoweringOptions::UboScalarSpec{0u, 0u, 7u});
-    LoweringResult r1 = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts1);
+    LoweringResult r1 = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts1);
     if (r1.status != NM_AIR_OK || r1.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_v26_ubo_wgs_div specialized compile failed: st=%d err=%s\n",
                      r1.status, r1.error_detail.c_str());
@@ -6636,7 +6656,7 @@ static bool test_v26_strict_24bit_imul_guard(struct ir3_compiler *ir3) {
 
     LoweringOptions opts{};
     opts.capture_nir = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] test_v26_strict_24bit_imul compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -6677,7 +6697,7 @@ static bool test_v26_strict_24bit_imul_guard(struct ir3_compiler *ir3) {
         ep2.func_val_id = mb2.mod.functions[f2].value_id;
         ep2.func_name = "v26_strict_imul24_nonpow2_cs";
         ep2.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
-        LoweringResult r_wide = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb2.mod, ep2, opts);
+        LoweringResult r_wide = compile_air_entry_to_ir3(ir3, g_test_chip, mb2.mod, ep2, opts);
         if (r_wide.status != NM_AIR_OK ||
             r_wide.nir_text.find("umul24") != std::string::npos ||
             r_wide.nir_text.find("imul24") != std::string::npos) {
@@ -6771,7 +6791,7 @@ static bool test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(struct ir3_compi
 
         LoweringOptions opts{};
         opts.capture_nir = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] test_v26_multi_exit_phi_unroll4 failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -6861,7 +6881,7 @@ static bool test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(struct ir3_compi
         ep.inputs = {a0, a1, make_buf_arg(2, 2, 1), make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
 
         LoweringOptions opts{};
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] test_v26_scalar_sink_sfu failed: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -7794,6 +7814,7 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
 }
 
 int main() {
+    if (!select_test_chip()) return 2;
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
     if (!test_sha256_two_part_parity()) ++failures;
@@ -7803,7 +7824,7 @@ int main() {
     return failures == 0 ? 0 : 1;
 #else
     struct fd_dev_id dev_id{};
-    dev_id.chip_id = NM_AIR_CHIP_ADRENO_740;
+    dev_id.chip_id = g_test_chip;
     const struct fd_dev_info *info = fd_dev_info_raw(&dev_id);
     if (!info) return 1;
     struct ir3_compiler_options opts{};
@@ -7905,7 +7926,7 @@ int main() {
             opts.single_sample = single_sample;
             opts.raster_sample_count = single_sample ? 1u : 4u;
             opts.capture_nir = true;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             out_nir = res.nir_text;
             if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
                 std::fprintf(stderr, "[FAIL] r7_ms_read_fs(single=%d): st=%d err=%s\n",
@@ -7940,8 +7961,8 @@ int main() {
             NmAirCompileRequest r_ss = r_msaa;
             r_ss.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
             NmAirCacheKey k_msaa{}, k_ss{};
-            if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_msaa, &k_msaa) != NM_AIR_OK ||
-                nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &r_ss, &k_ss) != NM_AIR_OK) {
+            if (nm_air_cache_compute_key(g_test_chip, &r_msaa, &k_msaa) != NM_AIR_OK ||
+                nm_air_cache_compute_key(g_test_chip, &r_ss, &k_ss) != NM_AIR_OK) {
                 r7_ok = false;
             }
             if (r7_ok && std::memcmp(k_msaa.bytes, k_ss.bytes, sizeof(k_msaa.bytes)) == 0) {
@@ -7984,7 +8005,7 @@ int main() {
             LoweringOptions opts{};
             opts.single_sample = true;
             opts.capture_nir = true;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
                 res.nir_text.find("load_sample_id") != std::string::npos ||
                 res.nir_text.find("load_sample_mask_in") != std::string::npos) {
@@ -8063,7 +8084,7 @@ int main() {
 
             LoweringOptions opts{};
             opts.capture_nir = true;
-            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
             bool saw_slot0 = false, saw_slot1 = false;
             for (const auto &b : res.meta.bindings) {
                 if (b.metal_index == 0u && (b.access & NM_AIR_ACCESS_WRITE)) saw_slot0 = true;

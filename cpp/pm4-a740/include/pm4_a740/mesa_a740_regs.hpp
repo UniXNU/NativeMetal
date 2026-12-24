@@ -57,3 +57,22 @@ struct fd_reg_pair {
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
+
+// Adreno 830 (A8XX) bring-up switch. Off (default): every NM_CHIP_DISPATCH compiles straight to
+// the A7XX instantiation, so A740/A750 builds carry no A8XX code and no per-call chip branch.
+#ifndef NM_PM4_ENABLE_A8XX
+#define NM_PM4_ENABLE_A8XX 0
+#endif
+
+// Call `fn<CHIP>(args...)` for the register layout of the chip `writer` (an IbWriter) emits for.
+// Functions that write chip-templated Mesa packers (`REG(CHIP, ...)`) are `template <chip CHIP>`
+// bodies named `*_for`, reached through a same-signature non-template wrapper using this macro.
+#if NM_PM4_ENABLE_A8XX
+#define NM_CHIP_DISPATCH(writer, fn, ...) ((writer).is_a8xx() ? fn<A8XX>(__VA_ARGS__) : fn<A7XX>(__VA_ARGS__))
+#else
+#define NM_CHIP_DISPATCH(writer, fn, ...) ((void)(writer), fn<A7XX>(__VA_ARGS__))
+#endif
+
+// Register Mesa defines only up to A7XX (gone on A8XX): the A7XX packer result for CHIP_ == A7XX,
+// an empty pair (reg 0) otherwise, so the A8XX instantiation never packs it. Callers skip reg 0.
+#define NM_A7XX_ONLY(CHIP_, NAME, ...) ((CHIP_) == A7XX ? NAME(A7XX, __VA_ARGS__) : fd_reg_pair{})
