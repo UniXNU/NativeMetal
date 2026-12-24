@@ -34437,6 +34437,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+    // Specialization can change occupancy. Check the actual pipeline before
+    // encoding a direct, non-uniform or indirect dispatch that could deadlock.
+    if (activePipe->_hasBarrier) {
+        const NSUInteger limit = activePipe.maxTotalThreadsPerThreadgroup;
+        const MTLSize t = threadsPerThreadgroup;
+        if (t.width > limit || t.height > limit || t.depth > limit ||
+            t.width * t.height * t.depth > limit) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                        @"Threadgroup exceeds the compute pipeline's barrier residency limit");
+                }
+            }
+            return;
+        }
+    }
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
