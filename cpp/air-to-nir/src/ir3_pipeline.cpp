@@ -13255,55 +13255,55 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_key key{};
-    struct ir3_shader_variant *v =
+    struct ir3_shader_variant *variant =
         ir3_shader_get_variant(shader, &key, false, false, nullptr, nullptr);
-    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+    if (!variant || !variant->bin || variant->info.size == 0 || variant->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed for nm_ycbcr_csc";
         return res;
     }
 
-    res.ir3_bytes.resize(v->info.size);
-    std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+    res.ir3_bytes.resize(variant->info.size);
+    std::memcpy(res.ir3_bytes.data(), variant->bin, variant->info.size);
 
     NmAirReflection &refl = res.reflection;
     std::memset(&refl, 0, sizeof(refl));
     refl.chip_id = chip_id;
     refl.stage = NM_AIR_STAGE_COMPUTE;
-    refl.sizedwords = v->info.sizedwords;
-    refl.binary_bytes = v->info.size;
-    refl.constlen_vec4s = v->constlen;
-    refl.instrlen_blocks = v->instrlen;
-    refl.max_full_reg = v->info.max_reg;
-    refl.max_half_reg = v->info.max_half_reg;
-    refl.full_reg_footprint = (v->info.max_reg >= 0) ? static_cast<uint32_t>(v->info.max_reg + 1) : 0u;
-    refl.half_reg_footprint = (v->info.max_half_reg >= 0) ? static_cast<uint32_t>(v->info.max_half_reg + 1) : 0u;
-    refl.branchstack = ir3_shader_branchstack_hw(v);
-    refl.shared_size_bytes = v->shared_size;
-    refl.pvtmem_size_bytes = v->pvtmem_size;
-    refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.sizedwords = variant->info.sizedwords;
+    refl.binary_bytes = variant->info.size;
+    refl.constlen_vec4s = variant->constlen;
+    refl.instrlen_blocks = variant->instrlen;
+    refl.max_full_reg = variant->info.max_reg;
+    refl.max_half_reg = variant->info.max_half_reg;
+    refl.full_reg_footprint = (variant->info.max_reg >= 0) ? static_cast<uint32_t>(variant->info.max_reg + 1) : 0u;
+    refl.half_reg_footprint = (variant->info.max_half_reg >= 0) ? static_cast<uint32_t>(variant->info.max_half_reg + 1) : 0u;
+    refl.branchstack = ir3_shader_branchstack_hw(variant);
+    refl.shared_size_bytes = variant->shared_size;
+    refl.pvtmem_size_bytes = variant->pvtmem_size;
+    refl.subgroup_size = variant->info.subgroup_size;
+    refl.max_waves = variant->info.max_waves;
     refl.local_size[0] = 8u;
     refl.local_size[1] = 8u;
     refl.local_size[2] = 1u;
-    refl.num_uavs = v->num_uavs;
-    refl.num_samp = (v->num_samp > 0) ? static_cast<uint32_t>(v->num_samp) : 0u;
+    refl.num_uavs = variant->num_uavs;
+    refl.num_samp = (variant->num_samp > 0) ? static_cast<uint32_t>(variant->num_samp) : 0u;
     refl.flags = NM_AIR_REFL_USES_BINDLESS;
-    if (v->info.max_half_reg >= 0) refl.flags |= NM_AIR_REFL_USES_FP16;
-    if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
-    if (v->early_preamble) refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
-    if (v->mergedregs) refl.flags |= NM_AIR_REFL_MERGED_REGS;
-    if (v->pvtmem_per_wave) refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+    if (variant->info.max_half_reg >= 0) refl.flags |= NM_AIR_REFL_USES_FP16;
+    if (variant->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
+    if (variant->early_preamble) refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
+    if (variant->mergedregs) refl.flags |= NM_AIR_REFL_MERGED_REGS;
+    if (variant->pvtmem_per_wave) refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
 
     constexpr uint32_t kInvalidReg = NM_AIR_INVALID_REGID;
     constexpr uint32_t kInvalidLoc = 0xFFu;
     refl.consts_ubo_idx = -1;
-    refl.constant_data_offset = v->info.constant_data_offset;
-    refl.constant_data_size = v->constant_data_size;
-    refl.cs_local_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
-    refl.cs_wgid_constid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
+    refl.constant_data_offset = variant->info.constant_data_offset;
+    refl.constant_data_size = variant->constant_data_size;
+    refl.cs_local_id_regid = ir3_find_sysval_regid(variant, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+    refl.cs_wgid_constid = ir3_find_sysval_regid(variant, SYSTEM_VALUE_WORKGROUP_ID);
     refl.cs_wgsize_constid = kInvalidReg;
     refl.cs_num_workgroups_constid = kInvalidReg;
     refl.vs_vertex_id_regid = kInvalidReg;
@@ -13327,7 +13327,7 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
     refl.fs_primid_loc = kInvalidLoc;
     refl.fs_viewid_loc = kInvalidLoc;
 
-    const struct ir3_const_state *cs = ir3_const_state(v);
+    const struct ir3_const_state *cs = ir3_const_state(variant);
     if (cs) {
         refl.consts_ubo_idx = cs->consts_ubo.idx;
         if (cs->num_driver_params > 0) {
@@ -13336,19 +13336,19 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
             refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
         }
         refl.imm_const_offset_vec4 = cs->allocs.max_const_offset_vec4;
-        if (v->imm_state.values && v->imm_state.count > 0 &&
+        if (variant->imm_state.values && variant->imm_state.count > 0 &&
             !compiler->info->props.load_shader_consts_via_preamble) {
             const uint32_t base = cs->allocs.max_const_offset_vec4;
-            const int32_t raw_vec4s = static_cast<int32_t>((v->imm_state.count + 3u) / 4u);
+            const int32_t raw_vec4s = static_cast<int32_t>((variant->imm_state.count + 3u) / 4u);
             const int32_t clamped_vec4s = std::max<int32_t>(
-                std::min<int32_t>(raw_vec4s + static_cast<int32_t>(base), static_cast<int32_t>(v->constlen)) -
+                std::min<int32_t>(raw_vec4s + static_cast<int32_t>(base), static_cast<int32_t>(variant->constlen)) -
                     static_cast<int32_t>(base),
                 0);
             const uint32_t imm_dwords = static_cast<uint32_t>(clamped_vec4s) * 4u;
             if (imm_dwords > 0) {
                 res.imm_words.assign(imm_dwords, 0u);
-                const uint32_t copy_n = std::min<uint32_t>(imm_dwords, v->imm_state.count);
-                std::memcpy(res.imm_words.data(), v->imm_state.values, copy_n * sizeof(uint32_t));
+                const uint32_t copy_n = std::min<uint32_t>(imm_dwords, variant->imm_state.count);
+                std::memcpy(res.imm_words.data(), variant->imm_state.values, copy_n * sizeof(uint32_t));
             }
         }
     }
