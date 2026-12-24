@@ -39838,7 +39838,11 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
 - (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
-- (BOOL)supportsExtendedYUVFormats { return YES; }
+// Contract 7 honest reporting: Adreno TPL1 has no hardware YCbCr->RGB CSC and air-to-nir has no
+// YCbCr CSC shader lowering yet, so extended private YUV formats (500..505) are unsupported
+// (matching supportsYCBCRFormats == NO and nm_v2_map_mtl_pixel_format(500..505) == NM_FMT_NONE).
+// Public packed 4:2:2 formats (GBGR422/BGRG422) and explicit R8/RG8 plane views remain supported.
+- (BOOL)supportsExtendedYUVFormats { return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
 - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
@@ -41749,6 +41753,17 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+    if (bindBiPlanarYCbCr) {
+        // Adreno TPL1 FMT6_R8_G8B8_2PLANE_420_UNORM / FMT6_P010 output raw (Y, Cb, Cr, 1) without
+        // hardware YCbCr->RGB CSC, and air-to-nir has no YCbCr CSC shader lowering yet. Accepting
+        // single-texture YCbCr requests causes Safari/WebKit video to render literal (Y, Cb, Cr)
+        // as (R, G, B) (UniXNU/NativeMetal#116). Reject honestly to match supportsYCBCRFormats == NO,
+        // supportsExtendedYUVFormats == NO, and colorSpaceConversionMatrix == 0 so CoreAnimation /
+        // AVFoundation fall back to explicit plane-0 R8/R16 + plane-1 RG8/RG16 views with their own
+        // BT.601/BT.709/BT.2020 CSC shader.
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_unsupported", desc, ycbcrFmt, -1);
+        return nil;
+    }
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
