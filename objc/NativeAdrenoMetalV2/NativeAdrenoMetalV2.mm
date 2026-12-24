@@ -1249,9 +1249,6 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     }
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
-    return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
-}
 
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
 // Explicit NATIVE_METAL_DISABLE_IOS_FEATURE_SETS ("0" -> YES, non-"0" -> NO) or
