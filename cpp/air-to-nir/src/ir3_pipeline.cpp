@@ -18,7 +18,6 @@
 extern "C" {
 #include "util/half_float.h"
 #include "util/hash_table.h"
-#include "util/u_ycbcr.h"
 /* Weak fallbacks for optional out-of-tree Mesa ir3 tuning hooks so NativeMetal
  * compiles and links cleanly against stock pinned Mesa as well as patched trees.
  * Return type of ir3_nir_cap_icache_loop_unroll matches Mesa ir3_nir.h (`bool`). */
@@ -577,13 +576,13 @@ void mark_speculatable_global_const_loads(nir_shader *nir);
 // Because the hoisted `if` sits at nonuniform_cf_nesting == 0, Mesa's nir_opt_preamble
 // reconstructs the exact uniform guard inside the hardware preamble (shps..shpe) and
 // loads all values ONCE per wave into constant RAM c[] with ZERO fault risk when cond==0.
-uint32_t hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
-    if (legacy_v34_mode()) return 0u;
+void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
+    if (legacy_v34_mode()) return;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_NO_UNIFORM_IF_HOIST");
         return !e || !e[0] || e[0] == '0';
     }();
-    if (!s_enable) return 0u;
+    if (!s_enable) return;
 
     auto is_u32_ext_simple = [](nir_def *d) -> bool {
         if (!d || d->bit_size != 64u || d->num_components != 1u) return false;
@@ -1186,7 +1185,6 @@ uint32_t hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t
         nir_opt_cse(nir);
         nir_opt_dce(nir);
     }
-    return total_hoisted_scalars;
 }
 
 // Tag safe uniform constant-buffer load_global intrinsics with ACCESS_CAN_SPECULATE
@@ -1384,13 +1382,13 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
 // store_global_ir3 with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
 // Unlocks hardware ldg/stg imm13, ldg.a/stg.a g[base + off32 + imm8], and ldg.k bulk copies.
-bool lower_global_to_ir3_base_offset(nir_shader *nir) {
-    if (legacy_v34_mode()) return false;
+void lower_global_to_ir3_base_offset(nir_shader *nir) {
+    if (legacy_v34_mode()) return;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_GLOBAL_IR3_ADDR");
         return !e || !e[0] || e[0] != '0';
     }();
-    if (!s_enable) return false;
+    if (!s_enable) return;
 
     // First split 64-bit / >vec4 / unaligned global accesses to native 8/16/32-bit <=vec4
     // (identical to Mesa ir3_nir.c:1554 ir3_mem_access_size_align) so 64-bit pointer loads
@@ -1613,7 +1611,6 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
         nir_opt_cse(nir);
         nir_opt_dce(nir);
     }
-    return any_progress;
 }
 
 // Eliminate redundant loop-carried keyed-cache selects (v322, e.g. WLE_CS240 volumetric
@@ -11352,12 +11349,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
     mark_speculatable_global_const_loads(nir);
-    const uint32_t initial_hoisted_scalars =
-        hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
-    if (initial_hoisted_scalars == 0u && pre_hoist_nir) {
-        ralloc_free(pre_hoist_nir);
-        pre_hoist_nir = nullptr;
-    }
+    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
     mark_speculatable_global_const_loads(nir);
     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
@@ -11367,11 +11359,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir);
-    if (!initial_global_ir3_changed && pre_global_ir3_nir) {
-        ralloc_free(pre_global_ir3_nir);
-        pre_global_ir3_nir = nullptr;
-    }
+    lower_global_to_ir3_base_offset(nir);
     lower_ssbo_aligned_offset_shift(nir);
     if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
     mark_nonuniform_bindless_accesses(nir);
@@ -11816,7 +11804,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             // jumping to regs=48 / 4 waves), adopting a mid variant ONLY when it improves spill
             // or wave occupancy. Always still check conservative fallback below if max_reg > 24.
             auto try_mid_budget = [&](uint32_t scalar_cap) {
-                if (initial_hoisted_scalars <= scalar_cap) return;
                 nir_shader *mid_nir = nir_shader_clone(nullptr, pre_hoist_nir);
                 mark_speculatable_global_const_loads(mid_nir);
                 hoist_uniform_if_const_loads(mid_nir, /*aggressive=*/true, scalar_cap);
@@ -13079,277 +13066,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             res.imm_words.assign(imm_dwords, 0u);
             const uint32_t copy_n = std::min<uint32_t>(imm_dwords, v->imm_state.count);
             std::memcpy(res.imm_words.data(), v->imm_state.values, copy_n * sizeof(uint32_t));
-        }
-    }
-
-    ir3_shader_destroy(shader);
-    res.status = NM_AIR_OK;
-    return res;
-#endif
-}
-
-LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
-                                    uint32_t chip_id,
-                                    uint32_t matrix,
-                                    bool full_range,
-                                    bool is_p010) {
-    LoweringResult res;
-#ifndef NM_AIR_HAS_MESA
-    (void)mesa_ir3_compiler;
-    (void)chip_id;
-    (void)matrix;
-    (void)full_range;
-    (void)is_p010;
-    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-    res.error_detail = "Mesa NIR/IR3 backend not linked";
-    return res;
-#else
-    if (!mesa_ir3_compiler) {
-        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-        res.error_detail = "Mesa ir3_compiler handle is null";
-        return res;
-    }
-    if (matrix > NM_AIR_YCBCR_BT2020) {
-        res.status = NM_AIR_ERR_INVALID_ARGUMENT;
-        res.error_detail = "invalid YCbCr matrix selector";
-        return res;
-    }
-
-    // Compute exact Mesa 85fda3b36405 YCbCr->RGB matrix matching nir_lower_tex.c:350-415 & u_ycbcr.h.
-    const unsigned bpc = is_p010 ? 10u : 8u;
-    const unsigned bpcs[3] = {bpc, bpc, bpc};
-    float range[3][2]{};
-    if (full_range) {
-        util_get_full_range_coeffs(range, bpcs);
-    } else {
-        util_get_narrow_range_coeffs(range, bpcs);
-    }
-    float mat[3][4]{};
-    if (matrix == NM_AIR_YCBCR_BT709) {
-        util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt709_coeffs);
-    } else if (matrix == NM_AIR_YCBCR_BT2020) {
-        util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt2020_coeffs);
-    } else {
-        util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt601_coeffs);
-    }
-    util_ycbcr_adjust_from_range(mat, range);
-    // Apple 'x420'/'xf20' and Adreno FMT6_P010 store 10-bit samples MSB-aligned (bits 15..6),
-    // so full-scale 1023 maps to 65472/65535 as UNORM16.
-    const float p010_scale = is_p010 ? (65535.0f / 65472.0f) : 1.0f;
-
-    struct ir3_compiler *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
-    nir_builder b = nir_builder_init_simple_shader(
-        MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "nm_ycbcr_csc");
-    b.shader->info.internal = true;
-    b.shader->info.workgroup_size[0] = 8u;
-    b.shader->info.workgroup_size[1] = 8u;
-    b.shader->info.workgroup_size[2] = 1u;
-    b.shader->info.workgroup_size_variable = false;
-    b.shader->info.num_textures = 1u;
-    b.shader->info.num_ubos = 1u;
-    b.shader->info.num_ssbos = 1u;
-    BITSET_SET(b.shader->info.textures_used, 0);
-
-    // Global invocation coordinate: wg_id * (8, 8, 1) + local_id (zero driver_params needed).
-    nir_def *wg_id = nir_load_workgroup_id(&b);
-    nir_def *lid = nir_load_local_invocation_id(&b);
-    nir_def *gid = nir_iadd(&b, nir_imul(&b, wg_id, nir_imm_ivec3(&b, 8, 8, 1)), lid);
-    nir_def *gx = nir_channel(&b, gid, 0);
-    nir_def *gy = nir_channel(&b, gid, 1);
-
-    // Bindless slot 3: params UBO { uint32_t width, height, dst_stride_bytes, 0 }.
-    struct _nir_bindless_resource_ir3_indices bi{};
-    bi.desc_set = 0u;
-    nir_def *ubo_h = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 3), bi);
-    struct _nir_load_ubo_indices ubo_idx{};
-    ubo_idx.align_mul = 16u;
-    ubo_idx.align_offset = 0u;
-    ubo_idx.range_base = 0u;
-    ubo_idx.range = 16u;
-    nir_def *params = _nir_build_load_ubo(&b, 4, 32, ubo_h, nir_imm_int(&b, 0), ubo_idx);
-    nir_def *width = nir_channel(&b, params, 0);
-    nir_def *height = nir_channel(&b, params, 1);
-    nir_def *dst_stride = nir_channel(&b, params, 2);
-
-    nir_def *in_bounds = nir_iand(&b, nir_ult(&b, gx, width), nir_ult(&b, gy, height));
-    nir_if *nif = nir_push_if(&b, in_bounds);
-
-    // Normalized texel-center UV matching Vulkan/Turnip bilinear chroma sampling.
-    nir_def *fx = nir_fadd_imm(&b, nir_u2f32(&b, gx), 0.5);
-    nir_def *fy = nir_fadd_imm(&b, nir_u2f32(&b, gy), 0.5);
-    nir_def *u = nir_fdiv(&b, fx, nir_u2f32(&b, width));
-    nir_def *v = nir_fdiv(&b, fy, nir_u2f32(&b, height));
-    nir_def *uv = nir_vec2(&b, u, v);
-
-    // Bindless slot 0: 2-plane YCbCr texture (fd6_view.cc:46-68 swiz {Z,X,Y,W} => .x=Cr,.y=Y,.z=Cb,.w=1).
-    // Bindless slot 1: linear CLAMP_TO_EDGE sampler (chroma_linear=1).
-    nir_def *tex_h = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 0), bi);
-    nir_def *smp_h = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 1), bi);
-    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4u);
-    tex->op = nir_texop_txl;
-    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-    tex->is_array = false;
-    tex->is_shadow = false;
-    tex->coord_components = 2;
-    tex->dest_type = nir_type_float32;
-    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
-    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
-    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
-    tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
-    nir_def_init(&tex->instr, &tex->def, 4, 32);
-    nir_builder_instr_insert(&b, &tex->instr);
-
-    nir_def *y = nir_channel(&b, &tex->def, 1);
-    nir_def *cb = nir_channel(&b, &tex->def, 2);
-    nir_def *cr = nir_channel(&b, &tex->def, 0);
-    if (is_p010) {
-        y = nir_fmul_imm(&b, y, p010_scale);
-        cb = nir_fmul_imm(&b, cb, p010_scale);
-        cr = nir_fmul_imm(&b, cr, p010_scale);
-    }
-
-    auto eval_row = [&](int r) -> nir_def * {
-        nir_def *acc = nir_imm_float(&b, mat[r][3]);
-        if (mat[r][2] != 0.0f) acc = nir_ffma(&b, cr, nir_imm_float(&b, mat[r][2]), acc);
-        if (mat[r][1] != 0.0f) acc = nir_ffma(&b, cb, nir_imm_float(&b, mat[r][1]), acc);
-        if (mat[r][0] != 0.0f) acc = nir_ffma(&b, y, nir_imm_float(&b, mat[r][0]), acc);
-        return nir_fsat(&b, acc);
-    };
-    nir_def *out_r = eval_row(0);
-    nir_def *out_g = eval_row(1);
-    nir_def *out_b = eval_row(2);
-
-    // Pack little-endian BGRA8Unorm: byte0=B, byte1=G, byte2=R, byte3=A(255).
-    nir_def *ub = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, out_b, 255.0)));
-    nir_def *ug = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, out_g, 255.0)));
-    nir_def *ur = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, out_r, 255.0)));
-    nir_def *ua = nir_imm_int(&b, 255);
-    nir_def *packed = nir_ior(&b,
-                              nir_ior(&b, ub, nir_ishl_imm(&b, ug, 8)),
-                              nir_ior(&b, nir_ishl_imm(&b, ur, 16), nir_ishl_imm(&b, ua, 24)));
-
-    // Bindless slot 2: destination BGRA8Unorm SSBO (FMT6_16_UINT).
-    nir_def *dst_h = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 2), bi);
-    nir_def *byte_off = nir_iadd(&b, nir_imul(&b, gy, dst_stride), nir_ishl_imm(&b, gx, 2));
-    struct _nir_store_ssbo_indices ssbo_idx{};
-    ssbo_idx.write_mask = 0x1u;
-    ssbo_idx.align_mul = 4u;
-    ssbo_idx.align_offset = 0u;
-    _nir_build_store_ssbo(&b, packed, dst_h, byte_off, ssbo_idx);
-
-    nir_pop_if(&b, nif);
-
-    nir_shader *nir = b.shader;
-    struct ir3_shader_nir_options ir3_nir_opts{};
-    ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
-
-    struct ir3_shader_options sh_opts{};
-    sh_opts.api_wavesize = IR3_SINGLE_ONLY;
-    sh_opts.real_wavesize = IR3_SINGLE_ONLY;
-    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
-    if (!shader) {
-        ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_from_nir failed for nm_ycbcr_csc";
-        return res;
-    }
-
-    struct ir3_shader_key key{};
-    struct ir3_shader_variant *variant =
-        ir3_shader_get_variant(shader, &key, false, false, nullptr, nullptr);
-    if (!variant || !variant->bin || variant->info.size == 0 || variant->info.sizedwords == 0) {
-        ir3_shader_destroy(shader);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed for nm_ycbcr_csc";
-        return res;
-    }
-
-    res.ir3_bytes.resize(variant->info.size);
-    std::memcpy(res.ir3_bytes.data(), variant->bin, variant->info.size);
-
-    NmAirReflection &refl = res.reflection;
-    std::memset(&refl, 0, sizeof(refl));
-    refl.chip_id = chip_id;
-    refl.stage = NM_AIR_STAGE_COMPUTE;
-    refl.sizedwords = variant->info.sizedwords;
-    refl.binary_bytes = variant->info.size;
-    refl.constlen_vec4s = variant->constlen;
-    refl.instrlen_blocks = variant->instrlen;
-    refl.max_full_reg = variant->info.max_reg;
-    refl.max_half_reg = variant->info.max_half_reg;
-    refl.full_reg_footprint = (variant->info.max_reg >= 0) ? static_cast<uint32_t>(variant->info.max_reg + 1) : 0u;
-    refl.half_reg_footprint = (variant->info.max_half_reg >= 0) ? static_cast<uint32_t>(variant->info.max_half_reg + 1) : 0u;
-    refl.branchstack = ir3_shader_branchstack_hw(variant);
-    refl.shared_size_bytes = variant->shared_size;
-    refl.pvtmem_size_bytes = variant->pvtmem_size;
-    refl.subgroup_size = variant->info.subgroup_size;
-    refl.max_waves = variant->info.max_waves;
-    refl.local_size[0] = 8u;
-    refl.local_size[1] = 8u;
-    refl.local_size[2] = 1u;
-    refl.num_uavs = variant->num_uavs;
-    refl.num_samp = (variant->num_samp > 0) ? static_cast<uint32_t>(variant->num_samp) : 0u;
-    refl.flags = NM_AIR_REFL_USES_BINDLESS;
-    if (variant->info.max_half_reg >= 0) refl.flags |= NM_AIR_REFL_USES_FP16;
-    if (variant->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
-    if (variant->early_preamble) refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
-    if (variant->mergedregs) refl.flags |= NM_AIR_REFL_MERGED_REGS;
-    if (variant->pvtmem_per_wave) refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
-    sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
-
-    constexpr uint32_t kInvalidReg = NM_AIR_INVALID_REGID;
-    constexpr uint32_t kInvalidLoc = 0xFFu;
-    refl.consts_ubo_idx = -1;
-    refl.constant_data_offset = variant->info.constant_data_offset;
-    refl.constant_data_size = variant->constant_data_size;
-    refl.cs_local_id_regid = ir3_find_sysval_regid(variant, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
-    refl.cs_wgid_constid = ir3_find_sysval_regid(variant, SYSTEM_VALUE_WORKGROUP_ID);
-    refl.cs_wgsize_constid = kInvalidReg;
-    refl.cs_num_workgroups_constid = kInvalidReg;
-    refl.vs_vertex_id_regid = kInvalidReg;
-    refl.vs_instance_id_regid = kInvalidReg;
-    refl.vs_pos_regid = kInvalidReg;
-    refl.vs_psize_regid = kInvalidReg;
-    refl.vs_layer_regid = kInvalidReg;
-    refl.vs_viewport_regid = kInvalidReg;
-    refl.vs_clip_dist0_regid = kInvalidReg;
-    refl.vs_clip_dist1_regid = kInvalidReg;
-    refl.fs_face_regid = kInvalidReg;
-    refl.fs_sample_id_regid = kInvalidReg;
-    refl.fs_sample_mask_in_regid = kInvalidReg;
-    refl.fs_coord_xy_regid = kInvalidReg;
-    refl.fs_coord_zw_regid = kInvalidReg;
-    for (int i = 0; i < 7; ++i) refl.fs_ij_regid[i] = kInvalidReg;
-    refl.fs_depth_regid = kInvalidReg;
-    refl.fs_smask_out_regid = kInvalidReg;
-    refl.fs_stencilref_regid = kInvalidReg;
-    for (int i = 0; i < 8; ++i) refl.fs_mrt_regid[i] = kInvalidReg;
-    refl.fs_primid_loc = kInvalidLoc;
-    refl.fs_viewid_loc = kInvalidLoc;
-
-    const struct ir3_const_state *cs = ir3_const_state(variant);
-    if (cs) {
-        refl.consts_ubo_idx = cs->consts_ubo.idx;
-        if (cs->num_driver_params > 0) {
-            const uint32_t dp_base = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 * 4u;
-            refl.cs_wgsize_constid = dp_base + IR3_DP_CS(local_group_size_x);
-            refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
-        }
-        refl.imm_const_offset_vec4 = cs->allocs.max_const_offset_vec4;
-        if (variant->imm_state.values && variant->imm_state.count > 0 &&
-            !compiler->info->props.load_shader_consts_via_preamble) {
-            const uint32_t base = cs->allocs.max_const_offset_vec4;
-            const int32_t raw_vec4s = static_cast<int32_t>((variant->imm_state.count + 3u) / 4u);
-            const int32_t clamped_vec4s = std::max<int32_t>(
-                std::min<int32_t>(raw_vec4s + static_cast<int32_t>(base), static_cast<int32_t>(variant->constlen)) -
-                    static_cast<int32_t>(base),
-                0);
-            const uint32_t imm_dwords = static_cast<uint32_t>(clamped_vec4s) * 4u;
-            if (imm_dwords > 0) {
-                res.imm_words.assign(imm_dwords, 0u);
-                const uint32_t copy_n = std::min<uint32_t>(imm_dwords, variant->imm_state.count);
-                std::memcpy(res.imm_words.data(), variant->imm_state.values, copy_n * sizeof(uint32_t));
-            }
         }
     }
 

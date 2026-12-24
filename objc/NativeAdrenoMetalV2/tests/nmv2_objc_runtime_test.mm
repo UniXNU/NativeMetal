@@ -5457,12 +5457,8 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         }
     }
 
-    // 6. Bi-planar '420v' IOSurface (#116): reject combined YCbCr requests without CSC (0, 500..505)
-    //    consistently with supportsYCBCRFormats/supportsExtendedYUVFormats == NO, while explicit
-    //    per-plane R8Unorm (plane 0) + RG8Unorm (plane 1) views and Active RO -> RW shadow fallback succeed.
+    // 6. Bi-planar '420v' IOSurface with CASurface::metal_texture private YCbCr format (500) + Active RO -> RW.
     {
-        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsYCBCRFormats)) == NO);
-        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsExtendedYUVFormats)) == NO);
         const NSUInteger yw = 256, yh = 128;
         const NSUInteger uvw = yw / 2, uvh = yh / 2;
         NSArray *planes = @[
@@ -5492,54 +5488,25 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         };
         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
         assert(ySurf != nullptr);
-        const MTLPixelFormat rejectedYcbcrFmts[] = {
-            MTLPixelFormatInvalid,
-            (MTLPixelFormat)500,
-            (MTLPixelFormat)501,
-            (MTLPixelFormat)502,
-            (MTLPixelFormat)503,
-            (MTLPixelFormat)504,
-            (MTLPixelFormat)505,
-        };
-        for (MTLPixelFormat yf : rejectedYcbcrFmts) {
-            MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
-                                                                                             width:yw
-                                                                                            height:yh
-                                                                                         mipmapped:NO];
-            yDesc.usage = MTLTextureUsageShaderRead;
-            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
-            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
-            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
-        }
-        MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+        MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
                                                                                        width:yw
                                                                                       height:yh
                                                                                    mipmapped:NO];
         yRo.usage = MTLTextureUsageShaderRead;
-        MTLTextureDescriptor *yRw = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+        MTLTextureDescriptor *yRw = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
                                                                                        width:yw
                                                                                       height:yh
                                                                                    mipmapped:NO];
         yRw.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        MTLTextureDescriptor *uvRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
-                                                                                        width:uvw
-                                                                                       height:uvh
-                                                                                    mipmapped:NO];
-        uvRo.usage = MTLTextureUsageShaderRead;
         @autoreleasepool {
             id<MTLTexture> tRo = [dev newTextureWithDescriptor:yRo iosurface:ySurf plane:0];
             assert(tRo != nil);
-            id<MTLTexture> tUv = [dev newTextureWithDescriptor:uvRo iosurface:ySurf plane:1];
-            assert(tUv != nil);
             id<MTLTexture> tRw = [dev newTextureWithDescriptor:yRw iosurface:ySurf plane:0];
             assert(tRw != nil);
             BOOL yShadow = NO, yRoFlag = YES;
             assert(nm_v2_host_test_texture_backing_info(tRw, &yShadow, &yRoFlag, nullptr));
             assert(yShadow && !yRoFlag);
             tRo = nil;
-            tUv = nil;
             tRw = nil;
         }
         CFRelease(ySurf);

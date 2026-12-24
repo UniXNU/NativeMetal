@@ -603,24 +603,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
     // Adreno TPL1 natively fills missing G/B channels with 0 on in-bounds R*/RG* fetches while
     // keeping Y/Z untouched for border-color sampling, and forces SWIZ_W = A6XX_TEX_ONE on all
     // non-alpha formats (R*, RG*, RG11B10_FLOAT, Depth/Stencil) while leaving A8_UNORM (native
-    // FMT6_A8_UNORM) and RGBA/BGRA at (X, Y, Z, W).
-    // Bi-planar YCbCr formats (NV12/P010) use {Z, X, Y, W} per fd6_view.cc:46-68.
+    // FMT6_A8_UNORM) and RGBA/BGRA/YCbCr at (X, Y, Z, W).
     base[0] = A6XX_TEX_X;
     base[1] = A6XX_TEX_Y;
     base[2] = A6XX_TEX_Z;
     base[3] = A6XX_TEX_W;
     switch (fmt) {
-        case NM_FMT_YCBCR_420V:
-        case NM_FMT_YCBCR_420F:
-        case NM_FMT_YCBCR_P010:
-            // Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:46-68):
-            // Adreno TPL1 2-plane YCbCr returns (Cb, Y, Cr, 1); swizzle {Z, X, Y, W} yields
-            // (Cr, Y, Cb, 1) matching Vulkan VK_FORMAT_G8_B8R8_2PLANE_420_UNORM.
-            base[0] = A6XX_TEX_Z;
-            base[1] = A6XX_TEX_X;
-            base[2] = A6XX_TEX_Y;
-            base[3] = A6XX_TEX_W;
-            return;
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
