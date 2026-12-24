@@ -9245,6 +9245,47 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         nm_pm4_a740_result_free(&res_legacy);
         nm_pm4_a740_result_free(&res_sds);
         nm_pm4_a740_result_free(&res_no_reloc);
+
+        // The same BGRA8 pipeline in a pass with no colour attachment (Metal allows a nil texture where the pipeline has a
+        // colour format; Apple GPUs drop those writes): the pass leaves RB_MRT[0] at base 0, so the pipeline must not turn
+        // MRT0 output on. Its SDS (which has the writes on) is skipped and the inline state masks MRT0 off.
+        {
+            NmRenderPassBeginPayload rp_nc = rp;
+            rp_nc.color_count = 0;
+            rp_nc.colors[0] = NmRenderPassAttachmentDesc{};
+            std::memcpy(pl.data() + rp_off, &rp_nc, sizeof(rp_nc));
+            auto nc_bytes = build_sds_batch(ress[3].gpu_addr.va, sds_cnt);
+            std::memcpy(pl.data() + rp_off, &rp, sizeof(rp));
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+            NmPm4SegmentedResult res_nc{};
+            assert(nm_pm4_a740_emit_batch(nc_bytes.data(), nc_bytes.size(), as_gen, &cfg, &res_nc) == NM_EMIT_OK);
+            uint32_t nc_enable_cnt = 0;
+            for (uint32_t i = 0; i < res_nc.word_count;) {
+                const uint32_t w = res_nc.words[i];
+                const uint32_t ty = (w >> 28u) & 0xFu;
+                if (ty == 4u) {
+                    i += 1u + (w & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (w >> 16u) & 0x7Fu;
+                    const uint32_t cnt = w & 0x7FFFu;
+                    if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                        (res_nc.words[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                        ++nc_enable_cnt;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    assert(false);
+                }
+            }
+            assert(nc_enable_cnt == 0u);
+            const std::vector<uint32_t> words(res_nc.words, res_nc.words + res_nc.word_count);
+            uint32_t v = 0xFFFFFFFFu;
+            assert(last_reg_value(words, A6XX_RB_MRT_CONTROL(0, .dword = 0u).reg, &v));
+            assert(((v >> 7u) & 0xFu) == 0u);   // COMPONENT_ENABLE
+            assert(last_reg_value(words, A6XX_RB_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
+            assert(last_reg_value(words, A6XX_SP_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
+            nm_pm4_a740_result_free(&res_nc);
+        }
     }
 
     // 4. #912 P0-3: Unaligned 4x MSAA GMEM resolve (renderArea 31x29 into 64x64 1x UBWC4 resolve
