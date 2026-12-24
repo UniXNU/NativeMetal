@@ -6789,6 +6789,7 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
         bool changed = false;
 
         nir_foreach_function_impl (impl, nir) {
+            bool impl_changed = false;
             nir_foreach_block (block, impl) {
                 nir_foreach_instr (instr, block) {
                     if (instr->type == nir_instr_type_tex) {
@@ -6801,13 +6802,13 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
                                  s.src_type == nir_tex_src_texture_offset) &&
                                 !tex->texture_non_uniform) {
                                 tex->texture_non_uniform = true;
-                                changed = true;
+                                impl_changed = true;
                             } else if ((s.src_type == nir_tex_src_sampler_handle ||
                                         s.src_type == nir_tex_src_sampler_2_handle ||
                                         s.src_type == nir_tex_src_sampler_offset) &&
                                        !tex->sampler_non_uniform) {
                                 tex->sampler_non_uniform = true;
-                                changed = true;
+                                impl_changed = true;
                             }
                         }
                     } else if (instr->type == nir_instr_type_intrinsic) {
@@ -6846,11 +6847,15 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
                             nir_intrinsic_set_access(
                                 intr,
                                 static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_UNIFORM));
-                            changed = true;
+                            impl_changed = true;
                         }
                     }
                 }
             }
+            // What such an access returns differs between the lanes, which the analysis above did not know, and it runs
+            // again only if its result is given up. A texture that is chosen by the content of another needs this.
+            if (impl_changed) nir_progress(true, impl, nir_metadata_control_flow);
+            changed |= impl_changed;
         }
         if (!changed) break;
     }
