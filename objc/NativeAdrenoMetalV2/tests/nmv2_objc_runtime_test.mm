@@ -43,7 +43,10 @@
 #include <ctime>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #ifdef NDEBUG
@@ -5892,6 +5895,144 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+static void test_wait_no_autocommit_and_post_seal_completed_handler(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+    assert(rt != nil);
+
+    // 1. Cross-thread waitUntilCompleted & waitUntilScheduled on an uncommitted CB with an
+    //    open render pass must wait for the encoding thread to end the pass and commit,
+    //    never force-committing out from under the active encoder.
+    for (int iter = 0; iter < 4; ++iter) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<bool> passOpen{false};
+            std::atomic<bool> workerCommitted{false};
+            std::thread worker([&]() {
+                @autoreleasepool {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = rt;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    assert(enc != nil);
+                    passOpen.store(true, std::memory_order_release);
+                    usleep(15000);
+                    [enc endEncoding];
+                    workerCommitted.store(true, std::memory_order_release);
+                    [cb commit];
+                }
+            });
+            while (!passOpen.load(std::memory_order_acquire)) {
+                usleep(200);
+            }
+            if ((iter & 1) == 0) {
+                [cb waitUntilCompleted];
+            } else {
+                [cb waitUntilScheduled];
+                [cb waitUntilCompleted];
+            }
+            assert(workerCommitted.load(std::memory_order_acquire));
+            worker.join();
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(cb.error == nil);
+        }
+    }
+
+    // 2. Late public addCompletedHandler: after completion is sealed must NOT run asynchronously
+    //    (matching Apple _MTLCommandBuffer and preventing MPSAutoCache userDictionary UAF), while
+    //    internal __waitUntilCompletedAsync: must still fire so async waiters never hang.
+    {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+
+            NSString *const key = @"nmv2.test.mps_cache";
+            SEL udSel = sel_registerName("userDictionary");
+            assert([cb respondsToSelector:udSel]);
+            NSMutableDictionary *ud = ((NSMutableDictionary *(*)(id, SEL))objc_msgSend)(cb, udSel);
+            assert(ud != nil);
+            ud[key] = @"alive";
+
+            auto lateFired = std::make_shared<std::atomic<int>>(0);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                lateFired->fetch_add(1, std::memory_order_relaxed);
+                NSMutableDictionary *doneUd = ((NSMutableDictionary *(*)(id, SEL))objc_msgSend)(done, udSel);
+                [doneUd removeObjectForKey:key];
+            }];
+            usleep(5000);
+            assert(lateFired->load(std::memory_order_relaxed) == 0);
+            assert([ud[key] isEqualToString:@"alive"]);
+
+            SEL asyncSel = sel_registerName("__waitUntilCompletedAsync:");
+            assert([cb respondsToSelector:asyncSel]);
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            MTLCommandBufferHandler waiter = ^(id<MTLCommandBuffer> done) {
+                (void)done;
+                dispatch_semaphore_signal(sem);
+            };
+            ((void (*)(id, SEL, MTLCommandBufferHandler))objc_msgSend)(cb, asyncSel, waiter);
+            const long wrc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+            assert(wrc == 0);
+            assert(lateFired->load(std::memory_order_relaxed) == 0);
+            assert([ud[key] isEqualToString:@"alive"]);
+        }
+    }
+
+    // 3. Cross-thread commit waits for active Compute and Blit encoders to endEncoding.
+    for (int kind = 0; kind < 2; ++kind) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<bool> encOpen{false};
+            std::atomic<bool> encEnded{false};
+            std::thread worker([&]() {
+                @autoreleasepool {
+                    if (kind == 0) {
+                        id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+                        assert(cenc != nil);
+                        encOpen.store(true, std::memory_order_release);
+                        usleep(12000);
+                        encEnded.store(true, std::memory_order_release);
+                        [cenc endEncoding];
+                    } else {
+                        id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
+                        assert(benc != nil);
+                        encOpen.store(true, std::memory_order_release);
+                        usleep(12000);
+                        encEnded.store(true, std::memory_order_release);
+                        [benc endEncoding];
+                    }
+                }
+            });
+            while (!encOpen.load(std::memory_order_acquire)) {
+                usleep(200);
+            }
+            usleep(2000);
+            [cb commit];
+            assert(encEnded.load(std::memory_order_acquire));
+            worker.join();
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(cb.error == nil);
+        }
+    }
+
+    printf("PASS: waitUntil* never auto-commits, post-seal addCompletedHandler: guarded, Compute/Blit active-encoder sync\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5958,6 +6099,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
+        NMV2_RUN_TEST(test_wait_no_autocommit_and_post_seal_completed_handler, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
