@@ -3595,9 +3595,12 @@ bool opt_loop_strength_reduction(nir_shader *nir) {
                     } else {
                         if (new_phi_count >= 2u) continue;
                         b.cursor = nir_after_block_before_jump(pre_blk);
-                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, c.off_def) : c.init_def;
-                        nir_def *acc_init = nir_imul(&b, base, c.stride_def);
-                        nir_def *acc_step = nir_imul(&b, c.step_def, c.stride_def);
+                        // The candidates read component 0 of these, which may be vectors: a phi of one component
+                        // cannot take the sum of a vector.
+                        nir_def *stride = nir_channel(&b, c.stride_def, 0);
+                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, nir_channel(&b, c.off_def, 0)) : c.init_def;
+                        nir_def *acc_init = nir_imul(&b, base, stride);
+                        nir_def *acc_step = nir_imul(&b, nir_channel(&b, c.step_def, 0), stride);
 
                         nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
                         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
