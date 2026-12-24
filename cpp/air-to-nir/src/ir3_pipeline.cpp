@@ -13175,10 +13175,11 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
     nir_if *nif = nir_push_if(&b, in_bounds);
 
     // Normalized texel-center UV matching Vulkan/Turnip bilinear chroma sampling.
+    // Emit fmul+frcp directly (ir3_compiler.c:127 sets .lower_fdiv = true; nir_op_fdiv is unhandled in emit_alu).
     nir_def *fx = nir_fadd_imm(&b, nir_u2f32(&b, gx), 0.5);
     nir_def *fy = nir_fadd_imm(&b, nir_u2f32(&b, gy), 0.5);
-    nir_def *u = nir_fdiv(&b, fx, nir_u2f32(&b, width));
-    nir_def *v = nir_fdiv(&b, fy, nir_u2f32(&b, height));
+    nir_def *u = nir_fmul(&b, fx, nir_frcp(&b, nir_u2f32(&b, width)));
+    nir_def *v = nir_fmul(&b, fy, nir_frcp(&b, nir_u2f32(&b, height)));
     nir_def *uv = nir_vec2(&b, u, v);
 
     // Bindless slot 0: 2-plane YCbCr texture (fd6_view.cc:46-68 swiz {Z,X,Y,W} => .x=Cr,.y=Y,.z=Cb,.w=1).
@@ -13208,11 +13209,14 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
         cr = nir_fmul_imm(&b, cr, p010_scale);
     }
 
+    // Use nir_fmad (not nir_ffma): Mesa 85fda3b36405 ir3_compiler.c:134 sets
+    // float_mul_add32 = has_fmad | fuse (no has_ffma), so nir_opt_algebraic never
+    // lowers strict nir_op_ffma and ir3 emit_alu aborts with "Unhandled ALU op: ffma".
     auto eval_row = [&](int r) -> nir_def * {
         nir_def *acc = nir_imm_float(&b, mat[r][3]);
-        if (mat[r][2] != 0.0f) acc = nir_ffma(&b, cr, nir_imm_float(&b, mat[r][2]), acc);
-        if (mat[r][1] != 0.0f) acc = nir_ffma(&b, cb, nir_imm_float(&b, mat[r][1]), acc);
-        if (mat[r][0] != 0.0f) acc = nir_ffma(&b, y, nir_imm_float(&b, mat[r][0]), acc);
+        if (mat[r][2] != 0.0f) acc = nir_fmad(&b, cr, nir_imm_float(&b, mat[r][2]), acc);
+        if (mat[r][1] != 0.0f) acc = nir_fmad(&b, cb, nir_imm_float(&b, mat[r][1]), acc);
+        if (mat[r][0] != 0.0f) acc = nir_fmad(&b, y, nir_imm_float(&b, mat[r][0]), acc);
         return nir_fsat(&b, acc);
     };
     nir_def *out_r = eval_row(0);
