@@ -7793,6 +7793,118 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     return true;
 }
 
+// A simdgroup_matrix is <64 x T> in LLVM, and a thread holds places 0 and 1 of it. Arithmetic on the whole matrix has to
+// compile to the machine code of the same arithmetic on the two elements, with constants (64 equal places) and with a
+// scalar the optimizer repeats over the 64 places.
+static bool test_simdgroup_matrix_elements(struct ir3_compiler *ir3) {
+    auto compile = [&](bool whole, bool constant) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t th = mb.t_half();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tv2i64 = mb.t_vec(ti64, 2);
+        const uint32_t tmat = mb.t_vec(th, 64);
+        const uint32_t tmask = mb.t_vec(ti32, 64);
+        const uint32_t tp_dev = mb.t_ptr(th, 1);
+        const uint32_t tp_const = mb.t_ptr(th, 2);
+        const uint32_t fidx = mb.add_func("sgm_elements_cs", mb.t_fn(tv, {tp_dev, tp_dev, tp_const}), false);
+        const uint32_t f_load = mb.add_func("air.simdgroup_matrix_8x8_load.v64f16.p1f16",
+                                            mb.t_fn(tmat, {tp_dev, tv2i64, tv2i64, tv2i64}), true);
+        const uint32_t f_store = mb.add_func("air.simdgroup_matrix_8x8_store.v64f16.p1f16",
+                                             mb.t_fn(tv, {tmat, tp_dev, tv2i64, tv2i64, tv2i64}), true);
+        const uint32_t c0 = mb.add_const_int(ti64, 0);
+        const uint32_t c1 = mb.add_const_int(ti64, 1);
+        const uint32_t c8 = mb.add_const_int(ti64, 8);
+        const uint32_t size = mb.add_const_agg(tv2i64, {c8, c8});
+        const uint32_t stride = mb.add_const_agg(tv2i64, {c1, c8});
+        const uint32_t origin = mb.add_const_null(tv2i64);
+        const uint32_t undef = mb.add_const_undef(tmat);
+        const uint32_t mask0 = mb.add_const_null(tmask);
+        constexpr uint16_t kHalf = 0x3800u, kThree = 0x4200u;   // 0.5h, 3.0h
+        auto splat = [&](uint16_t bits) {
+            AirConstant c;
+            c.kind = ValueKind::ConstDataSeq;
+            c.type_id = tmat;
+            c.data.assign(64, bits);
+            const uint32_t cidx = static_cast<uint32_t>(mb.mod.constants.size());
+            mb.mod.constants.push_back(std::move(c));
+            const uint32_t vid = static_cast<uint32_t>(mb.mod.values.size());
+            mb.mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, tmat, cidx});
+            return vid;
+        };
+        const uint32_t half_all = splat(kHalf), three_all = splat(kThree);
+        const uint32_t half_one = mb.add_const_half_bits(th, kHalf), three_one = mb.add_const_half_bits(th, kThree);
+
+        mb.begin_func_body(fidx, 1);
+        const auto args = mb.mod.functions[fidx].arg_value_ids;
+        auto emit = [&](InstKind kind, uint32_t type, uint32_t opcode, std::vector<uint32_t> operands, bool result = true) {
+            AirInst in{};
+            in.kind = kind;
+            in.type_id = type;
+            in.opcode = opcode;
+            in.operands = std::move(operands);
+            in.alignment = (kind == InstKind::Load) ? 2u : 0u;
+            return mb.emit(fidx, 0, in, result);
+        };
+        auto call = [&](uint32_t callee, uint32_t type, std::vector<uint32_t> operands, bool result) {
+            AirInst in{};
+            in.kind = InstKind::Call;
+            in.type_id = type;
+            in.callee_val_id = mb.mod.functions[callee].value_id;
+            in.operands = std::move(operands);
+            return mb.emit(fidx, 0, in, result);
+        };
+        constexpr uint32_t kAdd = 0u, kMul = 2u;
+        const uint32_t s = emit(InstKind::Load, th, 0, {args[2]});
+        uint32_t m = call(f_load, tmat, {args[0], size, stride, origin}, true);
+        if (whole && constant) {
+            m = emit(InstKind::BinOp, tmat, kMul, {m, half_all});
+            m = emit(InstKind::BinOp, tmat, kAdd, {m, three_all});
+        } else if (whole) {
+            const uint32_t first = emit(InstKind::InsertElement, tmat, 0, {undef, s, c0});
+            const uint32_t all = emit(InstKind::ShuffleVector, tmat, 0, {first, undef, mask0});
+            m = emit(InstKind::BinOp, tmat, kMul, {m, all});
+        } else {
+            uint32_t out = m;
+            for (const uint32_t place : {c0, c1}) {
+                uint32_t e = emit(InstKind::ExtractElement, th, 0, {m, place});
+                e = emit(InstKind::BinOp, th, kMul, {e, constant ? half_one : s});
+                if (constant) e = emit(InstKind::BinOp, th, kAdd, {e, three_one});
+                out = emit(InstKind::InsertElement, tmat, 0, {out, e, place});
+            }
+            m = out;
+        }
+        call(f_store, tv, {m, args[1], size, stride, origin}, false);
+        emit(InstKind::Ret, tv, 0, {}, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "sgm_elements_cs";
+        AirArgMeta in = make_buf_arg(0, 0, 1, 0, 2), by = make_buf_arg(2, 2, 2, 2, 2);
+        in.access = 1;
+        by.access = 1;
+        ep.inputs = {in, make_buf_arg(1, 1, 1, 0, 2), by};
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    };
+    for (const bool constant : {true, false}) {
+        const LoweringResult whole = compile(true, constant), one_by_one = compile(false, constant);
+        if (whole.status != NM_AIR_OK || one_by_one.status != NM_AIR_OK || whole.ir3_bytes.empty() ||
+            whole.ir3_bytes != one_by_one.ir3_bytes) {
+            std::fprintf(stderr, "[FAIL] simdgroup_matrix times a %s: st=%d/%d, %zu/%zu bytes, err=%s%s\n%s\n",
+                         constant ? "constant" : "scalar", whole.status, one_by_one.status, whole.ir3_bytes.size(),
+                         one_by_one.ir3_bytes.size(), whole.error_detail.c_str(), one_by_one.error_detail.c_str(),
+                         std::getenv("NM_AIR_TEST_VERBOSE") ? whole.nir_text.c_str() : "");
+            return false;
+        }
+    }
+    std::printf("[PASS] arithmetic on simdgroup_matrix elements: whole matrix and one by one compile alike\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8143,6 +8255,7 @@ int main() {
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
+    if (!test_simdgroup_matrix_elements(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

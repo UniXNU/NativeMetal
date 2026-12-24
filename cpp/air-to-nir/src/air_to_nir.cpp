@@ -4303,6 +4303,21 @@ private:
         return av;
     }
 
+    // How many places of a vector type a lane holds. A simdgroup_matrix has 64 in LLVM, and each lane its own two,
+    // places 0 and 1 (get_vec_info): "matrix.thread_elements() * scalar" repeats the scalar over all 64.
+    uint32_t held_places(uint32_t tid) const {
+        return is_simdgroup_matrix_type(tid) ? 2u : static_cast<uint32_t>(cur_mod_->types[tid].count);
+    }
+
+    // NIR has vectors of 1 to 5, 8 and 16 components. A release build of Mesa does not check the number, and
+    // nir_vec() with any other one returns an arbitrary operation.
+    nir_def *vec_or_fail(nir_def **lanes, uint32_t n) {
+        if (n == 1u) return lanes[0];
+        if (n <= 16u && nir_num_components_valid(n)) return nir_vec(&b_, lanes, n);
+        (void)fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "vector of " + std::to_string(n) + " elements");
+        return nullptr;
+    }
+
     nir_def *make_scalar_const_float(uint32_t tid, uint64_t raw_bits) {
         const AirType &t = cur_mod_->types[tid];
         if (t.kind == TypeKind::BFloat16) {
@@ -4365,10 +4380,11 @@ private:
         }
         if (c.kind == ValueKind::ConstDataSeq) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 const AirType &et = cur_mod_->types[t.elem_type];
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     const uint64_t dv = i < c.data.size() ? c.data[i] : 0;
                     if (is_fp_type(t.elem_type)) {
                         lanes[i] = make_scalar_const_float(t.elem_type, dv);
@@ -4378,7 +4394,7 @@ private:
                                              : nir_imm_intN_t(&b_, dv, bs);
                     }
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = vec_or_fail(lanes, held);
                 return av;
             }
             if (t.kind == TypeKind::Array) {
@@ -4395,14 +4411,15 @@ private:
         }
         if (c.kind == ValueKind::ConstAggregate) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);
                     lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
                                       : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = vec_or_fail(lanes, held);
                 return av;
             }
             av.is_agg = true;
@@ -10061,7 +10078,7 @@ private:
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
-                    res.ssa = nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane);
+                    res.ssa = (lane < vv.ssa->num_components) ? nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane) : vv.ssa;
                 } else {
                     res.ssa = nir_vector_insert(&b_, vv.ssa, ev.ssa, as_u32(iv.ssa));
                 }
@@ -10073,11 +10090,11 @@ private:
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
                 if (!v1.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
-                const uint32_t n1 = v1.ssa->num_components;
+                const uint32_t n1 = is_simdgroup_matrix_type(v1.type_id) ? 64u : v1.ssa->num_components;
                 const uint32_t bs = v1.ssa->bit_size;
                 uint32_t out_n = 1;
                 if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
-                    out_n = static_cast<uint32_t>(cur_mod_->types[inst.type_id].count);
+                    out_n = held_places(inst.type_id);
                 }
                 nir_def *lanes[16];
                 for (uint32_t i = 0; i < out_n && i < 16; ++i) {
@@ -10097,15 +10114,18 @@ private:
                     }
                     if (is_undef || idx < 0) {
                         lanes[i] = nir_undef(&b_, 1, bs);
-                    } else if (static_cast<uint32_t>(idx) < n1) {
+                    } else if (static_cast<uint32_t>(idx) < v1.ssa->num_components) {
                         lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx));
+                    } else if (static_cast<uint32_t>(idx) < n1) {
+                        lanes[i] = nir_undef(&b_, 1, bs);
                     } else if (v2.ssa && static_cast<uint32_t>(idx) - n1 < v2.ssa->num_components) {
                         lanes[i] = nir_channel(&b_, v2.ssa, static_cast<unsigned>(idx) - n1);
                     } else {
                         lanes[i] = nir_undef(&b_, 1, bs);
                     }
                 }
-                res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
+                res.ssa = vec_or_fail(lanes, out_n);
+                if (!res.ssa) return false;
                 vals[inst.value_id] = std::move(res);
                 return true;
             }
