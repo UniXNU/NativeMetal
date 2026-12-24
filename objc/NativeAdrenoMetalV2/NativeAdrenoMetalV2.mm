@@ -11630,13 +11630,26 @@ struct NMV2ArgBufTable {
                          alignHint:(NSUInteger)alignHint;
 @end
 
+// Most functions in a system metallib are never requested. Keep only the
+// validated stage and hash until a lookup needs the full compiler state.
+@interface NMV2AirEntry : NSObject {
+@public
+    MTLFunctionType type;
+    uint8_t hashBytes[32];
+}
+@end
+@implementation NMV2AirEntry
+@end
+
 @interface NMV2Library : NMV2Object <MTLLibrary> {
 @public
     __weak id<MTLDevice> _device;
     NSData *_metallibData;
     NMV2Lock _appleLibLock;
     id _appleLibrary;
-    NSMutableDictionary<NSString *, NMV2Function *> *_functions;
+    // NMV2AirEntry -> NMV2Function under _appleLibLock. Stitched functions and
+    // Apple fallback functions are created with their full state from the start.
+    NSMutableDictionary<NSString *, id> *_functions;
     NSMutableArray<NSString *> *_externFunctionNames;
     BOOL _shaderValidationEnabled;
     BOOL _isOpenCL;
@@ -11651,6 +11664,7 @@ struct NMV2ArgBufTable {
     uint64_t _diagSpecCacheHits;
     uint64_t _diagSpecCacheMisses;
 }
+- (NMV2Function *)_prototypeLocked:(NSString *)name;
 @property(copy, nullable) NSString *label;
 @end
 
@@ -19734,9 +19748,12 @@ static NSArray<NMV2Function *> *nm_v2_collect_linked_functions(
             NM_V2_NOTE_UNSUPPORTED("foreign preloaded library ignored");
             continue;
         }
-        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:lib->_functions.count];
-        for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
+        NSArray *names = [lib.functionNames sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:names.count];
+        NMV2_LOCK_RAW(lib->_appleLibLock) {
+            for (NSString *name in names) {
+                if (NMV2Function *fn = [lib _prototypeLocked:name]) [libFns addObject:fn];
+            }
         }
         [lists addObject:libFns];
     }
@@ -22819,6 +22836,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
 #if NM_V2_HAS_AIR_COMPILER
     if (src->_hasAirCompiled) {
         fn->_airCompiled = src->_airCompiled;
@@ -22853,6 +22874,21 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
+- (NMV2Function *)_prototypeLocked:(NSString *)name {
+    id value = _functions[name];
+    if (![value isKindOfClass:[NMV2AirEntry class]]) return value;
+    NMV2AirEntry *entry = value;
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = _device;
+    fn->_name = [name copy];
+    fn->_functionType = entry->type;
+    fn->_metallibData = _metallibData;
+    fn->_dependentLibraries = _dependentLibraries;
+    fn->_isOpenCL = _isOpenCL;
+    memcpy(fn->_bitCodeHash, entry->hashBytes, sizeof(entry->hashBytes));
+    _functions[name] = fn;
+    return fn;
+}
 // A fresh clone of the cached compile for `cacheKey`, or nil.
 - (NMV2Function *)_newCachedSpecializedFunctionForKey:(NSString *)cacheKey {
     if (!cacheKey) return nil;
@@ -22927,7 +22963,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     NMV2Function *proto = nil;
     id appleLib = nil;
     NMV2_LOCK_RAW(_appleLibLock) {
-        proto = _functions[functionName];
+        proto = [self _prototypeLocked:functionName];
         if (!proto) appleLib = _appleLibrary;
     }
     if (!proto && appleLib && [appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
@@ -22939,7 +22975,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                 _device, wrapSel, appleFn, (MTLFunctionType)0, "NMV2Library.newFunctionWithName:");
             if ([wrapped isKindOfClass:[NMV2Function class]]) {
                 NMV2_LOCK_RAW(_appleLibLock) {
-                    NMV2Function *existing = _functions[functionName];
+                    NMV2Function *existing = [self _prototypeLocked:functionName];
                     if (existing) {
                         proto = existing;
                     } else {
@@ -22980,7 +23016,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     NMV2Function *proto = nil;
     NMV2_LOCK_RAW(_appleLibLock) {
-        proto = _functions[functionName];
+        proto = [self _prototypeLocked:functionName];
     }
     if (!proto) {
         if (error) {
@@ -23219,7 +23255,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     if (srcLang == 1u) {
         lib->_isOpenCL = YES;
     }
-    for (NMV2Function *proto in lib->_functions.allValues) {
+    for (id value in lib->_functions.objectEnumerator) {
+        if ([value isKindOfClass:[NMV2AirEntry class]]) continue;
+        NMV2Function *proto = value;
         proto->_dependentLibraries = lib->_dependentLibraries;
         if (lib->_isOpenCL) {
             proto->_isOpenCL = YES;
@@ -43427,22 +43465,18 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
         if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
-        NMV2Function *fn = [[NMV2Function alloc] init];
-        fn->_device = (id<MTLDevice>)self;
-        fn->_name = fnName;
-        fn->_metallibData = lib->_metallibData;
+        NMV2AirEntry *entry = [[NMV2AirEntry alloc] init];
         switch (funcs[i].stage) {
-            case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
-            case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
-            case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+            case NM_AIR_STAGE_VERTEX:   entry->type = MTLFunctionTypeVertex; break;
+            case NM_AIR_STAGE_FRAGMENT: entry->type = MTLFunctionTypeFragment; break;
+            case NM_AIR_STAGE_COMPUTE:  entry->type = MTLFunctionTypeKernel; break;
             case NM_AIR_STAGE_EXTERN:
-                fn->_functionType = MTLFunctionTypeVisible;
                 [lib->_externFunctionNames addObject:fnName];
-                break;
-            default:                    fn->_functionType = MTLFunctionTypeVisible; break;
+                [[fallthrough]];
+            default:                    entry->type = MTLFunctionTypeVisible; break;
         }
-        memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
-        lib->_functions[fnName] = fn;
+        memcpy(entry->hashBytes, funcs[i].sha256, sizeof(entry->hashBytes));
+        lib->_functions[fnName] = entry;
     }
     if (funcs) nm_air_metallib_free_functions(funcs);
     return lib;
@@ -48302,7 +48336,10 @@ extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib,
     NMV2Library *nvLib = (NMV2Library *)lib;
     NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
     if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
-    NMV2Function *proto = nvLib->_functions[fnName];
+    NMV2Function *proto = nil;
+    NMV2_LOCK_RAW(nvLib->_appleLibLock) {
+        proto = [nvLib _prototypeLocked:fnName];
+    }
     if (!proto) return NO;
     NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
     const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};

@@ -7851,7 +7851,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
-                    cs.half_regs > 63u || cs.branchstack > 63u) {
+                    cs.half_regs > 63u || cs.branchstack > NM_MAX_BRANCHSTACK_HW) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 cs.shader_token = shader_desc.token;

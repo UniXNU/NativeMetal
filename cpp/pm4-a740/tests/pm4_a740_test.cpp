@@ -936,6 +936,31 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     pso.vs_vpc_dst[0] = 0x00000004u;
     auto [pso_off, pso_sz] = push_pod(pso);
 
+    // ir3_shader_branchstack_hw() is align(MIN2(branchstack, max_branchstack = 64), 2) and BRANCHSTACK
+    // is a 7-bit field: a shader at the divergence cap reports exactly 64 and must be accepted (macOS
+    // WindowServer has such a fragment shader); anything above is not an ir3 value.
+    {
+        std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
+        for (const uint32_t chip : chips) {
+            for (const uint32_t bs : {64u, 65u}) {
+                for (const bool fs : {false, true}) {
+                    nm::pm4::IbLimits lim{8192, 64, 128, 16};
+                    lim.chip_id = chip;
+                    nm::pm4::IbWriter bw(lim);
+                    assert(bw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+                    NmRenderPipelinePayload p = pso;
+                    (fs ? p.fs_branchstack : p.vs_branchstack) = bs;
+                    const NmEmitStatus bst = nm::pm4::emit_render_pipeline_state(bw, p);
+                    if ((bst == NM_EMIT_OK) != (bs == 64u)) {
+                        std::fprintf(stderr, "branchstack chip=0x%x %s=%u: status %d\n", chip, fs ? "fs" : "vs", bs,
+                                     static_cast<int>(bst));
+                        assert(false);
+                    }
+                }
+            }
+        }
+    }
+
     NmViewportScissorPayload vp{};
     vp.origin_x = 0.0f;
     vp.origin_y = 0.0f;
