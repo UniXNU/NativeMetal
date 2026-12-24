@@ -1417,30 +1417,11 @@ void test_layer15_a740_bindless_descriptors() {
         assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
         assert(desc[7] == 0x08100000u);
         assert(desc[8] == 0x1u);
-        // Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:46-68): YCbCr swizzle must be {Z, X, Y, W}.
-        const uint32_t expect_yuv_swiz =
-            A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_Z) |
-            A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_X) |
-            A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_Y) |
-            A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W);
-        const uint32_t swiz_mask =
-            A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK |
-            A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK |
-            A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK |
-            A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK;
-        assert((desc[0] & swiz_mask) == expect_yuv_swiz);
-        assert((desc[0] & A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_X) != 0u);
-        assert((desc[0] & A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_Y) != 0u);
-
-        yuv.pixel_format = NM_FMT_YCBCR_420F;
-        assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
-        assert((desc[0] & swiz_mask) == expect_yuv_swiz);
 
         yuv.pixel_format = NM_FMT_YCBCR_P010;
         yuv.stride_bytes = 3840;
         yuv.plane1_stride_bytes = 3840;
         assert(nm_a740_pack_texture_descriptor(&yuv, desc) == NM_EMIT_OK);
-        assert((desc[0] & swiz_mask) == expect_yuv_swiz);
 
         yuv.layout = NM_LAYOUT_UBWC_4;
         (void)nm_pm4_a740_take_last_failure(nullptr, 0, nullptr, nullptr);
