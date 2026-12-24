@@ -546,6 +546,18 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
     BOOL isDir = NO;
     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
     if (!exists) {
+        // Skip createDirectoryAtPath when the nearest existing ancestor is not writable
+        // (avoids noisy Seatbelt file-write-create denials in containerized iOS apps).
+        NSString *parent = [dir stringByDeletingLastPathComponent];
+        while (parent.length > 1 && ![fm fileExistsAtPath:parent]) {
+            NSString *next = [parent stringByDeletingLastPathComponent];
+            if ([next isEqualToString:parent]) break;
+            parent = next;
+        }
+        const char *parentPath = parent.fileSystemRepresentation;
+        if (parentPath && parentPath[0] != '\0' && ::access(parentPath, W_OK | X_OK) != 0) {
+            return NO;
+        }
         // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
         // which Seatbelt profiles like Chromium gpu.sb deny (file-write-mode).
         NSError *mkErr = nil;
