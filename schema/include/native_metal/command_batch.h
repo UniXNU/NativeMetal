@@ -448,6 +448,9 @@ typedef struct NmVertexBufferBinding {
     uint32_t step_function;
 } NmVertexBufferBinding;
 
+#define NM_VTX_DST_FLOAT_INPUT UINT32_C(0x1000)
+
+/* dst_regid: bits 0..7 register, 8..11 component mask, 12 float input. */
 typedef struct NmVertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;

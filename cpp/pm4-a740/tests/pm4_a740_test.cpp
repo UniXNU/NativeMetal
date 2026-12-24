@@ -5317,6 +5317,36 @@ void test_stage_b_run3_blend_and_vertex_formats() {
     assert(saw_stride0_vfd);
     assert(saw_sysmem_ccu_cache);
     nm_pm4_a740_result_free(&res);
+
+    // Legacy GL integer storage -> float inputs must set VFD FLOAT without
+    // changing format/signedness. Integer shader inputs must leave it clear.
+    const uint32_t integer_formats[] = {
+        NM_VTX_FMT_UCHAR2, NM_VTX_FMT_CHAR2, NM_VTX_FMT_USHORT2,
+        NM_VTX_FMT_SHORT2, NM_VTX_FMT_UINT2, NM_VTX_FMT_INT2,
+    };
+    for (uint32_t fmt : integer_formats) {
+        for (bool fp : {false, true}) {
+            vi.attrs[5].vertex_format = fmt;
+            vi.attrs[5].dst_regid = 20u | (0x3u << 8u) |
+                (fp ? NM_VTX_DST_FLOAT_INPUT : 0u);
+            std::memcpy(pl.data() + vi_off, &vi, sizeof(vi));
+            auto converted = build_batch(as_gen, cmds, ress, {}, {}, pl);
+            NmPm4SegmentedResult out{};
+            assert(nm_pm4_a740_emit_batch(converted.data(), converted.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
+            bool saw = false;
+            for (const auto &[reg, val] : extract_reg_writes(out.words, out.word_count)) {
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(5)) {
+                    assert(((val >> 31u) != 0u) == fp);
+                    saw = true;
+                }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(5)) {
+                    assert(val == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(5, .writemask = 3u, .regid = 20u).value));
+                }
+            }
+            assert(saw);
+            nm_pm4_a740_result_free(&out);
+        }
+    }
 }
 
 void test_stage_b_run4_br_bv_init_and_bgr10a2() {
@@ -8078,9 +8108,9 @@ void test_vfd_dest_cntl_shader_compmask() {
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
 
-    // Negative: bits above [11:8] must still be rejected.
+    // Negative: bits above the float-input flag must still be rejected.
     NmVertexInputPayload bad_vi = vi;
-    bad_vi.attrs[0].dst_regid = 0x1000u;
+    bad_vi.attrs[0].dst_regid = 0x2000u;
     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
 }
 

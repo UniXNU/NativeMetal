@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: UBO integer-divisor reflection & specialization + global_addr_buffer_mask */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: persist vertex input numeric class */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

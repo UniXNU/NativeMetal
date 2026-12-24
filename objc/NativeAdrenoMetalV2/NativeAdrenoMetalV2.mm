@@ -46294,7 +46294,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
+                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) |
+                            (vr.inputs[k].float_input ? NM_VTX_DST_FLOAT_INPUT : 0u);
                         foundAttr = YES;
                         break;
                     }
@@ -46363,6 +46364,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
             parsedAttrs[attrCount].vertex_format = vfmt;
             parsedAttrs[attrCount].dst_regid = attrDstRegid;
+            static const bool traceVertexConversion = [] {
+                const char *env = getenv("NM_TRACE_VERTEX_CONVERSION");
+                return env && strcmp(env, "1") == 0;
+            }();
+            if (traceVertexConversion) {
+                static std::atomic<uint32_t> traceCount{0};
+                if (traceCount.fetch_add(1u, std::memory_order_relaxed) < 128u) {
+                    nm_v2_diag_logf("vertex-conversion attr=%lu mtl_format=%lu vfmt=%u dst=0x%x float_input=%u vs=%s",
+                        (unsigned long)a, (unsigned long)ad.format, vfmt, attrDstRegid,
+                        (attrDstRegid & NM_VTX_DST_FLOAT_INPUT) ? 1u : 0u,
+                        vsFn->_name.UTF8String ?: "");
+                }
+            }
             parsedAttrMetalLoc[attrCount] = (uint32_t)a;
             attrCount += 1;
         }
@@ -47341,7 +47355,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                         const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
                                         if (rId != 0xFCu) {
                                             const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
-                                            bReg = (uint16_t)(rId | (cmask << 8u));
+                                            bReg = (uint16_t)(rId | (cmask << 8u) |
+                                                (bvr.inputs[k].float_input ? NM_VTX_DST_FLOAT_INPUT : 0u));
                                             binActiveAttrs += 1u;
                                         }
                                         break;
