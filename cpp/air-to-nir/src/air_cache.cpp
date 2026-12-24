@@ -293,7 +293,15 @@ bool fsync_fd(int fd) {
 #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    // The WebKit GPU sandbox can allow writes and rename but deny sync.
+    // Only this disposable cache tolerates that denial. A partial entry
+    // after a crash will fail the length or digest check on load.
+    return errno == EPERM;
+#else
+    return false;
+#endif
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
