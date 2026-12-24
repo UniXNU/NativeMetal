@@ -4225,7 +4225,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
         ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
         ep.inputs = {
             make_buf_arg(0, 0, 1, 0, 4),
-            make_buf_arg(1, 0, 3, 256, 4),
+            make_buf_arg(1, 0, 3, 4096, 4),
             make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
         };
         LoweringOptions opts;
@@ -4240,6 +4240,43 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
                          res.status, res.reflection.flags, res.reflection.max_waves, res.error_detail.c_str());
             return false;
         }
+
+        // A large group that fits must keep its exact specialization dimensions.
+        opts.local_size_override[0] = 32;
+        opts.local_size_override[1] = 16;
+        opts.local_size_override[2] = 1;
+        auto large = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (large.status != NM_AIR_OK || large.reflection.local_size[0] != 32 ||
+            large.reflection.local_size[1] != 16 || large.reflection.local_size[2] != 1) {
+            std::fprintf(stderr, "[FAIL] valid 32x16 barrier specialization: %s\n", large.error_detail.c_str());
+            return false;
+        }
+
+        // Model a branch stack leaving room for three waves. A740 allocates
+        // pairs, so only two are usable by a group with a control barrier.
+        // The pinned IR3 used to exit(1) here instead of returning an error.
+        struct fd_dev_info limited = *ir3->info;
+        limited.max_waves = 3;
+        auto *small = ir3_compiler_create(nullptr, ir3->dev_id, &limited, &ir3->options);
+        if (!small) return false;
+        ep.reqd_workgroup_size[0] = ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 0;
+        opts.local_size_override[0] = 1024;
+        opts.local_size_override[1] = opts.local_size_override[2] = 1;
+        auto rejected = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        opts.local_size_override[0] = 128;
+        auto valid = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        opts.local_size_override[0] = opts.local_size_override[1] = opts.local_size_override[2] = 0;
+        auto dynamic = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        ir3_compiler_destroy(small);
+        if (rejected.status != NM_AIR_ERR_IR3_COMPILE_FAILED || !rejected.ir3_bytes.empty() ||
+            valid.status != NM_AIR_OK || valid.reflection.local_size[0] != 128 ||
+            dynamic.status != NM_AIR_OK || dynamic.reflection.local_size[0] != 0 ||
+            dynamic.reflection.max_waves != 2) {
+            std::fprintf(stderr, "[FAIL] barrier residency: fixed=%d retry=%d dynamic=%d waves=%u\n",
+                         rejected.status, valid.status, dynamic.status, dynamic.reflection.max_waves);
+            return false;
+        }
+        std::printf("[PASS] barrier residency: infeasible fixed group, compiler reuse and dynamic wave pairs\n");
     }
 
     std::printf("[PASS] v19 indirect local array (nested loop + dynamic index: 0 a0.x) and CS max_waves/has_barrier reflection\n");
@@ -5797,10 +5834,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
+    // 1. Verify current AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v116-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v122-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v122-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 

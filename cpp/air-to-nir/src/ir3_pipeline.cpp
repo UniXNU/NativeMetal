@@ -11202,6 +11202,29 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.error_detail = std::move(budget_err);
         return res;
     }
+
+    // AIR lowering has resolved overrides and required sizes per dimension.
+    // All three dimensions are zero for a variable workgroup.
+    const auto &ls = res.meta.local_size;
+    const uint64_t cs_wg_size = static_cast<uint64_t>(ls[0]) * ls[1] * ls[2];
+
+    // Mesa 85fda3b3's ir3_get_reg_independent_max_waves calls exit(1) if a
+    // fixed workgroup cannot reach a barrier together. System values have
+    // already been lowered with the requested size. For groups that might
+    // not fit, use IR3's variable-size path before cloning any retry NIR;
+    // keep the actual dimensions in res.meta for validation and reflection.
+    if (entry.stage == AirStage::Compute && nir->info.uses_control_barrier &&
+        !nir->info.workgroup_size_variable) {
+        const auto *info = compiler->info;
+        const unsigned stack_waves = compiler->branchstack_size / compiler->max_branchstack;
+        const unsigned min_waves = std::min<unsigned>(info->max_waves, stack_waves);
+        const unsigned guaranteed = (min_waves - min_waves % info->wave_granularity) * info->threadsize_base;
+        if (cs_wg_size > guaranteed || nir->info.shared_size > info->cs_shared_mem_size) {
+            nir->info.workgroup_size_variable = true;
+            std::memset(nir->info.workgroup_size, 0, sizeof(nir->info.workgroup_size));
+        }
+    }
+
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     NmAirReflection ubo_div_refl{};
@@ -11543,23 +11566,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         const char *e = std::getenv("NM_AIR_SMALL_TPG_SINGLE");
         return !e || !e[0] || e[0] != '0';
     }();
-    const uint64_t tpg_total = [&]() -> uint64_t {
-        if (entry.stage != AirStage::Compute) return 0ULL;
-        if (opts.local_size_override[0] > 0u) {
-            return static_cast<uint64_t>(opts.local_size_override[0]) *
-                   static_cast<uint64_t>(std::max(1u, opts.local_size_override[1])) *
-                   static_cast<uint64_t>(std::max(1u, opts.local_size_override[2]));
-        }
-        if (res.meta.local_size[0] > 0u) {
-            return static_cast<uint64_t>(res.meta.local_size[0]) *
-                   static_cast<uint64_t>(std::max(1u, res.meta.local_size[1])) *
-                   static_cast<uint64_t>(std::max(1u, res.meta.local_size[2]));
-        }
-        return 0ULL;
-    }();
     struct ir3_shader_options sh_opts{};
     if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
-        (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
+        (s_small_tpg_single && cs_wg_size >= 1ULL && cs_wg_size <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
         // compute dispatches (doubles workgroup occupancy per SP and halves subgroup steps).
@@ -11628,7 +11637,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         s_single_on_spill &&
         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
-    const uint32_t cs_wg_size = res.meta.local_size[0] * res.meta.local_size[1] * res.meta.local_size[2];
     const bool eligible_w128_retry =
         !legacy_v34_mode() && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
@@ -12653,6 +12661,21 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // Use the final variant's hardware wave width, not Metal's SIMD width.
+    // The branch stack may allow an odd number of waves, but A7xx allocates
+    // them in pairs. Dynamic groups are checked at dispatch against this cap.
+    uint32_t max_waves = v->info.max_waves;
+    if (entry.stage == AirStage::Compute && v->has_barrier) {
+        max_waves -= max_waves % compiler->info->wave_granularity;
+        if (!max_waves || cs_wg_size > max_waves * v->info.subgroup_size ||
+            v->shared_size > compiler->info->cs_shared_mem_size) {
+            ir3_shader_destroy(shader);
+            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.error_detail = "Workgroup exceeds IR3 barrier residency";
+            return res;
+        }
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -12681,7 +12704,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.max_waves = max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];

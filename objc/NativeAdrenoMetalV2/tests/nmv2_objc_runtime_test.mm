@@ -2320,6 +2320,22 @@ static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDev
         assert(psoBar64.threadExecutionWidth == 64u);
         assert(psoBar64.maxTotalThreadsPerThreadgroup == 384u);
 
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        for (NSUInteger height : {12u, 13u}) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:psoBar64];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, height, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (height == 12) {
+                assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            } else {
+                assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+            }
+        }
+
         id<MTLFunction> fnBar128 = make_synthetic_ir3_function(dev, @"test_bar_occ_128_cs", MTLFunctionTypeKernel);
         const uint32_t flags128 = 1u << 1; // THREAD128 (width=128)
         const uint32_t maxWaves4 = 4u;
