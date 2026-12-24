@@ -5457,10 +5457,9 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         }
     }
 
-    // 6. Bi-planar '420v' / '420f' / 'x420' IOSurface: combined YCbCr requests (0, 500..505) convert
-    //    to read-only BGRA8Unorm via BT.601/BT.709/BT.2020 CSC shadow BO (never raw YCbCr or nil/black),
-    //    while supportsYCBCRFormats/supportsExtendedYUVFormats remain NO, RW usages are rejected, and
-    //    explicit per-plane R8Unorm (plane 0) + RG8Unorm (plane 1) views remain zero-copy.
+    // 6. Bi-planar '420v' IOSurface (#116): reject combined YCbCr requests without CSC (0, 500..505)
+    //    consistently with supportsYCBCRFormats/supportsExtendedYUVFormats == NO, while explicit
+    //    per-plane R8Unorm (plane 0) + RG8Unorm (plane 1) views and Active RO -> RW shadow fallback succeed.
     {
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsYCBCRFormats)) == NO);
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsExtendedYUVFormats)) == NO);
@@ -5493,42 +5492,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         };
         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
         assert(ySurf != nullptr);
-        IOSurfaceSetValue(ySurf, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_709_2"));
-        // Paint BT.709 video-range test quadrants: top-left white, top-right black, bottom-left pure red, bottom-right pure blue.
-        assert(IOSurfaceLock(ySurf, 0, nullptr) == kIOReturnSuccess);
-        uint8_t *yp = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ySurf, 0);
-        uint8_t *uvp = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ySurf, 1);
-        for (NSUInteger y = 0; y < yh; ++y) {
-            for (NSUInteger x = 0; x < yw; ++x) {
-                const bool top = (y < yh / 2);
-                const bool left = (x < yw / 2);
-                uint8_t Y = top ? (left ? 235u : 16u) : (left ? 63u : 32u);
-                yp[y * yw + x] = Y;
-            }
-        }
-        for (NSUInteger y = 0; y < uvh; ++y) {
-            for (NSUInteger x = 0; x < uvw; ++x) {
-                const bool top = (y < uvh / 2);
-                const bool left = (x < uvw / 2);
-                uint8_t Cb = top ? 128u : (left ? 102u : 240u);
-                uint8_t Cr = top ? 128u : (left ? 240u : 118u);
-                uvp[y * yw + x * 2u + 0u] = Cb;
-                uvp[y * yw + x * 2u + 1u] = Cr;
-            }
-        }
-        IOSurfaceUnlock(ySurf, 0, nullptr);
-
-        // RW combined YCbCr requests must still be rejected cleanly.
-        {
-            MTLTextureDescriptor *rwDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
-                                                                                              width:yw
-                                                                                             height:yh
-                                                                                          mipmapped:NO];
-            rwDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-            assert([dev newTextureWithDescriptor:rwDesc iosurface:ySurf plane:0] == nil);
-        }
-
-        const MTLPixelFormat cscYcbcrFmts[] = {
+        const MTLPixelFormat rejectedYcbcrFmts[] = {
             MTLPixelFormatInvalid,
             (MTLPixelFormat)500,
             (MTLPixelFormat)501,
@@ -5537,31 +5501,13 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             (MTLPixelFormat)504,
             (MTLPixelFormat)505,
         };
-        for (MTLPixelFormat yf : cscYcbcrFmts) {
-            @autoreleasepool {
-                MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
-                                                                                                 width:yw
-                                                                                                height:yh
-                                                                                             mipmapped:NO];
-                yDesc.usage = MTLTextureUsageShaderRead;
-                id<MTLTexture> tCsc = [dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0];
-                assert(tCsc != nil);
-                assert(tCsc.pixelFormat == MTLPixelFormatBGRA8Unorm);
-                uint8_t px[4] = {};
-                // Top-left white (235,128,128) -> BGRA ~= (255,255,255,255)
-                [tCsc getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
-                assert(px[0] >= 250 && px[1] >= 250 && px[2] >= 250 && px[3] == 255);
-                // Top-right black (16,128,128) -> BGRA ~= (0,0,0,255)
-                [tCsc getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(yw - 4, 4, 1, 1) mipmapLevel:0];
-                assert(px[0] <= 5 && px[1] <= 5 && px[2] <= 5 && px[3] == 255);
-                // Bottom-left pure red (BT.709 63,102,240) -> B<=10, G<=10, R>=245, A==255
-                [tCsc getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(4, yh - 4, 1, 1) mipmapLevel:0];
-                assert(px[0] <= 10 && px[1] <= 10 && px[2] >= 245 && px[3] == 255);
-                // Bottom-right pure blue (BT.709 32,240,118) -> B>=245, G<=10, R<=10, A==255
-                [tCsc getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(yw - 4, yh - 4, 1, 1) mipmapLevel:0];
-                assert(px[0] >= 245 && px[1] <= 10 && px[2] <= 10 && px[3] == 255);
-                tCsc = nil;
-            }
+        for (MTLPixelFormat yf : rejectedYcbcrFmts) {
+            MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
+                                                                                             width:yw
+                                                                                            height:yh
+                                                                                         mipmapped:NO];
+            yDesc.usage = MTLTextureUsageShaderRead;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
         }
         MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                        width:yw
