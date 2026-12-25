@@ -985,6 +985,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &mut self.transport
     }
 
+    pub fn bo_kernel_handle(&self, token_id: u64) -> Option<u64> {
+        self.bos.get(&token_id).map(|b| b.handle)
+    }
+
     pub fn owned_is_coherent(&self) -> bool {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
     }
@@ -2623,6 +2627,68 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         );
         self.last_failed_rollback_token = previous;
         result
+    }
+
+    /// Unpair any kernel `gUbwcEntries[]` UBWC4 companion mapped to the imported anchor BO
+    /// (`ios_tok`) by sending the 4-byte ASCII `"UBW0"` `SET_METADATA` payload on the anchor handle.
+    pub fn unpair_ubwc_anchor(
+        &mut self,
+        ios_tok: NmResourceToken,
+    ) -> Result<(), XnuAdrenoError> {
+        let ios_handle = self
+            .bos
+            .get(&ios_tok.id)
+            .filter(|b| b.token == ios_tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        self.send_unpair_ubwc_anchor(ios_handle)
+    }
+
+    /// Unpair any kernel `gUbwcEntries[]` UBWC4 companion mapped to an anchor IOSurface address
+    /// when no Metal root BO exists yet (1-page unmapped `BO_IMPORT` -> `SET_METADATA("UBW0")`
+    /// -> `BO_FREE`, mirroring `link_scanout_address`).
+    pub fn unpair_ubwc_anchor_address(
+        &mut self,
+        address: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let bytes = u64::from(ADRENO740_PAGE_BYTES);
+        if address == 0 || address % bytes != 0 || address.checked_add(bytes).is_none() {
+            return Err(XnuAdrenoError::InvalidArgument("scanout anchor"));
+        }
+        if self.params.flags & params_flags::HOST_IMPORT == 0 {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+        }
+        let mut reply = NativeAdrenoAbiBoAllocReply::default();
+        self.transport.call_tunnel(
+            method::BO_IMPORT,
+            as_bytes(&NativeAdrenoAbiBoImport { address, bytes }),
+            as_bytes_mut(&mut reply),
+        )?;
+        let result = self.send_unpair_ubwc_anchor(reply.handle);
+        let previous = self.last_failed_rollback_token.take();
+        self.cleanup_or_quarantine_alloc_bo(
+            native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+            reply.handle,
+            None,
+            None,
+            None,
+        );
+        self.last_failed_rollback_token = previous;
+        result
+    }
+
+    fn send_unpair_ubwc_anchor(&mut self, ios_handle: u64) -> Result<(), XnuAdrenoError> {
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBW0");
+        let meta_req = NativeAdrenoAbiMetadata {
+            handle: ios_handle,
+            bytes: 4,
+            reserved: 0,
+            text,
+        };
+        self.transport
+            .call_tunnel(method::SET_METADATA, as_bytes(&meta_req), &mut [])
+            .map(|_| ())
     }
 
     fn send_scanout_link(
@@ -5891,6 +5957,132 @@ mod tests {
     }
 
     #[test]
+    fn ubw0_unpair_wire_format_and_re_pair_recovery() {
+        let u = metal_plan::compute_ubwc4_layout(
+            64,
+            64,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .expect("valid 64x64 BGRA8 UBWC4 layout");
+        let comp_bytes = ((u.total_bo_bytes as usize) + 4095) & !4095;
+        #[repr(align(4096))]
+        #[allow(dead_code)]
+        struct AlignedPage([u8; 4096]);
+        let mut anchor_mem: Vec<AlignedPage> = (0..4).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp1_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp2_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let anchor_addr = anchor_mem.as_mut_ptr() as u64;
+        let comp1_addr = comp1_mem.as_mut_ptr() as u64;
+        let comp2_addr = comp2_mem.as_mut_ptr() as u64;
+
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let anchor_req = ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 16384,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Linear as u16,
+            width: 64,
+            height: 64,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: Some(anchor_addr),
+        };
+        let comp1_req = ResourceAllocRequest {
+            size_bytes: comp_bytes as u64,
+            layout: ImageLayout::Ubwc4 as u16,
+            stride_bytes: u.pixel_pitch,
+            external_handle: Some(comp1_addr),
+            ..anchor_req
+        };
+        let comp2_req = ResourceAllocRequest {
+            size_bytes: comp_bytes as u64,
+            layout: ImageLayout::Ubwc4 as u16,
+            stride_bytes: u.pixel_pitch,
+            external_handle: Some(comp2_addr),
+            ..anchor_req
+        };
+        let anchor = b.allocate_or_import(&anchor_req).unwrap().token;
+        let comp1 = b.allocate_or_import(&comp1_req).unwrap().token;
+        let comp2 = b.allocate_or_import(&comp2_req).unwrap().token;
+        let anchor_handle = b.bo_kernel_handle(anchor.id).unwrap();
+
+        b.pair_ubwc_companion(
+            anchor,
+            comp1,
+            u.pixel_offset as u32,
+            u.pixel_pitch,
+            u.flag_pitch,
+            u.total_bo_bytes as u32,
+        )
+        .unwrap();
+        assert!(b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Attempting to pair a second live companion against the still-paired anchor returns kIOReturnNoResources.
+        let err = b
+            .pair_ubwc_companion(
+                anchor,
+                comp2,
+                u.pixel_offset as u32,
+                u.pixel_pitch,
+                u.flag_pitch,
+                u.total_bo_bytes as u32,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }
+                if status == (0xe000_02beu32 as i32)
+        ));
+
+        // Sending "UBW0" on the anchor clears the pairing and matches the exact 4-byte wire format.
+        b.unpair_ubwc_anchor(anchor).unwrap();
+        let req = b.transport().last_metadata_request.expect("UBW0 metadata recorded");
+        assert_eq!(req.handle, anchor_handle);
+        assert_eq!(req.bytes, 4);
+        assert_eq!(req.reserved, 0);
+        assert_eq!(&req.text[..4], b"UBW0");
+        assert!(req.text[4..].iter().all(|&byte| byte == 0));
+        assert_eq!(b.transport().ubwc_unpair_handles, vec![anchor_handle]);
+        assert!(!b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Pairing comp2 now succeeds cleanly.
+        b.pair_ubwc_companion(
+            anchor,
+            comp2,
+            u.pixel_offset as u32,
+            u.pixel_pitch,
+            u.flag_pitch,
+            u.total_bo_bytes as u32,
+        )
+        .unwrap();
+        assert!(b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Address-based unpair works without mapping into the GPU VM.
+        b.unpair_ubwc_anchor_address(anchor_addr).unwrap();
+        assert!(!b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Older kernel returning kIOReturnUnsupported surfaces cleanly without panicking.
+        b.transport_mut().ubw0_unsupported = true;
+        let unsup = b.unpair_ubwc_anchor(anchor).unwrap_err();
+        assert!(matches!(
+            unsup,
+            XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }
+                if status == (0xe000_02c7u32 as i32)
+        ));
+    }
+
+    #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {
         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
         assert_eq!(backend.device_info().chip_id, ADRENO740_CHIP_ID);
@@ -5925,6 +6117,7 @@ mod tests {
 
         // 2. Imported IOSurface (host-pinned page-aligned buffer) -> explicit cache maintenance!
         #[repr(align(4096))]
+        #[allow(dead_code)]
         struct AlignedPage([u8; 4096]);
         let mut page = Box::new(AlignedPage([0u8; 4096]));
         let imp_req = ResourceAllocRequest {

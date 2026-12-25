@@ -123,6 +123,16 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
                                                     uint32_t *outWordCount);
+extern "C" void nm_v2_host_test_set_ws_proc_override(int mode);
+extern "C" void nm_v2_host_test_set_ubwc_mode_override(int mode);
+extern "C" BOOL nm_v2_host_test_texture_ws_ubwc_candidate(id<MTLTexture> tex, uint8_t *outPairRetries);
+extern "C" BOOL nm_v2_host_test_texture_gpu_rot_stats(id<MTLTexture> tex,
+                                                      uint8_t *outRotMode,
+                                                      BOOL *outLogicalInit,
+                                                      uint32_t *outInitBlits,
+                                                      uint64_t *outAnchorKernelHandle);
+extern "C" uint32_t nm_v2_host_test_iosurface_idle_ubwc_count(id<MTLDevice> device, uint32_t anchorSurfId);
+extern "C" NmV2Device *nm_v2_host_test_raw_device(id<MTLDevice> device);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -6167,6 +6177,384 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+// Helper to parse PKT4 + CP_CONTEXT_REG_BUNCH writes to REG_A6XX_RB_A2D_BLT_CNTL (0x8c00)
+// with non-zero rotation in an emitted A740 PM4 stream (excluding ROTATE_0 A2D clear fills).
+static std::vector<uint32_t> extract_a2d_blt_cntl_nonzero_rotates(const uint32_t *words, uint32_t count) {
+    std::vector<uint32_t> rots;
+    auto checkReg = [&](uint32_t reg, uint32_t val) {
+        if (reg == REG_A6XX_RB_A2D_BLT_CNTL) {
+            const uint32_t rot = (val & A6XX_RB_A2D_BLT_CNTL_ROTATE__MASK) >> A6XX_RB_A2D_BLT_CNTL_ROTATE__SHIFT;
+            if (rot != (uint32_t)ROTATE_0) {
+                rots.push_back(rot);
+            }
+        }
+    };
+    uint32_t i = 0;
+    while (i < count) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            assert(i + 1u + cnt <= count);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                checkReg(reg + k, words[i + 1u + k]);
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            assert(i + 1u + cnt <= count);
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                assert((cnt & 1u) == 0u);
+                for (uint32_t k = 0; k < cnt; k += 2u) {
+                    checkReg(words[i + 1u + k], words[i + 2u + k]);
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            assert(false && "Unexpected PM4 packet type");
+        }
+    }
+    return rots;
+}
+
+static IOSurfaceRef create_test_swapchain_iosurface(size_t w, size_t h) {
+    const size_t bpr = ((w * 4u) + 63u) & ~63u;
+    const size_t allocSize = bpr * h;
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(w),
+        (__bridge NSString *)kIOSurfaceHeight: @(h),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u), // 'BGRA'
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    return surf;
+}
+
+static void run_single_pass(id<MTLCommandQueue> q, id<MTLTexture> rt, MTLLoadAction loadAction) {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    assert(cb != nil);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt;
+    rpd.colorAttachments[0].loadAction = loadAction;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, 0.6, 1.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    assert(enc != nil);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+}
+
+static void test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion(id<MTLDevice> dev) {
+    NmV2Device *rawDev = nm_v2_host_test_raw_device(dev);
+    assert(rawDev != nullptr);
+
+    // Enable simulated compositor + DPU UBWC scanout mode 2 with RAII restore.
+    struct RestoreGuard {
+        NmV2Device *d;
+        ~RestoreGuard() {
+            nm_v2_host_test_ubwc_inject_no_resources(d, 0);
+            nm_v2_host_test_ubwc_set_ubw0_unsupported(d, 0);
+            nm_v2_host_test_set_dpu_ubwc_mode(d, 0);
+            nm_v2_host_test_set_ubwc_mode_override(-1);
+            nm_v2_host_test_set_ws_proc_override(-1);
+        }
+    } guard{rawDev};
+
+    nm_v2_host_test_set_ws_proc_override(1);
+    nm_v2_host_test_set_ubwc_mode_override(2);
+    assert(nm_v2_host_test_set_dpu_ubwc_mode(rawDev, 2) == NM_V2_OK);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    // 640x1024 'BGRA' (>= 512x512, >= 1 MiB, !nativeSize): exact deferred WS-UBWC path of 1206x2622.
+    IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
+    const uint32_t surfId = IOSurfaceGetID(surf);
+    assert(surfId != 0u);
+
+    MTLTextureDescriptor *portraitDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:640
+                                                          height:1024
+                                                       mipmapped:NO];
+    portraitDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    portraitDesc.storageMode = MTLStorageModeShared;
+
+    MTLTextureDescriptor *landscapeDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:1024
+                                                          height:640
+                                                       mipmapped:NO];
+    landscapeDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    landscapeDesc.storageMode = MTLStorageModeShared;
+
+    // 1. Portrait promote -> release to _idleIoSurfaceLru (simulating pre-rotation idle companion).
+    @autoreleasepool {
+        id<MTLTexture> pTex = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex != nil);
+        assert(nm_v2_host_test_texture_layout(pTex) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex, nullptr));
+
+        run_single_pass(q, pTex, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex) == NM_LAYOUT_UBWC_4);
+
+        CFTypeRef tag = IOSurfaceCopyValue(surf, CFSTR("Opd2404UbwcSurfId"));
+        assert(tag != nullptr);
+        CFRelease(tag);
+
+        uint32_t paired = 0, unpairs = 0;
+        uint64_t lastHandle = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, &unpairs, &lastHandle) == NM_V2_OK);
+        assert(paired == 1u);
+    }
+    // Companion root must now sit idle in _idleIoSurfaceLru.
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 1u);
+
+    // 2. Rotate to Landscape (p0RotMode == 1, p0GpuRotEligible == YES):
+    //    MUST synchronously evict _idleIoSurfaceLru companion, strip tags, AND emit "UBW0" on anchor BO handle!
+    uint32_t unpairsBefore = 0;
+    assert(nm_v2_host_test_ubwc_mock_stats(rawDev, nullptr, &unpairsBefore, nullptr) == NM_V2_OK);
+    @autoreleasepool {
+        id<MTLTexture> lTex = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lTex != nil);
+
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        uint64_t anchorHandle = 0;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(lTex, &rotMode, &logInit, &initBlits, &anchorHandle));
+        assert(rotMode == 1u);
+        assert(logInit == NO);
+        assert(initBlits == 0u);
+        assert(anchorHandle != 0ULL);
+
+        // Idle companion evicted synchronously; userspace tags stripped; kernel paired count == 0; UBW0 on anchor!
+        assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 0u);
+        assert(IOSurfaceCopyValue(surf, CFSTR("Opd2404UbwcSurfId")) == nullptr);
+        assert(IOSurfaceCopyValue(surf, CFSTR("Opd2404Ubwc4")) == nullptr);
+
+        uint32_t paired = 99, unpairs = 0;
+        uint64_t lastHandle = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, &unpairs, &lastHandle) == NM_V2_OK);
+        assert(paired == 0u);
+        assert(unpairs == unpairsBefore + 1u);
+        assert(lastHandle == anchorHandle);
+
+        run_single_pass(q, lTex, MTLLoadActionClear);
+    }
+
+    // 3. Return to Portrait immediately (< 5s TTL): MUST re-promote to UBWC4 cleanly!
+    @autoreleasepool {
+        id<MTLTexture> pTex2 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex2 != nil);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex2, nullptr));
+        run_single_pass(q, pTex2, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex2) == NM_LAYOUT_UBWC_4);
+        uint32_t paired = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, nullptr, nullptr) == NM_V2_OK);
+        assert(paired == 1u);
+
+        // 4. Rotate while pTex2 (active companion!) is STILL alive in an autorelease pool:
+        //    "UBW0" must immediately clear kernel gUbwcEntries[], and when pTex2 subsequently
+        //    releases it MUST skip _idleIoSurfaceLru (marked _ubwcUnpaired) instead of lingering!
+        id<MTLTexture> lTex2 = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lTex2 != nil);
+        uint32_t pairedWhileActive = 99;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &pairedWhileActive, nullptr, nullptr) == NM_V2_OK);
+        assert(pairedWhileActive == 0u);
+        pTex2 = nil; // Release old portrait wrapper -> must NOT enter _idleIoSurfaceLru!
+        assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 0u);
+        lTex2 = nil;
+    }
+
+    // 5. Transient NM_V2_ERR_NO_RESOURCES recovery without permanently clearing _wsUbwcCandidate:
+    //    Inject 3 consecutive NO_RESOURCES:
+    //      - Frame 1: initial pair fails (#1), immediate unpair+retry fails (#2) -> stays candidate, retries=1.
+    //      - Frame 2: initial pair fails (#3), immediate unpair+retry SUCCEEDS -> promoted to UBWC_4!
+    @autoreleasepool {
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 3) == NM_V2_OK);
+        id<MTLTexture> pTex3 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex3 != nil);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, nullptr));
+
+        run_single_pass(q, pTex3, MTLLoadActionClear);
+        uint8_t pairRetries = 0;
+        assert(nm_v2_host_test_texture_layout(pTex3) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, &pairRetries) == YES);
+        assert(pairRetries == 1u);
+
+        run_single_pass(q, pTex3, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex3) == NM_LAYOUT_UBWC_4);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, &pairRetries) == NO);
+        assert(pairRetries == 0u);
+    }
+
+    // 6. Bounded retry budget: persistent NO_RESOURCES stops retrying after 8 frames.
+    @autoreleasepool {
+        id<MTLTexture> lUnpair = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lUnpair != nil);
+        lUnpair = nil;
+
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 32) == NM_V2_OK);
+        id<MTLTexture> pTex4 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex4 != nil);
+        for (uint8_t f = 1u; f <= 7u; ++f) {
+            run_single_pass(q, pTex4, MTLLoadActionClear);
+            uint8_t retries = 0;
+            assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex4, &retries) == YES);
+            assert(retries == f);
+        }
+        run_single_pass(q, pTex4, MTLLoadActionClear);
+        uint8_t retries = 0;
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex4, &retries) == NO);
+        assert(retries == 8u);
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 0) == NM_V2_OK);
+    }
+
+    // 7. Older kernel returning kIOReturnUnsupported on "UBW0" must be non-fatal and silent.
+    @autoreleasepool {
+        assert(nm_v2_host_test_ubwc_set_ubw0_unsupported(rawDev, 1) == NM_V2_OK);
+        id<MTLTexture> lOldKernel = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lOldKernel != nil);
+        run_single_pass(q, lOldKernel, MTLLoadActionClear);
+        assert(nm_v2_host_test_ubwc_set_ubw0_unsupported(rawDev, 0) == NM_V2_OK);
+    }
+
+    CFRelease(surf);
+    printf("PASS: UBWC rotation companion eviction, UBW0 kernel unpair, Portrait re-promotion, and transient NO_RESOURCES recovery\n");
+}
+
+static void test_gpu_rot_logical_init_on_first_load_vs_clear(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
+    MTLTextureDescriptor *rot90Desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:1024
+                                                          height:640
+                                                       mipmapped:NO];
+    rot90Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    rot90Desc.storageMode = MTLStorageModeShared;
+
+    std::vector<uint32_t> pm4Words(8192u, 0u);
+
+    // 1. MTLLoadActionClear on first pass MUST skip redundant reverse-blit and mark initialized.
+    @autoreleasepool {
+        id<MTLTexture> tClear = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        assert(tClear != nil);
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tClear, &rotMode, &logInit, &initBlits, nullptr));
+        assert(rotMode == 1u && logInit == NO && initBlits == 0u);
+
+        run_single_pass(q, tClear, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tClear, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 0u);
+
+        uint32_t wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        // Only the commit-time forward writeback (logical -> phys, ROTATE_90); ZERO reverse init blit!
+        assert(rots.size() == 1u && rots[0] == (uint32_t)ROTATE_90);
+    }
+    // tClear's owned logical BO is now recycled into _idleOwnedTexBos!
+    assert(nm_v2_host_test_owned_tex_pool_count(dev) > 0ULL);
+
+    // 2. MTLLoadActionLoad on a newly wrapped rotated texture (popped from pool) MUST emit
+    //    exactly ONE inverse-rotated A2D blit (physView -> logicalRes) with ROTATE_270 (3)
+    //    before the pass + forward ROTATE_90 writeback at commit, and subsequent Load passes
+    //    on the same texture MUST NOT re-emit the inverse blit.
+    @autoreleasepool {
+        id<MTLTexture> tLoad = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        assert(tLoad != nil);
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(rotMode == 1u && logInit == NO && initBlits == 0u);
+
+        run_single_pass(q, tLoad, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 1u);
+
+        uint32_t wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        assert(rots.size() == 2u);
+        assert(rots[0] == (uint32_t)ROTATE_270); // Pre-pass inverse init (phys -> logical)
+        assert(rots[1] == (uint32_t)ROTATE_90);  // Commit-time forward writeback (logical -> phys)
+
+        // Second Load pass on the same wrapper reuses initialized logicalRes (zero extra init blits).
+        run_single_pass(q, tLoad, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 1u);
+        wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        assert(rots.size() == 1u && rots[0] == (uint32_t)ROTATE_90);
+    }
+
+    // 3. Verify exact inverse hardware rotation for rotMode == 3 (270 -> ROTATE_90) and
+    //    rotMode == 2 (180 -> ROTATE_180) when MTLTextureDescriptor supports setRotation:.
+    SEL setRotSel = sel_registerName("setRotation:");
+    if ([rot90Desc respondsToSelector:setRotSel]) {
+        @autoreleasepool {
+            MTLTextureDescriptor *rot270Desc = [rot90Desc copy];
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rot270Desc, setRotSel, 3u);
+            id<MTLTexture> t270 = [dev newTextureWithDescriptor:rot270Desc iosurface:surf plane:0];
+            assert(t270 != nil);
+            uint8_t rotMode = 0;
+            BOOL logInit = YES;
+            uint32_t initBlits = 0;
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t270, &rotMode, &logInit, &initBlits, nullptr));
+            assert(rotMode == 3u && logInit == NO);
+            run_single_pass(q, t270, MTLLoadActionLoad);
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t270, &rotMode, &logInit, &initBlits, nullptr));
+            assert(logInit == YES && initBlits == 1u);
+            uint32_t wc = 0;
+            assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+            auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+            assert(rots.size() == 2u && rots[0] == (uint32_t)ROTATE_90 && rots[1] == (uint32_t)ROTATE_270);
+        }
+        @autoreleasepool {
+            MTLTextureDescriptor *rot180Desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:640
+                                                                  height:1024
+                                                               mipmapped:NO];
+            rot180Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            rot180Desc.storageMode = MTLStorageModeShared;
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rot180Desc, setRotSel, 2u);
+            id<MTLTexture> t180 = [dev newTextureWithDescriptor:rot180Desc iosurface:surf plane:0];
+            assert(t180 != nil);
+            uint8_t rotMode = 0;
+            BOOL logInit = YES;
+            uint32_t initBlits = 0;
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t180, &rotMode, &logInit, &initBlits, nullptr));
+            assert(rotMode == 2u && logInit == NO);
+            run_single_pass(q, t180, MTLLoadActionLoad);
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t180, &rotMode, &logInit, &initBlits, nullptr));
+            assert(logInit == YES && initBlits == 1u);
+            uint32_t wc = 0;
+            assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+            auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+            assert(rots.size() == 2u && rots[0] == (uint32_t)ROTATE_180 && rots[1] == (uint32_t)ROTATE_180);
+        }
+    }
+
+    CFRelease(surf);
+    printf("PASS: GPU-rotated IOSurface logical init reverse-blit on first MTLLoadActionLoad (and skip on Clear)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6235,6 +6623,8 @@ int main() {
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
+        NMV2_RUN_TEST(test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion, dev);
+        NMV2_RUN_TEST(test_gpu_rot_logical_init_on_first_load_vs_clear, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

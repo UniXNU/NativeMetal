@@ -381,9 +381,27 @@ pub const NM_V2_ERR_EMIT: i32 = -4;
 pub const NM_V2_ERR_UNSUPPORTED: i32 = -5;
 pub const NM_V2_ERR_FAULT: i32 = -6;
 pub const NM_V2_ERR_TIMEOUT: i32 = -10;
+pub const NM_V2_ERR_NO_RESOURCES: i32 = -11;
 pub const NM_V2_ERR_PANIC: i32 = -99;
 
 const K_IORETURN_TIMEOUT: i32 = -536_870_186;
+const K_IORETURN_NO_RESOURCES: i32 = 0xe000_02beu32 as i32; // -536_870_210
+const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32; // -536_870_206
+const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;  // -536_870_201
+
+fn map_ubwc_metadata_err(err: &backend_xnu_adreno::XnuAdrenoError) -> i32 {
+    match err {
+        backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. }
+            if *status == K_IORETURN_NO_RESOURCES => NM_V2_ERR_NO_RESOURCES,
+        backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. }
+            if *status == K_IORETURN_UNSUPPORTED => NM_V2_ERR_UNSUPPORTED,
+        backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_) => NM_V2_ERR_UNSUPPORTED,
+        backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. }
+            if *status == K_IORETURN_BAD_ARGUMENT => NM_V2_ERR_INVALID_ARG,
+        backend_xnu_adreno::XnuAdrenoError::InvalidArgument(_) => NM_V2_ERR_INVALID_ARG,
+        _ => NM_V2_ERR_BACKEND,
+    }
+}
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
@@ -4450,7 +4468,7 @@ pub extern "C" fn nm_v2_link_scanout_address(
             address, companion, [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
         ) {
             Ok(()) => NM_V2_OK,
-            Err(_) => NM_V2_ERR_BACKEND,
+            Err(e) => map_ubwc_metadata_err(&e),
         }
     })
 }
@@ -4500,9 +4518,58 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
         ) {
             Ok(()) => NM_V2_OK,
             Err(e) => {
+                let rc = map_ubwc_metadata_err(&e);
                 g.last_error = format!("pair_ubwc_companion failed: {e:?}");
-                NM_V2_ERR_BACKEND
+                rc
             }
+        }
+    })
+}
+
+/// Clear any kernel `gUbwcEntries[]` UBWC4 companion mapping for an imported anchor BO (`ios_*`)
+/// by sending the 4-byte ASCII `"UBW0"` `SET_METADATA` payload on the anchor BO handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_unpair_ubwc_anchor(
+    dev: *mut NmV2Device,
+    ios_id: u64,
+    ios_gen: u32,
+    ios_kind: u16,
+    ios_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || ios_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let ios_tok = g.root_bo_token(token_from_raw(ios_id, ios_gen, ios_kind, ios_flags));
+        match g.backend.unpair_ubwc_anchor(ios_tok) {
+            Ok(()) => NM_V2_OK,
+            Err(e) => map_ubwc_metadata_err(&e),
+        }
+    })
+}
+
+/// Clear any kernel `gUbwcEntries[]` UBWC4 companion mapping for an anchor IOSurface address
+/// when no Metal root BO exists yet (1-page unmapped `BO_IMPORT` -> `SET_METADATA("UBW0")` -> `BO_FREE`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_unpair_ubwc_anchor_address(
+    dev: *mut NmV2Device,
+    address: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || address == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.unpair_ubwc_anchor_address(address) {
+            Ok(()) => NM_V2_OK,
+            Err(e) => map_ubwc_metadata_err(&e),
         }
     })
 }
@@ -13078,6 +13145,104 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
     })
 }
 
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_set_dpu_ubwc_mode(dev: *mut NmV2Device, mode: u32) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || mode > 2 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let shift = backend_xnu_adreno::abi::params_flags::DPU_UBWC_MODE_SHIFT;
+        let mask = backend_xnu_adreno::abi::params_flags::DPU_UBWC_MODE_MASK << shift;
+        let tr = g.backend.transport_mut();
+        tr.params_flags = (tr.params_flags & !mask) | ((mode & 3) << shift);
+        let _ = g.backend.query_dpu_ubwc_scanout_mode();
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_ubwc_mock_stats(
+    dev: *mut NmV2Device,
+    out_paired_count: *mut u32,
+    out_unpair_count: *mut u32,
+    out_last_unpair_handle: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tr = g.backend.transport();
+        unsafe {
+            if !out_paired_count.is_null() {
+                *out_paired_count = tr.ubwc_comp_by_anchor.len() as u32;
+            }
+            if !out_unpair_count.is_null() {
+                *out_unpair_count = tr.ubwc_unpair_handles.len() as u32;
+            }
+            if !out_last_unpair_handle.is_null() {
+                *out_last_unpair_handle = tr.ubwc_unpair_handles.last().copied().unwrap_or(0);
+            }
+        }
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_ubwc_inject_no_resources(dev: *mut NmV2Device, count: u32) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.backend.transport_mut().ubwc_pair_no_resources_remaining = count;
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_ubwc_set_ubw0_unsupported(dev: *mut NmV2Device, unsupported: u32) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.backend.transport_mut().ubw0_unsupported = unsupported != 0;
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_resource_kernel_handle(dev: *mut NmV2Device, token_id: u64) -> u64 {
+    if dev.is_null() || token_id == 0 {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    let Ok(g) = d.inner.lock() else {
+        return 0;
+    };
+    let root_tok = g.root_bo_token(token_from_raw(token_id, 0, 0, 0));
+    g.backend.bo_kernel_handle(root_tok.id).unwrap_or(0)
+}
+
 const DEFAULT_WAIT_SPIN_US: u64 = 15;
 const MAX_WAIT_SPIN_US: u64 = 500;
 
@@ -19635,6 +19800,7 @@ mod tests {
         // Allocate two host-imported buffers (one Managed NoCopy, one Shared NoCopy), plus a
         // compute shader + descriptor pool for `nm_v2_batch_commit_compute_bundle`.
         #[repr(align(4096))]
+        #[allow(dead_code)]
         struct AlignedPage([u8; 4096]);
         let mut backing_m = Box::new(AlignedPage([0xA5u8; 4096]));
         let mut backing_s = Box::new(AlignedPage([0x5Au8; 4096]));
@@ -21062,6 +21228,188 @@ mod tests {
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, 9, 10));
         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+    }
+
+    #[test]
+    fn ffi_ubwc_unpair_ubw0_and_no_resources_mapping() {
+        let u = metal_plan::compute_ubwc4_layout(
+            64,
+            64,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .expect("valid 64x64 BGRA8 UBWC4 layout");
+        let comp_bytes = ((u.total_bo_bytes as usize) + 4095) & !4095;
+        #[repr(align(4096))]
+        #[allow(dead_code)]
+        struct AlignedPage([u8; 4096]);
+        let mut anchor_mem: Vec<AlignedPage> = (0..4).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp1_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp2_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let anchor_addr = anchor_mem.as_mut_ptr() as u64;
+        let comp1_addr = comp1_mem.as_mut_ptr() as u64;
+        let comp2_addr = comp2_mem.as_mut_ptr() as u64;
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut anchor = NmV2ResourceInfo::default();
+        let mut comp1 = NmV2ResourceInfo::default();
+        let mut comp2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                16384,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Linear as u16,
+                64,
+                64,
+                256,
+                anchor_addr,
+                &mut anchor,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                comp_bytes as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                64,
+                64,
+                u.pixel_pitch,
+                comp1_addr,
+                &mut comp1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::ExternalIoSurface as u16,
+                comp_bytes as u64,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                64,
+                64,
+                u.pixel_pitch,
+                comp2_addr,
+                &mut comp2,
+            ),
+            NM_V2_OK
+        );
+
+        assert_eq!(
+            nm_v2_resource_pair_ubwc_companion(
+                dev,
+                anchor.token_id,
+                anchor.token_generation,
+                anchor.token_kind,
+                anchor.token_flags,
+                comp1.token_id,
+                comp1.token_generation,
+                comp1.token_kind,
+                comp1.token_flags,
+                u.pixel_offset as u32,
+                u.pixel_pitch,
+                u.flag_pitch,
+                u.total_bo_bytes as u32,
+            ),
+            NM_V2_OK
+        );
+
+        // Duplicate live pairing on the same anchor surfaces NM_V2_ERR_NO_RESOURCES (-11).
+        assert_eq!(
+            nm_v2_resource_pair_ubwc_companion(
+                dev,
+                anchor.token_id,
+                anchor.token_generation,
+                anchor.token_kind,
+                anchor.token_flags,
+                comp2.token_id,
+                comp2.token_generation,
+                comp2.token_kind,
+                comp2.token_flags,
+                u.pixel_offset as u32,
+                u.pixel_pitch,
+                u.flag_pitch,
+                u.total_bo_bytes as u32,
+            ),
+            NM_V2_ERR_NO_RESOURCES
+        );
+
+        // Unpairing anchor via "UBW0" clears kernel slot on the exact anchor handle.
+        let anchor_handle = nm_v2_host_test_resource_kernel_handle(dev, anchor.token_id);
+        assert_ne!(anchor_handle, 0);
+        assert_eq!(
+            nm_v2_resource_unpair_ubwc_anchor(
+                dev,
+                anchor.token_id,
+                anchor.token_generation,
+                anchor.token_kind,
+                anchor.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let (mut paired, mut unpairs, mut last_handle) = (99u32, 0u32, 0u64);
+        assert_eq!(
+            nm_v2_host_test_ubwc_mock_stats(dev, &mut paired, &mut unpairs, &mut last_handle),
+            NM_V2_OK
+        );
+        // comp2 still holds its self-UBW4 registration until paired; anchor itself was cleared.
+        assert_eq!(unpairs, 1);
+        assert_eq!(last_handle, anchor_handle);
+
+        // Re-pairing comp2 now succeeds cleanly.
+        assert_eq!(
+            nm_v2_resource_pair_ubwc_companion(
+                dev,
+                anchor.token_id,
+                anchor.token_generation,
+                anchor.token_kind,
+                anchor.token_flags,
+                comp2.token_id,
+                comp2.token_generation,
+                comp2.token_kind,
+                comp2.token_flags,
+                u.pixel_offset as u32,
+                u.pixel_pitch,
+                u.flag_pitch,
+                u.total_bo_bytes as u32,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_host_test_ubwc_mock_stats(dev, &mut paired, &mut unpairs, &mut last_handle),
+            NM_V2_OK
+        );
+        assert_eq!(paired, 1);
+
+        // Older kernel returning kIOReturnUnsupported maps to NM_V2_ERR_UNSUPPORTED cleanly.
+        assert_eq!(nm_v2_host_test_ubwc_set_ubw0_unsupported(dev, 1), NM_V2_OK);
+        assert_eq!(
+            nm_v2_resource_unpair_ubwc_anchor(
+                dev,
+                anchor.token_id,
+                anchor.token_generation,
+                anchor.token_kind,
+                anchor.token_flags,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        nm_v2_device_destroy(dev);
     }
 }
 

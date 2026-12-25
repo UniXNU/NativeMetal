@@ -20,9 +20,10 @@ enum {
     NM_V2_ERR_PLAN        = -3,
     NM_V2_ERR_EMIT        = -4,
     NM_V2_ERR_UNSUPPORTED = -5,
-    NM_V2_ERR_FAULT       = -6,
-    NM_V2_ERR_TIMEOUT     = -10,
-    NM_V2_ERR_PANIC       = -99,
+    NM_V2_ERR_FAULT        = -6,
+    NM_V2_ERR_TIMEOUT      = -10,
+    NM_V2_ERR_NO_RESOURCES = -11,
+    NM_V2_ERR_PANIC        = -99,
 };
 
 typedef struct NmV2DeviceInfo {
@@ -176,6 +177,10 @@ int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint16_t comp_kind, uint16_t comp_flags,
                                            uint32_t pixel_offset, uint32_t pixel_pitch,
                                            uint32_t flag_pitch, uint32_t total_bytes);
+int32_t nm_v2_resource_unpair_ubwc_anchor(NmV2Device *dev,
+                                          uint64_t ios_id, uint32_t ios_gen,
+                                          uint16_t ios_kind, uint16_t ios_flags);
+int32_t nm_v2_unpair_ubwc_anchor_address(NmV2Device *dev, uint64_t address);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
@@ -1207,6 +1212,17 @@ uint32_t nm_v2_block_size_bytes(uint16_t pixel_format);
 uint32_t nm_v2_block_width(uint16_t pixel_format);
 uint32_t nm_v2_block_height(uint16_t pixel_format);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
+
+#if defined(NM_V2_HOST_TEST)
+int32_t nm_v2_host_test_set_dpu_ubwc_mode(NmV2Device *dev, uint32_t mode);
+int32_t nm_v2_host_test_ubwc_mock_stats(NmV2Device *dev,
+                                        uint32_t *out_paired_count,
+                                        uint32_t *out_unpair_count,
+                                        uint64_t *out_last_unpair_handle);
+int32_t nm_v2_host_test_ubwc_inject_no_resources(NmV2Device *dev, uint32_t count);
+int32_t nm_v2_host_test_ubwc_set_ubw0_unsupported(NmV2Device *dev, uint32_t unsupported);
+uint64_t nm_v2_host_test_resource_kernel_handle(NmV2Device *dev, uint64_t token_id);
+#endif
 
 #ifdef __cplusplus
 }
