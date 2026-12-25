@@ -230,12 +230,6 @@ unsafe extern "C" {
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a740_release_borrowed();
-    fn nm_pm4_a740_take_last_failure(
-        site_out: *mut core::ffi::c_char,
-        site_cap: usize,
-        cmd_index_out: *mut u32,
-        opcode_out: *mut u32,
-    ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
     fn nm_pm4_a740_compile_pso_draw_state_for_chip(
         chip_id: u32,

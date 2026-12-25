@@ -2454,8 +2454,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .linearlocalidregid = state.linear_local_id_regid,
         .threadsize = cs_ts,
         .workgrouprastorderzfirsten = state.wg_rast_z_first,
-        .wgtilewidth = state.wg_tile_width > 0 ? state.wg_tile_width : 4u,
-        .wgtileheight = state.wg_tile_height > 0 ? state.wg_tile_height : 4u,
+        // A840 dual-wave compute dispatch uses linear workgroup launch (wgtile=0) to avoid 2D tile stalls.
+        .wgtilewidth = is_a840() ? 0u : (state.wg_tile_width > 0 ? state.wg_tile_width : 4u),
+        .wgtileheight = is_a840() ? 0u : (state.wg_tile_height > 0 ? state.wg_tile_height : 4u),
     );
     // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0 targets shared GPRs (r48..r55 = 0xC0..0xDF)
     // or disabled sentinel r63.x (0xFC) — NEVER c[] driver-param offsets (e.g. 0x00/0x08), which would
