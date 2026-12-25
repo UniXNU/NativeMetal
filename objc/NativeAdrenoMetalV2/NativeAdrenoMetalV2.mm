@@ -21251,6 +21251,26 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
+            if (ast == NM_AIR_ERR_MISSING_REQUIRED_FC) {
+                NSUInteger idxArrN = 0, namArrN = 0;
+                SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
+                SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
+                if (effectiveCV && [effectiveCV respondsToSelector:idxSel]) {
+                    NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, idxSel));
+                    idxArrN = arr.count;
+                }
+                if (effectiveCV && [effectiveCV respondsToSelector:namSel]) {
+                    NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, namSel));
+                    namArrN = arr.count;
+                }
+                nm_v2_oslog_err("AIR missing-fc diag fn=%s cv_nil=%d decl_n=%lu fc_n=%zu idx_n=%lu nam_n=%lu",
+                                fn->_name.UTF8String ?: "",
+                                effectiveCV ? 0 : 1,
+                                (unsigned long)(fn->_declaredFunctionConstantIndices ? fn->_declaredFunctionConstantIndices.count : 0),
+                                fcBuf.size(),
+                                (unsigned long)idxArrN,
+                                (unsigned long)namArrN);
+            }
             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
