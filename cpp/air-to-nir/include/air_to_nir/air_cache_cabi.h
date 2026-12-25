@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(16) /* v16: + exact partial loop unroll with remainder peel (4x/8x) for any T>=12 */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(17) /* v17: + unwritten compute SSBO isam L1 reorder + native 8-bit stg.u8 compute stores */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

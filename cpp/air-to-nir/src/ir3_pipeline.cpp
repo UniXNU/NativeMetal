@@ -244,6 +244,10 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
         const char *e = std::getenv("NM_AIR_DISABLE_PER_SLOT_SSBO_REORDER");
         return !e || !e[0] || e[0] == '0';
     }();
+    static const bool s_unwritten_cs = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_UNWRITTEN_SSBO_REORDER");
+        return !e || !e[0] || e[0] == '0';
+    }();
     auto extract_const_slot = [](nir_def *handle, uint64_t &out_key) -> bool {
         if (!handle) return false;
         nir_instr *hi = nir_def_instr(handle);
@@ -307,6 +311,8 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
             }
         }
     }
+    const bool allow_unwritten_cs =
+        s_unwritten_cs && (nir->info.stage == MESA_SHADER_COMPUTE);
     nir_foreach_function_impl (impl, nir) {
         nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -314,17 +320,21 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                 if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
                 const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
-                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
-                    if (has_ssbo_write) {
-                        uint64_t key = 0;
-                        if (!extract_const_slot(intr->src[0].ssa, key)) continue;
-                        if (std::find(written_slots.begin(), written_slots.end(), key) !=
-                            written_slots.end()) {
-                            continue;
-                        }
+                if (acc & (ACCESS_CAN_REORDER | ACCESS_VOLATILE | ACCESS_COHERENT)) continue;
+                const bool declared_ro = (acc & ACCESS_NON_WRITEABLE) != 0;
+                if (!declared_ro && !allow_unwritten_cs) continue;
+                if (has_ssbo_write || !declared_ro) {
+                    uint64_t key = 0;
+                    if (!extract_const_slot(intr->src[0].ssa, key)) continue;
+                    if (std::find(written_slots.begin(), written_slots.end(), key) !=
+                        written_slots.end()) {
+                        continue;
                     }
-                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
                 }
+                nir_intrinsic_set_access(
+                    intr,
+                    static_cast<enum gl_access_qualifier>(
+                        acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
             }
         }
     }
@@ -677,6 +687,165 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
     // Sub-16-bit (1B) or align==1 store: lower via 32-bit ssbo_atomic AND+OR so adjacent bytes
     // are preserved atomically and no stib.b.typed.1d.u16 is ever emitted.
     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
+}
+
+// Rewrite write-only compute 8-bit / sub-2B-aligned SSBO stores to native 64-bit global stores
+// (`stg.u8`) using `__nm_buf_va_table` (bindless slot 31). Without this, `lower_ssbo_sub16_and_unaligned`
+// lowers every `uchar` pixel store into TWO 32-bit `ssbo_atomic` RMWs (`iand` + `ior`), causing
+// severe 4-way atomic contention across adjacent pixels on Sobel/Canny/Feature/Face kernels.
+// Only applies to pure write-only constant compute slots (< 31, never read or atomically accessed
+// via SSBO in the same shader) and runs AFTER `promote_readonly_ssbo_can_reorder()` so read-only
+// input SSBOs keep Texture L1 `isam` promotion.
+void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
+                                          LoweredReflectionMeta &meta,
+                                          bool bindless) {
+    if (!bindless || nir->info.stage != MESA_SHADER_COMPUTE) return;
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_8BIT_GLOBAL_STORE");
+        return e && e[0] == '1';
+    }();
+    if (s_disable) return;
+
+    auto extract_cs_slot = [](nir_def *handle, uint32_t &out_slot) -> bool {
+        if (!handle) return false;
+        nir_instr *hi = nir_def_instr(handle);
+        if (!hi || hi->type != nir_instr_type_intrinsic) return false;
+        nir_intrinsic_instr *bi = nir_instr_as_intrinsic(hi);
+        if (bi->intrinsic != nir_intrinsic_bindless_resource_ir3) return false;
+        if (nir_intrinsic_desc_set(bi) != 0u) return false;
+        if (!nir_src_is_const(bi->src[0])) return false;
+        const uint32_t slot = nir_src_as_uint(bi->src[0]);
+        if (slot >= 31u) return false;
+        out_slot = slot;
+        return true;
+    };
+
+    uint32_t disallowed_mask = 0u;
+    bool has_candidate = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_barrier: {
+                        const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+                        if ((modes & (nir_var_mem_ssbo | nir_var_mem_global)) != 0) {
+                            return; // Keep strict SSBO ordering across device barriers.
+                        }
+                        break;
+                    }
+                    case nir_intrinsic_load_ssbo:
+                    case nir_intrinsic_load_ssbo_ir3:
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap: {
+                        uint32_t slot = 0u;
+                        if (extract_cs_slot(intr->src[0].ssa, slot)) {
+                            disallowed_mask |= (1u << slot);
+                        } else {
+                            return; // Dynamic SSBO read/atomic could alias any slot.
+                        }
+                        break;
+                    }
+                    case nir_intrinsic_store_ssbo: {
+                        const uint32_t bs = intr->src[0].ssa->bit_size;
+                        const uint32_t bytes = intr->num_components * (bs / 8u);
+                        const uint32_t al = nir_intrinsic_align(intr);
+                        if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+                            uint32_t slot = 0u;
+                            if (extract_cs_slot(intr->src[1].ssa, slot)) {
+                                has_candidate = true;
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    if (!has_candidate) return;
+
+    bool rewrote_any = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_changed = false;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_store_ssbo) continue;
+                const uint32_t bs = intr->src[0].ssa->bit_size;
+                const uint32_t bytes = intr->num_components * (bs / 8u);
+                const uint32_t al = nir_intrinsic_align(intr);
+                if (!(bs < 16u || (bytes & 1u) != 0u || al < 2u)) continue;
+
+                uint32_t slot = 0u;
+                if (!extract_cs_slot(intr->src[1].ssa, slot)) continue;
+                if ((disallowed_mask & (1u << slot)) != 0u) continue;
+
+                b.cursor = nir_before_instr(&intr->instr);
+                struct _nir_bindless_resource_ir3_indices bidx{};
+                bidx.desc_set = 0u;
+                nir_def *tbl = _nir_build_bindless_resource_ir3(
+                    &b, 32, nir_imm_int(&b, 31), bidx);
+                nir_def *off_ubo = nir_imm_int(&b, static_cast<int>(slot * 8u));
+                struct _nir_load_ubo_indices uidx{};
+                uidx.align_mul = 8u;
+                uidx.align_offset = 0u;
+                uidx.range_base = 0u;
+                uidx.range = 256u;
+                nir_def *pair = _nir_build_load_ubo(&b, 2, 32, tbl, off_ubo, uidx);
+                nir_def *base_va = nir_pack_64_2x32(&b, pair);
+
+                nir_def *byte_off = intr->src[2].ssa;
+                nir_def *off64 = (byte_off->bit_size == 64u)
+                                     ? byte_off
+                                     : nir_u2u64(&b, byte_off);
+                nir_def *addr = nir_iadd(&b, base_va, off64);
+
+                struct _nir_store_global_indices gidx{};
+                gidx.write_mask = nir_intrinsic_write_mask(intr);
+                gidx.align_mul = std::max(1u, al);
+                gidx.align_offset = 0u;
+                gidx.access = nir_intrinsic_access(intr);
+                _nir_build_store_global(&b, intr->src[0].ssa, addr, gidx);
+                nir_instr_remove(&intr->instr);
+                impl_changed = true;
+                rewrote_any = true;
+            }
+        }
+        if (impl_changed) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+        }
+    }
+
+    if (rewrote_any) {
+        meta.uses_bindless = true;
+        bool has_va_binding = false;
+        for (const auto &b : meta.bindings) {
+            if (b.desc_slot == 31u && std::strcmp(b.name, "__nm_buf_va_table") == 0) {
+                has_va_binding = true;
+                break;
+            }
+        }
+        if (!has_va_binding) {
+            NmAirBinding vb{};
+            vb.kind = NM_AIR_BIND_BUFFER_CONSTANT;
+            vb.access = NM_AIR_ACCESS_READ;
+            vb.metal_index = 31u;
+            vb.desc_set = 0u;
+            vb.desc_slot = 31u;
+            vb.address_space = 2u;
+            vb.buffer_size = 384u;
+            std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
+            meta.bindings.push_back(vb);
+        }
+        nir_opt_cse(nir);
+        nir_opt_dce(nir);
+        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    }
 }
 
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
@@ -1238,6 +1407,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.error_detail = std::move(budget_err);
         return res;
     }
+    lower_sub16_cs_ssbo_stores_to_global(nir, res.meta, opts.bindless);
     lower_ssbo_sub16_and_unaligned(nir);
     lower_quad_reduce_butterfly(nir);
     mark_nonuniform_bindless_accesses(nir);
