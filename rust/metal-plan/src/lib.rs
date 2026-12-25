@@ -83,6 +83,97 @@ pub type FxBuildHasher = core::hash::BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
+/// Monotonic, never-cleared 128 Ki-bit (16 KiB) 2-hash atomic Bloom filter for lock-free
+/// negative-membership fast paths (zero false negatives; false positives fall through to the exact
+/// mutex-protected check). Guards `fetch_or` with a relaxed load so repeated inserts of the same
+/// token never execute atomic RMWs or dirty the shared cache line.
+pub struct AtomicBloom128K {
+    words: Box<[core::sync::atomic::AtomicU64; 2048]>,
+}
+
+impl Default for AtomicBloom128K {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for AtomicBloom128K {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AtomicBloom128K(131072 bits)")
+    }
+}
+
+impl AtomicBloom128K {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            v.push(core::sync::atomic::AtomicU64::new(0));
+        }
+        let words: Box<[core::sync::atomic::AtomicU64; 2048]> = v
+            .into_boxed_slice()
+            .try_into()
+            .expect("AtomicBloom128K fixed 2048 words");
+        Self { words }
+    }
+
+    #[inline(always)]
+    fn bit_indices(key: u64) -> (usize, usize) {
+        let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let b1 = ((h1 ^ (h1 >> 33)) >> 47) as usize;
+        let b2 = ((h2 ^ (h2 >> 31)) >> 47) as usize;
+        (b1, b2)
+    }
+
+    #[inline(always)]
+    pub fn insert(&self, key: u64) {
+        use core::sync::atomic::Ordering;
+        let (b1, b2) = Self::bit_indices(key);
+        let w1 = &self.words[b1 >> 6];
+        let m1 = 1u64 << (b1 & 63);
+        if (w1.load(Ordering::Relaxed) & m1) == 0 {
+            w1.fetch_or(m1, Ordering::Release);
+        }
+        let w2 = &self.words[b2 >> 6];
+        let m2 = 1u64 << (b2 & 63);
+        if (w2.load(Ordering::Relaxed) & m2) == 0 {
+            w2.fetch_or(m2, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn may_contain(&self, key: u64) -> bool {
+        use core::sync::atomic::Ordering;
+        let (b1, b2) = Self::bit_indices(key);
+        let m1 = 1u64 << (b1 & 63);
+        if (self.words[b1 >> 6].load(Ordering::Acquire) & m1) == 0 {
+            return false;
+        }
+        let m2 = 1u64 << (b2 & 63);
+        (self.words[b2 >> 6].load(Ordering::Acquire) & m2) != 0
+    }
+}
+
+/// 512-bit (1 cache line) 2-hash Bloom helpers.
+#[inline(always)]
+pub fn bloom512_insert(bloom: &mut [u64; 8], key: u64) {
+    let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b1 = ((h1 ^ (h1 >> 33)) >> 55) as usize;
+    let b2 = ((h2 ^ (h2 >> 31)) >> 55) as usize;
+    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+#[inline(always)]
+pub fn bloom512_may_contain(bloom: &[u64; 8], key: u64) -> bool {
+    let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = (key ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b1 = ((h1 ^ (h1 >> 33)) >> 55) as usize;
+    let b2 = ((h2 ^ (h2 >> 31)) >> 55) as usize;
+    (bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+}
+
 use native_metal_schema::{
     BackendKind, EmitStatus, NmFenceToken, NmGpuAddress, NmResourceDescriptor, NmResourceToken,
     NmVisibilityContract,

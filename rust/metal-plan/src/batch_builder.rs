@@ -89,7 +89,9 @@ use crate::render_pass::{
     DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
     RenderPipelineState, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
 };
-use crate::resource::{ResourceError, ResourceLeaseSet, ResourceRegistry};
+use crate::resource::{
+    RegistryView, ResolvedBatchMeta, ResourceError, ResourceLeaseSet, ResourceRegistry,
+};
 use crate::sync::{
     validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
     ACCESS_READ, ACCESS_WRITE,
@@ -104,6 +106,9 @@ pub enum PlanError {
     InvalidFence(&'static str),
     InflightLimitExceeded(usize),
     BatchAlreadyCommitted,
+    /// Unlocked Phase 1b encountered a token absent from the pre-pinned `ResolvedBatchMeta`
+    /// snapshot; caller should fall back to `prepare_inprocess_after_pin_locked_with_scratch`.
+    NeedsLiveRegistry,
 }
 
 impl From<ResourceError> for PlanError {
@@ -693,6 +698,66 @@ impl CommandPlan {
     #[inline]
     pub fn active_pass_id(&self) -> u32 {
         self.active_pass_id
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    #[inline]
+    pub fn op_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    #[inline]
+    pub fn pass_count(&self) -> u32 {
+        self.next_pass_id.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn has_depth_pass(&self) -> bool {
+        !self.pass_separate_stencil.is_empty()
+            || self
+                .arenas
+                .pass_descs
+                .iter()
+                .any(|rp| rp.depth_stencil_attachment.is_some())
+    }
+
+    #[inline]
+    pub fn explicit_lease_count(&self) -> usize {
+        self.explicit_leases.len()
+    }
+
+    #[inline]
+    pub fn has_any_write(&self) -> bool {
+        self.explicit_leases.has_any_write()
+    }
+
+    #[inline]
+    pub fn write_bloom_may_contain(&self, token_id: u64) -> bool {
+        self.explicit_leases.write_bloom_may_contain(token_id)
+    }
+
+    #[inline]
+    pub fn explicit_leases(&self) -> &ResourceLeaseSet {
+        &self.explicit_leases
+    }
+
+    #[inline]
+    pub fn explicit_leases_mut(&mut self) -> &mut ResourceLeaseSet {
+        &mut self.explicit_leases
+    }
+
+    #[inline]
+    pub fn set_global_write_filter(&mut self, filter: Option<std::sync::Arc<crate::AtomicBloom128K>>) {
+        self.explicit_leases.set_global_write_filter(filter);
+    }
+
+    #[inline]
+    pub fn set_global_import_filter(&mut self, filter: Option<std::sync::Arc<crate::AtomicBloom128K>>) {
+        self.explicit_leases.set_global_import_filter(filter);
     }
 
     #[inline]
@@ -2575,10 +2640,10 @@ impl CommandPlan {
     ) -> Result<PreparedInProcessBatch, PlanError> {
         let mut scratch = PrepareScratch::default();
         self.prepare_batch_impl(
-            registry,
-            cache_tracker,
+            Some(registry),
+            Some(cache_tracker),
             min_fence_generation,
-            true,
+            false,
             &mut scratch,
             PreparedVecs::default(),
         )
@@ -2592,7 +2657,171 @@ impl CommandPlan {
         scratch: &mut PrepareScratch,
         vecs: PreparedVecs,
     ) -> Result<PreparedInProcessBatch, PlanError> {
-        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs)
+        self.prepare_batch_impl(
+            Some(registry),
+            Some(cache_tracker),
+            min_fence_generation,
+            false,
+            scratch,
+            vecs,
+        )
+    }
+
+    /// Phase 1a (locked): validate, pin `active_leases += 1`, expand ancestors, and capture a
+    /// compact L1/L2-resident `ResolvedBatchMeta` snapshot inside `scratch` in ONE pass over
+    /// `registry.resources`. Caller must have already called `scratch.reset(...)` and
+    /// `vecs.prepare_for_batch(...)` BEFORE locking `d.inner`.
+    pub fn pin_and_snapshot_with_scratch(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        scratch: &mut PrepareScratch,
+        vecs: &mut PreparedVecs,
+        ancestors_scratch: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), PlanError> {
+        if self.committed {
+            return Err(PlanError::BatchAlreadyCommitted);
+        }
+        if self.active_pass_id != 0 {
+            return Err(PlanError::PassAlreadyOpen(self.active_pass_id));
+        }
+        match registry.resolve_and_pin_leases_with_scratch(
+            &mut self.explicit_leases,
+            &mut vecs.resources,
+            &mut scratch.res_index_by_id,
+            &mut vecs.pending_cache_prep,
+            &mut scratch.hazards,
+            ancestors_scratch,
+            Some(&mut scratch.resolved_meta),
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PlanError::Emit(EmitStatus::InvalidArgument)),
+            Err(e) => Err(PlanError::Resource(e)),
+        }
+    }
+
+    /// Phase 1b (UNLOCKED): run `prepare_batch_impl` purely against `scratch.resolved_meta`
+    /// without holding `d.inner`. Defers `CacheOwnershipTracker::prepare_for_gpu` to Phase 3a via
+    /// `PreparedInProcessBatch::pending_cache_prep`. Returns `Err(PlanError::NeedsLiveRegistry)`
+    /// (with `self.committed` reset to `false`) if an un-leased token is encountered.
+    pub fn prepare_inprocess_unlocked_with_scratch(
+        &mut self,
+        min_fence_generation: u64,
+        scratch: &mut PrepareScratch,
+        vecs: PreparedVecs,
+    ) -> Result<PreparedInProcessBatch, PlanError> {
+        let res = self.prepare_batch_impl(None, None, min_fence_generation, true, scratch, vecs);
+        if matches!(res, Err(PlanError::NeedsLiveRegistry)) {
+            self.committed = false;
+        }
+        res
+    }
+
+    /// Fallback (locked): complete `prepare_batch_impl` against the live `ResourceRegistry`
+    /// after `pin_and_snapshot_with_scratch` already pinned `self.explicit_leases`.
+    pub fn prepare_inprocess_after_pin_locked_with_scratch(
+        &mut self,
+        registry: &ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+        scratch: &mut PrepareScratch,
+        mut vecs: PreparedVecs,
+        rebuild_vecs: bool,
+    ) -> Result<PreparedInProcessBatch, PlanError> {
+        let orig_n = scratch.resolved_meta.descriptors.len();
+        let est_res = orig_n.max(16);
+        let est_ops = self.ops.len().max(16);
+        if rebuild_vecs {
+            scratch.reset_keeping_meta(est_res, self.next_pass_id as usize);
+            vecs.prepare_for_batch(est_res, est_ops);
+            vecs.resources.reserve(orig_n);
+            let reg_id = registry.registry_id();
+            let epoch = registry.domain_epoch();
+            for (i, (tok, access)) in self.explicit_leases.iter().take(orig_n).enumerate() {
+                let desc = scratch.resolved_meta.descriptors[i];
+                let dom = scratch.resolved_meta.alias_domains[i];
+                debug_assert_eq!(tok, desc.token);
+                vecs.resources.push(desc);
+                scratch.hazards.seed_alias_domain(reg_id, epoch, desc.token, dom);
+                let needs_clean = (desc.visibility.capability_flags
+                    & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                    != 0
+                    || desc.visibility.coherency_mode
+                        == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                if needs_clean || (access & ACCESS_WRITE) != 0 {
+                    vecs.pending_cache_prep.push((desc, access));
+                }
+            }
+        }
+        if scratch.res_index_by_id.is_empty() && !scratch.resolved_meta.index_by_tok.is_empty() {
+            scratch.res_index_by_id.reserve(scratch.resolved_meta.index_by_tok.len());
+            for (&k, &v) in &scratch.resolved_meta.index_by_tok {
+                scratch.res_index_by_id.insert(k, v);
+            }
+        }
+        self.prepare_batch_impl(
+            Some(registry),
+            Some(cache_tracker),
+            min_fence_generation,
+            true,
+            scratch,
+            vecs,
+        )
+    }
+
+    /// Fused Phase-1 resolve + pin variant: validates, expands ancestors, pins
+    /// `active_leases += 1`, populates `resources` / `res_index_by_id` / `pending_cache_prep`,
+    /// and seeds `HazardTracker::domain_cache` in ONE pass over `registry.resources`.
+    /// On error, any pinned leases are rolled back cleanly before returning `(PlanError, freed)`.
+    pub fn prepare_inprocess_and_pin_with_scratch(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        cache_tracker: &mut CacheOwnershipTracker,
+        min_fence_generation: u64,
+        scratch: &mut PrepareScratch,
+        mut vecs: PreparedVecs,
+        ancestors_scratch: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<PreparedInProcessBatch, (PlanError, Vec<NmResourceToken>)> {
+        if self.committed {
+            return Err((PlanError::BatchAlreadyCommitted, Vec::new()));
+        }
+        if self.active_pass_id != 0 {
+            return Err((PlanError::PassAlreadyOpen(self.active_pass_id), Vec::new()));
+        }
+        let est_res = self.explicit_leases.len().max(16);
+        let est_ops = self.ops.len().max(16);
+        scratch.reset(est_res, self.next_pass_id as usize);
+        vecs.prepare_for_batch(est_res, est_ops);
+        match registry.resolve_and_pin_leases_with_scratch(
+            &mut self.explicit_leases,
+            &mut vecs.resources,
+            &mut scratch.res_index_by_id,
+            &mut vecs.pending_cache_prep,
+            &mut scratch.hazards,
+            ancestors_scratch,
+            None,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err((PlanError::Emit(EmitStatus::InvalidArgument), Vec::new()));
+            }
+            Err(e) => {
+                return Err((PlanError::Resource(e), Vec::new()));
+            }
+        }
+        match self.prepare_batch_impl(
+            Some(registry),
+            Some(cache_tracker),
+            min_fence_generation,
+            true,
+            scratch,
+            vecs,
+        ) {
+            Ok(prep) => Ok(prep),
+            Err(e) => {
+                let freed = registry.unpin_prepared_leases(&self.explicit_leases);
+                Err((e, freed))
+            }
+        }
     }
 
     fn freeze_to_batch_opts(
@@ -2608,8 +2837,8 @@ impl CommandPlan {
         } else {
             let mut scratch = PrepareScratch::default();
             let mut prep = self.prepare_batch_impl(
-                registry,
-                cache_tracker,
+                Some(registry),
+                None,
                 min_fence_generation,
                 false,
                 &mut scratch,
@@ -2660,10 +2889,10 @@ impl CommandPlan {
 
     fn prepare_batch_impl(
         &mut self,
-        registry: &ResourceRegistry,
-        cache_tracker: &mut CacheOwnershipTracker,
+        registry_opt: Option<&ResourceRegistry>,
+        cache_tracker: Option<&mut CacheOwnershipTracker>,
         min_fence_generation: u64,
-        commit_cache_now: bool,
+        pre_resolved: bool,
         scratch: &mut PrepareScratch,
         mut vecs: PreparedVecs,
     ) -> Result<PreparedInProcessBatch, PlanError> {
@@ -2675,11 +2904,17 @@ impl CommandPlan {
         }
         self.committed = true;
 
+        if !pre_resolved {
+            let est_res = self.explicit_leases.len().max(16);
+            let est_ops = self.ops.len().max(16);
+            scratch.reset_keeping_meta(est_res, self.next_pass_id as usize);
+            vecs.prepare_for_batch(est_res, est_ops);
+        }
+        let registry: RegistryView<'_> = match registry_opt {
+            Some(r) => RegistryView::Live(r),
+            None => RegistryView::Snap(&scratch.resolved_meta),
+        };
         let as_gen = registry.address_space_generation();
-        let est_res = self.explicit_leases.len().max(16);
-        let est_ops = self.ops.len().max(16);
-        scratch.reset(est_res, self.next_pass_id as usize);
-        vecs.prepare_for_batch(est_res, est_ops);
         let mut resources = vecs.resources;
         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
         let res_index_by_id = &mut scratch.res_index_by_id;
@@ -2693,29 +2928,58 @@ impl CommandPlan {
         let mut telemetry = BatchTelemetryStats::default();
 
         // Register all explicitly leased resources first (Rule 3).
-        // C1-P1.2: Defer cache_tracker.prepare_for_gpu until AFTER serialize_command_batch succeeds
+        // C1-P1.2: Defer cache_tracker.prepare_for_gpu until AFTER validation succeeds
         // so a mid-freeze validation error never clears CpuDirty state!
         // Phase 5 120 Hz (`import ro`): reject any GPU write lease targeting a GPU-read-only resource
         // BEFORE emission so an RO SMMU mapping can NEVER suffer a hardware write fault.
-        for (tok, access) in self.explicit_leases.iter() {
-            let managed = registry.get_live(tok)?;
-            if (access & ACCESS_WRITE) != 0
-                && (managed.descriptor.visibility.gpu_access_mask & ACCESS_WRITE) == 0
-            {
-                return Err(PlanError::Emit(EmitStatus::InvalidArgument));
-            }
-            if !res_index_by_id.contains_key(&(tok.id, tok.generation)) {
+        if !pre_resolved {
+            let live_reg = registry_opt.ok_or(PlanError::NeedsLiveRegistry)?;
+            let reg_id = live_reg.registry_id();
+            let reg_epoch = live_reg.domain_epoch();
+            res_index_by_id.reserve(self.explicit_leases.len());
+            for (tok, access) in self.explicit_leases.iter() {
+                let managed = live_reg.get_live(tok)?;
+                if (access & ACCESS_WRITE) != 0
+                    && (managed.descriptor.visibility.gpu_access_mask & ACCESS_WRITE) == 0
+                {
+                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                }
                 let idx = resources.len() as u32;
                 resources.push(managed.descriptor);
                 res_index_by_id.insert((tok.id, tok.generation), idx);
+                hazards.seed_alias_domain(reg_id, reg_epoch, tok, managed.alias_domain);
+                let needs_clean = (managed.descriptor.visibility.capability_flags
+                    & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                    != 0
+                    || managed.descriptor.visibility.coherency_mode
+                        == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                if needs_clean || (access & ACCESS_WRITE) != 0 {
+                    pending_cache_prep.push((managed.descriptor, access));
+                }
             }
-            pending_cache_prep.push((managed.descriptor, access));
         }
 
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2 / PR#100: 256-slot direct-mapped generation-stamped L1 cache in PrepareScratch.
+        // R16-2 / PR#100: 256-slot direct-mapped generation-stamped L1 cache in PrepareScratch
+        // + `#[cold]` miss path for unlocked `RegistryView::Snap`.
+        #[cold]
+        #[inline(never)]
+        fn ensure_res_miss(
+            registry_opt: Option<&ResourceRegistry>,
+            tok: NmResourceToken,
+            key: (u64, u32),
+            resources: &mut Vec<NmResourceDescriptor>,
+            map: &mut crate::FxHashMap<(u64, u32), u32>,
+        ) -> Result<u32, PlanError> {
+            let live_reg = registry_opt.ok_or(PlanError::NeedsLiveRegistry)?;
+            let managed = live_reg.get_live(tok)?;
+            let idx = resources.len() as u32;
+            resources.push(managed.descriptor);
+            map.insert(key, idx);
+            Ok(idx)
+        }
         if scratch.ensure_res_dm.len() != 256 {
             scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
             scratch.ensure_res_gen = 0;
@@ -2727,6 +2991,10 @@ impl CommandPlan {
         }
         let ensure_res_dm = &mut scratch.ensure_res_dm;
         let ensure_res_cur_gen = scratch.ensure_res_gen;
+        let snap_index_opt = match registry {
+            RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+            RegistryView::Live(_) => None,
+        };
         let mut ensure_res = |tok: NmResourceToken,
                               resources: &mut Vec<NmResourceDescriptor>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
@@ -2737,12 +3005,11 @@ impl CommandPlan {
             if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
                 return Ok(ent.2);
             }
-            let idx = if let Some(&i) = map.get(&key) { i } else {
-                let managed = registry.get_live(tok)?;
-                let i = resources.len() as u32;
-                resources.push(managed.descriptor);
-                map.insert(key, i);
+            let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
+            let idx = if let Some(&i) = lookup_map.get(&key) {
                 i
+            } else {
+                ensure_res_miss(registry_opt, tok, key, resources, map)?
             };
             if key.0 != 0 { *ent = (key.0, key.1, idx, ensure_res_cur_gen); }
             Ok(idx)
@@ -2755,7 +3022,7 @@ impl CommandPlan {
                                       tok: NmResourceToken,
                                       stg: u32,
                                       acc: u32| {
-            if let Some(req) = hazards.record_access(registry, tok, stg, acc) {
+            if let Some(req) = hazards.record_access_view(registry, tok, stg, acc) {
                 let mut flg = if unsplittable {
                     command_flags::IN_UNSPLITTABLE_PASS
                 } else {
@@ -2770,23 +3037,7 @@ impl CommandPlan {
                 // Tag resource domain hints for PM4 fast-sync barrier slimming:
                 // bit 0 = texture/image/heap (may use TPL1/CCU/UBWC), bit 1 = UBWC4 layout,
                 // bit 2 = standalone buffer-only (coherent inside Adreno 7xx L2 UCHE for CS->CS).
-                let res_hints: u64 = if let Ok(m) = registry.get_live(tok) {
-                    let is_buf = tok.kind == native_metal_schema::ResourceKind::Buffer as u16
-                        && m.root_token.kind == native_metal_schema::ResourceKind::Buffer as u16
-                        && !m.root_is_heap
-                        && !m.aliasable;
-                    if is_buf {
-                        4u64
-                    } else {
-                        let mut h = 1u64;
-                        if m.descriptor.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
-                            h |= 2u64;
-                        }
-                        h
-                    }
-                } else {
-                    1u64
-                };
+                let res_hints: u64 = u64::from(registry.barrier_hints(tok));
                 commands.push(NmCommandRecord {
                     opcode: CommandOpcode::Barrier as u16,
                     flags: flg,
@@ -2822,7 +3073,13 @@ impl CommandPlan {
             let disable_ro_ds = *DISABLE_RO_DS_NO_FB.get_or_init(|| {
                 matches!(std::env::var("NATIVE_METAL_DISABLE_RO_DS_NO_FB").as_deref(), Ok(v) if !v.is_empty() && v != "0")
             });
-            if !disable_ro_ds {
+            let has_any_ds = !self.pass_separate_stencil.is_empty()
+                || self
+                    .arenas
+                    .pass_descs
+                    .iter()
+                    .any(|rp| rp.depth_stencil_attachment.is_some());
+            if !disable_ro_ds && has_any_ds {
                 let stencil_word_writes = |word: u32, wrmask: u8| -> bool {
                     if wrmask == 0 || (word & (1u32 << 16)) == 0 {
                         return false;
@@ -2840,11 +3097,17 @@ impl CommandPlan {
                 let mut depth_ro = false;
                 let mut stencil_ro = false;
                 let tok_va = |tok: NmResourceToken| -> (u64, u64) {
+                    let lookup_map = snap_index_opt.unwrap_or(res_index_by_id);
+                    if let Some(&idx) = lookup_map.get(&(tok.id, tok.generation)) {
+                        let d = &resources[idx as usize];
+                        let va = d.gpu_addr.va;
+                        return (va, va.saturating_add(d.gpu_addr.size_bytes));
+                    }
                     registry
-                        .get_live(tok)
-                        .map(|m| {
-                            let va = m.descriptor.gpu_addr.va;
-                            let sz = m.descriptor.gpu_addr.size_bytes;
+                        .get_descriptor(tok)
+                        .map(|d| {
+                            let va = d.gpu_addr.va;
+                            let sz = d.gpu_addr.size_bytes;
                             (va, va.saturating_add(sz))
                         })
                         .unwrap_or((0, 0))
@@ -2882,8 +3145,8 @@ impl CommandPlan {
                                 if let Some(ds) = rp.depth_stencil_attachment {
                                     use native_metal_schema::attachment_flags;
                                     let ds_fmt = registry
-                                        .get_live(ds.texture)
-                                        .map(|m| m.descriptor.pixel_format)
+                                        .get_descriptor(ds.texture)
+                                        .map(|d| d.pixel_format)
                                         .unwrap_or(0);
                                     ds_has_stencil = ds_fmt == PixelFormat::Depth32FloatStencil8 as u16
                                         || ds_fmt == PixelFormat::Stencil8 as u16;
@@ -3007,22 +3270,23 @@ impl CommandPlan {
             let scan_seen = &mut scratch.scan_seen;
             scan_seen.clear();
             let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
+                let lookup_map = snap_index_opt.unwrap_or(res_index_by_id);
+                if let Some(&idx) = lookup_map.get(&(tok.id, tok.generation)) {
+                    let d = &resources[idx as usize];
+                    let va = d.gpu_addr.va;
+                    return (va, va.saturating_add(d.gpu_addr.size_bytes));
+                }
                 registry
-                    .get_live(tok)
-                    .map(|m| {
-                        let va = m.descriptor.gpu_addr.va;
-                        let sz = m.descriptor.gpu_addr.size_bytes;
+                    .get_descriptor(tok)
+                    .map(|d| {
+                        let va = d.gpu_addr.va;
+                        let sz = d.gpu_addr.size_bytes;
                         (va, va.saturating_add(sz))
                     })
                     .unwrap_or((0, 0))
             };
             let target_can_alias_buf = |tok: NmResourceToken| -> bool {
-                registry.get_live(tok).map_or(true, |m| {
-                    m.root_is_heap
-                        || m.aliasable
-                        || m.root_token.kind == native_metal_schema::ResourceKind::Buffer as u16
-                        || tok.kind == native_metal_schema::ResourceKind::Buffer as u16
-                })
+                registry.can_alias_buf(tok)
             };
             // Returns (matched_any, matched_color).
             let matches_target_kind = |tok: NmResourceToken,
@@ -3443,9 +3707,9 @@ impl CommandPlan {
                                 return false;
                             }
                             if sep_stencil_entry.is_none()
-                                && registry.get_live(ds.texture).is_ok_and(|m| {
-                                    m.descriptor.pixel_format == PixelFormat::Stencil8 as u16
-                                        || m.descriptor.pixel_format
+                                && registry.get_descriptor(ds.texture).is_ok_and(|d| {
+                                    d.pixel_format == PixelFormat::Stencil8 as u16
+                                        || d.pixel_format
                                             == PixelFormat::Depth32FloatStencil8 as u16
                                 })
                             {
@@ -3623,30 +3887,19 @@ impl CommandPlan {
                                                    any_non_buf: &mut bool,
                                                    any_ubwc: &mut bool,
                                                    any_buf: &mut bool| {
-                                if let Ok(m) = registry.get_live(tok) {
-                                    let is_buf = tok.kind
-                                        == native_metal_schema::ResourceKind::Buffer as u16
-                                        && m.root_token.kind
-                                            == native_metal_schema::ResourceKind::Buffer as u16
-                                        && !m.root_is_heap
-                                        && !m.aliasable;
-                                    if is_buf {
-                                        *any_buf = true;
-                                    } else {
-                                        *any_non_buf = true;
-                                        if m.descriptor.layout
-                                            == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                        {
-                                            *any_ubwc = true;
-                                        }
-                                    }
+                                let h = registry.barrier_hints(tok);
+                                if (h & 4) != 0 {
+                                    *any_buf = true;
                                 } else {
                                     *any_non_buf = true;
+                                    if (h & 2) != 0 {
+                                        *any_ubwc = true;
+                                    }
                                 }
                             };
                             for &(tok, r_stg, w_stg) in hoist_targets.iter() {
                                 if r_stg != 0 && r_stg == w_stg {
-                                    if let Some(req) = hazards.peek_prior_access(
+                                    if let Some(req) = hazards.peek_prior_access_view(
                                         registry,
                                         tok,
                                         r_stg,
@@ -3666,7 +3919,7 @@ impl CommandPlan {
                                 } else {
                                     let mut hit = false;
                                     if r_stg != 0 {
-                                        if let Some(req) = hazards.peek_prior_access(
+                                        if let Some(req) = hazards.peek_prior_access_view(
                                             registry,
                                             tok,
                                             r_stg,
@@ -3680,7 +3933,7 @@ impl CommandPlan {
                                         }
                                     }
                                     if w_stg != 0 {
-                                        if let Some(req) = hazards.peek_prior_access(
+                                        if let Some(req) = hazards.peek_prior_access_view(
                                             registry,
                                             tok,
                                             w_stg,
@@ -3706,7 +3959,7 @@ impl CommandPlan {
                             if coalesced_src != 0 {
                                 for &(tok, r_stg, w_stg) in hoist_targets.iter() {
                                     if r_stg != 0 && r_stg == w_stg {
-                                        let _ = hazards.sync_prior_access(
+                                        let _ = hazards.sync_prior_access_view(
                                             registry,
                                             tok,
                                             r_stg,
@@ -3714,7 +3967,7 @@ impl CommandPlan {
                                         );
                                     } else {
                                         if r_stg != 0 {
-                                            let _ = hazards.sync_prior_access(
+                                            let _ = hazards.sync_prior_access_view(
                                                 registry,
                                                 tok,
                                                 r_stg,
@@ -3722,7 +3975,7 @@ impl CommandPlan {
                                             );
                                         }
                                         if w_stg != 0 {
-                                            let _ = hazards.sync_prior_access(
+                                            let _ = hazards.sync_prior_access_view(
                                                 registry,
                                                 tok,
                                                 w_stg,
@@ -4180,8 +4433,7 @@ impl CommandPlan {
                                 && (samples > 1
                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
-                                registry.get_live(ds.texture).map_or(true, |m| {
-                                    let d = m.descriptor;
+                                registry.get_descriptor(ds.texture).map_or(true, |d| {
                                     let fmt = d.pixel_format;
                                     let is_s8 = fmt == PixelFormat::Stencil8 as u16;
                                     let has_st =
@@ -7139,17 +7391,18 @@ impl CommandPlan {
             }
         }
 
-        if commit_cache_now {
-            // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
-            // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
-            if u32::try_from(commands.len()).is_err()
-                || u32::try_from(resources.len()).is_err()
-                || u32::try_from(relocs.len()).is_err()
-                || u32::try_from(fences.len()).is_err()
-                || u32::try_from(payload.len()).is_err()
-            {
-                return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
-            }
+        // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
+        // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
+        if u32::try_from(commands.len()).is_err()
+            || u32::try_from(resources.len()).is_err()
+            || u32::try_from(relocs.len()).is_err()
+            || u32::try_from(fences.len()).is_err()
+            || u32::try_from(payload.len()).is_err()
+        {
+            return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
+        }
+        if let Some(cache_tracker) = cache_tracker {
+            let live_reg = registry_opt.ok_or(PlanError::NeedsLiveRegistry)?;
             for (desc, access) in pending_cache_prep.drain(..) {
                 let is_managed_nocopy = if scratch.managed_root_ids.is_empty() {
                     false
@@ -7159,7 +7412,7 @@ impl CommandPlan {
                     let mut cur = desc.token;
                     let mut found = false;
                     for _ in 0..8 {
-                        if let Ok(meta) = registry.get_live(cur) {
+                        if let Ok(meta) = live_reg.get_live(cur) {
                             if let Some(p) = meta.parent_token {
                                 if scratch.managed_root_ids.contains(&p.id) {
                                     found = true;
@@ -7195,6 +7448,16 @@ impl CommandPlan {
         op_diag.armed = false;
         drop(op_diag);
 
+        let saved_gf = self.explicit_leases.clone_global_write_filter();
+        let saved_gif = self.explicit_leases.clone_global_import_filter();
+        let taken_leases = core::mem::take(&mut self.explicit_leases);
+        if saved_gf.is_some() {
+            self.explicit_leases.set_global_write_filter(saved_gf);
+        }
+        if saved_gif.is_some() {
+            self.explicit_leases.set_global_import_filter(saved_gif);
+        }
+
         Ok(PreparedInProcessBatch {
             batch_id: self.batch_id,
             backend_kind: self.backend_kind,
@@ -7206,7 +7469,7 @@ impl CommandPlan {
             relocs,
             fences,
             payload,
-            leases: core::mem::take(&mut self.explicit_leases),
+            leases: taken_leases,
             required_cache_actions: cache_actions,
             pending_cache_prep,
             telemetry,
@@ -7214,7 +7477,7 @@ impl CommandPlan {
     }
 }
 
-/// Unserialized in-process batch produced in Phase 1 (locked) and serialized unlocked in Phase 2.
+/// Unserialized in-process batch produced in Phase 1 (locked or unlocked) and serialized unlocked in Phase 2.
 #[derive(Debug)]
 pub struct PreparedInProcessBatch {
     pub batch_id: u64,
@@ -7229,7 +7492,7 @@ pub struct PreparedInProcessBatch {
     payload: Vec<u8>,
     pub leases: ResourceLeaseSet,
     pub required_cache_actions: Vec<CacheAction>,
-    pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
+    pub pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
     pub telemetry: BatchTelemetryStats,
 }
 
@@ -7266,6 +7529,7 @@ pub struct PrepareScratch {
     pass_stencil_read_only: Vec<bool>,
     scan_targets: Vec<(u64, u64, u64)>,
     scan_seen: crate::FxHashSet<(u64, u32)>,
+    pub resolved_meta: ResolvedBatchMeta,
     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
@@ -7288,7 +7552,14 @@ pub struct PrepareScratch {
 
 impl PrepareScratch {
     pub fn reset(&mut self, est_res: usize, pass_cap: usize) {
-        self.res_index_by_id.clear();
+        self.resolved_meta.clear();
+        self.reset_keeping_meta(est_res, pass_cap);
+    }
+
+    pub fn reset_keeping_meta(&mut self, est_res: usize, pass_cap: usize) {
+        if !self.res_index_by_id.is_empty() {
+            self.res_index_by_id.clear();
+        }
         if self.res_index_by_id.capacity() > 4096 && est_res <= 1024 {
             self.res_index_by_id.shrink_to(1024);
         } else if self.res_index_by_id.capacity() < est_res {
@@ -7558,7 +7829,7 @@ impl PassGmemAttachment {
 
 fn eval_gmem_eligible_for_fusion(
     rp: &RenderPassDescriptor,
-    registry: &ResourceRegistry,
+    registry: RegistryView<'_>,
     chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
@@ -7577,10 +7848,9 @@ fn eval_gmem_eligible_for_fusion(
         if att.texture.id == 0 {
             continue;
         }
-        let Ok(managed) = registry.get_live(att.texture) else {
+        let Ok(rdesc) = registry.get_descriptor(att.texture) else {
             return None;
         };
-        let rdesc = managed.descriptor;
         if rdesc.layout == ImageLayout::Ubwc4 as u16
             && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
                 || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
@@ -7601,10 +7871,9 @@ fn eval_gmem_eligible_for_fusion(
             if res_tok == att.texture {
                 return None;
             }
-            let Ok(rm) = registry.get_live(res_tok) else {
+            let Ok(rd) = registry.get_descriptor(res_tok) else {
                 return None;
             };
-            let rd = rm.descriptor;
             if rd.layout == ImageLayout::Ubwc4 as u16
                 && (!crate::layout::ubwc_eligible(&rd, allow_ubwc_batch)
                     || crate::layout::validate_ubwc4_surface(&rd, 1).is_none())
@@ -7624,10 +7893,9 @@ fn eval_gmem_eligible_for_fusion(
         {
             return None;
         }
-        let Ok(managed) = registry.get_live(ds.texture) else {
+        let Ok(rdesc) = registry.get_descriptor(ds.texture) else {
             return None;
         };
-        let rdesc = managed.descriptor;
         if rdesc.layout == ImageLayout::Ubwc4 as u16
             && (!crate::layout::ubwc_eligible(&rdesc, allow_ubwc_batch)
                 || crate::layout::validate_ubwc4_surface(&rdesc, samples).is_none())
@@ -7703,7 +7971,7 @@ fn try_merge_gmem_pass_descs(
     d2: &RenderPassDescriptor,
     cur_ds_read_only: bool,
     allow_subset_mrt: bool,
-    registry: &ResourceRegistry,
+    registry: RegistryView<'_>,
     chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
@@ -7743,10 +8011,10 @@ fn try_merge_gmem_pass_descs(
     };
     let tok_range = |tok: NmResourceToken| -> (u64, u64, u64) {
         let (va, end) = registry
-            .get_live(tok)
-            .map(|m| {
-                let v = m.descriptor.gpu_addr.va;
-                (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+            .get_descriptor(tok)
+            .map(|d| {
+                let v = d.gpu_addr.va;
+                (v, v.saturating_add(d.gpu_addr.size_bytes))
             })
             .unwrap_or((0, 0));
         (tok.id, va, end)
@@ -7865,11 +8133,11 @@ fn try_merge_gmem_pass_descs(
             {
                 return None;
             }
-            let Ok(ds_managed) = registry.get_live(ds1.texture) else {
+            let Ok(ds_desc) = registry.get_descriptor(ds1.texture) else {
                 return None;
             };
-            if ds_managed.descriptor.pixel_format == PixelFormat::Stencil8 as u16
-                || ds_managed.descriptor.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+            if ds_desc.pixel_format == PixelFormat::Stencil8 as u16
+                || ds_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
             {
                 use native_metal_schema::attachment_flags;
                 let (s_load1, s_store1) =
@@ -8018,17 +8286,17 @@ fn pass_body_references_any_target(
     fused_pass_ids: &[u32],
     pass_use_resources: &crate::FxHashMap<u32, Vec<(NmResourceToken, u32)>>,
     targets: &[(u64, u64, u64)],
-    registry: &ResourceRegistry,
+    registry: RegistryView<'_>,
 ) -> bool {
     if targets.is_empty() {
         return false;
     }
     let matches_target = |tok: NmResourceToken| -> bool {
         let (va, end) = registry
-            .get_live(tok)
-            .map(|m| {
-                let v = m.descriptor.gpu_addr.va;
-                (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+            .get_descriptor(tok)
+            .map(|d| {
+                let v = d.gpu_addr.va;
+                (v, v.saturating_add(d.gpu_addr.size_bytes))
             })
             .unwrap_or((0, 0));
         targets.iter().any(|&(tid, tva, tend)| {
@@ -8331,7 +8599,7 @@ fn pass_separate_stencil_for(
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
     arenas: &mut PlanArenas,
-    registry: &ResourceRegistry,
+    registry: RegistryView<'_>,
     chip_id: u32,
     allow_gmem_batch: bool,
     allow_ubwc_batch: bool,
@@ -8364,15 +8632,63 @@ fn fuse_legal_intra_cb_gmem_passes(
     let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
     let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
 
-    // Fusion needs an EndPass immediately followed by a described BeginPass. Without one the
-    // rewrite below reproduces `ops` unchanged, so skip it (the common single-pass case).
-    let has_adjacent_passes = ops.windows(2).any(|w| {
-        matches!(
-            (w[0], w[1]),
-            (PlannedOp::EndPass { .. }, PlannedOp::BeginPass { desc: Some(_), .. })
-        )
-    });
-    if !has_adjacent_passes {
+    // Fast attachment-match pre-check: skipping immediately when zero adjacent pairs even share
+    // a target avoids copying `ops` and calling `eval_gmem_eligible_for_fusion` across 100+ UI passes.
+    let pairs_may_fuse = |d1: &RenderPassDescriptor, d2: &RenderPassDescriptor| -> bool {
+        if d1.render_width != d2.render_width
+            || d1.render_height != d2.render_height
+            || d1.sample_count.max(1) != d2.sample_count.max(1)
+        {
+            return false;
+        }
+        for a2 in &d2.color_attachments {
+            if a2.texture.id != 0
+                && d1.color_attachments.iter().any(|a1| a1.texture.id == a2.texture.id)
+            {
+                return true;
+            }
+        }
+        if let (Some(ds1), Some(ds2)) = (d1.depth_stencil_attachment, d2.depth_stencil_attachment) {
+            if ds1.texture.id != 0 && ds1.texture.id == ds2.texture.id {
+                return true;
+            }
+        }
+        false
+    };
+    let mut has_fusable_adjacent = false;
+    {
+        let mut prev_desc: Option<u32> = None;
+        let mut saw_end = false;
+        for op in ops.iter() {
+            match *op {
+                PlannedOp::BeginPass { desc, .. } => {
+                    if saw_end {
+                        if let (Some(i1), Some(i2)) = (prev_desc, desc) {
+                            if pairs_may_fuse(
+                                &arenas.pass_descs[i1 as usize],
+                                &arenas.pass_descs[i2 as usize],
+                            ) {
+                                has_fusable_adjacent = true;
+                                break;
+                            }
+                        }
+                    }
+                    prev_desc = desc;
+                    saw_end = false;
+                }
+                PlannedOp::EndPass { .. } => {
+                    saw_end = true;
+                }
+                _ => {
+                    if saw_end {
+                        prev_desc = None;
+                        saw_end = false;
+                    }
+                }
+            }
+        }
+    }
+    if !has_fusable_adjacent {
         return 0;
     }
 
@@ -8519,10 +8835,10 @@ fn fuse_legal_intra_cb_gmem_passes(
                 .filter_map(|a| a.resolve_texture)
                 .map(|rt| {
                     let (va, end) = registry
-                        .get_live(rt)
-                        .map(|m| {
-                            let v = m.descriptor.gpu_addr.va;
-                            (v, v.saturating_add(m.descriptor.gpu_addr.size_bytes))
+                        .get_descriptor(rt)
+                        .map(|d| {
+                            let v = d.gpu_addr.va;
+                            (v, v.saturating_add(d.gpu_addr.size_bytes))
                         })
                         .unwrap_or((0, 0));
                     (rt.id, va, end)
@@ -8811,6 +9127,61 @@ impl BatchLifecycleManager {
         Ok(PreparedSubmit { batch_id, leases })
     }
 
+    /// Construct a `PreparedSubmit` from leases already validated, expanded, and pinned in Phase 1
+    /// (`CommandPlan::pin_and_snapshot_with_scratch` / `prepare_inprocess_and_pin_with_scratch`),
+    /// avoiding a second `registry.resources` pass.
+    pub fn prepare_already_pinned_submit(
+        &self,
+        batch_id: u64,
+        leases: ResourceLeaseSet,
+    ) -> Result<PreparedSubmit, (PlanError, ResourceLeaseSet)> {
+        if self.inflight.len() >= self.max_inflight {
+            return Err((PlanError::InflightLimitExceeded(self.max_inflight), leases));
+        }
+        Ok(PreparedSubmit { batch_id, leases })
+    }
+
+    /// Finalize a batch whose leases were already pinned WITHOUT touching `registry.resources`
+    /// `last_use_fences`. Safe on single-queue tunnel submission when callers query
+    /// `newest_inflight_fence_for` for active resources with empty `last_use_fences`.
+    pub fn commit_pinned_fast(&mut self, prepared: PreparedSubmit, fence: NmFenceToken) {
+        self.inflight.push_back(InflightBatch {
+            batch_id: prepared.batch_id,
+            fence,
+            leases: prepared.leases,
+        });
+    }
+
+    /// Return the newest in-flight fence value whose lease set references `token_id`.
+    pub fn newest_inflight_fence_for(&self, token_id: u64) -> Option<u64> {
+        let mut newest: Option<u64> = None;
+        for batch in self.inflight.iter().rev() {
+            if let Some(cur) = newest {
+                if batch.fence.value <= cur {
+                    continue;
+                }
+            }
+            if batch.leases.contains_id_any_gen(token_id) {
+                newest = Some(batch.fence.value);
+            }
+        }
+        newest
+    }
+
+    pub fn prepare_and_pin_submit_in_place_with_scratch(
+        &self,
+        registry: &mut ResourceRegistry,
+        batch_id: u64,
+        mut leases: ResourceLeaseSet,
+        ancestors_scratch: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<PreparedSubmit, PlanError> {
+        if self.inflight.len() >= self.max_inflight {
+            return Err(PlanError::InflightLimitExceeded(self.max_inflight));
+        }
+        registry.prepare_and_pin_leases_in_place_with_scratch(&mut leases, ancestors_scratch)?;
+        Ok(PreparedSubmit { batch_id, leases })
+    }
+
     /// Infallibly bind a pre-validated submission to its kernel fence token.
     pub fn commit_prepared(
         &mut self,
@@ -8819,6 +9190,22 @@ impl BatchLifecycleManager {
         fence: NmFenceToken,
     ) {
         registry.commit_prepared_leases(&prepared.leases, fence);
+        self.inflight.push_back(InflightBatch {
+            batch_id: prepared.batch_id,
+            fence,
+            leases: prepared.leases,
+        });
+    }
+
+    /// Finalize a batch whose leases were already pinned via `ResourceRegistry::pin_prepared_leases`
+    /// prior to releasing the device lock around the kernel submit ioctl.
+    pub fn commit_pinned(
+        &mut self,
+        registry: &mut ResourceRegistry,
+        prepared: PreparedSubmit,
+        fence: NmFenceToken,
+    ) {
+        registry.finalize_pinned_leases(&prepared.leases, fence);
         self.inflight.push_back(InflightBatch {
             batch_id: prepared.batch_id,
             fence,
@@ -10121,5 +10508,119 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn unlocked_prepare_matches_locked_and_heap_subresources_overlap() {
+        use crate::resource::HeapSubRange;
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 10);
+        let buf = reg_buf(&mut reg, 11, 256);
+
+        let build_plan = |batch_id: u64| -> CommandPlan {
+            let mut p = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_GMEM_BINNING);
+            let color = [RenderPassAttachment {
+                texture: rt,
+                resolve_texture: None,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+            }];
+            p.blit_fill_buffer(buf, 0, 64, 0x55);
+            p.begin_render_pass_from_parts(
+                &color,
+                None,
+                256,
+                256,
+                1,
+                RenderMode::Gmem,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap();
+            p.set_shader_ubo(0, 0, buf, 0, 64).unwrap();
+            p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p.end_render_pass().unwrap();
+            p
+        };
+
+        // 1. Locked reference batch.
+        let locked_plan = build_plan(100);
+        let mut cache_locked = CacheOwnershipTracker::default();
+        let locked_frozen = locked_plan
+            .freeze_to_batch_inprocess(&reg, &mut cache_locked, 1)
+            .unwrap();
+
+        // 2. Unlocked Phase 1a (pin + snapshot) -> Phase 1b (unlocked) -> Phase 2 (serialize).
+        let mut unlocked_plan = build_plan(100);
+        let mut scratch = PrepareScratch::default();
+        let mut vecs = PreparedVecs::default();
+        let mut anc = Vec::new();
+        let est_res = unlocked_plan.explicit_lease_count().max(16);
+        let est_ops = unlocked_plan.op_count().max(16);
+        scratch.reset(est_res, unlocked_plan.pass_count() as usize + 1);
+        vecs.prepare_for_batch(est_res, est_ops);
+        unlocked_plan
+            .pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut vecs, &mut anc)
+            .unwrap();
+        assert!(scratch.resolved_meta.can_unlock);
+        let prep = unlocked_plan
+            .prepare_inprocess_unlocked_with_scratch(1, &mut scratch, vecs)
+            .unwrap();
+        let (unlocked_frozen, _recycled_vecs) = prep.serialize_inprocess_into(Vec::new()).unwrap();
+        assert_eq!(locked_frozen.batch_bytes, unlocked_frozen.batch_bytes);
+        assert_eq!(locked_frozen.command_count, unlocked_frozen.command_count);
+        let freed = reg.unpin_prepared_leases(&unlocked_frozen.leases);
+        assert!(freed.is_empty());
+
+        // 3. O(k_heap) heap_subresources index overlap + cleanup check.
+        let mut heap_desc = NmResourceDescriptor {
+            token: NmResourceToken {
+                id: 500,
+                generation: 1,
+                kind: ResourceKind::Heap as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x2000_0000,
+                address_space_generation: 1,
+                size_bytes: 1024 * 1024,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false),
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 1024 * 1024,
+            height: 1,
+            stride_bytes: 1024 * 1024,
+        };
+        let heap_tok = heap_desc.token;
+        reg.register_resource(heap_desc, None, None).unwrap();
+        let sub_a = NmResourceToken {
+            id: 501,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        heap_desc.token = sub_a;
+        heap_desc.gpu_addr.size_bytes = 65536;
+        reg.register_resource(
+            heap_desc,
+            Some(heap_tok),
+            Some(HeapSubRange {
+                heap_token: heap_tok,
+                offset: 0,
+                size: 65536,
+            }),
+        )
+        .unwrap();
+        assert!(reg.heap_range_has_overlap(heap_tok, 32768, 65536));
+        assert!(!reg.heap_range_has_overlap(heap_tok, 65536, 65536));
+        let destroyed = reg.request_destroy(sub_a).unwrap();
+        assert!(destroyed);
+        assert!(!reg.heap_range_has_overlap(heap_tok, 0, 65536));
     }
 }

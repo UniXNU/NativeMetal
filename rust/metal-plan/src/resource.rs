@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use crate::FxHashMap;
+use crate::{bloom512_insert, bloom512_may_contain, AtomicBloom128K, FxHashMap};
 
 use native_metal_schema::{
     visibility_flags, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
@@ -252,19 +253,22 @@ impl BindlessDescriptorPool {
         Ok(())
     }
 
-    /// Reclaim slots whose retirement fence has been reached.
+    /// Reclaim slots whose retirement fence has been reached (zero-alloc in-place).
     pub fn retire(&mut self, completed_fence: NmFenceToken) -> usize {
-        let mut reclaimed = 0usize;
-        let mut remaining = VecDeque::with_capacity(self.pending_retire.len());
-        while let Some((slot, fence)) = self.pending_retire.pop_front() {
-            if fence.is_reached_by(&completed_fence) {
-                self.free_list.push_back(slot);
-                reclaimed += 1;
-            } else {
-                remaining.push_back((slot, fence));
-            }
+        if self.pending_retire.is_empty() {
+            return 0;
         }
-        self.pending_retire = remaining;
+        let mut reclaimed = 0usize;
+        let free_list = &mut self.free_list;
+        self.pending_retire.retain(|&(slot, fence)| {
+            if fence.is_reached_by(&completed_fence) {
+                free_list.push_back(slot);
+                reclaimed += 1;
+                false
+            } else {
+                true
+            }
+        });
         reclaimed
     }
 
@@ -289,24 +293,49 @@ impl BindlessDescriptorPool {
 
 /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
 /// owned by an in-flight command batch until GPU completion retires it.
+///
+/// Stores live `(token, access_mask)` pairs in a dense `Vec` paired with a `(id, gen) -> idx`
+/// `FxHashMap` so `iter()` is always O(live_len) contiguous L1-cached memory instead of scanning
+/// sparse/pooled hashbrown control buckets across every commit/retire loop.
 #[derive(Debug, Clone)]
 pub struct ResourceLeaseSet {
-    leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+    entries: Vec<(NmResourceToken, u32)>,
+    index: FxHashMap<(u64, u32), u32>,
     tx_active: bool,
-    tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
+    tx_entry_start: usize,
+    tx_undo: Vec<(u32, u32)>,
     /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding FxHashMap lookups on repeated
     /// compute/draw buffers (fits in 4 KiB L1D and handles WindowServer's 400+ active leases with minimal collisions).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
     recent: [((u64, u32), u32); 256],
+    /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
+    has_any_write: bool,
+    /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
+    write_bloom: [u64; 8],
+    /// Optional monotonic device-wide Bloom filter recording every `token.id` ever given an
+    /// `ACCESS_WRITE` lease, allowing lock-free negative checks on never-written uniform buffers.
+    global_write_filter: Option<Arc<AtomicBloom128K>>,
+    /// True once any inserted lease hit `global_import_filter` since the last `clear()`.
+    may_contain_imported: bool,
+    /// Optional monotonic device-wide Bloom filter recording every imported root BO, view, and
+    /// WS scanout manifest-candidate `token.id`.
+    global_import_filter: Option<Arc<AtomicBloom128K>>,
 }
 
 impl Default for ResourceLeaseSet {
     fn default() -> Self {
         Self {
-            leases: FxHashMap::default(),
+            entries: Vec::new(),
+            index: FxHashMap::default(),
             tx_active: false,
+            tx_entry_start: 0,
             tx_undo: Vec::new(),
             recent: [((0, 0), 0); 256],
+            has_any_write: false,
+            write_bloom: [0u64; 8],
+            global_write_filter: None,
+            may_contain_imported: false,
+            global_import_filter: None,
         }
     }
 }
@@ -314,10 +343,82 @@ impl Default for ResourceLeaseSet {
 impl ResourceLeaseSet {
     pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
         Self {
-            leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
+            entries: Vec::with_capacity(lease_cap),
+            index: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
+            tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
             recent: [((0, 0), 0); 256],
+            has_any_write: false,
+            write_bloom: [0u64; 8],
+            global_write_filter: None,
+            may_contain_imported: false,
+            global_import_filter: None,
+        }
+    }
+
+    #[inline]
+    pub fn set_global_write_filter(&mut self, filter: Option<Arc<AtomicBloom128K>>) {
+        self.global_write_filter = filter;
+    }
+
+    #[inline]
+    pub fn take_global_write_filter(&mut self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_write_filter.take()
+    }
+
+    #[inline]
+    pub fn clone_global_write_filter(&self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_write_filter.clone()
+    }
+
+    #[inline]
+    pub fn set_global_import_filter(&mut self, filter: Option<Arc<AtomicBloom128K>>) {
+        self.global_import_filter = filter;
+    }
+
+    #[inline]
+    pub fn take_global_import_filter(&mut self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_import_filter.take()
+    }
+
+    #[inline]
+    pub fn clone_global_import_filter(&self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_import_filter.clone()
+    }
+
+    #[inline(always)]
+    pub fn may_have_imported(&self) -> bool {
+        self.may_contain_imported || (self.global_import_filter.is_none() && !self.entries.is_empty())
+    }
+
+    #[inline(always)]
+    fn note_import_token(&mut self, token_id: u64) {
+        if !self.may_contain_imported {
+            if let Some(ref f) = self.global_import_filter {
+                if f.may_contain(token_id) {
+                    self.may_contain_imported = true;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_any_write(&self) -> bool {
+        self.has_any_write
+    }
+
+    #[inline(always)]
+    pub fn write_bloom_may_contain(&self, token_id: u64) -> bool {
+        self.has_any_write && bloom512_may_contain(&self.write_bloom, token_id)
+    }
+
+    #[inline(always)]
+    fn note_write_token(&mut self, token_id: u64) {
+        self.has_any_write = true;
+        bloom512_insert(&mut self.write_bloom, token_id);
+        if let Some(ref f) = self.global_write_filter {
+            f.insert(token_id);
         }
     }
 
@@ -328,21 +429,23 @@ impl ResourceLeaseSet {
 
     #[inline(always)]
     fn record_recent(&mut self, key: (u64, u32), mask: u32) {
-        if key.0 == 0 {
-            return;
+        if key.0 != 0 {
+            self.recent[Self::recent_slot(key)] = (key, mask);
         }
-        self.recent[Self::recent_slot(key)] = (key, mask);
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.leases.capacity()
+        self.index.capacity().min(self.entries.capacity())
     }
 
     #[inline]
     pub fn reserve(&mut self, lease_cap: usize, undo_cap: usize) {
-        if self.leases.capacity() < lease_cap {
-            self.leases.reserve(lease_cap - self.leases.len());
+        if self.entries.capacity() < lease_cap {
+            self.entries.reserve(lease_cap - self.entries.len());
+        }
+        if self.index.capacity() < lease_cap {
+            self.index.reserve(lease_cap - self.index.len());
         }
         if self.tx_undo.capacity() < undo_cap {
             self.tx_undo.reserve(undo_cap - self.tx_undo.len());
@@ -351,26 +454,110 @@ impl ResourceLeaseSet {
 
     #[inline]
     pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
+        let _ = self.insert_no_tx_is_new(token, access_mask);
+    }
+
+    /// Inserts `(token, access_mask)` without transaction tracking and returns `true` iff a brand
+    /// new entry was appended to `self.entries`.
+    #[inline]
+    pub fn insert_no_tx_is_new(&mut self, token: NmResourceToken, access_mask: u32) -> bool {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
         if key.0 != 0 {
             let (rk, rmask) = self.recent[Self::recent_slot(key)];
             if rk == key && (rmask & access_mask) == access_mask {
-                return;
+                return false;
             }
         }
-        let final_mask = match self.leases.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
+        let (final_mask, is_new) = match self.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                let idx = *occ.get() as usize;
+                let entry = &mut self.entries[idx];
                 entry.1 |= access_mask;
-                entry.1
+                (entry.1, false)
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
-                vac.insert((token, access_mask));
-                access_mask
+                let idx = self.entries.len() as u32;
+                self.entries.push((token, access_mask));
+                vac.insert(idx);
+                (access_mask, true)
             }
         };
+        if is_new {
+            self.note_import_token(token.id);
+        }
+        if (access_mask & crate::sync::ACCESS_WRITE) != 0 {
+            self.note_write_token(token.id);
+        }
         self.record_recent(key, final_mask);
+        is_new
+    }
+
+    /// Merge all leases from `other` into `self` and clear `other`.
+    pub fn merge_from(&mut self, other: &mut Self) {
+        debug_assert!(!self.tx_active && !other.tx_active);
+        if other.entries.is_empty() {
+            return;
+        }
+        if other.has_any_write && other.global_write_filter.is_none() {
+            if let Some(ref gf) = self.global_write_filter {
+                for &(tok, acc) in &other.entries {
+                    if (acc & crate::sync::ACCESS_WRITE) != 0 {
+                        gf.insert(tok.id);
+                    }
+                }
+            }
+        }
+        let mut other_may_imp = other.may_contain_imported;
+        if !other_may_imp && other.global_import_filter.is_none() {
+            if let Some(ref gif) = self.global_import_filter {
+                other_may_imp = other.entries.iter().any(|&(tok, _)| gif.may_contain(tok.id));
+            }
+        }
+        if self.entries.is_empty() {
+            core::mem::swap(&mut self.entries, &mut other.entries);
+            core::mem::swap(&mut self.index, &mut other.index);
+            core::mem::swap(&mut self.recent, &mut other.recent);
+            self.has_any_write = other.has_any_write;
+            self.write_bloom = other.write_bloom;
+            self.may_contain_imported = other_may_imp;
+            other.has_any_write = false;
+            other.write_bloom = [0u64; 8];
+            other.may_contain_imported = false;
+            return;
+        }
+        if self.entries.len() < other.entries.len() {
+            core::mem::swap(&mut self.entries, &mut other.entries);
+            core::mem::swap(&mut self.index, &mut other.index);
+            core::mem::swap(&mut self.has_any_write, &mut other.has_any_write);
+            core::mem::swap(&mut self.write_bloom, &mut other.write_bloom);
+        }
+        let needed = self.entries.len() + other.entries.len();
+        self.reserve(needed, 0);
+        for &(token, access_mask) in &other.entries {
+            let key = (token.id, token.generation);
+            match self.index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    self.entries[*occ.get() as usize].1 |= access_mask;
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let idx = self.entries.len() as u32;
+                    self.entries.push((token, access_mask));
+                    vac.insert(idx);
+                }
+            }
+        }
+        if other.has_any_write {
+            self.has_any_write = true;
+            for i in 0..8 {
+                self.write_bloom[i] |= other.write_bloom[i];
+            }
+        }
+        if other_may_imp {
+            self.may_contain_imported = true;
+        }
+        self.recent = [((0, 0), 0); 256];
+        other.clear();
     }
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
@@ -382,72 +569,112 @@ impl ResourceLeaseSet {
             }
         }
         use std::collections::hash_map::Entry;
-        let final_mask = match self.leases.entry(key) {
-            Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
+        let final_mask = match self.index.entry(key) {
+            Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                let entry = &mut self.entries[idx as usize];
                 let next = entry.1 | access_mask;
                 if next != entry.1 {
-                    if self.tx_active {
-                        self.tx_undo.push((key, Some(*entry)));
+                    if self.tx_active && (idx as usize) < self.tx_entry_start {
+                        self.tx_undo.push((idx, entry.1));
                     }
                     entry.1 = next;
                 }
                 next
             }
             Entry::Vacant(vac) => {
-                if self.tx_active {
-                    self.tx_undo.push((key, None));
+                let idx = self.entries.len() as u32;
+                self.entries.push((token, access_mask));
+                vac.insert(idx);
+                if !self.may_contain_imported {
+                    if let Some(ref f) = self.global_import_filter {
+                        if f.may_contain(token.id) {
+                            self.may_contain_imported = true;
+                        }
+                    }
                 }
-                vac.insert((token, access_mask));
                 access_mask
             }
         };
+        if (access_mask & crate::sync::ACCESS_WRITE) != 0 {
+            self.note_write_token(token.id);
+        }
         self.record_recent(key, final_mask);
     }
 
-    /// Drops every lease and any open transaction, keeping the undo log's capacity.
+    /// Drops every lease and any open transaction, keeping reasonable pooled capacity while
+    /// capping oversized hash tables from giant coalesced submits.
     pub fn clear(&mut self) {
-        self.leases.clear();
+        let prev_len = self.entries.len();
+        self.entries.clear();
+        if self.index.capacity() > 4096 && prev_len < 512 {
+            self.index = FxHashMap::with_capacity_and_hasher(512, Default::default());
+        } else if !self.index.is_empty() {
+            self.index.clear();
+        }
+        if self.entries.capacity() > 8192 && prev_len < 1024 {
+            self.entries.shrink_to(1024);
+        }
         self.tx_active = false;
+        self.tx_entry_start = 0;
         self.tx_undo.clear();
         self.recent = [((0, 0), 0); 256];
+        self.has_any_write = false;
+        self.write_bloom = [0u64; 8];
+        self.may_contain_imported = false;
     }
 
     pub fn begin_tx(&mut self) {
         self.tx_undo.clear();
+        self.tx_entry_start = self.entries.len();
         self.tx_active = true;
     }
 
     pub fn commit_tx(&mut self) {
         self.tx_active = false;
+        self.tx_entry_start = 0;
         self.tx_undo.clear();
     }
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
         self.recent = [((0, 0), 0); 256];
-        for (key, prev) in self.tx_undo.drain(..).rev() {
-            match prev {
-                Some(v) => {
-                    self.leases.insert(key, v);
-                }
-                None => {
-                    self.leases.remove(&key);
-                }
+        while self.entries.len() > self.tx_entry_start {
+            if let Some((tok, _)) = self.entries.pop() {
+                self.index.remove(&(tok.id, tok.generation));
             }
         }
+        for (idx, prev_mask) in self.tx_undo.drain(..).rev() {
+            if let Some(slot) = self.entries.get_mut(idx as usize) {
+                slot.1 = prev_mask;
+            }
+        }
+        self.tx_entry_start = 0;
     }
 
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (NmResourceToken, u32)> + '_ {
-        self.leases.values().copied()
+        self.entries.iter().copied()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.leases.len()
+        self.entries.len()
     }
 
+    #[inline]
+    pub fn contains_token(&self, token_id: u64, generation: u32) -> bool {
+        self.index.contains_key(&(token_id, generation))
+    }
+
+    #[inline]
+    pub fn contains_id_any_gen(&self, token_id: u64) -> bool {
+        self.entries.iter().any(|&(t, _)| t.id == token_id)
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.leases.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -465,6 +692,8 @@ pub struct ResourceRegistry {
     descriptors: BindlessDescriptorPool,
     retired_total: u64,
     owned_resident_bytes: u64,
+    /// O(1) index from heap token ID -> live subresource token IDs for fast overlap queries.
+    heap_subresources: FxHashMap<u64, Vec<u64>>,
 }
 
 impl ResourceRegistry {
@@ -481,7 +710,47 @@ impl ResourceRegistry {
             descriptors: BindlessDescriptorPool::new(desc_cap),
             retired_total: 0,
             owned_resident_bytes: 0,
+            heap_subresources: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    fn untrack_removed_resource(&mut self, removed: &ManagedResource) {
+        let id = removed.descriptor.token.id;
+        if let Some(hr) = removed.effective_heap_range {
+            if let Some(list) = self.heap_subresources.get_mut(&hr.heap_token.id) {
+                if let Some(pos) = list.iter().position(|&x| x == id) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.heap_subresources.remove(&hr.heap_token.id);
+                }
+            }
+        }
+        self.heap_subresources.remove(&id);
+    }
+
+    /// O(k_heap) overlap test against live subresources of `heap_token` (using `heap_subresources`).
+    pub fn heap_range_has_overlap(
+        &self,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        let Some(sub_ids) = self.heap_subresources.get(&heap_token.id) else {
+            return false;
+        };
+        let query = HeapSubRange {
+            heap_token,
+            offset,
+            size,
+        };
+        sub_ids.iter().any(|id| {
+            self.resources.get(id).is_some_and(|r| {
+                r.effective_heap_range
+                    .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+            })
+        })
     }
 
     #[inline]
@@ -668,6 +937,12 @@ impl ResourceRegistry {
                 logical_size_bytes: None,
             },
         );
+        if let Some(hr) = effective_heap_range {
+            self.heap_subresources
+                .entry(hr.heap_token.id)
+                .or_default()
+                .push(token.id);
+        }
         Ok(token)
     }
 
@@ -997,6 +1272,318 @@ impl ResourceRegistry {
         Ok(())
     }
 
+    /// Fused Phase-1 resolve + pin: validates liveness, `ACCESS_WRITE` permission, and
+    /// `active_leases` overflow, pins `active_leases += 1`, populates `resources`,
+    /// `res_index_by_id`, `pending_cache_prep`, and seeds `hazards` alias-domain cache in ONE
+    /// pass over `self.resources`. Then expands and pins any missing ancestor `parent_token`s.
+    /// Returns `Ok(false)` (after full rollback) on an illegal GPU write to a read-only resource.
+    pub fn resolve_and_pin_leases_with_scratch(
+        &mut self,
+        leases: &mut ResourceLeaseSet,
+        resources: &mut Vec<NmResourceDescriptor>,
+        res_index_by_id: &mut FxHashMap<(u64, u32), u32>,
+        pending_cache_prep: &mut Vec<(NmResourceDescriptor, u32)>,
+        hazards: &mut crate::sync::HazardTracker,
+        ancestors: &mut Vec<(NmResourceToken, u32)>,
+        mut meta: Option<&mut ResolvedBatchMeta>,
+    ) -> Result<bool, ResourceError> {
+        ancestors.clear();
+        let as_gen = self.address_space_generation;
+        let reg_id = self.registry_id;
+        let epoch = self.domain_epoch;
+        let orig_len = leases.entries.len();
+        if let Some(m) = meta.as_deref_mut() {
+            m.prepare(as_gen, reg_id, epoch, orig_len);
+        } else {
+            res_index_by_id.reserve(orig_len);
+        }
+        let mut pinned_orig = 0usize;
+        let mut ro_write_err = false;
+        let mut res_err: Option<ResourceError> = None;
+
+        for i in 0..orig_len {
+            let (token, access) = leases.entries[i];
+            match self.resources.get_mut(&token.id) {
+                None => res_err = Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+                        res_err = Some(ResourceError::ResourceNotLive(token));
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        res_err = Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        });
+                    } else if (access & crate::sync::ACCESS_WRITE) != 0
+                        && (res.descriptor.visibility.gpu_access_mask & crate::sync::ACCESS_WRITE) == 0
+                    {
+                        ro_write_err = true;
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        let desc = res.descriptor;
+                        let idx = resources.len() as u32;
+                        resources.push(desc);
+                        let dom = res.alias_domain;
+                        hazards.seed_alias_domain(reg_id, epoch, token, dom);
+                        if let Some(m) = meta.as_deref_mut() {
+                            if matches!(dom, AliasDomain::HeapUnrangedChild { .. })
+                                || matches!(dom, AliasDomain::HeapRange(r) if r.size == 0)
+                            {
+                                m.can_unlock = false;
+                            }
+                            let fh = res.barrier_hints()
+                                | if res.can_alias_buf() { 0x80u8 } else { 0u8 };
+                            m.alias_domains.push(dom);
+                            m.flags_hints.push(fh);
+                            m.descriptors.push(desc);
+                            m.index_by_tok.insert((token.id, token.generation), idx);
+                            if res.parent_token.is_some()
+                                && (access & crate::sync::ACCESS_WRITE) != 0
+                                && res.root_token != token
+                            {
+                                m.written_view_roots.push((token.id, res.root_token));
+                            }
+                        } else {
+                            res_index_by_id.insert((token.id, token.generation), idx);
+                        }
+                        let needs_clean = (desc.visibility.capability_flags
+                            & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                            != 0
+                            || desc.visibility.coherency_mode
+                                == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                        if needs_clean || (access & crate::sync::ACCESS_WRITE) != 0 {
+                            pending_cache_prep.push((desc, access));
+                        }
+                        if let Some(parent) = res.parent_token {
+                            if parent != token {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                    } else {
+                        res_err = Some(ResourceError::QuotaExceeded("active_leases overflow"));
+                    }
+                }
+            }
+            if ro_write_err || res_err.is_some() {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return if let Some(e) = res_err { Err(e) } else { Ok(false) };
+            }
+            pinned_orig = i + 1;
+        }
+
+        let mut pinned_new_end = orig_len;
+        let mut anc_idx = 0usize;
+        let max_anc_visits = orig_len.saturating_mul(16).saturating_add(64);
+        while anc_idx < ancestors.len() && anc_idx < max_anc_visits {
+            let (anc, access) = ancestors[anc_idx];
+            anc_idx += 1;
+            if !leases.insert_no_tx_is_new(anc, access) {
+                continue;
+            }
+            let err = match self.resources.get_mut(&anc.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != anc || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(anc))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != anc {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                for &(tok, _) in &leases.entries[orig_len..pinned_new_end] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_new_end = leases.entries.len();
+        }
+        ancestors.clear();
+        Ok(true)
+    }
+
+    pub fn prepare_and_pin_leases_in_place_with_scratch(
+        &mut self,
+        leases: &mut ResourceLeaseSet,
+        ancestors: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), ResourceError> {
+        ancestors.clear();
+        let as_gen = self.address_space_generation;
+        let orig_len = leases.entries.len();
+        let mut pinned_orig = 0usize;
+
+        for i in 0..orig_len {
+            let (token, access) = leases.entries[i];
+            let err = match self.resources.get_mut(&token.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(token))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != token {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_orig = i + 1;
+        }
+
+        let mut pinned_new_end = orig_len;
+        let mut anc_idx = 0usize;
+        let max_anc_visits = orig_len.saturating_mul(16).saturating_add(64);
+        while anc_idx < ancestors.len() && anc_idx < max_anc_visits {
+            let (anc, access) = ancestors[anc_idx];
+            anc_idx += 1;
+            if !leases.insert_no_tx_is_new(anc, access) {
+                continue;
+            }
+            let err = match self.resources.get_mut(&anc.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != anc || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(anc))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != anc {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                for &(tok, _) in &leases.entries[orig_len..pinned_new_end] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_new_end = leases.entries.len();
+        }
+        ancestors.clear();
+        Ok(())
+    }
+
+    /// Increment `active_leases` on all validated leases BEFORE unlocking `DeviceInner`.
+    pub fn pin_prepared_leases(&mut self, expanded: &ResourceLeaseSet) {
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.active_leases = entry.active_leases.saturating_add(1);
+            }
+        }
+    }
+
+    /// Stamp `submit_fence` onto leases previously pinned by `pin_prepared_leases`.
+    pub fn finalize_pinned_leases(
+        &mut self,
+        expanded: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) {
+        let dkey = Self::fence_domain_key(&submit_fence);
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.last_use_fences.record(dkey, submit_fence);
+            }
+        }
+    }
+
+    /// Roll back pinned leases on error, freeing any resources that transitioned to
+    /// `PendingDestroy` while pinned and now have zero active leases.
+    pub fn unpin_prepared_leases(&mut self, expanded: &ResourceLeaseSet) -> Vec<NmResourceToken> {
+        let mut freed = Vec::new();
+        for (token, _) in expanded.iter() {
+            let mut should_remove = false;
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                if entry.descriptor.token == token {
+                    entry.active_leases = entry.active_leases.saturating_sub(1);
+                    if entry.state == ResourceLifecycleState::PendingDestroy
+                        && entry.active_leases == 0
+                        && entry.last_use_fences.is_empty()
+                    {
+                        entry.state = ResourceLifecycleState::Destroyed;
+                        should_remove = true;
+                    }
+                }
+            }
+            if should_remove {
+                if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
+                    self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                    if Self::charges_owned_quota(
+                        &removed.descriptor,
+                        removed.parent_token,
+                        removed.heap_range,
+                    ) {
+                        self.owned_resident_bytes = self
+                            .owned_resident_bytes
+                            .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
+                    }
+                }
+                self.retired_total += 1;
+                freed.push(token);
+            }
+        }
+        freed
+    }
+
     pub fn commit_prepared_leases(
         &mut self,
         expanded: &ResourceLeaseSet,
@@ -1040,6 +1627,7 @@ impl ResourceRegistry {
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1087,6 +1675,7 @@ impl ResourceRegistry {
             }
             if should_remove {
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
@@ -1104,13 +1693,11 @@ impl ResourceRegistry {
     }
 
     fn sweep_pending_retire_records(&mut self, completed_fence: NmFenceToken) {
-        let mut remaining = VecDeque::with_capacity(self.pending_retire_records.len());
-        while let Some(rec) = self.pending_retire_records.pop_front() {
-            if !rec.fence.is_reached_by(&completed_fence) {
-                remaining.push_back(rec);
-            }
+        if self.pending_retire_records.is_empty() {
+            return;
         }
-        self.pending_retire_records = remaining;
+        self.pending_retire_records
+            .retain(|rec| !rec.fence.is_reached_by(&completed_fence));
     }
 
     /// Handle GPU reset / WindowServer restart: increment `address_space_generation`,
@@ -1135,6 +1722,7 @@ impl ResourceRegistry {
         }
         for id in to_remove {
             if let Some(removed) = self.resources.remove(&id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1281,6 +1869,254 @@ impl ResourceRegistry {
             cpu_access_mask: 3,
             gpu_access_mask: 3,
             capability_flags: flags,
+        }
+    }
+}
+
+impl ManagedResource {
+    #[inline]
+    pub fn can_alias_buf(&self) -> bool {
+        self.root_is_heap
+            || self.aliasable
+            || self.root_token.kind == ResourceKind::Buffer as u16
+            || self.descriptor.token.kind == ResourceKind::Buffer as u16
+    }
+
+    #[inline]
+    pub fn barrier_hints(&self) -> u8 {
+        let tok = self.descriptor.token;
+        let is_buf = tok.kind == ResourceKind::Buffer as u16
+            && self.root_token.kind == ResourceKind::Buffer as u16
+            && !self.root_is_heap
+            && !self.aliasable;
+        if is_buf {
+            4u8
+        } else {
+            let mut h = 1u8;
+            if self.descriptor.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                h |= 2u8;
+            }
+            h
+        }
+    }
+}
+
+/// Compact SoA L1-resident snapshot of pinned leases captured under `d.inner` so
+/// `prepare_batch_impl` can run unlocked without touching the large `ResourceRegistry`.
+#[derive(Debug, Default)]
+pub struct ResolvedBatchMeta {
+    pub as_gen: u64,
+    pub registry_id: u64,
+    pub domain_epoch: u64,
+    pub can_unlock: bool,
+    pub alias_domains: Vec<AliasDomain>,
+    /// Bits 0..=5: `barrier_hints`; bit 7 (`0x80`): `can_alias_buf`.
+    pub flags_hints: Vec<u8>,
+    pub descriptors: Vec<NmResourceDescriptor>,
+    pub index_by_tok: FxHashMap<(u64, u32), u32>,
+    pub written_view_roots: Vec<(u64, NmResourceToken)>,
+}
+
+impl ResolvedBatchMeta {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.can_unlock = false;
+        self.alias_domains.clear();
+        self.flags_hints.clear();
+        self.descriptors.clear();
+        if !self.index_by_tok.is_empty() {
+            self.index_by_tok.clear();
+        }
+        self.written_view_roots.clear();
+        if self.alias_domains.capacity() > 8192 {
+            self.alias_domains.shrink_to(2048);
+            self.flags_hints.shrink_to(2048);
+            self.descriptors.shrink_to(2048);
+        }
+        if self.written_view_roots.capacity() > 2048 {
+            self.written_view_roots.shrink_to(256);
+        }
+    }
+
+    #[inline]
+    pub fn prepare(&mut self, as_gen: u64, registry_id: u64, domain_epoch: u64, est_res: usize) {
+        self.as_gen = as_gen;
+        self.registry_id = registry_id;
+        self.domain_epoch = domain_epoch;
+        self.can_unlock = true;
+        self.alias_domains.clear();
+        self.flags_hints.clear();
+        self.descriptors.clear();
+        if self.alias_domains.capacity() < est_res {
+            self.alias_domains.reserve(est_res);
+            self.flags_hints.reserve(est_res);
+            self.descriptors.reserve(est_res);
+        }
+        if !self.index_by_tok.is_empty() {
+            self.index_by_tok.clear();
+        }
+        if self.index_by_tok.capacity() < est_res {
+            self.index_by_tok.reserve(est_res);
+        }
+        self.written_view_roots.clear();
+    }
+
+    #[inline(always)]
+    pub fn lookup_idx(&self, tok: NmResourceToken) -> Option<u32> {
+        self.index_by_tok.get(&(tok.id, tok.generation)).copied()
+    }
+}
+
+/// Read-only view over either the live `ResourceRegistry` (locked) or a pinned per-batch
+/// `ResolvedBatchMeta` snapshot (unlocked). `Snap` is only used when `meta.can_unlock == true`
+/// (no `HeapUnrangedChild` and no zero-size `HeapRange`), so ancestor walks are unreachable.
+#[derive(Clone, Copy)]
+pub enum RegistryView<'a> {
+    Live(&'a ResourceRegistry),
+    Snap(&'a ResolvedBatchMeta),
+}
+
+impl<'a> RegistryView<'a> {
+    #[inline]
+    pub fn address_space_generation(self) -> u64 {
+        match self {
+            Self::Live(r) => r.address_space_generation(),
+            Self::Snap(m) => m.as_gen,
+        }
+    }
+
+    #[inline]
+    pub fn registry_id(self) -> u64 {
+        match self {
+            Self::Live(r) => r.registry_id(),
+            Self::Snap(m) => m.registry_id,
+        }
+    }
+
+    #[inline]
+    pub fn domain_epoch(self) -> u64 {
+        match self {
+            Self::Live(r) => r.domain_epoch(),
+            Self::Snap(m) => m.domain_epoch,
+        }
+    }
+
+    #[inline]
+    pub fn get_descriptor(self, tok: NmResourceToken) -> Result<NmResourceDescriptor, ResourceError> {
+        match self {
+            Self::Live(r) => r.get_live(tok).map(|m| m.descriptor),
+            Self::Snap(m) => m
+                .lookup_idx(tok)
+                .map(|idx| m.descriptors[idx as usize])
+                .ok_or(ResourceError::InvalidToken),
+        }
+    }
+
+    #[inline]
+    pub fn va_and_alias(self, tok: NmResourceToken) -> (u64, u64, bool) {
+        match self {
+            Self::Live(r) => r.get_live(tok).map_or((0, 0, true), |m| {
+                let va = m.descriptor.gpu_addr.va;
+                let sz = m.descriptor.gpu_addr.size_bytes;
+                (va, va.saturating_add(sz), m.can_alias_buf())
+            }),
+            Self::Snap(m) => m.lookup_idx(tok).map_or((0, 0, true), |idx| {
+                let d = &m.descriptors[idx as usize];
+                let va = d.gpu_addr.va;
+                let sz = d.gpu_addr.size_bytes;
+                (va, va.saturating_add(sz), (m.flags_hints[idx as usize] & 0x80) != 0)
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn can_alias_buf(self, tok: NmResourceToken) -> bool {
+        match self {
+            Self::Live(r) => r.get_live(tok).map_or(true, |m| m.can_alias_buf()),
+            Self::Snap(m) => m
+                .lookup_idx(tok)
+                .map_or(true, |idx| (m.flags_hints[idx as usize] & 0x80) != 0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn barrier_hints(self, tok: NmResourceToken) -> u64 {
+        match self {
+            Self::Live(r) => r.get_live(tok).map_or(1u64, |m| m.barrier_hints() as u64),
+            Self::Snap(m) => m
+                .lookup_idx(tok)
+                .map_or(1u64, |idx| (m.flags_hints[idx as usize] & 0x7F) as u64),
+        }
+    }
+
+    #[inline(always)]
+    pub fn alias_domain_if_registered(self, tok: NmResourceToken) -> Option<AliasDomain> {
+        match self {
+            Self::Live(r) => r.alias_domain_if_registered(tok),
+            Self::Snap(m) => m.lookup_idx(tok).map(|idx| m.alias_domains[idx as usize]),
+        }
+    }
+
+    #[inline]
+    pub fn alias_domain(self, tok: NmResourceToken) -> AliasDomain {
+        self.alias_domain_if_registered(tok)
+            .unwrap_or(AliasDomain::WholeRoot(tok))
+    }
+
+    #[inline]
+    pub fn alias_domains_overlap(
+        self,
+        a: NmResourceToken,
+        da: AliasDomain,
+        b: NmResourceToken,
+        db: AliasDomain,
+    ) -> bool {
+        match self {
+            Self::Live(r) => r.alias_domains_overlap(a, da, b, db),
+            Self::Snap(_) => {
+                if a == b {
+                    return true;
+                }
+                match (da, db) {
+                    (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
+                    (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
+                    (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))
+                    | (AliasDomain::HeapRange(r), AliasDomain::WholeHeap(h)) => h == r.heap_token,
+                    (AliasDomain::WholeRoot(root), AliasDomain::HeapRange(r))
+                    | (AliasDomain::HeapRange(r), AliasDomain::WholeRoot(root)) => {
+                        root == r.heap_token
+                    }
+                    (AliasDomain::HeapRange(ra), AliasDomain::HeapRange(rb)) => ra.overlaps(&rb),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resources_alias(self, a: NmResourceToken, b: NmResourceToken) -> bool {
+        match self {
+            Self::Live(r) => r.resources_alias(a, b),
+            Self::Snap(_) => {
+                if a == b {
+                    return true;
+                }
+                self.alias_domains_overlap(a, self.alias_domain(a), b, self.alias_domain(b))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_ancestor_with_heap_range(
+        self,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        match self {
+            Self::Live(r) => r.has_ancestor_with_heap_range(token, heap_token, offset, size),
+            Self::Snap(_) => false,
         }
     }
 }
