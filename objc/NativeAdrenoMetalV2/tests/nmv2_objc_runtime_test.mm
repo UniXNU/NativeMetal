@@ -1344,6 +1344,27 @@ static void check_gainmap_bindings(NSArray<id<MTLBinding>> *bindings, const char
     MTLStructType *gm = params.bufferStructType;
     assert(gm != nil && gm.members.count == 3);
     assert(params.bufferPointerType.elementStructType == gm && params.bufferPointerType.dataSize == 96);
+    {
+        SEL isVdbSel = sel_registerName("isVertexDescriptorBuffer");
+        SEL setVdbSel = sel_registerName("setVertexDescriptorBuffer:");
+        SEL structTypeSel = sel_registerName("structType");
+        SEL elemIndirectSel = sel_registerName("elementIsIndirectArgumentBuffer");
+        id paramsObj = (id)params;
+        assert([paramsObj respondsToSelector:isVdbSel]);
+        assert([paramsObj respondsToSelector:setVdbSel]);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(paramsObj, setVdbSel, YES);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(paramsObj, setVdbSel, NO);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        assert([paramsObj respondsToSelector:structTypeSel]);
+        assert(((MTLStructType *(*)(id, SEL))objc_msgSend)(paramsObj, structTypeSel) == gm);
+        id ptrObj = (id)params.bufferPointerType;
+        assert([ptrObj respondsToSelector:elemIndirectSel]);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(ptrObj, elemIndirectSel));
+        assert([ptrObj respondsToSelector:structTypeSel]);
+        assert(((MTLStructType *(*)(id, SEL))objc_msgSend)(ptrObj, structTypeSel) == gm);
+    }
     MTLStructMember *curve = [gm memberByName:@"curve"];
     assert(curve != nil && curve.offset == 0 && curve.dataType == MTLDataTypeStruct);
     assert(curve.structType.members.count == 2);

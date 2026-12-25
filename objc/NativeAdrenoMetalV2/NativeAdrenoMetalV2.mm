@@ -11312,7 +11312,9 @@ struct NMV2FlatStitchNode {
 - (NSUInteger)alignment { return _alignment; }
 - (NSUInteger)dataSize { return _dataSize; }
 - (BOOL)elementIsArgumentBuffer { return _elementIsArgumentBuffer; }
+- (BOOL)elementIsIndirectArgumentBuffer { return _elementIsArgumentBuffer; }
 - (BOOL)isConstantBuffer { return _isConstantBuffer; }
+- (MTLStructType *)structType { return (MTLStructType *)_elementStructType; }
 - (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
 - (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
 - (MTLType *)elementTypeDescription {
@@ -11465,6 +11467,7 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
     MTLTextureType _textureType;
     MTLDataType _textureDataType;
     BOOL _isDepthTexture;
+    BOOL _isVertexDescriptorBuffer;
 }
 @end
 @implementation NMV2Argument
@@ -11475,9 +11478,12 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (BOOL)isActive { return _active; }
 - (BOOL)isUsed { return _active; }
 - (BOOL)isArgument { return YES; }
+- (BOOL)isVertexDescriptorBuffer { return _isVertexDescriptorBuffer; }
+- (void)setVertexDescriptorBuffer:(BOOL)flag { _isVertexDescriptorBuffer = flag; }
 - (NSUInteger)bufferAlignment { return _bufferAlignment; }
 - (NSUInteger)bufferDataSize { return _bufferDataSize; }
 - (MTLDataType)bufferDataType { return _bufferDataType; }
+- (MTLStructType *)structType { return (MTLStructType *)_bufferStructType; }
 - (MTLStructType *)bufferStructType { return (MTLStructType *)_bufferStructType; }
 - (MTLPointerType *)bufferPointerType { return (MTLPointerType *)_bufferPointerType; }
 - (MTLType *)dataTypeDescription {
