@@ -643,26 +643,52 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     };
 
 #if !TARGET_OS_OSX
-    // On iOS, prefer bundle-scoped Metal shader cache (both com.apple.metal and com.apple.metalfe,
-    // matching iOS 27 Seatbelt grants for apps and daemons like cameracaptured) and process-private
-    // NSTemporaryDirectory() before top-level DARWIN_USER_CACHE_DIR or ~/Library/Caches.
-    if (darwinCache.length > 0 && metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
-        if (bundleId.length > 0) {
-            NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
-                                      stringByAppendingPathComponent:@"com.apple.metal"]
-                                     stringByAppendingPathComponent:subName];
-            if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
-            NSString *bundleMetalFe = [[[darwinCache stringByAppendingPathComponent:bundleId]
-                                        stringByAppendingPathComponent:@"com.apple.metalfe"]
-                                       stringByAppendingPathComponent:subName];
-            if (tryDir(bundleMetalFe, metalSandboxPrefix, YES)) return bundleMetalFe;
+    // Unified capability-based cache selection (zero process-name or UID special cases):
+    // 1. Prefer reboot-persistent OS-assigned cache roots (_CS_DARWIN_USER_CACHE_DIR, then
+    //    NSCachesDirectory), probing existing bundle directories and com.apple.metal(fe) subtrees
+    //    via real open(O_CREAT|O_EXCL)+unlink without chmod().
+    // 2. Fall back to volatile NSTemporaryDirectory() / /var/tmp ONLY when no persistent root is
+    //    writable (e.g., strict Seatbelt sandbox).
+    NSMutableArray<NSString *> *persistentRoots = [NSMutableArray arrayWithCapacity:2];
+    if (darwinCache.length > 0) {
+        [persistentRoots addObject:darwinCache];
+    }
+    NSString *userCaches =
+        NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (userCaches.length > 0) {
+        NSString *normDarwin = darwinCache.length > 0 ? [darwinCache stringByStandardizingPath] : nil;
+        NSString *normUser = [userCaches stringByStandardizingPath];
+        if (!normDarwin || ![normDarwin isEqualToString:normUser]) {
+            [persistentRoots addObject:userCaches];
         }
-        NSString *rootMetal = [[darwinCache stringByAppendingPathComponent:@"com.apple.metal"]
-                               stringByAppendingPathComponent:subName];
-        if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
-        NSString *rootMetalFe = [[darwinCache stringByAppendingPathComponent:@"com.apple.metalfe"]
-                                 stringByAppendingPathComponent:subName];
-        if (tryDir(rootMetalFe, metalSandboxPrefix, YES)) return rootMetalFe;
+    }
+    for (NSString *root in persistentRoots) {
+        if (bundleId.length > 0) {
+            NSString *bundleRoot = [root stringByAppendingPathComponent:bundleId];
+            BOOL bundleIsDir = NO;
+            if ([fm fileExistsAtPath:bundleRoot isDirectory:&bundleIsDir] && bundleIsDir) {
+                NSString *bundleSub = [bundleRoot stringByAppendingPathComponent:subName];
+                if (tryDir(bundleSub, nullptr, NO)) return bundleSub;
+                if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+                    NSString *bundleMetal = [[bundleRoot stringByAppendingPathComponent:@"com.apple.metal"]
+                                             stringByAppendingPathComponent:subName];
+                    if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+                    NSString *bundleMetalFe = [[bundleRoot stringByAppendingPathComponent:@"com.apple.metalfe"]
+                                               stringByAppendingPathComponent:subName];
+                    if (tryDir(bundleMetalFe, metalSandboxPrefix, YES)) return bundleMetalFe;
+                }
+            }
+        }
+        if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+            NSString *rootMetal = [[root stringByAppendingPathComponent:@"com.apple.metal"]
+                                   stringByAppendingPathComponent:subName];
+            if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
+            NSString *rootMetalFe = [[root stringByAppendingPathComponent:@"com.apple.metalfe"]
+                                     stringByAppendingPathComponent:subName];
+            if (tryDir(rootMetalFe, metalSandboxPrefix, YES)) return rootMetalFe;
+        }
+        NSString *topDir = [root stringByAppendingPathComponent:subName];
+        if (tryDir(topDir, nullptr, NO)) return topDir;
     }
     NSString *iosTmp = NSTemporaryDirectory();
     if (iosTmp.length > 0) {
@@ -681,15 +707,8 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
             if (tryDir(tiDir, nullptr, NO)) return tiDir;
         }
     }
-    if (darwinCache.length > 0 && ![darwinCache hasPrefix:@"/private/var/mobile/Library/Caches"] &&
-        ![darwinCache hasPrefix:@"/var/mobile/Library/Caches"]) {
-        NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
-        if (tryDir(topDir, nullptr, NO)) return topDir;
-    }
-    if (geteuid() == 0) {
-        NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)geteuid()];
-        if (tryDir(varTmp, nullptr, NO)) return varTmp;
-    }
+    NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)geteuid()];
+    if (tryDir(varTmp, nullptr, NO)) return varTmp;
 #else
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
     if (darwinCache.length > 0) {
@@ -785,6 +804,7 @@ static const char *nm_v2_air_cache_dir(void) {
             return;
         }
 
+#if TARGET_OS_OSX
         // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
         // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
         // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
@@ -815,47 +835,18 @@ static const char *nm_v2_air_cache_dir(void) {
                 }
             }
         }
-
-#if !TARGET_OS_OSX
-        // On iOS/iPadOS 27, persist backboardd's compiled IR3 shaders under
-        // /var/mobile/Library/Caches/com.apple.backboardd/air-v3 (0755) so sandboxed clients
-        // can read them cross-process across reboots (mobile/tmp is wiped on boot).
-        {
-            const char *progName = getprogname();
-            if (progName && strcmp(progName, "backboardd") == 0) {
-                const struct passwd *pw = getpwuid(geteuid());
-                const char *home = (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : "/var/mobile";
-                NSString *iosDir = [NSString stringWithFormat:@"%s/Library/Caches/com.apple.backboardd/air-v3", home];
-                BOOL isD = NO;
-                BOOL okIos = NO;
-                if ([fm fileExistsAtPath:iosDir isDirectory:&isD]) {
-                    okIos = isD && (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
-                } else {
-                    NSError *mkErr = nil;
-                    okIos = [fm createDirectoryAtPath:iosDir
-                          withIntermediateDirectories:YES
-                                           attributes:@{NSFilePosixPermissions: @0755}
-                                                error:&mkErr] &&
-                            (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
-                }
-                if (okIos) {
-                    const char *utf8 = iosDir.fileSystemRepresentation;
-                    const size_t len = utf8 ? strlen(utf8) : 0u;
-                    if (len > 0 && len < sizeof(sCacheDir)) {
-                        memcpy(sCacheDir, utf8, len + 1u);
-                        sCacheEnabled = YES;
-                        return;
-                    }
-                }
-            }
-        }
 #endif
 
         // Prefer reboot-persistent per-user cache directories first (_CS_DARWIN_USER_CACHE_DIR,
         // sandbox-whitelisted com.apple.metalfe / com.apple.metal subtrees, then ~/Library/Caches)
         // so compiled .nmir3 shader caches survive reboots even inside strict sandboxes like
         // Chromium gpu.sb, falling back to NSTemporaryDirectory() and /var/tmp if needed.
-        NSString *picked = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-air-cache",
+#if !TARGET_OS_OSX
+        NSString *airSubName = @"air-v3";
+#else
+        NSString *airSubName = @"NativeAdrenoMetalV2-air-cache";
+#endif
+        NSString *picked = nm_v2_pick_writable_cache_dir(airSubName,
                                                          "functions", NO, nullptr);
         if (picked.length > 0) {
             const char *utf8 = picked.fileSystemRepresentation;
@@ -21119,13 +21110,14 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
+                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
                        q,
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
                        sAirCacheSeedHits.load(std::memory_order_relaxed),
-                       sAirCacheColdMisses.load(std::memory_order_relaxed));
+                       sAirCacheColdMisses.load(std::memory_order_relaxed),
+                       cacheDir ? cacheDir : "none");
             }
         }
         if (!cacheHit) {
