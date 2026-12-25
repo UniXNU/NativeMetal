@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(11) /* v11: dynamic multi-slot threadgroup bases via slot-31 UBO + Selected ptr fix + A840 gen8_2_1 */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(16) /* v16: + exact partial loop unroll with remainder peel (4x/8x) for any T>=12 */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

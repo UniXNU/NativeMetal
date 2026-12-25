@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sys/mman.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #else
@@ -283,10 +284,18 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
-#ifdef F_FULLFSYNC
+#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    // Sandboxed macOS processes (e.g. WebKit GPU) can allow cache writes and
+    // atomic rename while denying fsync/F_FULLFSYNC with EPERM. Only this
+    // disposable cache tolerates EPERM; incomplete entries fail length/digest checks on load.
+    return errno == EPERM;
+#else
+    return false;
+#endif
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {

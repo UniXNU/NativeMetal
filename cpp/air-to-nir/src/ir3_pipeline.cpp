@@ -485,6 +485,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
+    nir_lower_small_const_arrays(nir, 16);
     nir_opt_find_array_copies(nir);
     nir_opt_copy_prop_vars(nir);
     nir_opt_dead_write_vars(nir);
@@ -1347,11 +1348,49 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.nir_text = nir_to_string(nir);
     }
 
+    auto nir_uses_subgroups = [](nir_shader *s) -> bool {
+        nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                    if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_SUBGROUP)
+                        return true;
+                    switch (intr->intrinsic) {
+                    case nir_intrinsic_load_subgroup_size:
+                    case nir_intrinsic_load_subgroup_invocation:
+                    case nir_intrinsic_load_subgroup_id:
+                    case nir_intrinsic_load_num_subgroups:
+                    case nir_intrinsic_load_subgroup_eq_mask:
+                    case nir_intrinsic_load_subgroup_ge_mask:
+                    case nir_intrinsic_load_subgroup_gt_mask:
+                    case nir_intrinsic_load_subgroup_le_mask:
+                    case nir_intrinsic_load_subgroup_lt_mask:
+                        return true;
+                    case nir_intrinsic_barrier:
+                        if (nir_intrinsic_execution_scope(intr) == SCOPE_SUBGROUP)
+                            return true;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     struct ir3_shader_options sh_opts{};
-    // Gen8 (A8XX) has no double threadsize (dual-wave dispatch replaces THREAD128); ir3 itself
-    // never checks supports_double_threadsize, so lock IR3_SINGLE_ONLY up front matching Turnip
-    // and keeping spill/W128 retries off.
-    if (!compiler->info->props.supports_double_threadsize ||
+    // Gen8 (A8XX) uses dual-wave dispatch instead of supports_double_threadsize.
+    // Keep graphics stages strictly IR3_SINGLE_ONLY, but allow IR3_SINGLE_OR_DOUBLE for
+    // compute shaders without subgroup ops (mesa-a8xx patch 0033), matching SP_CS_CNTL_0 THREAD128.
+    const bool allow_a8xx_dual_wave_cs =
+        entry.stage == AirStage::Compute &&
+        compiler->info->props.has_dual_wave_dispatch &&
+        !res.meta.uses_subgroups &&
+        !nir_uses_subgroups(nir);
+    if ((!compiler->info->props.supports_double_threadsize && !allow_a8xx_dual_wave_cs) ||
         (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size folds to
         // immediate 64 instead of reading unpopulated IR3_DP_FS(subgroup_size) driver params.
@@ -1446,31 +1485,35 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (global_opt_fallback_nir) {
         if (v->pvtmem_size > 0u) {
             // Try 1: pure constant-offset `ldg`/`stg` only (no `ldg.a`/`stg.a`).
+            // Skip if the pass makes no changes (otherwise it duplicates Try 2's stock NIR).
             nir_shader *noldga_nir = nir_shader_clone(nullptr, global_opt_fallback_nir);
             if (noldga_nir) {
-                lower_global_to_ir3_with_offsets(noldga_nir, compiler, false);
-                mark_nonuniform_bindless_accesses(noldga_nir);
-                nir_shader *noldga_safe_clone =
-                    safe_delay_nir ? nir_shader_clone(nullptr, noldga_nir) : nullptr;
-                struct ir3_shader *s_nl = ir3_shader_from_nir(compiler, noldga_nir, &final_sh_opts);
-                if (s_nl) {
-                    struct ir3_shader_variant *v_nl =
-                        ir3_shader_get_variant(s_nl, &key, false, opts.capture_disasm, nullptr, nullptr);
-                    if (v_nl && v_nl->bin && v_nl->info.size > 0 && v_nl->info.sizedwords > 0 &&
-                        v_nl->pvtmem_size < v->pvtmem_size) {
-                        ir3_shader_destroy(shader);
-                        shader = s_nl;
-                        v = v_nl;
-                        if (safe_delay_nir) {
-                            ralloc_free(safe_delay_nir);
-                            safe_delay_nir = noldga_safe_clone;
-                            noldga_safe_clone = nullptr;
+                if (lower_global_to_ir3_with_offsets(noldga_nir, compiler, false)) {
+                    mark_nonuniform_bindless_accesses(noldga_nir);
+                    nir_shader *noldga_safe_clone =
+                        safe_delay_nir ? nir_shader_clone(nullptr, noldga_nir) : nullptr;
+                    struct ir3_shader *s_nl = ir3_shader_from_nir(compiler, noldga_nir, &final_sh_opts);
+                    if (s_nl) {
+                        struct ir3_shader_variant *v_nl =
+                            ir3_shader_get_variant(s_nl, &key, false, opts.capture_disasm, nullptr, nullptr);
+                        if (v_nl && v_nl->bin && v_nl->info.size > 0 && v_nl->info.sizedwords > 0 &&
+                            v_nl->pvtmem_size < v->pvtmem_size) {
+                            ir3_shader_destroy(shader);
+                            shader = s_nl;
+                            v = v_nl;
+                            if (safe_delay_nir) {
+                                ralloc_free(safe_delay_nir);
+                                safe_delay_nir = noldga_safe_clone;
+                                noldga_safe_clone = nullptr;
+                            }
+                        } else {
+                            ir3_shader_destroy(s_nl);
                         }
-                    } else {
-                        ir3_shader_destroy(s_nl);
                     }
+                    if (noldga_safe_clone) ralloc_free(noldga_safe_clone);
+                } else {
+                    ralloc_free(noldga_nir);
                 }
-                if (noldga_safe_clone) ralloc_free(noldga_safe_clone);
             }
             // Try 2: stock Mesa `ir3_nir_lower_64b_global` if still spilling.
             if (v->pvtmem_size > 0u) {
