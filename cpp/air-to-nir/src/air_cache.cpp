@@ -241,7 +241,7 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
     }
 }
 
-bool mkdir_p(const std::string &path) {
+bool mkdir_p(const std::string &path, bool allow_chmod = true) {
     if (path.empty()) return false;
     struct stat fast_st{};
     if (::stat(path.c_str(), &fast_st) == 0) {
@@ -263,9 +263,11 @@ bool mkdir_p(const std::string &path) {
             if (::stat(cur.c_str(), &st) == 0) {
                 if (!S_ISDIR(st.st_mode)) return false;
             } else if (::mkdir(cur.c_str(), 0755) == 0) {
-                struct stat dst{};
-                if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
-                    (void)::chmod(cur.c_str(), 0755);
+                if (allow_chmod) {
+                    struct stat dst{};
+                    if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
+                        (void)::chmod(cur.c_str(), 0755);
+                    }
                 }
             } else if (errno != EEXIST) {
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
@@ -297,7 +299,9 @@ bool fsync_fd(int fd) {
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
-    return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
+    return cache_dir &&
+           (std::strstr(cache_dir, "/com.apple.metal/") != nullptr ||
+            std::strstr(cache_dir, "/com.apple.metalfe/") != nullptr);
 }
 
 uint64_t key_prefix_u64(const NmAirCacheKey &key) {
@@ -308,10 +312,10 @@ uint64_t key_prefix_u64(const NmAirCacheKey &key) {
     return v;
 }
 
-std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
+std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key, bool metal_sandbox) {
     std::string dir(cache_dir);
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-    if (is_metal_sandbox_cache_dir(cache_dir)) {
+    if (metal_sandbox) {
         return dir;
     }
     dir.push_back('/');
@@ -321,9 +325,9 @@ std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
     return dir;
 }
 
-std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
-    std::string p = cache_subdir_path(cache_dir, key);
-    if (is_metal_sandbox_cache_dir(cache_dir)) {
+std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key, bool metal_sandbox) {
+    std::string p = cache_subdir_path(cache_dir, key, metal_sandbox);
+    if (metal_sandbox) {
         char fname[64];
         std::snprintf(fname, sizeof(fname), "/functions%llu.data",
                       static_cast<unsigned long long>(key_prefix_u64(key)));
@@ -781,9 +785,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     return NM_AIR_OK;
 }
 
-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
-                                    const NmAirCacheKey *key,
-                                    const NmAirCompiledShader *shader) {
+NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+                                       const NmAirCacheKey *key,
+                                       int metal_sandbox_naming,
+                                       const NmAirCompiledShader *shader) {
     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
         return NM_AIR_CACHE_ERR_INVALID;
@@ -933,15 +938,15 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
 
-    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
-    const std::string sub = cache_subdir_path(cache_dir, *key);
-    if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+    const bool metal_sandbox = (metal_sandbox_naming != 0);
+    const std::string sub = cache_subdir_path(cache_dir, *key, metal_sandbox);
+    if (!mkdir_p(sub, !metal_sandbox)) return NM_AIR_CACHE_ERR_IO;
 
-    const std::string final_path = cache_entry_path(cache_dir, *key);
+    const std::string final_path = cache_entry_path(cache_dir, *key, metal_sandbox);
     std::string tmp_path;
     if (metal_sandbox) {
-        // Must match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
-        //   ^<dir>/com\.apple\.metal/[^/]+/functions[0-9]*\.data(\.tmp)?$
+        // Must match Apple / Chromium Seatbelt allow-metal-shader-cache regex:
+        //   ^<dir>/com\.apple\.metal(fe)?/[^/]+/functions[0-9]*\.data(\.tmp)?$
         tmp_path = final_path + ".tmp";
     } else {
         char suffix[64];
@@ -990,6 +995,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         (void)::close(dfd);
     }
     return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader) {
+    return nm_air_cache_store_ex(cache_dir, key, is_metal_sandbox_cache_dir(cache_dir) ? 1 : 0, shader);
 }
 
 static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
@@ -1148,16 +1159,18 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     return NM_AIR_CACHE_HIT;
 }
 
-NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
-                                   uint32_t chip_id,
-                                   const NmAirCacheKey *key,
-                                   NmAirCompiledShader *out_shader) {
+NmAirCacheStatus nm_air_cache_load_ex(const char *cache_dir,
+                                      uint32_t chip_id,
+                                      const NmAirCacheKey *key,
+                                      int metal_sandbox_naming,
+                                      NmAirCompiledShader *out_shader) {
     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
 
-    const std::string final_path = cache_entry_path(cache_dir, *key);
+    const bool metal_sandbox = (metal_sandbox_naming != 0);
+    const std::string final_path = cache_entry_path(cache_dir, *key, metal_sandbox);
     const int fd = ::open(final_path.c_str(), O_RDONLY);
     if (fd < 0) {
         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
@@ -1186,6 +1199,13 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
     (void)::close(fd);
     if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
     return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
+}
+
+NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+                                   uint32_t chip_id,
+                                   const NmAirCacheKey *key,
+                                   NmAirCompiledShader *out_shader) {
+    return nm_air_cache_load_ex(cache_dir, chip_id, key, is_metal_sandbox_cache_dir(cache_dir) ? 1 : 0, out_shader);
 }
 
 namespace {

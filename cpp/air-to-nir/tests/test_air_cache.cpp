@@ -743,6 +743,126 @@ int main(int argc, char **argv) {
         std::printf("[PASS] nm_air_shader_clone + 8-thread concurrent nm_air_compile & atomic cache I/O verified\n");
     }
 
+    // 11. Verify both cache layouts (sharded `.nmir3` and flat Apple Seatbelt `functions<u64>.data`)
+    //     via explicit `nm_air_cache_{store,load}_ex` AND path auto-detection (`com.apple.metal` & `com.apple.metalfe`).
+    {
+        NmAirCompileRequest lreq{};
+        lreq.metallib_bytes = bnd.data();
+        lreq.metallib_size = bnd.size();
+        lreq.function_name = "tri_vs";
+        lreq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        NmAirCacheKey lkey{};
+        NmAirCompiledShader lsh{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &lreq, &lkey) != NM_AIR_OK ||
+            nm_air_compile(comp, &lreq, &lsh) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: layout test compile/key failed\n");
+            return 1;
+        }
+        uint64_t prefix = 0;
+        for (int i = 0; i < 8; ++i) {
+            prefix |= static_cast<uint64_t>(lkey.bytes[i]) << (i * 8);
+        }
+        char flat_name[64];
+        std::snprintf(flat_name, sizeof(flat_name), "functions%llu.data",
+                      static_cast<unsigned long long>(prefix));
+
+        // 11a. Explicit flat Metal sandbox naming on an arbitrary non-com.apple.metal dir
+        const std::string flat_dir = cache_dir + "/explicit_sandbox_flat";
+        if (nm_air_cache_store_ex(flat_dir.c_str(), &lkey, 1, &lsh) != NM_AIR_CACHE_STORED) {
+            std::fprintf(stderr, "FAIL: explicit flat sandbox store_ex failed\n");
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        const std::string flat_file = flat_dir + "/" + flat_name;
+        struct stat fst{};
+        if (::stat(flat_file.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            std::fprintf(stderr, "FAIL: expected flat file %s not found\n", flat_file.c_str());
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        // Verify sharded lookup misses (layouts are strictly disjoint) and flat lookup hits identically
+        NmAirCompiledShader loaded_flat{};
+        if (nm_air_cache_load_ex(flat_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &lkey, 0, &loaded_flat) != NM_AIR_CACHE_MISS) {
+            std::fprintf(stderr, "FAIL: sharded load_ex should MISS in flat dir\n");
+            nm_air_shader_free(&loaded_flat);
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        if (nm_air_cache_load_ex(flat_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &lkey, 1, &loaded_flat) != NM_AIR_CACHE_HIT ||
+            !compare_shaders_exact(lsh, loaded_flat, "explicit_flat_roundtrip")) {
+            std::fprintf(stderr, "FAIL: explicit flat load_ex round-trip failed\n");
+            nm_air_shader_free(&loaded_flat);
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        nm_air_shader_free(&loaded_flat);
+        if (count_tmp_files_recursive(flat_dir) != 0) {
+            std::fprintf(stderr, "FAIL: orphaned .tmp in flat sandbox dir\n");
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        // Integrity check: corrupt 1 byte in flat file -> must reject as CORRUPT
+        std::vector<uint8_t> raw_flat;
+        if (!read_file(flat_file, raw_flat) || raw_flat.size() < 160) {
+            std::fprintf(stderr, "FAIL: read flat file failed\n");
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        raw_flat.back() ^= 0x01u;
+        {
+            std::ofstream ofs(flat_file, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(raw_flat.data()), static_cast<std::streamsize>(raw_flat.size()));
+        }
+        if (nm_air_cache_load_ex(flat_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &lkey, 1, &loaded_flat) != NM_AIR_CACHE_ERR_CORRUPT) {
+            std::fprintf(stderr, "FAIL: corrupted flat file was not rejected as CORRUPT\n");
+            nm_air_shader_free(&loaded_flat);
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        // Re-store atomically self-heals
+        if (nm_air_cache_store_ex(flat_dir.c_str(), &lkey, 1, &lsh) != NM_AIR_CACHE_STORED ||
+            nm_air_cache_load_ex(flat_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &lkey, 1, &loaded_flat) != NM_AIR_CACHE_HIT) {
+            std::fprintf(stderr, "FAIL: flat file re-store/reload failed\n");
+            nm_air_shader_free(&loaded_flat);
+            nm_air_shader_free(&lsh);
+            return 1;
+        }
+        nm_air_shader_free(&loaded_flat);
+
+        // 11b. Auto-detect BOTH `/com.apple.metal/air-v3` and `/com.apple.metalfe/air-v3` via standard API
+        for (const char *sub : {"/com.apple.metal/air-v3", "/com.apple.metalfe/air-v3"}) {
+            const std::string mdir = cache_dir + sub;
+            if (nm_air_cache_store(mdir.c_str(), &lkey, &lsh) != NM_AIR_CACHE_STORED) {
+                std::fprintf(stderr, "FAIL: auto-detect store failed for %s\n", sub);
+                nm_air_shader_free(&lsh);
+                return 1;
+            }
+            const std::string mfile = mdir + "/" + flat_name;
+            struct stat mst{};
+            if (::stat(mfile.c_str(), &mst) != 0 || !S_ISREG(mst.st_mode)) {
+                std::fprintf(stderr, "FAIL: expected flat file %s for %s\n", mfile.c_str(), sub);
+                nm_air_shader_free(&lsh);
+                return 1;
+            }
+            NmAirCompiledShader mloaded{};
+            if (nm_air_cache_load(mdir.c_str(), NM_AIR_CHIP_ADRENO_740, &lkey, &mloaded) != NM_AIR_CACHE_HIT ||
+                !compare_shaders_exact(lsh, mloaded, sub)) {
+                std::fprintf(stderr, "FAIL: auto-detect load failed for %s\n", sub);
+                nm_air_shader_free(&mloaded);
+                nm_air_shader_free(&lsh);
+                return 1;
+            }
+            nm_air_shader_free(&mloaded);
+            if (count_tmp_files_recursive(mdir) != 0) {
+                std::fprintf(stderr, "FAIL: orphaned .tmp in %s\n", sub);
+                nm_air_shader_free(&lsh);
+                return 1;
+            }
+        }
+        nm_air_shader_free(&lsh);
+        std::printf("[PASS] Dual cache layout (sharded .nmir3 + flat Seatbelt functions<u64>.data for explicit, com.apple.metal, com.apple.metalfe) verified\n");
+    }
+
     nm_air_compiler_destroy(comp);
     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
     return 0;

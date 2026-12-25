@@ -155,6 +155,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NativeMetalPsoCache.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -525,7 +526,6 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
 #endif
 
-#if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 static BOOL nm_v2_log_cache_enabled(void) {
     static BOOL sEnabled = NO;
     static dispatch_once_t once;
@@ -760,12 +760,12 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     }
     return nil;
 }
-#endif
 
 #if NM_V2_HAS_AIR_CACHE
-static const char *nm_v2_air_cache_dir(void) {
+static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
     static char sCacheDir[1024] = {0};
     static BOOL sCacheEnabled = NO;
+    static BOOL sCacheMetalNaming = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
@@ -800,6 +800,7 @@ static const char *nm_v2_air_cache_dir(void) {
                 if (access(utf8, R_OK | X_OK) != 0) return;
             }
             memcpy(sCacheDir, utf8, len + 1u);
+            sCacheMetalNaming = nm::pso_cache::is_metal_sandbox_dir(utf8) ? YES : NO;
             sCacheEnabled = YES;
             return;
         }
@@ -830,6 +831,7 @@ static const char *nm_v2_air_cache_dir(void) {
                 const size_t len = utf8 ? strlen(utf8) : 0u;
                 if (len > 0 && len < sizeof(sCacheDir)) {
                     memcpy(sCacheDir, utf8, len + 1u);
+                    sCacheMetalNaming = NO;
                     sCacheEnabled = YES;
                     return;
                 }
@@ -838,37 +840,43 @@ static const char *nm_v2_air_cache_dir(void) {
 #endif
 
         // Prefer reboot-persistent per-user cache directories first (_CS_DARWIN_USER_CACHE_DIR,
-        // sandbox-whitelisted com.apple.metalfe / com.apple.metal subtrees, then ~/Library/Caches)
-        // so compiled .nmir3 shader caches survive reboots even inside strict sandboxes like
-        // Chromium gpu.sb, falling back to NSTemporaryDirectory() and /var/tmp if needed.
+        // sandbox-whitelisted com.apple.metal / com.apple.metalfe subtrees, then ~/Library/Caches)
+        // so compiled shader caches survive reboots even inside strict sandboxes, preserving the
+        // probed Apple Seatbelt metal sandbox naming mode so probe, lookup, and store agree 100%.
 #if !TARGET_OS_OSX
         NSString *airSubName = @"air-v3";
 #else
         NSString *airSubName = @"NativeAdrenoMetalV2-air-cache";
 #endif
+        BOOL metalNaming = NO;
         NSString *picked = nm_v2_pick_writable_cache_dir(airSubName,
-                                                         "functions", NO, nullptr);
+                                                         "functions", NO, &metalNaming);
         if (picked.length > 0) {
             const char *utf8 = picked.fileSystemRepresentation;
             const size_t len = utf8 ? strlen(utf8) : 0u;
             if (len > 0 && len < sizeof(sCacheDir)) {
                 memcpy(sCacheDir, utf8, len + 1u);
+                sCacheMetalNaming = metalNaming;
                 sCacheEnabled = YES;
             }
         }
     });
+    if (outMetalSandboxNaming) *outMetalSandboxNaming = sCacheEnabled ? sCacheMetalNaming : NO;
     return sCacheEnabled ? sCacheDir : nullptr;
 }
 
-// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3
-// on macOS, or /var/mobile/Library/Caches/com.apple.backboardd/air-v3 on iOS/iPadOS 27).
+[[maybe_unused]] static const char *nm_v2_air_cache_dir(void) {
+    return nm_v2_air_cache_dir_ex(nullptr);
+}
+
+// Read-only process-agnostic cross-process system AIR shader cache:
+// - /Library/GPUBundles/NativeAdrenoMetal.cache/air-v3 (macOS XNU read-only mount)
+// - /private/var/ngpu/NativeAdrenoMetal.cache/air-v3 (neutral shared read-only cache, if present)
 static const char *nm_v2_system_air_cache_dir(void) {
-    static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS path, 2=iOS backboardd path, -1=disabled
+    static std::atomic<int> sState{0}; // 0=unchecked, 1=GPUBundles path, 2=ngpu shared path, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
     if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
-#if !TARGET_OS_OSX
-    if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
-#endif
+    if (cur == 2) return "/private/var/ngpu/NativeAdrenoMetal.cache/air-v3";
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
     if (disableEnv && disableEnv[0] == '1') {
@@ -880,16 +888,106 @@ static const char *nm_v2_system_air_cache_dir(void) {
         sState.store(1, std::memory_order_release);
         return kSysCachePath;
     }
-#if !TARGET_OS_OSX
-    static constexpr const char *kIosSysCachePath = "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
-    if (access(kIosSysCachePath, R_OK | X_OK) == 0) {
+    static constexpr const char *kSharedSysCachePath = "/private/var/ngpu/NativeAdrenoMetal.cache/air-v3";
+    if (access(kSharedSysCachePath, R_OK | X_OK) == 0) {
         sState.store(2, std::memory_order_release);
-        return kIosSysCachePath;
+        return kSharedSysCachePath;
     }
-#endif
     return nullptr;
 }
 #endif
+
+static std::atomic<uint32_t> sPsoCacheQueries{0};
+static std::atomic<uint32_t> sPsoCacheHits{0};
+static std::atomic<uint32_t> sPsoCacheMisses{0};
+static std::atomic<uint32_t> sPsoCacheStores{0};
+#ifdef NM_V2_HOST_TEST
+static std::mutex sHostTestPsoCacheMu;
+static std::string sHostTestPsoCacheDir;
+static bool sHostTestPsoCacheOverrideActive = false;
+static bool sHostTestPsoCacheMetalNaming = false;
+#endif
+
+// Capability-based persistent PSO disk cache directory (Turnip/Vulkan VkPipelineCache equivalent).
+// Uses the exact same unified nm_v2_pick_writable_cache_dir() probe with zero process special cases.
+static const char *nm_v2_pso_cache_dir_ex(BOOL *outMetalSandboxNaming) {
+#ifdef NM_V2_HOST_TEST
+    {
+        std::lock_guard<std::mutex> lk(sHostTestPsoCacheMu);
+        if (sHostTestPsoCacheOverrideActive) {
+            static thread_local char sTlsDir[1024];
+            if (sHostTestPsoCacheDir.empty() || sHostTestPsoCacheDir.size() >= sizeof(sTlsDir)) {
+                if (outMetalSandboxNaming) *outMetalSandboxNaming = NO;
+                return nullptr;
+            }
+            memcpy(sTlsDir, sHostTestPsoCacheDir.c_str(), sHostTestPsoCacheDir.size() + 1u);
+            if (outMetalSandboxNaming) *outMetalSandboxNaming = sHostTestPsoCacheMetalNaming ? YES : NO;
+            return sTlsDir;
+        }
+    }
+#endif
+    static char sCacheDir[1024] = {0};
+    static BOOL sCacheEnabled = NO;
+    static BOOL sCacheMetalNaming = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *disableAll = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+        if (disableAll && disableAll[0] == '1') {
+            return;
+        }
+        const char *disablePso = getenv("NATIVE_METAL_DISABLE_PSO_DISK_CACHE");
+        if (disablePso && disablePso[0] == '1') {
+            return;
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        const char *dirEnv = getenv("NATIVE_METAL_PSO_CACHE_DIR");
+        if (dirEnv && dirEnv[0] != '\0') {
+            NSString *dir = [NSString stringWithUTF8String:dirEnv];
+            if (!dir || dir.length == 0) return;
+            const char *utf8 = dir.fileSystemRepresentation;
+            if (!utf8 || utf8[0] == '\0') return;
+            const size_t len = strlen(utf8);
+            if (len >= sizeof(sCacheDir)) return;
+            BOOL isDir = NO;
+            const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+            if (exists) {
+                if (!isDir || access(utf8, R_OK | X_OK) != 0) return;
+            } else {
+                NSError *mkErr = nil;
+                if (![fm createDirectoryAtPath:dir
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:&mkErr] ||
+                    access(utf8, R_OK | X_OK) != 0) {
+                    return;
+                }
+            }
+            memcpy(sCacheDir, utf8, len + 1u);
+            sCacheMetalNaming = nm::pso_cache::is_metal_sandbox_dir(utf8) ? YES : NO;
+            sCacheEnabled = YES;
+            return;
+        }
+#if !TARGET_OS_OSX
+        NSString *psoSubName = @"pso-v1";
+#else
+        NSString *psoSubName = @"NativeAdrenoMetalV2-pso-cache";
+#endif
+        BOOL metalNaming = NO;
+        NSString *picked = nm_v2_pick_writable_cache_dir(psoSubName,
+                                                         "functions", NO, &metalNaming);
+        if (picked.length > 0) {
+            const char *utf8 = picked.fileSystemRepresentation;
+            const size_t len = utf8 ? strlen(utf8) : 0u;
+            if (len > 0 && len < sizeof(sCacheDir)) {
+                memcpy(sCacheDir, utf8, len + 1u);
+                sCacheMetalNaming = metalNaming;
+                sCacheEnabled = YES;
+            }
+        }
+    });
+    if (outMetalSandboxNaming) *outMetalSandboxNaming = sCacheEnabled ? sCacheMetalNaming : NO;
+    return sCacheEnabled ? sCacheDir : nullptr;
+}
 
 static inline uint32_t nm_v2_f32_bits(double v) {
     const float f = (float)v;
@@ -11764,6 +11862,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
+    uint8_t _airCacheKey[32];
+    BOOL _hasAirCacheKey;
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
     BOOL _hasAirCompiled;
@@ -21041,7 +21141,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirCompiledShader compiled{};
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
-        const char *cacheDir = nm_v2_air_cache_dir();
+        BOOL cacheMetalNaming = NO;
+        const char *cacheDir = nm_v2_air_cache_dir_ex(&cacheMetalNaming);
         const char *sysCacheDir = nm_v2_system_air_cache_dir();
         BOOL seedPackAllowMmap = NO;
         const char *seedPack = nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
@@ -21064,7 +21165,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
         if (haveKey && cacheDir) {
-            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+            if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
+                                     cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
@@ -21165,8 +21267,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                     }
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
-                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                        // Persist cold-compiled shaders into writable cacheDir using the exact
+                        // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
+                        (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
                     }
                     if (inFlight) {
                         bool hasWaiters = false;
@@ -21278,6 +21381,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
         fn->_airCompiled = compiled;
         memcpy(fn->_fcHash, localFcHash, 32);
+#if NM_V2_HAS_AIR_CACHE
+        if (haveKey) {
+            memcpy(fn->_airCacheKey, cacheKey.bytes, 32);
+            fn->_hasAirCacheKey = YES;
+        } else {
+            memset(fn->_airCacheKey, 0, 32);
+            fn->_hasAirCacheKey = NO;
+        }
+#endif
 
         const NmAirReflection &r = compiled.reflection;
         memcpy(fn->_bitCodeHash, r.binary_sha256, 32);
@@ -23646,6 +23758,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_hasBindingReflection = src->_hasBindingReflection;
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
+    memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
+    fn->_hasAirCacheKey = src->_hasAirCacheKey;
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
@@ -46781,6 +46895,8 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
+    memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
+    fn->_hasAirCacheKey = src->_hasAirCacheKey;
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
@@ -48033,8 +48149,187 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (fsFn->_pvtmemPerWave) ext2.ext2_flags |= NM_V2_RP_EXT2_FS_PVT_PER_WAVE;
     }
 
+    static BOOL sDisableSds = NO;
+    static dispatch_once_t sDisableSdsOnce;
+    dispatch_once(&sDisableSdsOnce, ^{
+        const char *env = getenv("NM_DISABLE_SDS");
+        sDisableSds = (env != nullptr && env[0] == '1');
+    });
+    static BOOL sDisableBinningVsBuild = NO;
+    static dispatch_once_t sDisableBinningVsBuildOnce;
+    dispatch_once(&sDisableBinningVsBuildOnce, ^{
+        const char *env = getenv("NM_DISABLE_BINNING_VS");
+        sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
+    });
+    const uint32_t psoChipId = nm_v2_state_chip_id(st);
+    const BOOL isA750Pso = (psoChipId == NM_ADRENO750_CHIP_ID);
+    const char *psoCompilerRev = nm_v2_compiler_rev_str();
+    BOOL psoCacheMetalNaming = NO;
+    const char *psoCacheDir = nm_v2_pso_cache_dir_ex(&psoCacheMetalNaming);
+
 #if NM_V2_HAS_AIR_COMPILER
-    if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+    const BOOL expectedLinkedFromAir =
+        (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) ? YES : NO;
+    const BOOL psoVsHasAirSource = vsHasAirSource;
+    const BOOL psoVsAirCompiled = vsFn->_hasAirCompiled;
+    const BOOL psoFsAirCompiled = fsFn->_hasAirCompiled;
+#else
+    const BOOL expectedLinkedFromAir = NO;
+    const BOOL psoVsHasAirSource = NO;
+    const BOOL psoVsAirCompiled = NO;
+    const BOOL psoFsAirCompiled = NO;
+#endif
+
+    // Compute deterministic 256-bit persistent PSO disk cache key (all immutable inputs; zero VAs/PIDs/timestamps).
+    nm::pso_cache::Key psoDiskKey{};
+    bool havePsoDiskKey = false;
+    if (psoCacheDir && psoCompilerRev && psoCompilerRev[0] != '\0') {
+        CC_SHA256_CTX pctx;
+        CC_SHA256_Init(&pctx);
+        static const char kPsoDomain[] = "NMPSOCACHE-V1";
+        CC_SHA256_Update(&pctx, kPsoDomain, (CC_LONG)sizeof(kPsoDomain));
+        const uint32_t hdrWords[8] = {
+            nm::pso_cache::kFormatVersion,
+            psoChipId,
+            (uint32_t)(sDisableSds ? 1u : 0u) |
+                (uint32_t)(sDisableBinningVsBuild ? 2u : 0u) |
+                (uint32_t)(synthesizedEmptyDepthFs ? 4u : 0u) |
+                (uint32_t)(psoVsHasAirSource ? 8u : 0u) |
+                (uint32_t)(psoVsAirCompiled ? 16u : 0u) |
+                (uint32_t)(psoFsAirCompiled ? 32u : 0u) |
+                (uint32_t)(logicOpEnabled ? 64u : 0u) |
+                (uint32_t)(openGLModeEnabled ? 128u : 0u),
+            logicOpEnabled ? (logicOpCode & 0xFu) : 0u,
+            sampleCount,
+            attrCount,
+            (uint32_t)vsBytes,
+            (uint32_t)fsBytes,
+        };
+        CC_SHA256_Update(&pctx, hdrWords, (CC_LONG)sizeof(hdrWords));
+        CC_SHA256_Update(&pctx, psoCompilerRev, (CC_LONG)(strlen(psoCompilerRev) + 1u));
+        CC_SHA256_Update(&pctx, cacheDigest, (CC_LONG)sizeof(cacheDigest));
+        CC_SHA256_Update(&pctx, combinedShaderHash, (CC_LONG)sizeof(combinedShaderHash));
+        CC_SHA256_Update(&pctx, combinedFcHash, (CC_LONG)sizeof(combinedFcHash));
+        CC_SHA256_Update(&pctx, layoutHash, (CC_LONG)sizeof(layoutHash));
+        CC_SHA256_Update(&pctx, specHash, (CC_LONG)sizeof(specHash));
+        CC_SHA256_Update(&pctx, attFmts, (CC_LONG)sizeof(attFmts));
+        CC_SHA256_Update(&pctx, &featureBits, (CC_LONG)sizeof(featureBits));
+        if (!linkedHashes.empty()) {
+            CC_SHA256_Update(&pctx, linkedHashes.data(), (CC_LONG)linkedHashes.size());
+        }
+        if (attrCount > 0u) {
+            CC_SHA256_Update(&pctx, parsedAttrMetalLoc, (CC_LONG)(attrCount * sizeof(uint32_t)));
+        }
+        const uint8_t airKeyFlags[2] = {
+            (uint8_t)(vsFn->_hasAirCacheKey ? 1u : 0u),
+            (uint8_t)(fsFn->_hasAirCacheKey ? 1u : 0u),
+        };
+        CC_SHA256_Update(&pctx, airKeyFlags, (CC_LONG)sizeof(airKeyFlags));
+        if (vsFn->_hasAirCacheKey) CC_SHA256_Update(&pctx, vsFn->_airCacheKey, 32u);
+        if (fsFn->_hasAirCacheKey) CC_SHA256_Update(&pctx, fsFn->_airCacheKey, 32u);
+        if (vsFn->_ir3Bytecode.bytes && vsBytes > 0ULL) {
+            uint8_t vsIr3Sha[32]{};
+            CC_SHA256(vsFn->_ir3Bytecode.bytes, (CC_LONG)vsBytes, vsIr3Sha);
+            CC_SHA256_Update(&pctx, vsIr3Sha, 32u);
+        }
+        if (fsFn->_ir3Bytecode.bytes && fsBytes > 0ULL) {
+            uint8_t fsIr3Sha[32]{};
+            CC_SHA256(fsFn->_ir3Bytecode.bytes, (CC_LONG)fsBytes, fsIr3Sha);
+            CC_SHA256_Update(&pctx, fsIr3Sha, 32u);
+        }
+        const uint32_t shaderMeta[21] = {
+            tpl.vs_constlen_vec4s, tpl.vs_instrlen, tpl.vs_full_regs, tpl.vs_half_regs,
+            tpl.vs_branchstack, tpl.vs_flags,
+            tpl.fs_constlen_vec4s, tpl.fs_instrlen, tpl.fs_full_regs, tpl.fs_half_regs,
+            tpl.fs_branchstack, tpl.fs_flags,
+            vsFn->_vfdVertexRegid, vsFn->_vfdInstanceRegid,
+            fsFn->_psIjPerspPixelRegid, fsFn->_psOutputRegid, fsFn->_psSysvalRegs,
+            ext2.vs_pvtmem_size_per_item, ext2.vs_pvtmem_total_size,
+            ext2.fs_pvtmem_size_per_item, ext2.fs_pvtmem_total_size,
+        };
+        CC_SHA256_Update(&pctx, shaderMeta, (CC_LONG)sizeof(shaderMeta));
+        CC_SHA256_Final(psoDiskKey.bytes, &pctx);
+        nm::pso_cache::format_key_hex(psoDiskKey);
+        havePsoDiskKey = true;
+    }
+
+    nm::pso_cache::Record cachedPsoRec{};
+    uint32_t sdsWords[1024];
+    uint32_t sdsWritten = 0u;
+    BOOL psoDiskHit = NO;
+    if (havePsoDiskKey) {
+        if (nm::pso_cache::load(psoCacheDir, psoCacheMetalNaming != NO, psoChipId,
+                                psoDiskKey, psoCompilerRev, cachedPsoRec) == nm::pso_cache::Status::Hit) {
+            const BOOL linkageMatches =
+                ((cachedPsoRec.linkage.linked_from_air != 0u) == (expectedLinkedFromAir != NO));
+            BOOL sdsOk = YES;
+            if (!sDisableSds) {
+                if (cachedPsoRec.sds_word_count > 0u) {
+                    if (nm::pso_cache::patch_sds_template(
+                            cachedPsoRec.sds_words, cachedPsoRec.sds_word_count,
+                            cachedPsoRec.sds_relocs, true,
+                            vsInfo.gpu_va, ext2.vs_pvtmem_va,
+                            fsInfo.gpu_va, ext2.fs_pvtmem_va,
+                            sdsWords)) {
+                        sdsWritten = cachedPsoRec.sds_word_count;
+                    } else {
+                        sdsOk = NO;
+                    }
+                }
+            } else if (cachedPsoRec.sds_word_count != 0u) {
+                sdsOk = NO;
+            }
+            if (linkageMatches && sdsOk) {
+                psoDiskHit = YES;
+            } else {
+                sdsWritten = 0u;
+            }
+        }
+    }
+
+    if (psoDiskHit) {
+        const nm::pso_cache::LinkageRecord &lk = cachedPsoRec.linkage;
+        if (lk.linked_from_air) {
+            tpl.vpc_stride = lk.vpc_stride ? lk.vpc_stride : 4u;
+            tpl.pos_loc = lk.pos_loc;
+            tpl.psize_loc = lk.psize_loc;
+            if (lk.ext2_has_psize || lk.psize_loc != 255u) ext2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
+            tpl.num_nonpos_var = lk.num_nonpos_var;
+            tpl.vs_out_count = lk.vs_out_count ? lk.vs_out_count : 1u;
+            for (int i = 0; i < 4; ++i) {
+                tpl.vs_out_reg[i] = lk.tpl_vs_out_reg[i];
+                tpl.vs_vpc_dst[i] = lk.tpl_vs_vpc_dst[i];
+            }
+            linkExt.flags = lk.link_flags;
+            linkExt.sp_out_reg_count = lk.sp_out_reg_count;
+            linkExt.sp_vpc_dst_count = lk.sp_vpc_dst_count;
+            linkExt.layer_loc = lk.layer_loc;
+            linkExt.viewport_loc = lk.viewport_loc;
+            linkExt.primid_loc = lk.primid_loc;
+            linkExt.viewid_loc = lk.viewid_loc;
+            linkExt.fs_fragcoord_compmask = lk.fs_fragcoord_compmask;
+            linkExt.fs_face_regid = lk.fs_face_regid;
+            linkExt.fs_sample_id_regid = lk.fs_sample_id_regid;
+            linkExt.fs_sample_mask_in_regid = lk.fs_sample_mask_in_regid;
+            linkExt.fs_coord_xy_regid = lk.fs_coord_xy_regid;
+            linkExt.fs_coord_zw_regid = lk.fs_coord_zw_regid;
+            linkExt.fs_stencilref_regid = lk.fs_stencilref_regid;
+            for (int i = 0; i < 7; ++i) linkExt.fs_ij_regid[i] = lk.fs_ij_regid[i];
+            for (int i = 0; i < 16; ++i) linkExt.vs_out_reg[i] = lk.vs_out_reg[i];
+            for (int i = 0; i < 8; ++i) {
+                linkExt.vs_vpc_dst[i] = lk.vs_vpc_dst[i];
+                linkExt.vpc_interp_mode[i] = lk.vpc_interp_mode[i];
+                linkExt.vpc_ps_repl_mode[i] = lk.vpc_ps_repl_mode[i];
+            }
+            for (int i = 0; i < 4; ++i) linkExt.varmask[i] = lk.varmask[i];
+            ext2.clip_mask = lk.ext2_clip_mask & 0xFFu;
+            ext2.clip_dist_03_loc = lk.ext2_clip_dist_03_loc;
+            ext2.clip_dist_47_loc = lk.ext2_clip_dist_47_loc;
+            linkedFromAir = YES;
+        }
+    }
+#if NM_V2_HAS_AIR_COMPILER
+    if (!psoDiskHit && vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
         NmAirReflection emptyFsRefl{};
         emptyFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
         emptyFsRefl.fs_face_regid = NM_AIR_INVALID_REGID;
@@ -48362,18 +48657,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     pso->_label = [descriptor.label copy];
 
-    // nm04a Pillar 2: Pre-compile immutable A740 PSO state into a deduplicated `CP_SET_DRAW_STATE`
-    // group 0 segment (kill switch: NM_DISABLE_SDS=1). Falls back cleanly to inline emit if skipped.
-    static BOOL sDisableSds = NO;
-    static dispatch_once_t sDisableSdsOnce;
-    dispatch_once(&sDisableSdsOnce, ^{
-        const char *env = getenv("NM_DISABLE_SDS");
-        sDisableSds = (env != nullptr && env[0] == '1');
-    });
-    const BOOL isA750Pso = (nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID);
-    uint32_t sdsWords[1024];
-    uint32_t sdsWritten = 0u;
-    if (!sDisableSds) {
+    // nm04a Pillar 2: Pre-compile immutable A740/A750 PSO state into a deduplicated
+    // `CP_SET_DRAW_STATE` group 0 segment (kill switch: NM_DISABLE_SDS=1).
+    // On a persistent PSO disk cache hit, `sdsWords[0..sdsWritten-1]` is already patched with the
+    // live VS/FS/PVT BO VAs, skipping Rust FFI + PM4 register emission completely.
+    if (!sDisableSds && !psoDiskHit) {
         if (nm_v2_compile_pso_draw_state(
                 st->_dev, &pso->_descTemplate,
                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
@@ -48384,16 +48672,144 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             sdsWritten = 0u;
         }
     }
+
+    // Track binning draw-state artifacts for persistent PSO disk cache storage on cold misses.
+    nm::pso_cache::BinMode coldBinMode = nm::pso_cache::BinMode::None;
+    uint32_t coldBinSdsWords[512];
+    uint32_t coldBinSdsWritten = 0u;
+    uint64_t coldBinVsVa = 0ULL;
+    uint64_t coldBinVsPvtVa = 0ULL;
+    uint8_t coldBinVsIr3Sha[32]{};
+    BOOL binFromCache = NO;
+    uint32_t cachedLegacyBinWritten = 0u;
+
+    if (psoDiskHit && !sDisableSds && sdsWritten > 0u) {
+        if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::None) {
+            binFromCache = YES;
+        } else if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::LegacyAppend) {
+            const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
+            if (cachedPsoRec.bin_sds_word_count > 0u &&
+                padDwords + cachedPsoRec.bin_sds_word_count <= 1024u) {
+                for (uint32_t p = sdsWritten; p < padDwords; ++p) sdsWords[p] = 0u;
+                if (nm::pso_cache::patch_sds_template(
+                        cachedPsoRec.bin_sds_words, cachedPsoRec.bin_sds_word_count,
+                        cachedPsoRec.bin_sds_relocs, false,
+                        vsInfo.gpu_va, pso->_ext2.vs_pvtmem_va, 0ULL, 0ULL,
+                        sdsWords + padDwords)) {
+                    cachedLegacyBinWritten = cachedPsoRec.bin_sds_word_count;
+                    binFromCache = YES;
+                }
+            }
+        } else if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::A750FullVsEmptyVpc) {
+            uint32_t binSdsWords[512];
+            if (cachedPsoRec.bin_sds_word_count > 0u &&
+                nm::pso_cache::patch_sds_template(
+                    cachedPsoRec.bin_sds_words, cachedPsoRec.bin_sds_word_count,
+                    cachedPsoRec.bin_sds_relocs, true,
+                    vsInfo.gpu_va, pso->_ext2.vs_pvtmem_va,
+                    fsInfo.gpu_va, pso->_ext2.fs_pvtmem_va,
+                    binSdsWords)) {
+                NMV2StateSegmentSlab *binSdsSlab = nil;
+                uint64_t binSdsVa = 0ULL;
+                if ([st _uploadPsoDrawStateWords:binSdsWords count:cachedPsoRec.bin_sds_word_count
+                                         outSlab:&binSdsSlab outVa:&binSdsVa] &&
+                    binSdsSlab && binSdsVa != 0ULL) {
+                    pso->_binningSdsSlab = binSdsSlab;
+                    pso->_binningSdsVa = binSdsVa;
+                    pso->_binningSdsDwords = cachedPsoRec.bin_sds_word_count;
+                    pso->_binningSdsEpoch = binSdsSlab->_epoch;
+                    pso->_binningVsDpOffset = cachedPsoRec.bin_vs_dp_offset;
+                    pso->_binningVsDpDwords = cachedPsoRec.bin_vs_dp_dwords;
+                    pso->_binningVfdAttrCount = 0u;
+                    binFromCache = YES;
+                }
+            }
+        }
+#if NM_V2_HAS_AIR_COMPILER
+        else if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::A750StrippedBinVs &&
+                 vsFn->_hasAirCompiled && vsHasAirSource && cachedPsoRec.bin_sds_word_count > 0u) {
+            NMV2Function *binVs = nil;
+            BOOL needLoadBin = NO;
+            NMV2_LOCK(vsFn) {
+                binVs = vsFn->_binningVariant;
+                if (!binVs && !vsFn->_binningVariantAttempted) {
+                    vsFn->_binningVariantAttempted = YES;
+                    needLoadBin = YES;
+                }
+            }
+            if (needLoadBin) {
+                NMV2Function *cand = nm_v2_clone_function_for_compile(vsFn);
+                NSError *binErr = nil;
+                if (nm_v2_compile_air_function_ex(
+                        st, cand, nil, descriptor.vertexLinkedFunctions,
+                        NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES) &&
+                    cand->_hasAirCompiled && cand->_ir3Bytecode && cand->_ir3Bytecode.length > 0) {
+                    binVs = cand;
+                    NMV2_LOCK(vsFn) {
+                        vsFn->_binningVariant = binVs;
+                    }
+                }
+            }
+            if (binVs && binVs->_hasAirCompiled && binVs->_ir3Bytecode && binVs->_ir3Bytecode.length > 0) {
+                uint8_t liveBinSha[32]{};
+                CC_SHA256(binVs->_ir3Bytecode.bytes, (CC_LONG)binVs->_ir3Bytecode.length, liveBinSha);
+                if (memcmp(liveBinSha, cachedPsoRec.bin_vs_ir3_sha256, 32u) == 0) {
+                    NMV2ShaderBinarySlab *binShaderSlab = nil;
+                    NmV2ResourceInfo binVsInfo{};
+                    uint64_t binImmOffset = 0ULL;
+                    int32_t binAllocRc = NM_V2_OK;
+                    if ([st _allocShaderBinaryBytes:(uint64_t)binVs->_ir3Bytecode.length
+                                              bytes:binVs->_ir3Bytecode.bytes
+                                           immBytes:0ULL
+                                             immSrc:nullptr
+                                            outSlab:&binShaderSlab
+                                            outInfo:&binVsInfo
+                                       outImmOffset:&binImmOffset
+                                              outRc:&binAllocRc]) {
+                        uint32_t binSdsWords[512];
+                        if (nm::pso_cache::patch_sds_template(
+                                cachedPsoRec.bin_sds_words, cachedPsoRec.bin_sds_word_count,
+                                cachedPsoRec.bin_sds_relocs, true,
+                                binVsInfo.gpu_va, 0ULL,
+                                fsInfo.gpu_va, pso->_ext2.fs_pvtmem_va,
+                                binSdsWords)) {
+                            NMV2StateSegmentSlab *binSdsSlab = nil;
+                            uint64_t binSdsVa = 0ULL;
+                            if ([st _uploadPsoDrawStateWords:binSdsWords count:cachedPsoRec.bin_sds_word_count
+                                                     outSlab:&binSdsSlab outVa:&binSdsVa] &&
+                                binSdsSlab && binSdsVa != 0ULL) {
+                                pso->_binningVsRes = binVsInfo;
+                                pso->_binningVsShaderSlab = binShaderSlab;
+                                pso->_binningSdsSlab = binSdsSlab;
+                                pso->_binningSdsVa = binSdsVa;
+                                pso->_binningSdsDwords = cachedPsoRec.bin_sds_word_count;
+                                pso->_binningSdsEpoch = binSdsSlab->_epoch;
+                                pso->_binningVsDpOffset = cachedPsoRec.bin_vs_dp_offset;
+                                pso->_binningVsDpDwords = cachedPsoRec.bin_vs_dp_dwords;
+                                pso->_binningVfdAttrCount = cachedPsoRec.bin_vfd_attr_count;
+                                for (uint32_t ai = 0u; ai < 16u; ++ai) {
+                                    pso->_binningVfdDstRegid[ai] = cachedPsoRec.bin_vfd_dst_regid[ai];
+                                }
+                                binFromCache = YES;
+                            } else {
+                                nm_v2_resource_destroy(st->_dev, binVsInfo.token_id, binVsInfo.token_generation,
+                                                       binVsInfo.token_kind, binVsInfo.token_flags);
+                            }
+                        } else {
+                            nm_v2_resource_destroy(st->_dev, binVsInfo.token_id, binVsInfo.token_generation,
+                                                   binVsInfo.token_kind, binVsInfo.token_flags);
+                        }
+                    }
+                }
+            }
+        }
+#endif
+    }
+
 #if NM_V2_HAS_AIR_COMPILER
     // Item 10: Compile & attach position-only VSC binning VS (Mesa ir3 v->binning) whenever
     // the full VS exports non-position varyings that can be stripped during HW-VSC binning.
-    static BOOL sDisableBinningVsBuild = NO;
-    static dispatch_once_t sDisableBinningVsBuildOnce;
-    dispatch_once(&sDisableBinningVsBuildOnce, ^{
-        const char *env = getenv("NM_DISABLE_BINNING_VS");
-        sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
-    });
-    if (isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    if (!binFromCache && isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -48582,6 +48998,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                             for (uint32_t ai = attrCount; ai < 16u; ++ai) {
                                 pso->_binningVfdDstRegid[ai] = 0x00FCu;
                             }
+                            if (binSdsWritten <= nm::pso_cache::kMaxSdsWords) {
+                                coldBinMode = nm::pso_cache::BinMode::A750StrippedBinVs;
+                                memcpy(coldBinSdsWords, binSdsWords, (size_t)binSdsWritten * sizeof(uint32_t));
+                                coldBinSdsWritten = binSdsWritten;
+                                coldBinVsVa = binVsInfo.gpu_va;
+                                coldBinVsPvtVa = 0ULL;
+                                CC_SHA256(binVs->_ir3Bytecode.bytes, (CC_LONG)binBytes, coldBinVsIr3Sha);
+                            }
                             static std::atomic<uint32_t> sBinVsLogs{0};
                             if (sBinVsLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
                                 const uint32_t fullIns = (uint32_t)(vsBytes / 8ULL);
@@ -48617,7 +49041,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
-    if (isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+    if (!binFromCache && isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
         binTpl.fs_flags = 0u;
         binTpl.ps_sysval_regs = 0u;
@@ -48702,14 +49126,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     pso->_binningVsDpOffset = pso->_hasExt2 ? pso->_ext2.vs_driver_param_offset_vec4 : 0u;
                     pso->_binningVsDpDwords = pso->_hasExt2 ? pso->_ext2.vs_driver_param_dwords : 0u;
                     pso->_binningVfdAttrCount = 0u;
+                    if (binSdsWritten <= nm::pso_cache::kMaxSdsWords) {
+                        coldBinMode = nm::pso_cache::BinMode::A750FullVsEmptyVpc;
+                        memcpy(coldBinSdsWords, binSdsWords, (size_t)binSdsWritten * sizeof(uint32_t));
+                        coldBinSdsWritten = binSdsWritten;
+                        coldBinVsVa = vsInfo.gpu_va;
+                        coldBinVsPvtVa = pso->_ext2.vs_pvtmem_va;
+                    }
                 }
             }
         }
     }
     if (sdsWritten > 0u) {
-        uint32_t binWritten = 0u;
+        uint32_t binWritten = binFromCache ? cachedLegacyBinWritten : 0u;
         const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
-        if (pso->_binningSdsSlab == nil && padDwords < 1024u) {
+        if (!binFromCache && pso->_binningSdsSlab == nil && padDwords < 1024u) {
             for (uint32_t p = sdsWritten; p < padDwords; ++p) sdsWords[p] = 0u;
             if (nm_v2_compile_pso_draw_state_binning(
                     st->_dev, &pso->_descTemplate,
@@ -48719,6 +49150,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     sdsWords + padDwords, 1024u - padDwords,
                     &binWritten) != NM_V2_OK) {
                 binWritten = 0u;
+            } else if (binWritten > 0u && binWritten <= nm::pso_cache::kMaxSdsWords) {
+                coldBinMode = nm::pso_cache::BinMode::LegacyAppend;
+                memcpy(coldBinSdsWords, sdsWords + padDwords, (size_t)binWritten * sizeof(uint32_t));
+                coldBinSdsWritten = binWritten;
+                coldBinVsVa = vsInfo.gpu_va;
+                coldBinVsPvtVa = pso->_ext2.vs_pvtmem_va;
             }
         }
         const uint32_t totalUploadDwords = (binWritten > 0u) ? (padDwords + binWritten) : sdsWritten;
@@ -48731,6 +49168,110 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             pso->_sdsDwords = sdsWritten;
             pso->_binSdsDwords = binWritten;
             pso->_sdsEpoch = sdsSlab->_epoch;
+        }
+    }
+
+    // Persist newly linked + pre-baked PSO draw-state templates to the capability-based PSO disk cache
+    // and emit rate-limited diagnostics matching `nmv2-air-cache`.
+    if (havePsoDiskKey) {
+        if (psoDiskHit && (sDisableSds || sdsWritten == 0u || binFromCache)) {
+            sPsoCacheHits.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            sPsoCacheMisses.fetch_add(1u, std::memory_order_relaxed);
+            nm::pso_cache::Record storeRec{};
+            storeRec.chip_id = psoChipId;
+            nm::pso_cache::LinkageRecord &slk = storeRec.linkage;
+            slk.linked_from_air = linkedFromAir ? 1u : 0u;
+            slk.ext2_has_psize = ((ext2.ext2_flags & NM_V2_RP_EXT2_HAS_PSIZE) != 0u) ? 1u : 0u;
+            slk.vpc_stride = pso->_descTemplate.vpc_stride;
+            slk.pos_loc = pso->_descTemplate.pos_loc;
+            slk.psize_loc = pso->_descTemplate.psize_loc;
+            slk.num_nonpos_var = pso->_descTemplate.num_nonpos_var;
+            slk.vs_out_count = pso->_descTemplate.vs_out_count;
+            for (int i = 0; i < 4; ++i) {
+                slk.tpl_vs_out_reg[i] = pso->_descTemplate.vs_out_reg[i];
+                slk.tpl_vs_vpc_dst[i] = pso->_descTemplate.vs_vpc_dst[i];
+            }
+            if (linkedFromAir) {
+                slk.link_flags = pso->_linkageExt.flags;
+                slk.sp_out_reg_count = pso->_linkageExt.sp_out_reg_count;
+                slk.sp_vpc_dst_count = pso->_linkageExt.sp_vpc_dst_count;
+                slk.layer_loc = pso->_linkageExt.layer_loc;
+                slk.viewport_loc = pso->_linkageExt.viewport_loc;
+                slk.primid_loc = pso->_linkageExt.primid_loc;
+                slk.viewid_loc = pso->_linkageExt.viewid_loc;
+                slk.fs_fragcoord_compmask = pso->_linkageExt.fs_fragcoord_compmask;
+                slk.fs_face_regid = pso->_linkageExt.fs_face_regid;
+                slk.fs_sample_id_regid = pso->_linkageExt.fs_sample_id_regid;
+                slk.fs_sample_mask_in_regid = pso->_linkageExt.fs_sample_mask_in_regid;
+                slk.fs_coord_xy_regid = pso->_linkageExt.fs_coord_xy_regid;
+                slk.fs_coord_zw_regid = pso->_linkageExt.fs_coord_zw_regid;
+                slk.fs_stencilref_regid = pso->_linkageExt.fs_stencilref_regid;
+                for (int i = 0; i < 7; ++i) slk.fs_ij_regid[i] = pso->_linkageExt.fs_ij_regid[i];
+                for (int i = 0; i < 16; ++i) slk.vs_out_reg[i] = pso->_linkageExt.vs_out_reg[i];
+                for (int i = 0; i < 8; ++i) {
+                    slk.vs_vpc_dst[i] = pso->_linkageExt.vs_vpc_dst[i];
+                    slk.vpc_interp_mode[i] = pso->_linkageExt.vpc_interp_mode[i];
+                    slk.vpc_ps_repl_mode[i] = pso->_linkageExt.vpc_ps_repl_mode[i];
+                }
+                for (int i = 0; i < 4; ++i) slk.varmask[i] = pso->_linkageExt.varmask[i];
+                slk.ext2_clip_mask = pso->_ext2.clip_mask;
+                slk.ext2_clip_dist_03_loc = pso->_ext2.clip_dist_03_loc;
+                slk.ext2_clip_dist_47_loc = pso->_ext2.clip_dist_47_loc;
+            }
+            bool canStore = true;
+            if (!sDisableSds && sdsWritten > 0u) {
+                if (sdsWritten <= nm::pso_cache::kMaxSdsWords &&
+                    nm::pso_cache::extract_sds_template(
+                        sdsWords, sdsWritten, true,
+                        vsInfo.gpu_va, pso->_ext2.vs_pvtmem_va,
+                        fsInfo.gpu_va, pso->_ext2.fs_pvtmem_va,
+                        storeRec.sds_words, storeRec.sds_relocs)) {
+                    storeRec.sds_word_count = sdsWritten;
+                } else {
+                    canStore = false;
+                }
+            }
+            if (canStore && !sDisableSds && coldBinMode != nm::pso_cache::BinMode::None && coldBinSdsWritten > 0u) {
+                const bool binExpectFs = (coldBinMode != nm::pso_cache::BinMode::LegacyAppend);
+                if (nm::pso_cache::extract_sds_template(
+                        coldBinSdsWords, coldBinSdsWritten, binExpectFs,
+                        coldBinVsVa, coldBinVsPvtVa,
+                        binExpectFs ? fsInfo.gpu_va : 0ULL,
+                        binExpectFs ? pso->_ext2.fs_pvtmem_va : 0ULL,
+                        storeRec.bin_sds_words, storeRec.bin_sds_relocs)) {
+                    storeRec.bin_mode = coldBinMode;
+                    storeRec.bin_sds_word_count = coldBinSdsWritten;
+                    storeRec.bin_vs_dp_offset = pso->_binningVsDpOffset;
+                    storeRec.bin_vs_dp_dwords = pso->_binningVsDpDwords;
+                    if (coldBinMode == nm::pso_cache::BinMode::A750StrippedBinVs) {
+                        memcpy(storeRec.bin_vs_ir3_sha256, coldBinVsIr3Sha, 32u);
+                        storeRec.bin_vfd_attr_count = pso->_binningVfdAttrCount;
+                        for (uint32_t ai = 0u; ai < 16u; ++ai) {
+                            storeRec.bin_vfd_dst_regid[ai] = pso->_binningVfdDstRegid[ai];
+                        }
+                    }
+                } else {
+                    canStore = false;
+                }
+            }
+            if (canStore) {
+                const nm::pso_cache::Status sst = nm::pso_cache::store(
+                    psoCacheDir, psoCacheMetalNaming != NO, psoDiskKey, psoCompilerRev, storeRec);
+                if (sst == nm::pso_cache::Status::Stored) {
+                    sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        const uint32_t q = sPsoCacheQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (q == 1u || (q & 31u) == 0u) {
+            os_log(nm_v2_os_log(),
+                   "nmv2-pso-cache q=%u hit=%u miss=%u store=%u dir=%{public}s",
+                   q,
+                   sPsoCacheHits.load(std::memory_order_relaxed),
+                   sPsoCacheMisses.load(std::memory_order_relaxed),
+                   sPsoCacheStores.load(std::memory_order_relaxed),
+                   psoCacheDir ? psoCacheDir : "none");
         }
     }
     // v448: Pre-build immutable Rust PSO handle once at creation so draws bind via 24B Arc clone.
@@ -49960,6 +50501,71 @@ extern "C" uint32_t nm_v2_host_test_iosurface_idle_ubwc_count(id<MTLDevice> devi
 extern "C" NmV2Device *nm_v2_host_test_raw_device(id<MTLDevice> device) {
     NMV2DeviceState *st = nm_v2_state(device);
     return st ? st->_dev : nullptr;
+}
+
+extern "C" void nm_v2_host_test_set_pso_cache_override(const char *dir, int metalNaming) {
+    std::lock_guard<std::mutex> lk(sHostTestPsoCacheMu);
+    if (!dir) {
+        sHostTestPsoCacheOverrideActive = false;
+        sHostTestPsoCacheDir.clear();
+        sHostTestPsoCacheMetalNaming = false;
+    } else {
+        sHostTestPsoCacheOverrideActive = true;
+        sHostTestPsoCacheDir = dir;
+        sHostTestPsoCacheMetalNaming = (metalNaming != 0);
+    }
+}
+
+extern "C" void nm_v2_host_test_get_pso_cache_stats(uint32_t *q, uint32_t *hit, uint32_t *miss, uint32_t *store) {
+    if (q) *q = sPsoCacheQueries.load(std::memory_order_relaxed);
+    if (hit) *hit = sPsoCacheHits.load(std::memory_order_relaxed);
+    if (miss) *miss = sPsoCacheMisses.load(std::memory_order_relaxed);
+    if (store) *store = sPsoCacheStores.load(std::memory_order_relaxed);
+}
+
+extern "C" void nm_v2_host_test_reset_pso_cache_stats(void) {
+    sPsoCacheQueries.store(0u, std::memory_order_relaxed);
+    sPsoCacheHits.store(0u, std::memory_order_relaxed);
+    sPsoCacheMisses.store(0u, std::memory_order_relaxed);
+    sPsoCacheStores.store(0u, std::memory_order_relaxed);
+}
+
+extern "C" void nm_v2_host_test_clear_pipeline_cache(id<MTLDevice> device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return;
+    NMV2_LOCK(st) {
+        [st->_pipelineCache removeAllObjects];
+    }
+}
+
+extern "C" BOOL nm_v2_host_test_read_pso_sds(id<MTLRenderPipelineState> psoObj,
+                                             uint32_t *outSds,
+                                             uint32_t maxSds,
+                                             uint32_t *outSdsCount,
+                                             uint32_t *outBinCount,
+                                             uint64_t *outVsVa,
+                                             uint64_t *outFsVa) {
+    if (outSdsCount) *outSdsCount = 0u;
+    if (outBinCount) *outBinCount = 0u;
+    if (outVsVa) *outVsVa = 0ULL;
+    if (outFsVa) *outFsVa = 0ULL;
+    if (![(id)psoObj isKindOfClass:[NMV2RenderPipelineState class]]) return NO;
+    NMV2RenderPipelineState *pso = (NMV2RenderPipelineState *)psoObj;
+    if (outVsVa) *outVsVa = pso->_vsRes.gpu_va;
+    if (outFsVa) *outFsVa = pso->_fsRes.gpu_va;
+    if (outSdsCount) *outSdsCount = pso->_sdsDwords;
+    if (outBinCount) *outBinCount = pso->_binSdsDwords;
+    if (outSds && pso->_sdsSlab && pso->_sdsSlab->_res.cpu_ptr && pso->_sdsVa >= pso->_sdsSlab->_res.gpu_va) {
+        const uint64_t byteOff = pso->_sdsVa - pso->_sdsSlab->_res.gpu_va;
+        const uint32_t padDwords = (pso->_sdsDwords + 3u) & ~3u;
+        const uint32_t total = (pso->_binSdsDwords > 0u) ? (padDwords + pso->_binSdsDwords) : pso->_sdsDwords;
+        const uint32_t copyCnt = std::min(total, maxSds);
+        if (byteOff + (uint64_t)copyCnt * sizeof(uint32_t) <= pso->_sdsSlab->_res.size_bytes) {
+            memcpy(outSds, static_cast<const uint8_t *>(pso->_sdsSlab->_res.cpu_ptr) + byteOff,
+                   (size_t)copyCnt * sizeof(uint32_t));
+        }
+    }
+    return YES;
 }
 #endif
 

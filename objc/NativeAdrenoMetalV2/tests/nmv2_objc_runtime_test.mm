@@ -6555,6 +6555,132 @@ static void test_gpu_rot_logical_init_on_first_load_vs_clear(id<MTLDevice> dev) 
     printf("PASS: GPU-rotated IOSurface logical init reverse-blit on first MTLLoadActionLoad (and skip on Clear)\n");
 }
 
+extern "C" void nm_v2_host_test_set_pso_cache_override(const char *dir, int metalNaming);
+extern "C" void nm_v2_host_test_get_pso_cache_stats(uint32_t *q, uint32_t *hit, uint32_t *miss, uint32_t *store);
+extern "C" void nm_v2_host_test_reset_pso_cache_stats(void);
+extern "C" void nm_v2_host_test_clear_pipeline_cache(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_read_pso_sds(id<MTLRenderPipelineState> psoObj,
+                                             uint32_t *outSds,
+                                             uint32_t maxSds,
+                                             uint32_t *outSdsCount,
+                                             uint32_t *outBinCount,
+                                             uint64_t *outVsVa,
+                                             uint64_t *outFsVa);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device,
+                                                             const char *name,
+                                                             NSUInteger fnType,
+                                                             const uint64_t slotMask[4],
+                                                             uint32_t maxSlot,
+                                                             BOOL fsUsesDescSet1);
+
+static void test_persistent_pso_disk_cache_sharded_and_metal_sandbox(id<MTLDevice> dev) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"nmv2-pso-cache-test-%d-%u", (int)getpid(), arc4random()]];
+    assert([fm createDirectoryAtPath:tmpRoot withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    const uint64_t vsSlots[4] = {0x1ULL, 0ULL, 0ULL, 0ULL};
+    const uint64_t fsSlots[4] = {0x3ULL, 0ULL, 0ULL, 0ULL};
+    id<MTLFunction> vs = nm_v2_host_test_make_reflected_fn(dev, "pso_cache_vs", MTLFunctionTypeVertex, vsSlots, 1u, NO);
+    id<MTLFunction> fs = nm_v2_host_test_make_reflected_fn(dev, "pso_cache_fs", MTLFunctionTypeFragment, fsSlots, 2u, YES);
+    assert(vs && fs);
+
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    desc.colorAttachments[0].blendingEnabled = YES;
+    desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const BOOL metalNaming = (mode == 1);
+        NSString *dir = [tmpRoot stringByAppendingPathComponent:
+                         (metalNaming ? @"com.apple.metal/pso-v1" : @"pso-sharded")];
+        assert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+        nm_v2_host_test_set_pso_cache_override(dir.fileSystemRepresentation, metalNaming ? 1 : 0);
+        nm_v2_host_test_reset_pso_cache_stats();
+        nm_v2_host_test_clear_pipeline_cache(dev);
+
+        // 1. Cold miss -> compiles + persists to disk
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso1 != nil && err == nil);
+        uint32_t q = 0, hit = 0, miss = 0, store = 0;
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 1u && hit == 0u && miss == 1u && store == 1u);
+
+        uint32_t sds1[64]{};
+        uint32_t sds1Cnt = 0u, bin1Cnt = 0u;
+        uint64_t vsVa1 = 0ULL, fsVa1 = 0ULL;
+        assert(nm_v2_host_test_read_pso_sds(pso1, sds1, 64u, &sds1Cnt, &bin1Cnt, &vsVa1, &fsVa1));
+        assert(sds1Cnt > 0u && vsVa1 != 0ULL && fsVa1 != 0ULL);
+
+        // Verify expected on-disk file layout and zero orphaned .tmp files
+        NSString *foundFile = nil;
+        uint32_t subDirCount = 0u;
+        NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+        for (NSString *rel in en) {
+            NSString *full = [dir stringByAppendingPathComponent:rel];
+            BOOL isD = NO;
+            [fm fileExistsAtPath:full isDirectory:&isD];
+            if (isD) {
+                subDirCount += 1u;
+                continue;
+            }
+            assert(![rel hasSuffix:@".tmp"]);
+            foundFile = full;
+        }
+        assert(foundFile != nil);
+        if (metalNaming) {
+            assert(subDirCount == 0u);
+            NSString *base = foundFile.lastPathComponent;
+            assert([base hasPrefix:@"functions"] && [base hasSuffix:@".data"]);
+        } else {
+            assert(subDirCount == 2u);
+            assert([foundFile hasSuffix:@".nmpso"]);
+        }
+
+        // 2. Simulate process restart by clearing in-memory pipeline cache -> warm disk HIT
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso2 != nil && err == nil && pso2 != pso1);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 2u && hit == 1u && miss == 1u && store == 1u);
+
+        uint32_t sds2[64]{};
+        uint32_t sds2Cnt = 0u, bin2Cnt = 0u;
+        uint64_t vsVa2 = 0ULL, fsVa2 = 0ULL;
+        assert(nm_v2_host_test_read_pso_sds(pso2, sds2, 64u, &sds2Cnt, &bin2Cnt, &vsVa2, &fsVa2));
+        assert(sds2Cnt == sds1Cnt && bin2Cnt == bin1Cnt);
+        assert(vsVa2 != 0ULL && fsVa2 != 0ULL && vsVa2 != vsVa1 && fsVa2 != fsVa1);
+        // Host-mock SDS embeds live 32-bit VAs at words[1], words[2]
+        assert(sds2[0] == sds1[0] && sds2[1] == (uint32_t)vsVa2 && sds2[2] == (uint32_t)fsVa2 && sds2[3] == sds1[3]);
+
+        // 3. Corrupt on-disk cache file -> must reject and atomically self-heal!
+        NSMutableData *corrupt = [NSMutableData dataWithContentsOfFile:foundFile];
+        assert(corrupt.length > 128u);
+        ((uint8_t *)corrupt.mutableBytes)[corrupt.length - 1u] ^= 0xFFu;
+        assert([corrupt writeToFile:foundFile atomically:YES]);
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso3 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso3 != nil && err == nil);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 3u && hit == 1u && miss == 2u && store == 2u);
+
+        // 4. Subsequent cold in-memory load hits the self-healed file cleanly
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso4 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso4 != nil && err == nil);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 4u && hit == 2u && miss == 2u && store == 2u);
+    }
+
+    nm_v2_host_test_set_pso_cache_override(nullptr, 0);
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS: Persistent PSO disk cache (sharded .nmpso + flat Seatbelt functions<u64>.data, BO VA re-patch, tamper self-heal)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6625,6 +6751,7 @@ int main() {
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion, dev);
         NMV2_RUN_TEST(test_gpu_rot_logical_init_on_first_load_vs_clear, dev);
+        NMV2_RUN_TEST(test_persistent_pso_disk_cache_sharded_and_metal_sandbox, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

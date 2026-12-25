@@ -21,6 +21,7 @@
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
+#include "../../../objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp"
 
 // Last value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH in a PM4 word stream.
 static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
@@ -18894,6 +18895,202 @@ int main(int argc, char **argv) {
         assert((static_cast<uint64_t>(lo2) | (static_cast<uint64_t>(hi2) << 32u)) == exp2.value);
         assert((static_cast<uint64_t>(lo3) | (static_cast<uint64_t>(hi3) << 32u)) == exp3.value);
         std::printf("PASS: NM-1 A740 FLUSH_PER_OVERLAP + NM-2 null texture descriptor + NM-3 SP_GFX_BINDLESS_BASE segment-split restore\n");
+    }
+    // Persistent PSO disk cache: real PM4 SDS + binning SDS VA-zeroing, sharded .nmpso & flat
+    // Seatbelt functions<u64>.data round-trip, tamper/mismatch rejection, and bit-for-bit parity
+    // with cold nm_pm4_a740_compile_pso_draw_state{,_binning} across relocated BO VAs.
+    {
+        NmRenderPipelinePayload p1{};
+        p1.vs_va = 0x0000001040001000ULL;
+        p1.fs_va = 0x0000001040002800ULL;
+        p1.vs_constlen_vec4s = 12u;
+        p1.vs_instrlen = 4u;
+        p1.vs_full_regs = 8u;
+        p1.vs_half_regs = 4u;
+        p1.vs_branchstack = 2u;
+        p1.vs_flags = 1u;
+        p1.fs_constlen_vec4s = 8u;
+        p1.fs_instrlen = 6u;
+        p1.fs_full_regs = 10u;
+        p1.fs_half_regs = 6u;
+        p1.fs_branchstack = 1u;
+        p1.fs_flags = 1u | (1u << 1u);
+        p1.vpc_stride = 12u;
+        p1.pos_loc = 8u;
+        p1.psize_loc = 255u;
+        p1.num_nonpos_var = 8u;
+        p1.vs_out_count = 3u;
+        p1.vs_out_reg[0] = 0x00000400u;
+        p1.vs_vpc_dst[0] = 0x00080400u;
+        p1.vfd_vertex_regid = 0u;
+        p1.vfd_instance_regid = 0xFCu;
+        p1.ps_ij_persp_pixel_regid = 0u;
+        p1.ps_output_regid = 4u;
+        p1.ps_sysval_regs = 2u;
+        p1.sample_count = 1u;
+        p1.color_write_mask = 0xFu;
+        p1.mrt0_format = NM_FMT_BGRA8_UNORM;
+        p1.blend_enable = 1u;
+        p1.src_rgb_factor = NM_BLEND_SRC_ALPHA;
+        p1.dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        p1.rgb_blend_op = NM_BLEND_OP_ADD;
+        p1.src_alpha_factor = NM_BLEND_ONE;
+        p1.dst_alpha_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        p1.alpha_blend_op = NM_BLEND_OP_ADD;
+
+        NmRenderPipelineMrtExtPayload mrt{};
+        mrt.mrt_count = 1u;
+        mrt.fs_depth_regid = 0xFCu;
+        mrt.fs_smask_regid = 0xFCu;
+        mrt.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        mrt.mrts[0].color_write_mask = 0xFu;
+        mrt.mrts[0].blend_enable = 1u;
+        mrt.mrts[0].src_rgb_factor = NM_BLEND_SRC_ALPHA;
+        mrt.mrts[0].dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        mrt.mrts[0].rgb_blend_op = NM_BLEND_OP_ADD;
+        mrt.mrts[0].src_alpha_factor = NM_BLEND_ONE;
+        mrt.mrts[0].dst_alpha_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+        mrt.mrts[0].alpha_blend_op = NM_BLEND_OP_ADD;
+        mrt.mrts[0].ps_output_regid = 4u;
+        mrt.mrts[0].ps_output_half = 1u;
+
+        NmRenderPipelineLinkageExtPayload lk{};
+        lk.flags = NM_LINK_FLAG_HAS_VARMASK;
+        lk.sp_out_reg_count = 2u;
+        lk.sp_vpc_dst_count = 1u;
+        lk.layer_loc = 255u;
+        lk.viewport_loc = 255u;
+        lk.primid_loc = 255u;
+        lk.viewid_loc = 255u;
+        lk.fs_face_regid = 0xFCu;
+        lk.fs_sample_id_regid = 0xFCu;
+        lk.fs_sample_mask_in_regid = 0xFCu;
+        lk.fs_coord_xy_regid = 0xFCu;
+        lk.fs_coord_zw_regid = 0xFCu;
+        lk.fs_stencilref_regid = 0xFCu;
+        for (int i = 0; i < 7; ++i) lk.fs_ij_regid[i] = 0xFCu;
+        lk.fs_ij_regid[0] = 0u;
+        lk.vs_out_reg[0] = p1.vs_out_reg[0];
+        lk.vs_vpc_dst[0] = p1.vs_vpc_dst[0];
+        lk.varmask[0] = 0xFFu;
+
+        NmRenderPipelineExt2Payload ext1{};
+        ext1.clip_dist_03_loc = 255u;
+        ext1.clip_dist_47_loc = 255u;
+        ext1.vs_pvtmem_va = 0x0000002080010000ULL;
+        ext1.vs_pvtmem_size_per_item = 512u;
+        ext1.vs_pvtmem_total_size = 4096u;
+        ext1.fs_pvtmem_va = 0x0000002080020000ULL;
+        ext1.fs_pvtmem_size_per_item = 1024u;
+        ext1.fs_pvtmem_total_size = 8192u;
+        ext1.ext2_flags = NM_EXT2_FLAG_VS_PVT_PER_WAVE | NM_EXT2_FLAG_FS_PVT_PER_WAVE;
+
+        uint32_t sds1[512]{}, bin1[512]{};
+        uint32_t sds1_n = 0u, bin1_n = 0u;
+        assert(nm_pm4_a740_compile_pso_draw_state(&p1, &mrt, &lk, &ext1, sds1, 512u, &sds1_n) == NM_EMIT_OK);
+        assert(nm_pm4_a740_compile_pso_draw_state_binning(&p1, &mrt, &lk, &ext1, bin1, 512u, &bin1_n) == NM_EMIT_OK);
+        assert(sds1_n > 40u && bin1_n > 20u);
+
+        nm::pso_cache::Record rec{};
+        rec.chip_id = NM_ADRENO740_CHIP_ID;
+        rec.linkage.linked_from_air = 1u;
+        rec.linkage.vpc_stride = p1.vpc_stride;
+        rec.linkage.pos_loc = p1.pos_loc;
+        rec.linkage.num_nonpos_var = p1.num_nonpos_var;
+        rec.linkage.vs_out_count = p1.vs_out_count;
+        rec.linkage.link_flags = lk.flags;
+        rec.linkage.varmask[0] = lk.varmask[0];
+        assert(nm::pso_cache::extract_sds_template(
+            sds1, sds1_n, true, p1.vs_va, ext1.vs_pvtmem_va, p1.fs_va, ext1.fs_pvtmem_va,
+            rec.sds_words, rec.sds_relocs));
+        rec.sds_word_count = sds1_n;
+        assert(rec.sds_relocs.kind == nm::pso_cache::RelocKind::Pm4CrbV1);
+        assert(nm::pso_cache::extract_sds_template(
+            bin1, bin1_n, false, p1.vs_va, ext1.vs_pvtmem_va, 0ULL, 0ULL,
+            rec.bin_sds_words, rec.bin_sds_relocs));
+        rec.bin_mode = nm::pso_cache::BinMode::LegacyAppend;
+        rec.bin_sds_word_count = bin1_n;
+        assert(rec.bin_sds_relocs.kind == nm::pso_cache::RelocKind::Pm4CrbV1);
+
+        // Verify VA-zeroed templates contain zero traces of process-specific BO VAs.
+        assert(rec.sds_words[rec.sds_relocs.vs_va_lo] == 0u && rec.sds_words[rec.sds_relocs.vs_va_hi] == 0u);
+        assert(rec.sds_words[rec.sds_relocs.fs_va_lo] == 0u && rec.sds_words[rec.sds_relocs.fs_va_hi] == 0u);
+        assert(rec.sds_words[rec.sds_relocs.vs_pvt_lo] == 0u && rec.sds_words[rec.sds_relocs.fs_pvt_lo] == 0u);
+        assert(rec.bin_sds_words[rec.bin_sds_relocs.vs_va_lo] == 0u && rec.bin_sds_words[rec.bin_sds_relocs.vs_pvt_lo] == 0u);
+
+        // Compile cold reference at completely different BO VAs (simulating reboot / new process).
+        NmRenderPipelinePayload p2 = p1;
+        p2.vs_va = 0x00000037F0004180ULL;
+        p2.fs_va = 0x00000037F0009300ULL;
+        NmRenderPipelineExt2Payload ext2 = ext1;
+        ext2.vs_pvtmem_va = 0x0000004412340000ULL;
+        ext2.fs_pvtmem_va = 0x0000004456780000ULL;
+        uint32_t sds2_cold[512]{}, bin2_cold[512]{};
+        uint32_t sds2_n = 0u, bin2_n = 0u;
+        assert(nm_pm4_a740_compile_pso_draw_state(&p2, &mrt, &lk, &ext2, sds2_cold, 512u, &sds2_n) == NM_EMIT_OK);
+        assert(nm_pm4_a740_compile_pso_draw_state_binning(&p2, &mrt, &lk, &ext2, bin2_cold, 512u, &bin2_n) == NM_EMIT_OK);
+        assert(sds2_n == sds1_n && bin2_n == bin1_n);
+
+        // Round-trip via BOTH sharded `.nmpso` AND flat Seatbelt `functions<u64>.data` layouts!
+        nm::pso_cache::Key key{};
+        for (int i = 0; i < 32; ++i) key.bytes[i] = static_cast<uint8_t>(0x30u + i);
+        nm::pso_cache::format_key_hex(key);
+        const char *rev = "test-pso-rev-v1";
+        std::string base_dir = std::string(argv[1]);
+        const size_t slash = base_dir.rfind('/');
+        base_dir = (slash != std::string::npos) ? base_dir.substr(0, slash) : ".";
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool metal_sandbox = (mode == 1);
+            const std::string cdir = base_dir + (metal_sandbox ? "/com.apple.metal/pso-v1" : "/pso-sharded");
+            assert(nm::pso_cache::store(cdir.c_str(), metal_sandbox, key, rev, rec) == nm::pso_cache::Status::Stored);
+            const std::string fpath = nm::pso_cache::cache_entry_path(cdir.c_str(), key, metal_sandbox);
+            struct stat st{};
+            assert(::stat(fpath.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+            if (metal_sandbox) {
+                assert(fpath.find("/functions") != std::string::npos && fpath.ends_with(".data"));
+            } else {
+                assert(fpath.ends_with(".nmpso"));
+            }
+
+            nm::pso_cache::Record loaded{};
+            assert(nm::pso_cache::load(cdir.c_str(), metal_sandbox, NM_ADRENO740_CHIP_ID, key, rev, loaded) ==
+                   nm::pso_cache::Status::Hit);
+            assert(loaded.sds_word_count == sds2_n && loaded.bin_sds_word_count == bin2_n);
+            assert(loaded.linkage.linked_from_air == 1u && loaded.linkage.vpc_stride == 12u);
+
+            uint32_t sds2_patched[512]{}, bin2_patched[512]{};
+            assert(nm::pso_cache::patch_sds_template(
+                loaded.sds_words, loaded.sds_word_count, loaded.sds_relocs, true,
+                p2.vs_va, ext2.vs_pvtmem_va, p2.fs_va, ext2.fs_pvtmem_va, sds2_patched));
+            assert(nm::pso_cache::patch_sds_template(
+                loaded.bin_sds_words, loaded.bin_sds_word_count, loaded.bin_sds_relocs, false,
+                p2.vs_va, ext2.vs_pvtmem_va, 0ULL, 0ULL, bin2_patched));
+
+            // Strict bit-for-bit equality against cold compile!
+            assert(std::memcmp(sds2_patched, sds2_cold, static_cast<size_t>(sds2_n) * sizeof(uint32_t)) == 0);
+            assert(std::memcmp(bin2_patched, bin2_cold, static_cast<size_t>(bin2_n) * sizeof(uint32_t)) == 0);
+
+            // Mismatch guards: wrong chip_id or wrong compiler_rev -> ErrMismatch
+            nm::pso_cache::Record bad{};
+            assert(nm::pso_cache::load(cdir.c_str(), metal_sandbox, NM_ADRENO750_CHIP_ID, key, rev, bad) ==
+                   nm::pso_cache::Status::ErrMismatch);
+            assert(nm::pso_cache::load(cdir.c_str(), metal_sandbox, NM_ADRENO740_CHIP_ID, key, "wrong-rev", bad) ==
+                   nm::pso_cache::Status::ErrMismatch);
+
+            // Tamper detection: flip 1 bit in payload -> ErrCorrupt
+            FILE *fp = std::fopen(fpath.c_str(), "r+b");
+            assert(fp != nullptr);
+            assert(std::fseek(fp, -1, SEEK_END) == 0);
+            int ch = std::fgetc(fp);
+            assert(ch != EOF);
+            assert(std::fseek(fp, -1, SEEK_END) == 0);
+            assert(std::fputc(ch ^ 0x01, fp) != EOF);
+            std::fclose(fp);
+            assert(nm::pso_cache::load(cdir.c_str(), metal_sandbox, NM_ADRENO740_CHIP_ID, key, rev, bad) ==
+                   nm::pso_cache::Status::ErrCorrupt);
+        }
+        std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
