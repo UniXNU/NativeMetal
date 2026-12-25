@@ -8097,6 +8097,7 @@ private:
         auto a0 = [&]() -> nir_def * { return (!args.empty() && args[0].ssa) ? args[0].ssa : nullptr; };
         auto a1 = [&]() -> nir_def * { return (args.size() >= 2 && args[1].ssa) ? args[1].ssa : nullptr; };
         auto a2 = [&]() -> nir_def * { return (args.size() >= 3 && args[2].ssa) ? args[2].ssa : nullptr; };
+        auto a3 = [&]() -> nir_def * { return (args.size() >= 4 && args[3].ssa) ? args[3].ssa : nullptr; };
 
         if ((starts_with(name, "air.fast_fma.") || starts_with(name, "llvm.fmuladd.") ||
              starts_with(name, "air.mad.") || starts_with(name, "air.fast_mad.")) && a0() && a1() && a2()) {
@@ -8851,6 +8852,90 @@ private:
             if (func_uses_sgm_) mask = nir_iand_imm(&b_, mask, 31);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
+        }
+        auto emit_shuffle_and_fill = [&](bool is_down, bool is_quad) -> bool {
+            meta_.uses_subgroups = true;
+            nir_def *data_v = a0();
+            nir_def *fill_v = a1();
+            nir_def *delta = as_u32(a2());
+            nir_def *max_mod = is_quad
+                                   ? nir_imm_int(&b_, 4)
+                                   : (func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_));
+            nir_def *modulo = a3() ? nir_umin(&b_, as_u32(a3()), max_mod) : max_mod;
+
+            uint64_t kd = 0, km = 0;
+            const bool has_kd = eval_const_u64(delta, kd);
+            const bool has_km = eval_const_u64(modulo, km);
+            if (has_kd && kd == 0u) {
+                out.ssa = data_v;
+                return true;
+            }
+            if (has_kd && has_km && km > 0u && kd == km) {
+                out.ssa = fill_v;
+                return true;
+            }
+
+            // MSL §6.15.14: modulo is a power of two (1 <= modulo <= simdgroup_size, or <= 4 for quad),
+            // dividing the subgroup into independent modulo-wide sub-partitions.
+            //   local = subgroup_invocation & (modulo - 1)
+            //   down: local + delta < modulo ? data[inv + delta] : fill[inv - (modulo - delta)]
+            //   up:   local < delta          ? fill[inv + (modulo - delta)] : data[inv - delta]
+            // Using relative shuffle_down/shuffle_up lets Mesa ir3_nir_lower_shuffle emit direct
+            // hardware shfl.rdown/shfl.rup with zero divergence loops when delta/modulo are uniform,
+            // and automatically handles virtual 32-lane sgm and 4-lane quad boundaries.
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *mask = nir_iadd_imm(&b_, modulo, -1);
+            nir_def *local = nir_iand(&b_, inv, mask);
+            nir_def *fill_delta = nir_isub(&b_, modulo, delta);
+            nir_def *use_fill = is_down ? nir_uge(&b_, nir_iadd(&b_, local, delta), modulo)
+                                        : nir_ult(&b_, local, delta);
+
+            auto shfl_rel = [&](nir_def *c, nir_def *d, bool down_dir) -> nir_def * {
+                auto do_shfl = [&](nir_def *s) -> nir_def * {
+                    return down_dir ? _nir_build_shuffle_down(&b_, s, d)
+                                    : _nir_build_shuffle_up(&b_, s, d);
+                };
+                if (c->bit_size == 1u) {
+                    return nir_ine_imm(&b_, do_shfl(nir_b2i16(&b_, c)), 0);
+                }
+                if (c->bit_size == 8u) {
+                    return nir_u2u8(&b_, do_shfl(nir_u2u16(&b_, c)));
+                }
+                if (c->bit_size == 64u) {
+                    nir_def *lo = do_shfl(nir_unpack_64_2x32_split_x(&b_, c));
+                    nir_def *hi = do_shfl(nir_unpack_64_2x32_split_y(&b_, c));
+                    return nir_pack_64_2x32_split(&b_, lo, hi);
+                }
+                return do_shfl(c);
+            };
+
+            const unsigned nc = std::min<unsigned>(
+                std::min<unsigned>(data_v->num_components, fill_v->num_components), 16u);
+            nir_def *lanes[16];
+            for (unsigned ci = 0; ci < nc; ++ci) {
+                nir_def *cd = nir_channel(&b_, data_v, ci);
+                nir_def *cf = nir_channel(&b_, fill_v, ci);
+                if (cf->bit_size != cd->bit_size) {
+                    cf = nir_type_convert(&b_, cf, nir_type_uint,
+                                          static_cast<nir_alu_type>(nir_type_uint | cd->bit_size),
+                                          nir_rounding_mode_undef);
+                }
+                nir_def *s_data = shfl_rel(cd, delta, is_down);
+                nir_def *s_fill = shfl_rel(cf, fill_delta, !is_down);
+                lanes[ci] = nir_bcsel(&b_, use_fill, s_fill, s_data);
+            }
+            out.ssa = (nc == 1u) ? lanes[0] : nir_vec(&b_, lanes, nc);
+            return true;
+        };
+        if ((starts_with(op, "air.simd_shuffle_and_fill_down.") ||
+             starts_with(op, "air.simd_shuffle_and_fill_up.")) &&
+            a0() && a1() && a2()) {
+            return emit_shuffle_and_fill(starts_with(op, "air.simd_shuffle_and_fill_down."), false);
+        }
+        if ((starts_with(op, "air.quad_shuffle_and_fill_down.") ||
+             starts_with(op, "air.quad_shuffle_and_fill_up.")) &&
+            a0() && a1() && a2()) {
+            return emit_shuffle_and_fill(starts_with(op, "air.quad_shuffle_and_fill_down."), true);
         }
         if ((starts_with(op, "air.simd_shuffle_rotate_down.") || starts_with(op, "air.simd_shuffle_rotate_up.")) &&
             a0() && a1()) {

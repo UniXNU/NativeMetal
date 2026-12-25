@@ -7793,6 +7793,229 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_v129_simd_and_quad_shuffle_and_fill(struct ir3_compiler *ir3) {
+    // Part 1: StyleEngine::DownScaleFiltered2x pattern — air.simd_shuffle_and_fill_{down,up}.v3f16
+    // and air.quad_shuffle_and_fill_{down,up}.v3f16 with air.get_simdgroup_size.i16() & explicit modulo.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti16 = mb.t_int(16);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv3f16 = mb.t_vec(tf16, 3);
+        const uint32_t tp_v3f16 = mb.t_ptr(tv3f16, 1);
+        const uint32_t main_t = mb.t_fn(tv, {tp_v3f16, tp_v3f16, tp_v3f16, ti32});
+        const uint32_t fidx = mb.add_func("v129_styleengine_shuffle_fill_v3f16", main_t, false);
+
+        const uint32_t sg_sz_t = mb.t_fn(ti16, {});
+        const uint32_t fn_sg_sz = mb.add_func("air.get_simdgroup_size.i16", sg_sz_t, true);
+        const uint32_t sf4_t = mb.t_fn(tv3f16, {tv3f16, tv3f16, ti16, ti16});
+        const uint32_t fn_sfd = mb.add_func("air.simd_shuffle_and_fill_down.v3f16", sf4_t, true);
+        const uint32_t fn_sfu = mb.add_func("air.simd_shuffle_and_fill_up.v3f16", sf4_t, true);
+        const uint32_t fn_qfd = mb.add_func("air.quad_shuffle_and_fill_down.v3f16", sf4_t, true);
+        const uint32_t fn_qfu = mb.add_func("air.quad_shuffle_and_fill_up.v3f16", sf4_t, true);
+
+        const uint32_t c1_16 = mb.add_const_int(ti16, 1);
+        const uint32_t c2_16 = mb.add_const_int(ti16, 2);
+        const uint32_t c4_16 = mb.add_const_int(ti16, 4);
+        const uint32_t c8_16 = mb.add_const_int(ti16, 8);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ga{}; ga.kind = InstKind::Gep; ga.type_id = tp_v3f16; ga.aux_type_id = tv3f16; ga.operands = {args[0], args[3]};
+        const uint32_t pa = mb.emit(fidx, 0, ga);
+        AirInst la{}; la.kind = InstKind::Load; la.type_id = tv3f16; la.operands = {pa}; la.alignment = 8;
+        const uint32_t va = mb.emit(fidx, 0, la);
+        AirInst gb{}; gb.kind = InstKind::Gep; gb.type_id = tp_v3f16; gb.aux_type_id = tv3f16; gb.operands = {args[1], args[3]};
+        const uint32_t pb = mb.emit(fidx, 0, gb);
+        AirInst lb{}; lb.kind = InstKind::Load; lb.type_id = tv3f16; lb.operands = {pb}; lb.alignment = 8;
+        const uint32_t vb = mb.emit(fidx, 0, lb);
+
+        AirInst c_sgsz{}; c_sgsz.kind = InstKind::Call; c_sgsz.type_id = ti16;
+        c_sgsz.callee_val_id = mb.mod.functions[fn_sg_sz].value_id;
+        const uint32_t sgsz = mb.emit(fidx, 0, c_sgsz);
+
+        AirInst c_sfd{}; c_sfd.kind = InstKind::Call; c_sfd.type_id = tv3f16;
+        c_sfd.callee_val_id = mb.mod.functions[fn_sfd].value_id;
+        c_sfd.operands = {va, vb, c1_16, sgsz};
+        const uint32_t r_sfd = mb.emit(fidx, 0, c_sfd);
+
+        AirInst c_sfu{}; c_sfu.kind = InstKind::Call; c_sfu.type_id = tv3f16;
+        c_sfu.callee_val_id = mb.mod.functions[fn_sfu].value_id;
+        c_sfu.operands = {va, vb, c1_16, c8_16};
+        const uint32_t r_sfu = mb.emit(fidx, 0, c_sfu);
+
+        AirInst c_qfd{}; c_qfd.kind = InstKind::Call; c_qfd.type_id = tv3f16;
+        c_qfd.callee_val_id = mb.mod.functions[fn_qfd].value_id;
+        c_qfd.operands = {va, vb, c1_16, c4_16};
+        const uint32_t r_qfd = mb.emit(fidx, 0, c_qfd);
+
+        AirInst c_qfu{}; c_qfu.kind = InstKind::Call; c_qfu.type_id = tv3f16;
+        c_qfu.callee_val_id = mb.mod.functions[fn_qfu].value_id;
+        c_qfu.operands = {va, vb, c1_16, c2_16};
+        const uint32_t r_qfu = mb.emit(fidx, 0, c_qfu);
+
+        AirInst s1{}; s1.kind = InstKind::BinOp; s1.type_id = tv3f16; s1.opcode = 0; s1.operands = {r_sfd, r_sfu};
+        const uint32_t v1 = mb.emit(fidx, 0, s1);
+        AirInst s2{}; s2.kind = InstKind::BinOp; s2.type_id = tv3f16; s2.opcode = 0; s2.operands = {r_qfd, r_qfu};
+        const uint32_t v2 = mb.emit(fidx, 0, s2);
+        AirInst s3{}; s3.kind = InstKind::BinOp; s3.type_id = tv3f16; s3.opcode = 0; s3.operands = {v1, v2};
+        const uint32_t v3 = mb.emit(fidx, 0, s3);
+
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_v3f16; go.aux_type_id = tv3f16; go.operands = {args[2], args[3]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, v3}; st.alignment = 8;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v129_styleengine_shuffle_fill_v3f16";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 8),
+            make_buf_arg(1, 1, 1, 0, 8),
+            make_buf_arg(2, 2, 1, 0, 8),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ||
+            !(res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR) ||
+            res.disasm_text.find("shfl.rdown.u16") == std::string::npos ||
+            res.disasm_text.find("shfl.rup.u16") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v129 part1 v3f16 shuffle_and_fill: st=%d flags=0x%x err=%s\n%s\n",
+                         res.status, res.reflection.flags, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        // Uniform delta/modulo must compile with zero divergence loops in body (at most 1 getone for preamble).
+        size_t n_getone = 0;
+        for (size_t pos = 0; (pos = res.disasm_text.find("getone", pos)) != std::string::npos; pos += 6) ++n_getone;
+        if (n_getone > 1u) {
+            std::fprintf(stderr, "[FAIL] v129 part1 unexpected divergence loops (getone=%zu):\n%s\n",
+                         n_getone, res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // Part 2: 32-bit float (3-arg fallback + dynamic delta/modulo + delta==0 / delta==modulo fast paths)
+    // and 8-bit unsigned integer widen/truncate path.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti16 = mb.t_int(16);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+        const uint32_t tp_i8 = mb.t_ptr(ti8, 1);
+        const uint32_t tp_i16 = mb.t_ptr(ti16, 2);
+        const uint32_t main_t = mb.t_fn(tv, {tp_f32, tp_f32, tp_i8, tp_i16, ti32});
+        const uint32_t fidx = mb.add_func("v129_shuffle_fill_f32_u8_edges", main_t, false);
+
+        const uint32_t sf3_f32_t = mb.t_fn(tf32, {tf32, tf32, ti16});
+        const uint32_t sf4_f32_t = mb.t_fn(tf32, {tf32, tf32, ti16, ti16});
+        const uint32_t sf4_i8_t = mb.t_fn(ti8, {ti8, ti8, ti16, ti16});
+        const uint32_t fn_sfd3 = mb.add_func("air.simd_shuffle_and_fill_down.f32", sf3_f32_t, true);
+        const uint32_t fn_sfu4 = mb.add_func("air.simd_shuffle_and_fill_up.f32", sf4_f32_t, true);
+        const uint32_t fn_sfd4 = mb.add_func("air.simd_shuffle_and_fill_down.f32", sf4_f32_t, true);
+        const uint32_t fn_u8 = mb.add_func("air.simd_shuffle_and_fill_up.u.i8", sf4_i8_t, true);
+
+        const uint32_t c0_16 = mb.add_const_int(ti16, 0);
+        const uint32_t c1_16 = mb.add_const_int(ti16, 1);
+        const uint32_t c4_16 = mb.add_const_int(ti16, 4);
+        const uint32_t c0_32 = mb.add_const_int(ti32, 0);
+        const uint32_t c1_32 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ga{}; ga.kind = InstKind::Gep; ga.type_id = tp_f32; ga.aux_type_id = tf32; ga.operands = {args[0], args[4]};
+        const uint32_t pa = mb.emit(fidx, 0, ga);
+        AirInst la{}; la.kind = InstKind::Load; la.type_id = tf32; la.operands = {pa}; la.alignment = 4;
+        const uint32_t fa = mb.emit(fidx, 0, la);
+        AirInst gb{}; gb.kind = InstKind::Gep; gb.type_id = tp_f32; gb.aux_type_id = tf32; gb.operands = {args[1], args[4]};
+        const uint32_t pb = mb.emit(fidx, 0, gb);
+        AirInst lb{}; lb.kind = InstKind::Load; lb.type_id = tf32; lb.operands = {pb}; lb.alignment = 4;
+        const uint32_t fb = mb.emit(fidx, 0, lb);
+        AirInst gc{}; gc.kind = InstKind::Gep; gc.type_id = tp_i8; gc.aux_type_id = ti8; gc.operands = {args[2], args[4]};
+        const uint32_t pc = mb.emit(fidx, 0, gc);
+        AirInst lc{}; lc.kind = InstKind::Load; lc.type_id = ti8; lc.operands = {pc}; lc.alignment = 1;
+        const uint32_t ub = mb.emit(fidx, 0, lc);
+        AirInst gd0{}; gd0.kind = InstKind::Gep; gd0.type_id = tp_i16; gd0.aux_type_id = ti16; gd0.operands = {args[3], c0_32};
+        const uint32_t pd0 = mb.emit(fidx, 0, gd0);
+        AirInst ld0{}; ld0.kind = InstKind::Load; ld0.type_id = ti16; ld0.operands = {pd0}; ld0.alignment = 2;
+        const uint32_t dyn_d = mb.emit(fidx, 0, ld0);
+        AirInst gd1{}; gd1.kind = InstKind::Gep; gd1.type_id = tp_i16; gd1.aux_type_id = ti16; gd1.operands = {args[3], c1_32};
+        const uint32_t pd1 = mb.emit(fidx, 0, gd1);
+        AirInst ld1{}; ld1.kind = InstKind::Load; ld1.type_id = ti16; ld1.operands = {pd1}; ld1.alignment = 2;
+        const uint32_t dyn_m = mb.emit(fidx, 0, ld1);
+
+        // 3-arg fallback, dynamic delta/modulo, delta==0 identity, delta==modulo pure fill, and u8 widen/trunc.
+        AirInst k1{}; k1.kind = InstKind::Call; k1.type_id = tf32; k1.callee_val_id = mb.mod.functions[fn_sfd3].value_id;
+        k1.operands = {fa, fb, c1_16};
+        const uint32_t r1 = mb.emit(fidx, 0, k1);
+        AirInst k2{}; k2.kind = InstKind::Call; k2.type_id = tf32; k2.callee_val_id = mb.mod.functions[fn_sfu4].value_id;
+        k2.operands = {fa, fb, dyn_d, dyn_m};
+        const uint32_t r2 = mb.emit(fidx, 0, k2);
+        AirInst k3{}; k3.kind = InstKind::Call; k3.type_id = tf32; k3.callee_val_id = mb.mod.functions[fn_sfd4].value_id;
+        k3.operands = {fa, fb, c0_16, c4_16};
+        const uint32_t r3 = mb.emit(fidx, 0, k3);
+        AirInst k4{}; k4.kind = InstKind::Call; k4.type_id = tf32; k4.callee_val_id = mb.mod.functions[fn_sfd4].value_id;
+        k4.operands = {fa, fb, c4_16, c4_16};
+        const uint32_t r4 = mb.emit(fidx, 0, k4);
+        AirInst ku{}; ku.kind = InstKind::Call; ku.type_id = ti8; ku.callee_val_id = mb.mod.functions[fn_u8].value_id;
+        ku.operands = {ub, ub, c1_16, c4_16};
+        const uint32_t ru = mb.emit(fidx, 0, ku);
+
+        AirInst a12{}; a12.kind = InstKind::BinOp; a12.type_id = tf32; a12.opcode = 0; a12.operands = {r1, r2};
+        const uint32_t s12 = mb.emit(fidx, 0, a12);
+        AirInst a34{}; a34.kind = InstKind::BinOp; a34.type_id = tf32; a34.opcode = 0; a34.operands = {r3, r4};
+        const uint32_t s34 = mb.emit(fidx, 0, a34);
+        AirInst tot{}; tot.kind = InstKind::BinOp; tot.type_id = tf32; tot.opcode = 0; tot.operands = {s12, s34};
+        const uint32_t stot = mb.emit(fidx, 0, tot);
+        AirInst stf{}; stf.kind = InstKind::Store; stf.type_id = tv; stf.operands = {pa, stot}; stf.alignment = 4;
+        mb.emit(fidx, 0, stf, false);
+        AirInst stu{}; stu.kind = InstKind::Store; stu.type_id = tv; stu.operands = {pc, ru}; stu.alignment = 1;
+        mb.emit(fidx, 0, stu, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v129_shuffle_fill_f32_u8_edges";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 4),
+            make_buf_arg(1, 1, 1, 0, 4),
+            make_buf_arg(2, 2, 1, 0, 1),
+            make_buf_arg(3, 3, 2, 0, 4),
+            make_sys_arg(4, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            res.disasm_text.find("shfl.rdown.u32") == std::string::npos ||
+            res.disasm_text.find("shfl.rup.u32") == std::string::npos ||
+            res.disasm_text.find("shfl.rdown.u16") == std::string::npos ||
+            res.disasm_text.find("shfl.rup.u16") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v129 part2 f32/u8 shuffle_and_fill: st=%d err=%s\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v129 simd/quad shuffle_and_fill_{down,up}: v3f16/f32/u8 native shfl.rdown/rup, 0 divergence loops, edge cases\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8089,10 +8312,18 @@ int main() {
         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
-        if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
-        if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
+        const uint64_t post_q = kIr3PostFinalizeBlockDefLimit / 4096u;
+        const uint64_t pre_q = kIr3PreFinalizeBlockDefLimit / 4096u;
+        if (ir3_spill_matrix_exceeds_budget(4096u, post_q, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;       // Exact post boundary
+        if (!ir3_spill_matrix_exceeds_budget(4096u, post_q + 1u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Just over post limit
+        if (ir3_spill_matrix_exceeds_budget(4096u, pre_q, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;         // Exact pre boundary
+        if (!ir3_spill_matrix_exceeds_budget(4096u, pre_q + 1u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;   // Just over pre limit
+        // Camera SoftISP H13FastBayerProc::huemap (pre 3940*41319=162.8M, post ~3970*46666=185.3M)
+        // MUST pass while compute MXI astc_enc_4x4/8x8 stay tightly rejected.
+        if (ir3_spill_matrix_exceeds_budget(3940u, 41319u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;        // huemap pre (~162.8M)
+        if (ir3_spill_matrix_exceeds_budget(3970u, 46666u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;       // huemap post (~185.3M)
+        if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;     // MXI 4x4 (~313.7M)
+        if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;      // MXI 8x8 (~3.49B)
         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
         if (!ir3_spill_matrix_exceeds_budget(UINT64_MAX, 2u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
         if (!ir3_spill_matrix_exceeds_budget(2u, UINT64_MAX, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Overflow-safe
@@ -8143,6 +8374,7 @@ int main() {
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
+    if (!test_v129_simd_and_quad_shuffle_and_fill(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

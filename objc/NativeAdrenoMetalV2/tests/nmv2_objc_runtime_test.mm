@@ -1736,6 +1736,148 @@ static void test_stitched_long_function_name_and_coreimage_hdr_dag(id<MTLDevice>
     printf("PASS: stitched >255-byte CoreImage HDR DAG name (%lu chars) preserved end-to-end through MTLCompiler + air-to-nir IR3\n",
            (unsigned long)longName.length);
 }
+
+static void test_airr_stitchable_reflection_and_portrait_cikernels(id<MTLDevice> dev) {
+    // Part 1: Compile a Metal library with [[stitchable]] functions exercising every AIRR
+    // FlatBuffer reflection node used by CoreImage / CCPortrait CIKernels:
+    //   - 0x1015/0x1016 pointer parameters (binding.type=28, MTLPointerType -> struct/scalar)
+    //   - 0x101c struct + 0x101b members (binding.type=29, recursive members + offsets)
+    //   - 0x1018 fixed-size array member (MTLArrayType arrayLength, stride, elementType)
+    //   - 0x2004 texture2d read/write (binding.type=2, MTLTextureReferenceType access)
+    //   - 0x2012 sampler (binding.type=3, typeDescription==nil)
+    //   - void return type (omitted sigTbl field 0 -> MTLTypeInternal dataType==61)
+    NSString *msl = @R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct PortraitParams {
+            float gain;
+            half2 scale;
+            float2 eyes[4];
+        };
+        struct OutDest {
+            texture2d<half, access::write> tex;
+            float2 coord;
+        };
+        [[stitchable]] half4 ci_stitch_value_and_ptr(
+            constant PortraitParams &params,
+            texture2d<half, access::read> srcTex,
+            sampler samp,
+            float2 uv) {
+            return srcTex.read(uint2(uv)) * half(params.gain + params.eyes[0].x) + half4(params.scale.x);
+        }
+        [[stitchable]] void ci_stitch_void_dest(
+            OutDest dest,
+            constant bool &emulate_sRGB) {
+            dest.tex.write(emulate_sRGB ? half4(1.0h) : half4(0.5h), uint2(dest.coord));
+        }
+    )";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    assert(lib != nil && err == nil);
+
+    SEL selArgs = NSSelectorFromString(@"arguments");
+    SEL selRet = NSSelectorFromString(@"returnType");
+    SEL selType = NSSelectorFromString(@"type");
+    SEL selAcc = NSSelectorFromString(@"access");
+    SEL selTD = NSSelectorFromString(@"dataTypeDescription");
+
+    id<MTLFunction> fn1 = [lib newFunctionWithName:@"ci_stitch_value_and_ptr"];
+    assert(fn1 != nil && fn1.functionType == MTLFunctionTypeVisible);
+    id ret1 = ((id (*)(id, SEL))objc_msgSend)(fn1, selRet);
+    assert(ret1 != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ret1, @selector(dataType)) == MTLDataTypeHalf4);
+    NSArray *args1 = ((id (*)(id, SEL))objc_msgSend)(fn1, selArgs);
+    assert(args1.count == 4u);
+
+    // arg[0]: constant PortraitParams & -> binding.type=28, MTLPointerType -> MTLStructType (3 members, eyes=float2[4])
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[0], selType) == 28u);
+    id ptrTd = ((id (*)(id, SEL))objc_msgSend)(args1[0], selTD);
+    assert(ptrTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(dataType)) == MTLDataTypePointer);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(elementType)) == MTLDataTypeStruct);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(dataSize)) == 40u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(alignment)) == 8u);
+    id pStruct = ((id (*)(id, SEL))objc_msgSend)(ptrTd, @selector(elementStructType));
+    assert(pStruct != nil);
+    NSArray *pMems = ((id (*)(id, SEL))objc_msgSend)(pStruct, @selector(members));
+    assert(pMems.count == 3u);
+    assert([((id (*)(id, SEL))objc_msgSend)(pMems[0], @selector(name)) isEqualToString:@"gain"]);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(pMems[0], @selector(dataType)) == MTLDataTypeFloat);
+    assert([((id (*)(id, SEL))objc_msgSend)(pMems[2], @selector(name)) isEqualToString:@"eyes"]);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(pMems[2], @selector(dataType)) == MTLDataTypeArray);
+    id eyesArr = ((id (*)(id, SEL))objc_msgSend)(pMems[2], @selector(arrayType));
+    assert(eyesArr != nil);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(arrayLength)) == 4u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(stride)) == 8u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(elementType)) == MTLDataTypeFloat2);
+
+    // arg[1]: texture2d<half, access::read> -> binding.type=2, MTLTextureReferenceType
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[1], selType) == MTLBindingTypeTexture);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[1], selAcc) == MTLBindingAccessReadOnly);
+    id texTd = ((id (*)(id, SEL))objc_msgSend)(args1[1], selTD);
+    assert(texTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(dataType)) == MTLDataTypeTexture);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(textureType)) == MTLTextureType2D);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(textureDataType)) == MTLDataTypeHalf);
+
+    // arg[2]: sampler -> binding.type=3, typeDescription==nil
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[2], selType) == MTLBindingTypeSampler);
+    assert(((id (*)(id, SEL))objc_msgSend)(args1[2], selTD) == nil);
+
+    // arg[3]: float2 -> binding.type=18, MTLDataTypeFloat2
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[3], selType) == 18u);
+    id uvTd = ((id (*)(id, SEL))objc_msgSend)(args1[3], selTD);
+    assert(uvTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(uvTd, @selector(dataType)) == MTLDataTypeFloat2);
+
+    // Void-returning stitchable function + struct value param + constant bool & pointer param
+    id<MTLFunction> fn2 = [lib newFunctionWithName:@"ci_stitch_void_dest"];
+    assert(fn2 != nil && fn2.functionType == MTLFunctionTypeVisible);
+    id ret2 = ((id (*)(id, SEL))objc_msgSend)(fn2, selRet);
+    assert(ret2 != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ret2, @selector(dataType)) == 61u);
+    NSArray *args2 = ((id (*)(id, SEL))objc_msgSend)(fn2, selArgs);
+    assert(args2.count == 2u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args2[0], selType) == 29u);
+    id dstStruct = ((id (*)(id, SEL))objc_msgSend)(args2[0], selTD);
+    NSArray *dstMems = ((id (*)(id, SEL))objc_msgSend)(dstStruct, @selector(members));
+    assert(dstMems.count == 2u);
+    id dstTex = ((id (*)(id, SEL))objc_msgSend)(dstMems[0], @selector(textureReferenceType));
+    assert(dstTex != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(dstTex, @selector(access)) == MTLBindingAccessWriteOnly);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args2[1], selType) == 28u);
+    id boolPtr = ((id (*)(id, SEL))objc_msgSend)(args2[1], selTD);
+    assert(boolPtr != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(boolPtr, @selector(elementType)) == MTLDataTypeBool);
+
+    // Part 2: If macOS host has CCPortrait CoreImageKernels.ci.metallib, instantiate all 66 Portrait
+    // CIKernels directly against NMV2Library (including slm_calc, slm_calc_eyes, blurmap_x_smoothing,
+    // threshold_hard_apply, sparserendering_antialias_y_4chan).
+    NSData *ccMtlb = [NSData dataWithContentsOfFile:@"/System/Library/VideoProcessors/CCPortrait.bundle/Contents/Resources/CoreImageKernels.ci.metallib"];
+    if (ccMtlb.length > 0 && dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY)) {
+        Class cklCls = NSClassFromString(@"CIKernelLibrary");
+        Class cikCls = NSClassFromString(@"CIKernel");
+        Ivar libIvar = cklCls ? class_getInstanceVariable(cklCls, "_library") : nullptr;
+        if (cklCls && cikCls && libIvar) {
+            dispatch_data_t dd = dispatch_data_create(ccMtlb.bytes, ccMtlb.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            NSError *libErr = nil;
+            id<MTLLibrary> nmLib = [dev newLibraryWithData:dd error:&libErr];
+            assert(nmLib != nil && libErr == nil && nmLib.functionNames.count >= 60u);
+            NSError *ciErr = nil;
+            id ciLib = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+                [cklCls alloc], sel_registerName("initWithData:error:"), ccMtlb, &ciErr);
+            assert(ciLib != nil);
+            id origLib = object_getIvar(ciLib, libIvar);
+            object_setIvar(ciLib, libIvar, nmLib);
+            int created = 0;
+            for (NSString *kName in nmLib.functionNames) {
+                NSError *kErr = nil;
+                id k = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
+                    cikCls, sel_registerName("kernelWithFunctionName:fromCIKernelLibrary:options:error:"),
+                    kName, ciLib, nil, &kErr);
+                assert(k != nil && kErr == nil);
+                ++created;
+            }
+            object_setIvar(ciLib, libIvar, origLib);
+            printf("PASS: AIRR stitchable reflection + all %d CCPortrait CoreImage CIKernels created on NMV2Library\n", created);
+            return;
+        }
+    }
+    printf("PASS: AIRR stitchable reflection (pointer/struct/array/texture/sampler/void)\n");
+}
 #endif
 
 
@@ -5979,6 +6121,7 @@ int main() {
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
         NMV2_RUN_TEST(test_stitched_long_function_name_and_coreimage_hdr_dag, dev);
+        NMV2_RUN_TEST(test_airr_stitchable_reflection_and_portrait_cikernels, dev);
 #endif
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);

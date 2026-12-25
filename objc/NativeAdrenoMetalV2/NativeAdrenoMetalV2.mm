@@ -21618,6 +21618,10 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 @interface NSObject (NMV2MetalReflectionSPI)
 - (instancetype)initWithDataType:(NSUInteger)dataType;
 - (instancetype)initWithMembers:(const void *)members count:(NSUInteger)count typeName:(NSString *)typeName;
+- (instancetype)initWithName:(NSString *)name offset:(NSUInteger)offset dataType:(NSUInteger)dataType pixelFormat:(NSUInteger)pixelFormat aluType:(NSUInteger)aluType indirectArgumentIndex:(NSUInteger)indirectArgumentIndex render_target:(NSUInteger)renderTarget raster_order_group:(NSUInteger)rasterOrderGroup details:(id)details;
+- (instancetype)initWithElementType:(NSUInteger)elementType elementTypeDescription:(id)elementTypeDescription access:(NSUInteger)access alignment:(NSUInteger)alignment dataSize:(NSUInteger)dataSize elementIsIndirectArgumentBuffer:(BOOL)elementIsIndirectArgumentBuffer isConstantBuffer:(BOOL)isConstantBuffer;
+- (instancetype)initWithArrayLength:(NSUInteger)arrayLength elementType:(NSUInteger)elementType stride:(NSUInteger)stride pixelFormat:(NSUInteger)pixelFormat aluType:(NSUInteger)aluType details:(id)details;
+- (instancetype)initWithDataType:(NSUInteger)dataType textureType:(NSUInteger)textureType access:(NSUInteger)access isDepthTexture:(BOOL)isDepthTexture;
 - (instancetype)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index active:(BOOL)active arrayLength:(NSUInteger)arrayLength typeDescription:(id)typeDescription;
 @end
 
@@ -21752,6 +21756,10 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
     const size_t sigTbl = sigField + sigRel;
     Class typeCls = NSClassFromString(@"MTLTypeInternal");
     Class structCls = NSClassFromString(@"MTLStructTypeInternal");
+    Class memberCls = NSClassFromString(@"MTLStructMemberInternal");
+    Class ptrCls = NSClassFromString(@"MTLPointerTypeInternal");
+    Class arrayCls = NSClassFromString(@"MTLArrayTypeInternal");
+    Class texRefCls = NSClassFromString(@"MTLTextureReferenceTypeInternal");
     Class bindCls = NSClassFromString(@"MTLBindingInternal");
     if (!typeCls || !structCls || !bindCls) return;
     auto scalarBase = [](uint16_t ut) -> NSUInteger {
@@ -21764,13 +21772,149 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
             case 0x100e: return MTLDataTypeFloat;  default: return MTLDataTypeNone;
         }
     };
-    auto makeMtlType = [&](uint32_t tidx) -> id {
-        if (tidx >= nNodes) return nil;
+    auto scalarSizeAlign = [](uint16_t ut) -> uint32_t {
+        switch (ut) {
+            case 0x1002: case 0x1003: case 0x1004: return 1u;
+            case 0x1005: case 0x1006: case 0x100d: return 2u;
+            case 0x1007: case 0x1008: case 0x100e: return 4u;
+            case 0x1009: case 0x100a: return 8u;
+            default: return 0u;
+        }
+    };
+    auto typeSizeAlign = [&](uint32_t tidx, uint32_t &outSize, uint32_t &outAlign) {
+        outSize = 0u;
+        outAlign = 0u;
+        if (tidx >= nNodes) return;
+        const AirrNode &nd = nodes[tidx];
+        if (nd.hasSub) {
+            size_t f0 = 0, f1 = 0;
+            if (fieldOff(nd.sub, 0, f0)) (void)rdU32(f0, outSize);
+            if (fieldOff(nd.sub, 1, f1)) (void)rdU32(f1, outAlign);
+        }
+        if (outSize == 0u || outAlign == 0u) {
+            const uint32_t s = scalarSizeAlign(nd.utype);
+            if (outSize == 0u) outSize = s;
+            if (outAlign == 0u) outAlign = s;
+        }
+    };
+    auto isCompositeDetails = [&](id obj) -> BOOL {
+        if (!obj) return NO;
+        if ([obj isKindOfClass:structCls]) return YES;
+        if (ptrCls && [obj isKindOfClass:ptrCls]) return YES;
+        if (arrayCls && [obj isKindOfClass:arrayCls]) return YES;
+        if (texRefCls && [obj isKindOfClass:texRefCls]) return YES;
+        return NO;
+    };
+    auto decodeTexType = [](uint16_t ut, NSUInteger &outTexType, BOOL &outIsDepth) -> BOOL {
+        outIsDepth = NO;
+        switch (ut) {
+            case 0x2002: outTexType = MTLTextureType1D; return YES;
+            case 0x2003: outTexType = MTLTextureType1DArray; return YES;
+            case 0x2004: outTexType = MTLTextureType2D; return YES;
+            case 0x2005: outTexType = MTLTextureType2DArray; return YES;
+            case 0x2006: outTexType = MTLTextureType3D; return YES;
+            case 0x2007: outTexType = MTLTextureTypeCube; return YES;
+            case 0x2008: outTexType = MTLTextureTypeCubeArray; return YES;
+            case 0x2009: outTexType = MTLTextureType2DMultisample; return YES;
+            case 0x200a: outTexType = MTLTextureTypeTextureBuffer; return YES;
+            case 0x200b: outTexType = MTLTextureType2DMultisampleArray; return YES;
+            case 0x200c: outTexType = MTLTextureType2D; outIsDepth = YES; return YES;
+            case 0x200d: outTexType = MTLTextureType2DArray; outIsDepth = YES; return YES;
+            case 0x200e: outTexType = MTLTextureTypeCube; outIsDepth = YES; return YES;
+            case 0x200f: outTexType = MTLTextureTypeCubeArray; outIsDepth = YES; return YES;
+            default: return NO;
+        }
+    };
+    std::function<id(uint32_t, uint32_t)> makeMtlType = [&](uint32_t tidx, uint32_t depth) -> id {
+        if (tidx >= nNodes || depth >= 16u) return nil;
         const AirrNode &nd = nodes[tidx];
         if (nd.utype == 0x101c && nd.hasSub) {
-            size_t nf = 0;
+            size_t nf = 0, mf = 0;
             NSString *sname = fieldOff(nd.sub, 3, nf) ? rdStr(nf) : nil;
-            return [[structCls alloc] initWithMembers:nullptr count:0 typeName:sname ?: @""];
+            NSMutableArray *strongMembers = nil;
+            std::vector<__unsafe_unretained id> rawMembers;
+            uint32_t mvecRel = 0;
+            if (memberCls && fieldOff(nd.sub, 4, mf) && rdU32(mf, mvecRel) && mvecRel <= fbLen - mf) {
+                const size_t mvec = mf + mvecRel;
+                uint32_t mcnt = 0;
+                if (rdU32(mvec, mcnt) && mcnt <= 256u && (size_t)mcnt * 4u <= fbLen - (mvec + 4u)) {
+                    strongMembers = [NSMutableArray arrayWithCapacity:mcnt];
+                    rawMembers.reserve(mcnt);
+                    for (uint32_t mi = 0; mi < mcnt; ++mi) {
+                        uint32_t midx = 0;
+                        if (!rdU32(mvec + 4u + mi * 4u, midx) || midx >= nNodes) continue;
+                        const AirrNode &mnd = nodes[midx];
+                        if (mnd.utype != 0x101b || !mnd.hasSub) continue;
+                        size_t offF = 0, tyF = 0, nmF = 0;
+                        uint32_t mOff = 0, mTyIdx = 0;
+                        if (fieldOff(mnd.sub, 0, offF)) (void)rdU32(offF, mOff);
+                        NSString *mName = fieldOff(mnd.sub, 3, nmF) ? rdStr(nmF) : @"";
+                        id mObj = (fieldOff(mnd.sub, 2, tyF) && rdU32(tyF, mTyIdx))
+                            ? makeMtlType(mTyIdx, depth + 1u)
+                            : nil;
+                        const NSUInteger mDt = (mObj && [mObj respondsToSelector:@selector(dataType)])
+                            ? ((NSUInteger (*)(id, SEL))objc_msgSend)(mObj, @selector(dataType))
+                            : MTLDataTypeNone;
+                        id mDetails = isCompositeDetails(mObj) ? mObj : nil;
+                        id mem = [[memberCls alloc] initWithName:mName ?: @""
+                                                          offset:mOff
+                                                        dataType:mDt
+                                                     pixelFormat:0
+                                                         aluType:0
+                                           indirectArgumentIndex:0
+                                                   render_target:0
+                                              raster_order_group:0
+                                                         details:mDetails];
+                        if (mem) {
+                            [strongMembers addObject:mem];
+                            rawMembers.push_back(mem);
+                        }
+                    }
+                }
+            }
+            return [[structCls alloc] initWithMembers:rawMembers.empty() ? nullptr : rawMembers.data()
+                                                count:rawMembers.size()
+                                             typeName:sname ?: @""];
+        }
+        if ((nd.utype == 0x1015 || nd.utype == 0x1016) && nd.hasSub && ptrCls) {
+            size_t pf = 0;
+            uint32_t pidx = 0;
+            if (fieldOff(nd.sub, 3, pf) && rdU32(pf, pidx) && pidx < nNodes) {
+                id elemObj = makeMtlType(pidx, depth + 1u);
+                const NSUInteger elemDt = (elemObj && [elemObj respondsToSelector:@selector(dataType)])
+                    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(elemObj, @selector(dataType))
+                    : MTLDataTypeNone;
+                uint32_t pSize = 0u, pAlign = 0u;
+                typeSizeAlign(pidx, pSize, pAlign);
+                return [[ptrCls alloc] initWithElementType:elemDt
+                                    elementTypeDescription:elemObj
+                                                    access:MTLBindingAccessReadOnly
+                                                 alignment:pAlign
+                                                  dataSize:pSize
+                          elementIsIndirectArgumentBuffer:NO
+                                          isConstantBuffer:NO];
+            }
+        }
+        if (nd.utype == 0x1018 && nd.hasSub && arrayCls) {
+            size_t ef = 0, lf = 0;
+            uint32_t eidx = 0, alen = 0;
+            if (fieldOff(nd.sub, 3, ef) && fieldOff(nd.sub, 4, lf) &&
+                rdU32(ef, eidx) && rdU32(lf, alen) && eidx < nNodes) {
+                id elemObj = makeMtlType(eidx, depth + 1u);
+                const NSUInteger elemDt = (elemObj && [elemObj respondsToSelector:@selector(dataType)])
+                    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(elemObj, @selector(dataType))
+                    : MTLDataTypeNone;
+                uint32_t totSize = 0u, aAlign = 0u;
+                typeSizeAlign(tidx, totSize, aAlign);
+                const NSUInteger stride = (alen > 0u) ? (totSize / alen) : 0u;
+                id aDetails = isCompositeDetails(elemObj) ? elemObj : nil;
+                return [[arrayCls alloc] initWithArrayLength:alen
+                                                 elementType:elemDt
+                                                      stride:stride
+                                                 pixelFormat:0
+                                                     aluType:0
+                                                     details:aDetails];
+            }
         }
         if (nd.utype == 0x1011 && nd.hasSub) {
             size_t ef = 0, cf = 0;
@@ -21790,12 +21934,45 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
                 if (eu == 0x100d) return [[typeCls alloc] initWithDataType:MTLDataTypeHalf2x2 + (cols - 2) * 3 + (rows - 2)];
             }
         }
+        NSUInteger texType = 0u;
+        BOOL isDepth = NO;
+        if (texRefCls && nd.hasSub && decodeTexType(nd.utype, texType, isDepth)) {
+            size_t ef = 0, ff = 0;
+            uint32_t eidx = 0, flags = 0;
+            NSUInteger tdt = MTLDataTypeFloat;
+            if (fieldOff(nd.sub, 3, ef) && rdU32(ef, eidx) && eidx < nNodes) {
+                const NSUInteger sb = scalarBase(nodes[eidx].utype);
+                if (sb != MTLDataTypeNone) tdt = sb;
+            }
+            NSUInteger tacc = MTLBindingAccessReadOnly;
+            if (fieldOff(nd.sub, 4, ff) && rdU32(ff, flags)) {
+                const uint32_t accCode = flags & 0x7u;
+                if (accCode == 2u) tacc = MTLBindingAccessWriteOnly;
+                else if (accCode == 3u) tacc = MTLBindingAccessReadWrite;
+            }
+            return [[texRefCls alloc] initWithDataType:tdt
+                                           textureType:texType
+                                                access:tacc
+                                        isDepthTexture:isDepth];
+        }
+        if (nd.utype == 0x2012) {
+            return [[typeCls alloc] initWithDataType:MTLDataTypeSampler];
+        }
+        if (nd.utype == 0x1001) {
+            return [[typeCls alloc] initWithDataType:61u]; // Apple Metal private MTLDataTypeVoid
+        }
         const NSUInteger base = scalarBase(nd.utype);
         return base != MTLDataTypeNone ? [[typeCls alloc] initWithDataType:base] : nil;
     };
     size_t retField = 0;
     uint32_t retIdx = 0;
-    if (fieldOff(sigTbl, 0, retField) && rdU32(retField, retIdx)) *outRet = makeMtlType(retIdx);
+    if (fieldOff(sigTbl, 0, retField) && rdU32(retField, retIdx)) {
+        *outRet = makeMtlType(retIdx, 0u);
+    } else {
+        // Apple AIRR omits sigTbl field 0 for void-returning stitchable/CIKernel functions and
+        // returns MTLTypeInternal(61) (Apple Metal private MTLDataTypeVoid).
+        *outRet = [[typeCls alloc] initWithDataType:61u];
+    }
     size_t paramsField = 0;
     uint32_t paramsRel = 0;
     if (fieldOff(sigTbl, 1, paramsField) && rdU32(paramsField, paramsRel) && paramsRel <= fbLen - paramsField) {
@@ -21809,13 +21986,36 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
                 size_t tf = 0, nf = 0;
                 uint32_t tidx = 0;
                 NSString *pname = fieldOff(nodes[pidx].sub, 1, nf) ? rdStr(nf) : @"";
-                id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx) : nil;
+                id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx, 0u) : nil;
                 if (!mtype) mtype = [[typeCls alloc] initWithDataType:MTLDataTypeNone];
-                // CoreImage CIKernelReflection::reflect checks arg.type == 28 (or 18) for non-struct
-                // value parameters (float/float2/float4/etc.) and drops type == 0 (MTLBindingTypeBuffer),
-                // causing CIKernelReflection::consolidate to overflow when consolidating multi-param CIKernels.
-                const NSUInteger btype = [mtype isKindOfClass:structCls] ? 0u : 28u;
-                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:i active:YES arrayLength:1 typeDescription:mtype];
+                // Match Apple Metal AIRR reflection MTLBindingInternal.type encoding:
+                //   28 = pointer (MTLPointerTypeInternal), 29 = struct (MTLStructTypeInternal),
+                //    2 = texture (MTLBindingTypeTexture),  3 = sampler (MTLBindingTypeSampler),
+                //   18 = scalar/vector/matrix value parameter.
+                NSUInteger btype = 18u;
+                NSUInteger bacc = MTLBindingAccessReadOnly;
+                id bindTypeDesc = mtype;
+                if (ptrCls && [mtype isKindOfClass:ptrCls]) {
+                    btype = 28u;
+                } else if ([mtype isKindOfClass:structCls]) {
+                    btype = 29u;
+                } else if (texRefCls && [mtype isKindOfClass:texRefCls]) {
+                    btype = MTLBindingTypeTexture;
+                    if ([mtype respondsToSelector:@selector(access)]) {
+                        bacc = ((NSUInteger (*)(id, SEL))objc_msgSend)(mtype, @selector(access));
+                    }
+                } else if ([mtype respondsToSelector:@selector(dataType)] &&
+                           ((NSUInteger (*)(id, SEL))objc_msgSend)(mtype, @selector(dataType)) == MTLDataTypeSampler) {
+                    btype = MTLBindingTypeSampler;
+                    bindTypeDesc = nil;
+                }
+                id binding = [[bindCls alloc] initWithName:pname ?: @""
+                                                      type:btype
+                                                    access:bacc
+                                                     index:0
+                                                    active:NO
+                                               arrayLength:0
+                                           typeDescription:bindTypeDesc];
                 if (binding) [arr addObject:binding];
             }
             *outArgs = arr;

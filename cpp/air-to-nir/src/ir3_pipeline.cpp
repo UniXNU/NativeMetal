@@ -6020,7 +6020,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
-            for (int iter = 0; iter < 4; ++iter) {
+            for (int iter = 0; iter < 8; ++iter) {
                 mark_loop_cache_update_ifs_dont_flatten(nir);
                 bool progress = false;
                 progress |= nir_opt_copy_prop(nir);
