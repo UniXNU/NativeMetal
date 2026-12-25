@@ -689,13 +689,15 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
 }
 
-// Rewrite write-only compute 8-bit / sub-2B-aligned SSBO stores to native 64-bit global stores
-// (`stg.u8`) using `__nm_buf_va_table` (bindless slot 31). Without this, `lower_ssbo_sub16_and_unaligned`
-// lowers every `uchar` pixel store into TWO 32-bit `ssbo_atomic` RMWs (`iand` + `ior`), causing
-// severe 4-way atomic contention across adjacent pixels on Sobel/Canny/Feature/Face kernels.
-// Only applies to pure write-only constant compute slots (< 31, never read or atomically accessed
-// via SSBO in the same shader) and runs AFTER `promote_readonly_ssbo_can_reorder()` so read-only
-// input SSBOs keep Texture L1 `isam` promotion.
+// Rewrite compute 8-bit / sub-2B-aligned SSBO slots to native 64-bit global loads/stores
+// (`ldg.u8` / `stg.u8`) using `__nm_buf_va_table` (bindless slot 31). Without this,
+// `lower_ssbo_sub16_and_unaligned` lowers every `uchar` pixel store into TWO 32-bit `ssbo_atomic`
+// RMWs (`iand` + `ior`), causing severe 4-way atomic contention across adjacent pixels on Sobel,
+// Canny, Histogram Equalization, Stereo Matching, Feature Matching, and Face Detection kernels.
+// Rewrites ALL load_ssbo + store_ssbo on any constant compute slot (< 31, zero ssbo_atomic, zero
+// device memory barriers) that has a sub-16-bit or align-1 store_ssbo, preserving full RAW/WAR
+// coherence on in-place RW buffers (e.g. histogram_equalize, stereo_compute_color) while keeping
+// read-only input slots untouched for Texture L1 `isam` promotion.
 void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
                                           LoweredReflectionMeta &meta,
                                           bool bindless) {
@@ -721,7 +723,7 @@ void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
     };
 
     uint32_t disallowed_mask = 0u;
-    bool has_candidate = false;
+    uint32_t sub16_store_mask = 0u;
     nir_foreach_function_impl (impl, nir) {
         nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -735,27 +737,34 @@ void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
                         }
                         break;
                     }
-                    case nir_intrinsic_load_ssbo:
-                    case nir_intrinsic_load_ssbo_ir3:
                     case nir_intrinsic_ssbo_atomic:
-                    case nir_intrinsic_ssbo_atomic_swap: {
+                    case nir_intrinsic_ssbo_atomic_swap:
+                    case nir_intrinsic_load_ssbo_ir3: {
                         uint32_t slot = 0u;
                         if (extract_cs_slot(intr->src[0].ssa, slot)) {
                             disallowed_mask |= (1u << slot);
                         } else {
-                            return; // Dynamic SSBO read/atomic could alias any slot.
+                            return; // Dynamic SSBO atomic could alias any slot.
+                        }
+                        break;
+                    }
+                    case nir_intrinsic_load_ssbo: {
+                        uint32_t slot = 0u;
+                        if (!extract_cs_slot(intr->src[0].ssa, slot)) {
+                            return; // Dynamic SSBO load could alias rewritten slot.
                         }
                         break;
                     }
                     case nir_intrinsic_store_ssbo: {
+                        uint32_t slot = 0u;
+                        if (!extract_cs_slot(intr->src[1].ssa, slot)) {
+                            return; // Dynamic SSBO store could alias rewritten slot.
+                        }
                         const uint32_t bs = intr->src[0].ssa->bit_size;
                         const uint32_t bytes = intr->num_components * (bs / 8u);
                         const uint32_t al = nir_intrinsic_align(intr);
                         if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
-                            uint32_t slot = 0u;
-                            if (extract_cs_slot(intr->src[1].ssa, slot)) {
-                                has_candidate = true;
-                            }
+                            sub16_store_mask |= (1u << slot);
                         }
                         break;
                     }
@@ -765,7 +774,27 @@ void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
             }
         }
     }
-    if (!has_candidate) return;
+    const uint32_t rewrite_mask = sub16_store_mask & ~disallowed_mask;
+    if (rewrite_mask == 0u) return;
+
+    auto emit_slot_va = [](nir_builder &b, uint32_t slot, nir_def *byte_off) -> nir_def * {
+        struct _nir_bindless_resource_ir3_indices bidx{};
+        bidx.desc_set = 0u;
+        nir_def *tbl = _nir_build_bindless_resource_ir3(
+            &b, 32, nir_imm_int(&b, 31), bidx);
+        nir_def *off_ubo = nir_imm_int(&b, static_cast<int>(slot * 8u));
+        struct _nir_load_ubo_indices uidx{};
+        uidx.align_mul = 8u;
+        uidx.align_offset = 0u;
+        uidx.range_base = 0u;
+        uidx.range = 256u;
+        nir_def *pair = _nir_build_load_ubo(&b, 2, 32, tbl, off_ubo, uidx);
+        nir_def *base_va = nir_pack_64_2x32(&b, pair);
+        nir_def *off64 = (byte_off->bit_size == 64u)
+                             ? byte_off
+                             : nir_u2u64(&b, byte_off);
+        return nir_iadd(&b, base_va, off64);
+    };
 
     bool rewrote_any = false;
     nir_foreach_function_impl (impl, nir) {
@@ -775,45 +804,42 @@ void lower_sub16_cs_ssbo_stores_to_global(nir_shader *nir,
             nir_foreach_instr_safe (instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                if (intr->intrinsic != nir_intrinsic_store_ssbo) continue;
-                const uint32_t bs = intr->src[0].ssa->bit_size;
-                const uint32_t bytes = intr->num_components * (bs / 8u);
-                const uint32_t al = nir_intrinsic_align(intr);
-                if (!(bs < 16u || (bytes & 1u) != 0u || al < 2u)) continue;
+                if (intr->intrinsic == nir_intrinsic_store_ssbo) {
+                    uint32_t slot = 0u;
+                    if (!extract_cs_slot(intr->src[1].ssa, slot)) continue;
+                    if ((rewrite_mask & (1u << slot)) == 0u) continue;
 
-                uint32_t slot = 0u;
-                if (!extract_cs_slot(intr->src[1].ssa, slot)) continue;
-                if ((disallowed_mask & (1u << slot)) != 0u) continue;
+                    b.cursor = nir_before_instr(&intr->instr);
+                    nir_def *addr = emit_slot_va(b, slot, intr->src[2].ssa);
+                    struct _nir_store_global_indices gidx{};
+                    gidx.write_mask = nir_intrinsic_write_mask(intr);
+                    gidx.align_mul = std::max(1u, nir_intrinsic_align(intr));
+                    gidx.align_offset = 0u;
+                    gidx.access = nir_intrinsic_access(intr);
+                    _nir_build_store_global(&b, intr->src[0].ssa, addr, gidx);
+                    nir_instr_remove(&intr->instr);
+                    impl_changed = true;
+                    rewrote_any = true;
+                } else if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+                    uint32_t slot = 0u;
+                    if (!extract_cs_slot(intr->src[0].ssa, slot)) continue;
+                    if ((rewrite_mask & (1u << slot)) == 0u) continue;
 
-                b.cursor = nir_before_instr(&intr->instr);
-                struct _nir_bindless_resource_ir3_indices bidx{};
-                bidx.desc_set = 0u;
-                nir_def *tbl = _nir_build_bindless_resource_ir3(
-                    &b, 32, nir_imm_int(&b, 31), bidx);
-                nir_def *off_ubo = nir_imm_int(&b, static_cast<int>(slot * 8u));
-                struct _nir_load_ubo_indices uidx{};
-                uidx.align_mul = 8u;
-                uidx.align_offset = 0u;
-                uidx.range_base = 0u;
-                uidx.range = 256u;
-                nir_def *pair = _nir_build_load_ubo(&b, 2, 32, tbl, off_ubo, uidx);
-                nir_def *base_va = nir_pack_64_2x32(&b, pair);
-
-                nir_def *byte_off = intr->src[2].ssa;
-                nir_def *off64 = (byte_off->bit_size == 64u)
-                                     ? byte_off
-                                     : nir_u2u64(&b, byte_off);
-                nir_def *addr = nir_iadd(&b, base_va, off64);
-
-                struct _nir_store_global_indices gidx{};
-                gidx.write_mask = nir_intrinsic_write_mask(intr);
-                gidx.align_mul = std::max(1u, al);
-                gidx.align_offset = 0u;
-                gidx.access = nir_intrinsic_access(intr);
-                _nir_build_store_global(&b, intr->src[0].ssa, addr, gidx);
-                nir_instr_remove(&intr->instr);
-                impl_changed = true;
-                rewrote_any = true;
+                    b.cursor = nir_before_instr(&intr->instr);
+                    nir_def *addr = emit_slot_va(b, slot, intr->src[1].ssa);
+                    struct _nir_load_global_indices gidx{};
+                    gidx.align_mul = std::max(1u, nir_intrinsic_align(intr));
+                    gidx.align_offset = 0u;
+                    gidx.access = static_cast<enum gl_access_qualifier>(
+                        static_cast<unsigned>(nir_intrinsic_access(intr)) &
+                        ~(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+                    nir_def *val = _nir_build_load_global(
+                        &b, intr->def.num_components, intr->def.bit_size, addr, gidx);
+                    nir_def_rewrite_uses(&intr->def, val);
+                    nir_instr_remove(&intr->instr);
+                    impl_changed = true;
+                    rewrote_any = true;
+                }
             }
         }
         if (impl_changed) {
