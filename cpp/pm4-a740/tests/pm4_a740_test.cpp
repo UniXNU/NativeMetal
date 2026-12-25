@@ -18113,6 +18113,90 @@ int main(int argc, char **argv) {
         std::printf("PASS: nm_a740_pack_buffer_descriptor 573MB clamp (no HEIGHT bitfield wrap)\n");
     }
 
+    // Regression test: Sub-16x16 depth surfaces must not allocate LRZ slots or emit LRZ_CLEAR
+    // in either GMEM or SYSMEM mode, while 16x16 depth surfaces still use LRZ normally.
+    {
+        const uint64_t as_gen = 997;
+        const uint32_t dims[][2] = {{16u, 16u}, {8u, 8u}, {16u, 8u}, {8u, 16u}};
+        for (uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+            NmPm4LrzTracker lrz{};
+            lrz.slot_bytes = 512u * 1024u;
+            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                lrz.slots[si].lrz_buf_va =
+                    0x00000001B8000000ULL + static_cast<uint64_t>(si) * 512ULL * 1024ULL;
+            }
+            for (uint32_t di = 0u; di < 4u; ++di) {
+                const uint32_t lw = dims[di][0];
+                const uint32_t lh = dims[di][1];
+                NmA740Tiled63Layout d_t63{};
+                assert(nm_a740_compute_tiled63_layout(
+                           lw, lh, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
+                const uint64_t d_va = 0x00000001A6000000ULL + static_cast<uint64_t>(di) * 0x10000ULL;
+                std::vector<NmResourceDescriptor> ress = {
+                    make_res(100 + di, NM_RES_TEXTURE_2D, d_va, d_t63.total_bo_bytes, as_gen,
+                             NM_FMT_DEPTH32_FLOAT, lw, lh, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+                };
+                NmRenderPassBeginPayload rp{};
+                rp.render_mode = mode;
+                rp.render_width = lw;
+                rp.render_height = lh;
+                rp.sample_count = 1u;
+                rp.has_depth_stencil = 1u;
+                rp.depth_stencil.va = d_va;
+                rp.depth_stencil.size_bytes = d_t63.total_bo_bytes;
+                rp.depth_stencil.width = lw;
+                rp.depth_stencil.height = lh;
+                rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+                rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+                rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+                rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+                rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+                rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+                rp.depth_stencil.clear_value[0] = 0x3F800000u;
+                rp.depth_stencil.sample_count = 1u;
+
+                std::vector<uint8_t> pay(sizeof(rp));
+                std::memcpy(pay.data(), &rp, sizeof(rp));
+
+                NmCommandRecord beg{};
+                beg.opcode = NM_CMD_BEGIN_PASS;
+                beg.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                beg.pass_id = 1u;
+                beg.resource_start = 0u;
+                beg.resource_count = 1u;
+                beg.payload_offset = 0u;
+                beg.payload_bytes = static_cast<uint32_t>(pay.size());
+                beg.inline_args[0] = 1u;
+                beg.inline_args[1] = 1u;
+
+                NmCommandRecord end_rp{};
+                end_rp.opcode = NM_CMD_END_PASS;
+                end_rp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                end_rp.pass_id = 1u;
+                end_rp.inline_args[0] = 1u;
+
+                auto batch = build_batch(
+                    as_gen, {beg, end_rp}, ress, {NmRelocEntry{0, 0, 0, d_va, 3, 0}}, {}, pay);
+                NmPm4EmitConfig cfg{16384, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+                cfg.lrz_tracker = &lrz;
+                NmPm4SegmentedResult out{};
+                assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
+                assert(out.word_count > 0u);
+                nm_pm4_a740_result_free(&out);
+
+                bool found_slot = false;
+                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                    if (lrz.slots[si].valid && lrz.slots[si].depth_va == d_va) {
+                        found_slot = true;
+                        break;
+                    }
+                }
+                assert(found_slot == (lw >= 16u && lh >= 16u));
+            }
+        }
+        std::printf("PASS: sub-16x16 depth surfaces skip LRZ in both GMEM and SYSMEM (16x16 keeps LRZ)\n");
+    }
+
     // Regression test: In-pass SYSMEM NM_CMD_BARRIER (fb_fetch_only=1) routes to slim
     // emit_a740_fb_fetch_barrier (no CCU_INVALIDATE_COLOR, 1 WFI, dirty-gated coalescing).
     {

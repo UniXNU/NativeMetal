@@ -4481,6 +4481,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             gmem_lrz_tile_ok &&
                             limits.lrz_tracker &&
                             limits.lrz_tracker->slot_bytes >= 0x2000u &&
+                            rp.render_width >= 16u &&
+                            rp.render_height >= 16u &&
                             rp.has_depth_stencil &&
                             rp.depth_stencil.va != 0ULL &&
                             rp.depth_stencil.pixel_format != NM_FMT_STENCIL8) {

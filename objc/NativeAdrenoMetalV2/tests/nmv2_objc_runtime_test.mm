@@ -123,6 +123,18 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
                                                     uint32_t *outWordCount);
+extern "C" void nm_v2_host_test_tier2_heap_info(id<MTLDevice> device,
+                                                BOOL *outReady,
+                                                uint64_t *outTexVa,
+                                                uint64_t *outSmpVa,
+                                                const void **outTexCpu,
+                                                const void **outSmpCpu);
+extern "C" void nm_v2_host_test_tier2_set_next_slots(id<MTLDevice> device,
+                                                     uint32_t newTexNext,
+                                                     uint32_t newSmpNext,
+                                                     uint32_t *outPrevTexNext,
+                                                     uint32_t *outPrevSmpNext);
+extern "C" void nm_v2_host_test_texture_force_pack_fail(id<MTLTexture> tex);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -5892,6 +5904,220 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
+    uint32_t expectedNullTex[16]{};
+    (void)nm_a740_pack_null_texture_descriptor(expectedNullTex);
+    uint32_t expectedNullSmp[16]{};
+    const NmA740SamplerDescParams nullSmpParams{};
+    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, expectedNullSmp);
+    auto assertSlot0NullTex = [&](const void *cpuPtr) {
+        assert(cpuPtr != nullptr);
+        assert(memcmp(cpuPtr, expectedNullTex, 64u) == 0);
+    };
+    auto assertSlot0NullSmp = [&](const void *cpuPtr) {
+        assert(cpuPtr != nullptr);
+        assert(memcmp(cpuPtr, expectedNullSmp, 64u) == 0);
+    };
+    auto extractBindlessReg64 = [](const uint32_t *words, uint32_t count,
+                                   uint32_t regLo, uint64_t &outVal) -> BOOL {
+        BOOL sawLo = NO, sawHi = NO;
+        uint32_t lo = 0u, hi = 0u;
+        for (uint32_t i = 0; i < count;) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                assert(i + 1u + cnt <= count);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t r = reg + k;
+                    if (r == regLo) { lo = words[i + 1u + k]; sawLo = YES; }
+                    else if (r == regLo + 1u) { hi = words[i + 1u + k]; sawHi = YES; }
+                }
+                i += 1u + cnt;
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x7FFFu;
+                assert(i + 1u + cnt <= count);
+                i += 1u + cnt;
+            } else {
+                assert(false && "unexpected PM4 packet type");
+            }
+        }
+        if (sawLo && sawHi) {
+            outVal = (uint64_t)lo | ((uint64_t)hi << 32u);
+            return YES;
+        }
+        return NO;
+    };
+
+    // 1. Fresh device: graphics render pass BEFORE any gpuResourceID call MUST eagerly initialize
+    //    _tier2TexHeap/_tier2SmpHeap (slot 0 zeroed) and bind SP_GFX_BINDLESS_BASE[2] & [3].
+    @autoreleasepool {
+        id<MTLDevice> gfxDev = nm_v2_create_host_test_device();
+        assert(gfxDev != nil);
+        BOOL ready = YES;
+        uint64_t texVa = 0ULL, smpVa = 0ULL;
+        const void *texCpu = nullptr, *smpCpu = nullptr;
+        nm_v2_host_test_tier2_heap_info(gfxDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
+        assert(!ready);
+
+        id<MTLFunction> vs = make_synthetic_ir3_function(gfxDev, @"t2_eager_vs", MTLFunctionTypeVertex);
+        id<MTLFunction> fs = make_synthetic_ir3_function(gfxDev, @"t2_eager_fs", MTLFunctionTypeFragment);
+        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.vertexFunction = vs;
+        rpd.fragmentFunction = fs;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> rpso = [gfxDev newRenderPipelineStateWithDescriptor:rpd error:&err];
+        assert(rpso != nil && err == nil);
+
+        MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:16 height:16 mipmapped:NO];
+        rtDesc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt = [gfxDev newTextureWithDescriptor:rtDesc];
+        id<MTLBuffer> argBuf = [gfxDev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        assert(rt && argBuf);
+        memset(argBuf.contents, 0, 64);
+
+        id<MTLCommandQueue> q = [gfxDev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = rt;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:rpso];
+        [enc setFragmentBuffer:argBuf offset:0 atIndex:0];
+        [enc useResource:argBuf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        nm_v2_host_test_tier2_heap_info(gfxDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
+        assert(ready && texVa != 0ULL && smpVa != 0ULL);
+        assert((texVa & 0x3FULL) == 0ULL && (smpVa & 0x3FULL) == 0ULL);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
+
+        std::vector<uint32_t> pm4(16384u, 0u);
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(gfxDev, pm4.data(), (uint32_t)pm4.size(), &wc));
+        const auto expGfx2 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            2, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = texVa});
+        const auto expGfx3 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            3, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = smpVa});
+        uint64_t gotGfx2 = 0ULL, gotGfx3 = 0ULL;
+        assert(extractBindlessReg64(pm4.data(), wc, expGfx2.reg, gotGfx2));
+        assert(extractBindlessReg64(pm4.data(), wc, expGfx3.reg, gotGfx3));
+        assert(gotGfx2 == expGfx2.value);
+        assert(gotGfx3 == expGfx3.value);
+
+        // 2. Normal allocations start at slot 1 (slot 0 stays permanently reserved & zeroed).
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:8 height:8 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> goodTex = [gfxDev newTextureWithDescriptor:td];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        id<MTLSamplerState> goodSmp = [gfxDev newSamplerStateWithDescriptor:sd];
+        assert(goodTex && goodSmp);
+        assert(goodTex.gpuResourceID._impl == 1ULL);
+        assert(goodSmp.gpuResourceID._impl == 1ULL);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
+
+        // 3. Failed texture descriptor pack (real BO with _res.token_id != 0, forced invalid swizzle
+        //    so _packA740Descriptor: returns NO) MUST return 0, never _res.token_id or _globalTraceObjectID.
+        id<MTLTexture> packFailTex = [gfxDev newTextureWithDescriptor:td];
+        assert(packFailTex != nil);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(packFailTex, sel_registerName("allocationID")) != 0ULL);
+        nm_v2_host_test_texture_force_pack_fail(packFailTex);
+        uint32_t packDw[16]{};
+        assert(!nm_v2_host_test_texture_pack_a740_desc(packFailTex, packDw));
+        assert(packFailTex.gpuResourceID._impl == 0ULL);
+
+        // 4. Exhausted Tier-2 texture & sampler pools MUST return 0 (safe zeroed slot 0),
+        //    never _res.token_id (allocationID != 0) or _globalTraceObjectID; MTLArgumentEncoder encodes 0ULL.
+        uint32_t prevTexNext = 0u, prevSmpNext = 0u;
+        nm_v2_host_test_tier2_set_next_slots(gfxDev, 65536u, 4096u, &prevTexNext, &prevSmpNext);
+        id<MTLTexture> oobTex = [gfxDev newTextureWithDescriptor:td];
+        id<MTLSamplerState> oobSmp = [gfxDev newSamplerStateWithDescriptor:sd];
+        assert(oobTex && oobSmp);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(oobTex, sel_registerName("allocationID")) != 0ULL);
+        assert(nm_v2_host_test_texture_pack_a740_desc(oobTex, packDw));
+        assert(oobTex.gpuResourceID._impl == 0ULL);
+        assert(oobSmp.gpuResourceID._impl == 0ULL);
+
+        MTLArgumentDescriptor *dTex = [MTLArgumentDescriptor argumentDescriptor];
+        dTex.dataType = MTLDataTypeTexture;
+        dTex.index = 0;
+        MTLArgumentDescriptor *dSmp = [MTLArgumentDescriptor argumentDescriptor];
+        dSmp.dataType = MTLDataTypeSampler;
+        dSmp.index = 1;
+        id<MTLArgumentEncoder> argEnc = [gfxDev newArgumentEncoderWithArguments:@[dTex, dSmp]];
+        assert(argEnc != nil);
+        id<MTLBuffer> encBuf = [gfxDev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
+        memset(encBuf.contents, 0xAA, argEnc.encodedLength);
+        [argEnc setArgumentBuffer:encBuf offset:0];
+        [argEnc setTexture:oobTex atIndex:0];
+        [argEnc setSamplerState:oobSmp atIndex:1];
+        uint64_t encTex = 1ULL, encSmp = 1ULL;
+        memcpy(&encTex, (const uint8_t *)encBuf.contents + 0, 8);
+        memcpy(&encSmp, (const uint8_t *)encBuf.contents + 8, 8);
+        assert(encTex == 0ULL && encSmp == 0ULL);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
+        nm_v2_host_test_tier2_set_next_slots(gfxDev, prevTexNext, prevSmpNext, nullptr, nullptr);
+    }
+
+    // 5. Fresh device: compute dispatch BEFORE any gpuResourceID call MUST eagerly initialize
+    //    _tier2TexHeap/_tier2SmpHeap and bind SP_CS_BINDLESS_BASE[2] & [3].
+    @autoreleasepool {
+        id<MTLDevice> csDev = nm_v2_create_host_test_device();
+        assert(csDev != nil);
+        BOOL ready = YES;
+        uint64_t texVa = 0ULL, smpVa = 0ULL;
+        const void *texCpu = nullptr, *smpCpu = nullptr;
+        nm_v2_host_test_tier2_heap_info(csDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
+        assert(!ready);
+
+        id<MTLFunction> csFn = make_synthetic_ir3_function(csDev, @"t2_eager_cs", MTLFunctionTypeKernel);
+        NSError *err = nil;
+        id<MTLComputePipelineState> cpso = [csDev newComputePipelineStateWithFunction:csFn error:&err];
+        assert(cpso != nil && err == nil);
+        id<MTLCommandQueue> q = [csDev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:cpso];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        nm_v2_host_test_tier2_heap_info(csDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
+        assert(ready && texVa != 0ULL && smpVa != 0ULL);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
+
+        std::vector<uint32_t> pm4(16384u, 0u);
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(csDev, pm4.data(), (uint32_t)pm4.size(), &wc));
+        const auto expCs2 = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            2, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = texVa});
+        const auto expCs3 = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            3, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = smpVa});
+        uint64_t gotCs2 = 0ULL, gotCs3 = 0ULL;
+        assert(extractBindlessReg64(pm4.data(), wc, expCs2.reg, gotCs2));
+        assert(extractBindlessReg64(pm4.data(), wc, expCs3.reg, gotCs3));
+        assert(gotCs2 == expCs2.value);
+        assert(gotCs3 == expCs3.value);
+    }
+
+    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 initialized to null descriptor, and failed gpuResourceID returns 0\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5958,6 +6184,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
+        NMV2_RUN_TEST(test_tier2_bindless_always_bound_and_safe_fallback);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
