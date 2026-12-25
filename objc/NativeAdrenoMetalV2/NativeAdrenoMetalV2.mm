@@ -1868,7 +1868,7 @@ struct NMV2DeferredNoCopyDealloc {
 static constexpr uint64_t kNMV2SmallBufSlabBytes = 256ULL * 1024ULL;
 static constexpr uint64_t kNMV2SmallBufAlign = 256ULL;
 static constexpr uint64_t kNMV2SmallBufMaxAllocBytes = 64ULL * 1024ULL;
-static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 32u; // Max 8 MiB idle small-buffer slabs (R12)
+static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 64u; // Max 16 MiB idle small-buffer slabs (R12, 16 GB tier)
 
 @interface NMV2SmallBufferSlab : NSObject {
 @public
@@ -1970,10 +1970,9 @@ static constexpr uint64_t kNMV2OwnedPoolMinBytes = 16ULL * 1024ULL;
 static constexpr uint64_t kNMV2OwnedPoolTexMinBytes = 4ULL * 1024ULL;
 static constexpr uint64_t kNMV2OwnedPoolBufBucketAlign = 64ULL * 1024ULL;
 static constexpr uint64_t kNMV2OwnedPoolMaxSingleBytes = 16ULL * 1024ULL * 1024ULL;
-[[maybe_unused]] static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t kNMV2OwnedPoolMaxCount = 512u;
 static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
-static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 3000ULL * 1000ULL * 1000ULL;
 static inline BOOL nm_v2_is_window_server_proc(void) {
     static BOOL sIsWs = NO;
     static dispatch_once_t sOnce;
@@ -2067,8 +2066,8 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "WindowServer") != 0) return;
 
-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
+    // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0, upstream PR #111) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+    if (!nm_v2_bootarg_set("ca-triple-buffer=0")) {
         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
         unsigned index = ~0u;
@@ -2186,18 +2185,20 @@ static inline BOOL nm_v2_is_large_uma_macos(void) {
 #endif
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
-    return 64ULL * 1024ULL * 1024ULL;
+    if (nm_v2_is_window_server_proc()) return 64ULL * 1024ULL * 1024ULL;
+    return nm_v2_is_large_uma_macos() ? (128ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
 }
-// Dedicated bounded owned TEXTURE_2D BO reuse pool (PR #79 + tuned for 16 GiB / 3392x2400 panels:
-// full-screen BGRA8 is 31.05 MiB and RGBA16Float blur/backdrop intermediate is 62.11 MiB; raise
-// WindowServer caps to 72 MiB single / 192 MiB total on >=16 GiB macOS so window drag/resize stays
-// hot in-pool without per-frame BoAlloc/BoMap/SMMU churn while still draining cleanly at idle).
+// Dedicated bounded owned TEXTURE_2D BO reuse pool (PR #79 + aligned with upstream sheng 192 MiB/8s
+// and scaled 1.31x for 16 GiB / 3392x2400 panels: full-screen BGRA8 is 31.05 MiB and RGBA16Float
+// blur/backdrop intermediate is 62.11 MiB; raise WindowServer caps to 72 MiB single / 256 MiB total
+// / 160 entries / 8s idle TTL on >=12 GiB usable macOS so window drag/resize stays hot in-pool
+// without per-frame BoAlloc/BoMap/SMMU churn, while keeping client apps at 64 MiB / 2s).
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
-        if (nm_v2_is_large_uma_macos()) return 192ULL * 1024ULL * 1024ULL;
+        if (nm_v2_is_large_uma_macos()) return 256ULL * 1024ULL * 1024ULL;
 #if TARGET_OS_OSX
-        return 96ULL * 1024ULL * 1024ULL;
+        return 128ULL * 1024ULL * 1024ULL;
 #endif
     }
     return 64ULL * 1024ULL * 1024ULL;
@@ -2214,8 +2215,16 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (single < maxPool) ? single : maxPool;
 }
-static constexpr size_t kNMV2OwnedTexPoolMaxCount = 128u;
-static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+static constexpr size_t kNMV2OwnedTexPoolMaxCount = 160u;
+static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
+    if (nm_v2_is_window_server_proc()) {
+        return nm_v2_is_large_uma_macos()
+            ? (8000ULL * 1000ULL * 1000ULL)
+            : (4000ULL * 1000ULL * 1000ULL);
+    }
+    return 2000ULL * 1000ULL * 1000ULL;
+}
+#define kNMV2OwnedTexPoolIdleTtlNs nm_v2_owned_tex_pool_idle_ttl_ns()
 static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
 struct NMV2PooledOwnedBo {
@@ -2831,22 +2840,25 @@ struct NMV2AirInFlightCompile {
 // matching Mesa Turnip's immutable shared `ir3_compiler` model so concurrent threads compile in parallel.
 #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
 
-static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 16ULL * 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
 static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
 static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesWs = 16ULL * 1024ULL * 1024ULL;
-static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 32ULL * 1024ULL * 1024ULL;
-static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 16ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 2000ULL * 1000ULL * 1000ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytesWs = 512ULL * 1024ULL;
 static constexpr uint64_t kNMV2DataArenaChunkBytesClient = 4ULL * 1024ULL * 1024ULL;
 // MTLBufferLayoutStrideDynamic / MTLAttributeStrideStatic (NSUIntegerMax); spelled out so older SDKs build.
 static constexpr NSUInteger kNMV2BufferLayoutStrideDynamic = ~(NSUInteger)0;
 // A6XX/A7XX VFD_VERTEX_BUFFER[i].STRIDE is 12 bits.
 static constexpr NSUInteger kNMV2MaxVertexStride = 4095u;
-static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 2048ULL * 1024ULL;
 static constexpr uint64_t kNMV2DescArenaChunkBytesClient = 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_transient_pool_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? kNMV2TransientPoolMaxTotalBytesWs : kNMV2TransientPoolMaxTotalBytesClient;
+    if (nm_v2_is_window_server_proc()) {
+        return nm_v2_is_large_uma_macos() ? (64ULL * 1024ULL * 1024ULL) : kNMV2TransientPoolMaxTotalBytesWs;
+    }
+    return nm_v2_is_large_uma_macos() ? (64ULL * 1024ULL * 1024ULL) : kNMV2TransientPoolMaxTotalBytesClient;
 }
 static inline uint64_t nm_v2_data_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DataArenaChunkBytesWs : kNMV2DataArenaChunkBytesClient;
@@ -2855,7 +2867,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 128u : 32u;
+    return nm_v2_is_window_server_proc() ? 384u : 64u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -2865,22 +2877,52 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    // Aligned with upstream sheng v348 (256/128 MiB) and scaled for 3392x2400 panels
+    // (3x rotating fullscreen CAMetalLayer BGRA8 drawables = ~93 MiB; 320/160 MiB on 16 GB UMA
+    // prevents per-frame BO_IMPORT + BO_MAP + SMMU TLBIASID + dc cvac churn).
+    if (nm_v2_is_window_server_proc()) {
+        return nm_v2_is_large_uma_macos() ? (320ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+    }
+    return nm_v2_is_large_uma_macos() ? (160ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
     return nm_v2_is_window_server_proc()
-        ? (1500ULL * 1000ULL * 1000ULL)
-        : (750ULL * 1000ULL * 1000ULL);
+        ? (5000ULL * 1000ULL * 1000ULL)
+        : (1500ULL * 1000ULL * 1000ULL);
+}
+// v437: Grace TTL for cross-process app swapchain IOSurfaces in WindowServer whose process-local
+// CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
+// producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 7-33ms later!
+static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
+    return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
 }
-static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 72ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
     return nm_v2_is_window_server_proc() ? 256u : 128u;
 }
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+}
+static inline uint64_t nm_v2_iosurface_idle_ttl_for_root(NMV2IoSurfaceRoot *r) {
+    const uint64_t fullTtl = nm_v2_iosurface_idle_ttl_ns();
+    if (!r || nm_v2_iosurface_has_external_owner(r->_iosurface)) {
+        return fullTtl;
+    }
+    const uint64_t unownedTtl = nm_v2_iosurface_idle_unowned_ttl_ns();
+    return (unownedTtl < fullTtl) ? unownedTtl : fullTtl;
+}
+static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint64_t nowNs, BOOL checkOwner) {
+    if (!r) return YES;
+    const uint64_t ageNs = (nowNs >= r->_idleSinceNs) ? (nowNs - r->_idleSinceNs) : 0ULL;
+    if (ageNs >= nm_v2_iosurface_idle_ttl_ns()) return YES;
+    if (checkOwner && !nm_v2_iosurface_has_external_owner(r->_iosurface)) {
+        const uint64_t unownedTtl = nm_v2_iosurface_idle_unowned_ttl_ns();
+        if (unownedTtl == 0ULL || ageNs >= unownedTtl) return YES;
+    }
+    return NO;
 }
 
 @implementation NMV2DeviceState
@@ -3653,9 +3695,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     }
     for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
         NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
-        const BOOL expired = (!r ||
-                              (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
-                              !nm_v2_iosurface_has_external_owner(r->_iosurface));
+        const BOOL expired = nm_v2_iosurface_idle_root_expired(r, nowNs, YES);
         if (expired) {
             [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
             if (r) {
@@ -3691,8 +3731,9 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     if (!_ioSurfaceCacheClosing) {
         for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
             if (!r) continue;
-            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - nm_v2_iosurface_idle_ttl_ns())
-                ? (r->_idleSinceNs + nm_v2_iosurface_idle_ttl_ns())
+            const uint64_t rTtl = nm_v2_iosurface_idle_ttl_for_root(r);
+            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - rTtl)
+                ? (r->_idleSinceNs + rTtl)
                 : UINT64_MAX;
             if (d < nextDeadline) nextDeadline = d;
         }
@@ -5594,9 +5635,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
             const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
                                   (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
             if (r->_state == NMV2IoSurfaceRootStateIdle) {
-                const BOOL expired = (nowNs >= r->_idleSinceNs &&
-                                      (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
-                                     (!overlaps && !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                const BOOL expired = nm_v2_iosurface_idle_root_expired(r, nowNs, !overlaps);
                 if (expired) {
                     [_idleIoSurfaceLru removeObjectIdenticalTo:r];
                     if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
@@ -5972,8 +6011,9 @@ nmv2_ios_root_unlocked:
         nm_v2_iosurface_coherency_cacheable(root->_res.coherency_mode) &&
         (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxSingleBytes) &&
         (root->_totalPinBytes <= maxIdleBytes);
+    const BOOL allowUnownedGrace = (nm_v2_iosurface_idle_unowned_ttl_ns() > 0ULL);
     BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_has_external_owner(root->_iosurface) : NO;
-    BOOL surfaceNonVolatile = (cacheCandidate && hasExtOwner)
+    BOOL surfaceNonVolatile = (cacheCandidate && (hasExtOwner || allowUnownedGrace))
         ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
     BOOL didEvictForBudget = NO;
 
@@ -5993,7 +6033,7 @@ nmv2_ios_root_unlocked:
         const uint64_t nowNs = nm_v2_uptime_ns();
         BOOL rejectedOverlap = NO;
         BOOL eligibleForIdle =
-            cacheCandidate && hasExtOwner && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
+            cacheCandidate && (hasExtOwner || allowUnownedGrace) && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
             !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted &&
             (root->_cacheEpoch == _ioSurfaceCacheEpoch);
         if (eligibleForIdle) {
@@ -6017,9 +6057,7 @@ nmv2_ios_root_unlocked:
             // 1. Sweep expired or unowned idle roots first.
             for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
                 NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
-                const BOOL deadOrExpired =
-                    (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
-                     !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                const BOOL deadOrExpired = nm_v2_iosurface_idle_root_expired(r, nowNs, YES);
                 if (deadOrExpired) {
                     [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
                     if (r) {
@@ -6060,7 +6098,8 @@ nmv2_ios_root_unlocked:
                     [_ioSurfaceRootCond unlock];
                     [self _destroyMarkedIoSurfaceRoots:toEvict];
                     hasExtOwner = nm_v2_iosurface_has_external_owner(root->_iosurface);
-                    surfaceNonVolatile = hasExtOwner ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+                    surfaceNonVolatile = (hasExtOwner || allowUnownedGrace)
+                        ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
                     [_ioSurfaceRootCond lock];
                     continue;
                 }
@@ -6084,8 +6123,9 @@ nmv2_ios_root_unlocked:
             if (_idleAndEvictingIoSurfaceBytes > _diagIoSurfacePeakIdleBytes) {
                 _diagIoSurfacePeakIdleBytes = _idleAndEvictingIoSurfaceBytes;
             }
-            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - nm_v2_iosurface_idle_ttl_ns())
-                ? (nowNs + nm_v2_iosurface_idle_ttl_ns())
+            const uint64_t effIdleTtlNs = nm_v2_iosurface_idle_ttl_for_root(root);
+            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - effIdleTtlNs)
+                ? (nowNs + effIdleTtlNs)
                 : UINT64_MAX;
             [_ioSurfaceRootCond unlock];
             if (asyncEvict.count > 0 && _ioSurfaceMaintQueue) {
@@ -6097,7 +6137,7 @@ nmv2_ios_root_unlocked:
             return;
         }
         if (cacheCandidate && !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
-            if (!hasExtOwner) {
+            if (!hasExtOwner && !allowUnownedGrace) {
                 _diagIoSurfaceRejNoExt += 1ULL;
             } else if (!surfaceNonVolatile) {
                 _diagIoSurfaceRejVolatile += 1ULL;
@@ -35799,10 +35839,6 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
 }
-
-static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
-    return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
-}
 #endif
 
 - (id<MTLLibrary>)_nmV2WrapAppleLibrary:(id)mtlLib sourceName:(const char *)srcName error:(NSError **)error {
@@ -39418,7 +39454,7 @@ extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOption
 }
 
 extern "C" NSString *nm_v2_host_test_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
-    return nm_v2_msl_cache_path(cacheKeyArgs, sourceUtf8);
+    return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
 }
 
 extern "C" void nm_v2_host_test_iosurface_idle_stats(id<MTLDevice> device,
