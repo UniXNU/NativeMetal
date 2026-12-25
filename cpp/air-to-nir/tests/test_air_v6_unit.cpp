@@ -5951,7 +5951,7 @@ static bool test_sha256_two_part_parity() {
 }
 
 static bool test_fc_cache_and_v12_cache_key_guards() {
-    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 12u ||
+    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 13u ||
         NM_AIR_MAX_UBO_DIV_SPECS != 8u) {
         std::fprintf(stderr, "[FAIL] unexpected ABI/cache versions: cabi=%u cache=%u max_ubo=%u\n",
                      NM_AIR_CABI_VERSION, NM_AIR_CACHE_FORMAT_VERSION, NM_AIR_MAX_UBO_DIV_SPECS);

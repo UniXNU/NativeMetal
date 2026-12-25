@@ -329,7 +329,7 @@ typedef struct NmAirFuncConstInfo {
     uint32_t type;          /* NmAirFuncConstType */
     uint32_t required;      /* 1 if required */
     uint32_t specialized;   /* 1 if value was supplied */
-    char     name[64];
+    char     name[256];
 } NmAirFuncConstInfo;
 
 typedef struct NmAirUboRange {
