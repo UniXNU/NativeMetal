@@ -11093,6 +11093,13 @@ fn single_draw_load_store_prefers_sysmem(
             {
                 return true;
             }
+            if chip_id == 0x4303_0b00
+                && pass_pixels <= 65_536
+                && draw_count >= 1
+                && draw_count <= 4
+            {
+                return true;
+            }
             if rp.render_width <= 256
                 && rp.render_height <= 128
                 && pass_pixels <= 12_288

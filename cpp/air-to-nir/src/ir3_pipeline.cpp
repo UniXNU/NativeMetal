@@ -5682,7 +5682,7 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
         return e && e[0] != '\0' && e[0] != '0';
     }();
     if (s_disable || s_force_fine || !nir || nir->info.stage != MESA_SHADER_FRAGMENT ||
-        chip_id < 0x43050000u) {
+        (chip_id < 0x43050000u && chip_id != 0x43030b00u)) {
         return false;
     }
 

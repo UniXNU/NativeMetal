@@ -2502,7 +2502,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
         PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
-        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
+        PC_UNKNOWN_9E24(A7XX, .dword = (a750 || a732) ? 0x01585600u : 0x21585600u),
         VFD_DBG_ECO_CNTL(A7XX, .dword = 0x00008000u),
         SP_ISDB_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AE6A(A7XX, .dword = 0u),
