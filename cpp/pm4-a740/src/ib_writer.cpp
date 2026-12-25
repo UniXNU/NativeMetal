@@ -1253,48 +1253,97 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         const uint32_t w0 = static_cast<uint32_t>(ev0.value);
         return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
     };
+    const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
+    const bool a732_inv_uche = (chip_id() == NM_ADRENO732_CHIP_ID);
+    const bool clean_depth = ds_cleared || (a732_inv_uche && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+    const bool dirty_color = (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u;
+    const bool cp_mem_dirty = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
+    const bool clean_uche = a732_inv_uche && has_dirty_uche();
+    const bool inv_depth = clean_depth;
+    const bool inv_color = color_cleared || (a732_inv_uche && dirty_color);
     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
-    if (ds_cleared) {
+    if (clean_depth) {
         st = emit_ev(CCU_CLEAN_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (clean_blit) {
+        st = emit_ev(CCU_RESOLVE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (clean_uche) {
+        st = emit_ev(cp_mem_dirty ? CACHE_FLUSH7 : CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
     static const bool sSplitAllBarriersClr = []() {
         const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750();
+    const bool split_clr_sync = sSplitAllBarriersClr || is_a750() || clean_uche;
     if (split_clr_sync) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
-    if (ds_cleared) {
+    if (inv_depth) {
         st = emit_ev(CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
-    if (color_cleared) {
+    if (inv_color) {
         st = emit_ev(CCU_INVALIDATE_COLOR);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (a732_inv_uche) {
+        // Adreno 732 (Edge/Skia Graphite UBWC 4.0): achieve hardware cache-domain parity with
+        // emit_a740_barrier(true, true, true) while keeping FastClearSync dirty-gating intact
+        // (skipping CACHE_CLEAN when UCHE is clean, skipping CCU_RESOLVE_CLEAN when blit is
+        // clean, and using CACHE_CLEAN unless NM_DIRTY_CP_MEM_WRITE is dirty).
+        st = emit_ev(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (!split_clr_sync) {
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
+    if (a732_inv_uche && cp_mem_dirty) {
+        st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
     ccu_color_multi_mrt_or_layered_ = false;
-    if (ds_cleared) {
+    barrier_color_ccu_flushed_ = true;
+    if (clean_uche) {
+        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+        barrier_uche_flushed_ = true;
+    }
+    if (a732_inv_uche) {
+        dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
+    }
+    if (clean_depth) {
         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
+    }
+    if ((dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) == 0u) {
+        barrier_ccu_flushed_ = true;
+    }
+    if (inv_depth) {
         barrier_depth_ccu_invalidated_ = true;
     }
-    if (color_cleared) {
+    if (inv_color) {
         barrier_color_ccu_invalidated_ = true;
     }
     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
         barrier_ccu_invalidated_ = true;
     }
-    // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
-    // still invalidates stale UCHE lines on the next read barrier.
-    barrier_uche_invalidated_ = false;
+    // On A732, CACHE_INVALIDATE7 just invalidated UCHE and CCHE (matching emit_a740_barrier).
+    // Elsewhere keep barrier_uche_invalidated_ = false so a subsequent TPL1 read still
+    // invalidates stale UCHE lines on the next read barrier.
+    barrier_uche_invalidated_ = a732_inv_uche;
+    if (a732_inv_uche) {
+        barrier_cche_invalidated_ = true;
+    }
     barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
@@ -2396,6 +2445,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
     const bool a750 = is_a750();
+    const bool a732 = (chip_id() == NM_ADRENO732_CHIP_ID);
     static const uint32_t sA750UcheWays = []() -> uint32_t {
         const char *e = getenv("NM_A750_UCHE_CACHE_WAYS");
         if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
@@ -2407,11 +2457,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : (a732 ? 0x00000000u : 0x00040004u)),
         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
         // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
         // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : (a732 ? 0x00040724u : 0x00000724u)),
         A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
         SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
@@ -2429,7 +2479,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
         GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
-        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
+        A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
         A6XX_RB_RBP_CNTL(.dword = 0u),
         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
         RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
@@ -2666,6 +2716,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     hw_3d_init_emitted_ = true;
     ccu_cntl_emitted_ = true;
     return NM_EMIT_OK;
+}
+
+uint32_t IbWriter::sysmem_color_ccu_offset() const {
+    return chip_id() == NM_ADRENO732_CHIP_ID ? NM_A732_SYSMEM_COLOR_CCU_OFFSET : 0x180000u;
 }
 
 NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {

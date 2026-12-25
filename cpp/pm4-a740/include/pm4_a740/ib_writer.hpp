@@ -658,6 +658,7 @@ public:
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
     // (zero CCU_CLEAN_COLOR, zero DDR flush).
     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
+    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
 
     // A740 final-segment end-of-submit sync (pairs with NativeAdrenoRing::emitFramedFence which
     // already executes CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR + BV/BR CACHE_CLEAN + IRQ):

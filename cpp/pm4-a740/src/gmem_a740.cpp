@@ -1528,8 +1528,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+    const uint32_t usable_gmem_bytes = nm_adreno_gmem_color_ccu_offset(chip_id);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1759,8 +1758,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
 
         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
-        const uint32_t gmem_ccu_offset =
-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+        const uint32_t gmem_ccu_offset = nm_adreno_gmem_color_ccu_offset(writer.chip_id());
         const auto ccu_cache = RB_CCU_CACHE_CNTL(
             A7XX,
             .depth_offset_hi = 0,
@@ -3626,7 +3624,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
+        .color_offset = writer.sysmem_color_ccu_offset(),
     );
     const auto buf_sys = RB_BUFFER_CNTL(
         A7XX,

@@ -18,6 +18,9 @@
 extern "C" {
 #endif
 
+#define NM_A732_SYSMEM_COLOR_CCU_OFFSET (UINT32_C(3) * UINT32_C(256) * UINT32_C(1024))
+#define NM_A732_GMEM_COLOR_CCU_OFFSET   (NM_ADRENO732_GMEM_BYTES - UINT32_C(3) * UINT32_C(8192))
+#define NM_A732_GMEM_USABLE_BYTES       NM_A732_GMEM_COLOR_CCU_OFFSET
 #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
 #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
 #define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
@@ -33,6 +36,14 @@ extern "C" {
 #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
 #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
 #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
+static inline uint32_t nm_adreno_gmem_color_ccu_offset(uint32_t chip_id) {
+    switch (chip_id) {
+        case NM_ADRENO732_CHIP_ID: return NM_A732_GMEM_COLOR_CCU_OFFSET;
+        case NM_ADRENO740_CHIP_ID: return NM_A740_GMEM_COLOR_CCU_OFFSET;
+        case NM_ADRENO750_CHIP_ID: return NM_A750_GMEM_COLOR_CCU_OFFSET;
+        default: return NM_A740_GMEM_COLOR_CCU_OFFSET;
+    }
+}
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)
