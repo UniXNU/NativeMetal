@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(18) /* v18: + RW 8-bit CS SSBO ldg.u8/stg.u8 + uniform SSBO isam.v L1 cache */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(19) /* v19: keep RW 8-bit CS SSBO ldg.u8/stg.u8 + restore Mesa 0025 uniform SSBO ldib */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 
