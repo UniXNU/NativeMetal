@@ -1878,6 +1878,85 @@ static void test_airr_stitchable_reflection_and_portrait_cikernels(id<MTLDevice>
     }
     printf("PASS: AIRR stitchable reflection (pointer/struct/array/texture/sampler/void)\n");
 }
+
+static void test_camera_imageblock_alignment_and_float_atomic_pipelines(id<MTLDevice> dev) {
+    NSString *msl = @R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct ImageBlockY { half y; };
+        struct ImageBlockInt { short4 v; };
+
+        // Matches warpFrameWithBlendingWeight (Phase 1 half + Phase 2 half2 slice in 8B-aligned imageblock)
+        // and dotFix (OOB halo writes discarded rather than clobbering border pixels).
+        kernel void cam_ib_reinterpret_and_oob(
+            imageblock<ImageBlockY, imageblock_layout_explicit> ib,
+            texture2d<half, access::write> outY [[texture(0)]],
+            texture2d<half, access::write> outUV [[texture(1)]],
+            ushort2 tid [[thread_position_in_threadgroup]])
+        {
+            ushort2 halo = tid - ushort2(1, 1);
+            ib.data(halo)->y = half(tid.x);
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outY.write(ib.slice(ib.data(ushort2(0, 0))->y), ushort2(0, 0));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x < 2 && tid.y < 2) {
+                *(threadgroup_imageblock half2 *)(ib.data(tid)) = half2(1.0h, 2.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outUV.write(ib.slice(*(threadgroup_imageblock half2 *)(ib.data(ushort2(0, 0))), ushort2(2, 2)), ushort2(0, 0));
+            }
+        }
+
+        // Matches StyleEngine / STF 2d_array imageblock slice + integer signed short4 slice.
+        kernel void cam_ib_array_and_int(
+            imageblock<ImageBlockInt, imageblock_layout_explicit> ib,
+            texture2d_array<short, access::write> outArr [[texture(0)]],
+            ushort2 tid [[thread_position_in_threadgroup]])
+        {
+            ib.data(tid)->v = short4(tid.x, tid.y, -1, 7);
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outArr.write(ib.slice(ib.data(ushort2(0, 0))->v), ushort2(0, 0), 0);
+            }
+        }
+
+        // Matches OpticalFlow / FRC float atomic_fetch_add_explicit -> CAS loop on Adreno 740.
+        kernel void cam_float_atomic_add(
+            device atomic_float *acc [[buffer(0)]],
+            uint gid [[thread_position_in_grid]],
+            ushort sg_idx [[simdgroup_index_in_threadgroup]],
+            ushort lane [[thread_index_in_simdgroup]])
+        {
+            atomic_fetch_add_explicit(&acc[gid & 3u], float(sg_idx + lane), memory_order_relaxed);
+        }
+    )";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    assert(lib != nil && err == nil);
+
+    id<MTLFunction> fnIb = [lib newFunctionWithName:@"cam_ib_reinterpret_and_oob"];
+    assert(fnIb != nil);
+    id<MTLComputePipelineState> psoIb = [dev newComputePipelineStateWithFunction:fnIb error:&err];
+    assert(psoIb != nil && err == nil);
+    // 4x4 imageblock with data_size=2 (half) MUST align per-pixel stride to 8B -> 4*4*8 = 128B (Apple Silicon parity).
+    assert([psoIb imageblockMemoryLengthForDimensions:MTLSizeMake(4, 4, 1)] == 128u);
+
+    id<MTLFunction> fnArr = [lib newFunctionWithName:@"cam_ib_array_and_int"];
+    assert(fnArr != nil);
+    id<MTLComputePipelineState> psoArr = [dev newComputePipelineStateWithFunction:fnArr error:&err];
+    assert(psoArr != nil && err == nil);
+    assert([psoArr imageblockMemoryLengthForDimensions:MTLSizeMake(4, 4, 1)] == 128u);
+
+    id<MTLFunction> fnFatom = [lib newFunctionWithName:@"cam_float_atomic_add"];
+    assert(fnFatom != nil);
+    id<MTLComputePipelineState> psoFatom = [dev newComputePipelineStateWithFunction:fnFatom error:&err];
+    assert(psoFatom != nil && err == nil);
+
+    printf("PASS: test_camera_imageblock_alignment_and_float_atomic_pipelines\n");
+}
 #endif
 
 
@@ -6122,6 +6201,7 @@ int main() {
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
         NMV2_RUN_TEST(test_stitched_long_function_name_and_coreimage_hdr_dag, dev);
         NMV2_RUN_TEST(test_airr_stitchable_reflection_and_portrait_cikernels, dev);
+        NMV2_RUN_TEST(test_camera_imageblock_alignment_and_float_atomic_pipelines, dev);
 #endif
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);

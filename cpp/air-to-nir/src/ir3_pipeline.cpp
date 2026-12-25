@@ -11205,6 +11205,32 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.error_detail = std::move(budget_err);
         return res;
     }
+    // Lower floating-point atomics (fadd/fmin/fmax on SSBO/global/shared/bindless image) via
+    // Mesa's standard IEEE-754 CAS loop (`nir_lower_atomics`), since Adreno A6xx/A7xx IR3 only
+    // provides native integer atomics + cmpxchg.
+    {
+        auto adreno_supports_atomic = [](const nir_instr *instr, const void *) -> bool {
+            if (instr->type != nir_instr_type_intrinsic) return true;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_global_atomic:
+                case nir_intrinsic_shared_atomic:
+                case nir_intrinsic_bindless_image_atomic: {
+                    const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                    return aop != nir_atomic_op_fadd &&
+                           aop != nir_atomic_op_fmin &&
+                           aop != nir_atomic_op_fmax;
+                }
+                default:
+                    return true;
+            }
+        };
+        if (nir_lower_atomics(nir, adreno_supports_atomic)) {
+            nir_opt_copy_prop(nir);
+            nir_opt_dce(nir);
+        }
+    }
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     NmAirReflection ubo_div_refl{};
