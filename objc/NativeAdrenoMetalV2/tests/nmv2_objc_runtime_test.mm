@@ -123,6 +123,16 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
                                                     uint32_t *outWordCount);
+extern "C" void nm_v2_host_test_set_ws_proc_override(int mode);
+extern "C" void nm_v2_host_test_set_ubwc_mode_override(int mode);
+extern "C" BOOL nm_v2_host_test_texture_ws_ubwc_candidate(id<MTLTexture> tex, uint8_t *outPairRetries);
+extern "C" BOOL nm_v2_host_test_texture_gpu_rot_stats(id<MTLTexture> tex,
+                                                      uint8_t *outRotMode,
+                                                      BOOL *outLogicalInit,
+                                                      uint32_t *outInitBlits,
+                                                      uint64_t *outAnchorKernelHandle);
+extern "C" uint32_t nm_v2_host_test_iosurface_idle_ubwc_count(id<MTLDevice> device, uint32_t anchorSurfId);
+extern "C" NmV2Device *nm_v2_host_test_raw_device(id<MTLDevice> device);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -1344,6 +1354,27 @@ static void check_gainmap_bindings(NSArray<id<MTLBinding>> *bindings, const char
     MTLStructType *gm = params.bufferStructType;
     assert(gm != nil && gm.members.count == 3);
     assert(params.bufferPointerType.elementStructType == gm && params.bufferPointerType.dataSize == 96);
+    {
+        SEL isVdbSel = sel_registerName("isVertexDescriptorBuffer");
+        SEL setVdbSel = sel_registerName("setVertexDescriptorBuffer:");
+        SEL structTypeSel = sel_registerName("structType");
+        SEL elemIndirectSel = sel_registerName("elementIsIndirectArgumentBuffer");
+        id paramsObj = (id)params;
+        assert([paramsObj respondsToSelector:isVdbSel]);
+        assert([paramsObj respondsToSelector:setVdbSel]);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(paramsObj, setVdbSel, YES);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(paramsObj, setVdbSel, NO);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(paramsObj, isVdbSel));
+        assert([paramsObj respondsToSelector:structTypeSel]);
+        assert(((MTLStructType *(*)(id, SEL))objc_msgSend)(paramsObj, structTypeSel) == gm);
+        id ptrObj = (id)params.bufferPointerType;
+        assert([ptrObj respondsToSelector:elemIndirectSel]);
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(ptrObj, elemIndirectSel));
+        assert([ptrObj respondsToSelector:structTypeSel]);
+        assert(((MTLStructType *(*)(id, SEL))objc_msgSend)(ptrObj, structTypeSel) == gm);
+    }
     MTLStructMember *curve = [gm memberByName:@"curve"];
     assert(curve != nil && curve.offset == 0 && curve.dataType == MTLDataTypeStruct);
     assert(curve.structType.members.count == 2);
@@ -1714,6 +1745,227 @@ static void test_stitched_long_function_name_and_coreimage_hdr_dag(id<MTLDevice>
 
     printf("PASS: stitched >255-byte CoreImage HDR DAG name (%lu chars) preserved end-to-end through MTLCompiler + air-to-nir IR3\n",
            (unsigned long)longName.length);
+}
+
+static void test_airr_stitchable_reflection_and_portrait_cikernels(id<MTLDevice> dev) {
+    // Part 1: Compile a Metal library with [[stitchable]] functions exercising every AIRR
+    // FlatBuffer reflection node used by CoreImage / CCPortrait CIKernels:
+    //   - 0x1015/0x1016 pointer parameters (binding.type=28, MTLPointerType -> struct/scalar)
+    //   - 0x101c struct + 0x101b members (binding.type=29, recursive members + offsets)
+    //   - 0x1018 fixed-size array member (MTLArrayType arrayLength, stride, elementType)
+    //   - 0x2004 texture2d read/write (binding.type=2, MTLTextureReferenceType access)
+    //   - 0x2012 sampler (binding.type=3, typeDescription==nil)
+    //   - void return type (omitted sigTbl field 0 -> MTLTypeInternal dataType==61)
+    NSString *msl = @R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct PortraitParams {
+            float gain;
+            half2 scale;
+            float2 eyes[4];
+        };
+        struct OutDest {
+            texture2d<half, access::write> tex;
+            float2 coord;
+        };
+        [[stitchable]] half4 ci_stitch_value_and_ptr(
+            constant PortraitParams &params,
+            texture2d<half, access::read> srcTex,
+            sampler samp,
+            float2 uv) {
+            return srcTex.read(uint2(uv)) * half(params.gain + params.eyes[0].x) + half4(params.scale.x);
+        }
+        [[stitchable]] void ci_stitch_void_dest(
+            OutDest dest,
+            constant bool &emulate_sRGB) {
+            dest.tex.write(emulate_sRGB ? half4(1.0h) : half4(0.5h), uint2(dest.coord));
+        }
+    )";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    assert(lib != nil && err == nil);
+
+    SEL selArgs = NSSelectorFromString(@"arguments");
+    SEL selRet = NSSelectorFromString(@"returnType");
+    SEL selType = NSSelectorFromString(@"type");
+    SEL selAcc = NSSelectorFromString(@"access");
+    SEL selTD = NSSelectorFromString(@"dataTypeDescription");
+
+    id<MTLFunction> fn1 = [lib newFunctionWithName:@"ci_stitch_value_and_ptr"];
+    assert(fn1 != nil && fn1.functionType == MTLFunctionTypeVisible);
+    id ret1 = ((id (*)(id, SEL))objc_msgSend)(fn1, selRet);
+    assert(ret1 != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ret1, @selector(dataType)) == MTLDataTypeHalf4);
+    NSArray *args1 = ((id (*)(id, SEL))objc_msgSend)(fn1, selArgs);
+    assert(args1.count == 4u);
+
+    // arg[0]: constant PortraitParams & -> binding.type=28, MTLPointerType -> MTLStructType (3 members, eyes=float2[4])
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[0], selType) == 28u);
+    id ptrTd = ((id (*)(id, SEL))objc_msgSend)(args1[0], selTD);
+    assert(ptrTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(dataType)) == MTLDataTypePointer);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(elementType)) == MTLDataTypeStruct);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(dataSize)) == 40u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(ptrTd, @selector(alignment)) == 8u);
+    id pStruct = ((id (*)(id, SEL))objc_msgSend)(ptrTd, @selector(elementStructType));
+    assert(pStruct != nil);
+    NSArray *pMems = ((id (*)(id, SEL))objc_msgSend)(pStruct, @selector(members));
+    assert(pMems.count == 3u);
+    assert([((id (*)(id, SEL))objc_msgSend)(pMems[0], @selector(name)) isEqualToString:@"gain"]);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(pMems[0], @selector(dataType)) == MTLDataTypeFloat);
+    assert([((id (*)(id, SEL))objc_msgSend)(pMems[2], @selector(name)) isEqualToString:@"eyes"]);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(pMems[2], @selector(dataType)) == MTLDataTypeArray);
+    id eyesArr = ((id (*)(id, SEL))objc_msgSend)(pMems[2], @selector(arrayType));
+    assert(eyesArr != nil);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(arrayLength)) == 4u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(stride)) == 8u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(eyesArr, @selector(elementType)) == MTLDataTypeFloat2);
+
+    // arg[1]: texture2d<half, access::read> -> binding.type=2, MTLTextureReferenceType
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[1], selType) == MTLBindingTypeTexture);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[1], selAcc) == MTLBindingAccessReadOnly);
+    id texTd = ((id (*)(id, SEL))objc_msgSend)(args1[1], selTD);
+    assert(texTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(dataType)) == MTLDataTypeTexture);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(textureType)) == MTLTextureType2D);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(texTd, @selector(textureDataType)) == MTLDataTypeHalf);
+
+    // arg[2]: sampler -> binding.type=3, typeDescription==nil
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[2], selType) == MTLBindingTypeSampler);
+    assert(((id (*)(id, SEL))objc_msgSend)(args1[2], selTD) == nil);
+
+    // arg[3]: float2 -> binding.type=18, MTLDataTypeFloat2
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args1[3], selType) == 18u);
+    id uvTd = ((id (*)(id, SEL))objc_msgSend)(args1[3], selTD);
+    assert(uvTd != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(uvTd, @selector(dataType)) == MTLDataTypeFloat2);
+
+    // Void-returning stitchable function + struct value param + constant bool & pointer param
+    id<MTLFunction> fn2 = [lib newFunctionWithName:@"ci_stitch_void_dest"];
+    assert(fn2 != nil && fn2.functionType == MTLFunctionTypeVisible);
+    id ret2 = ((id (*)(id, SEL))objc_msgSend)(fn2, selRet);
+    assert(ret2 != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(ret2, @selector(dataType)) == 61u);
+    NSArray *args2 = ((id (*)(id, SEL))objc_msgSend)(fn2, selArgs);
+    assert(args2.count == 2u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args2[0], selType) == 29u);
+    id dstStruct = ((id (*)(id, SEL))objc_msgSend)(args2[0], selTD);
+    NSArray *dstMems = ((id (*)(id, SEL))objc_msgSend)(dstStruct, @selector(members));
+    assert(dstMems.count == 2u);
+    id dstTex = ((id (*)(id, SEL))objc_msgSend)(dstMems[0], @selector(textureReferenceType));
+    assert(dstTex != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(dstTex, @selector(access)) == MTLBindingAccessWriteOnly);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(args2[1], selType) == 28u);
+    id boolPtr = ((id (*)(id, SEL))objc_msgSend)(args2[1], selTD);
+    assert(boolPtr != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(boolPtr, @selector(elementType)) == MTLDataTypeBool);
+
+    // Part 2: If macOS host has CCPortrait CoreImageKernels.ci.metallib, instantiate all 66 Portrait
+    // CIKernels directly against NMV2Library (including slm_calc, slm_calc_eyes, blurmap_x_smoothing,
+    // threshold_hard_apply, sparserendering_antialias_y_4chan).
+    NSData *ccMtlb = [NSData dataWithContentsOfFile:@"/System/Library/VideoProcessors/CCPortrait.bundle/Contents/Resources/CoreImageKernels.ci.metallib"];
+    if (ccMtlb.length > 0 && dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY)) {
+        Class cklCls = NSClassFromString(@"CIKernelLibrary");
+        Class cikCls = NSClassFromString(@"CIKernel");
+        Ivar libIvar = cklCls ? class_getInstanceVariable(cklCls, "_library") : nullptr;
+        if (cklCls && cikCls && libIvar) {
+            dispatch_data_t dd = dispatch_data_create(ccMtlb.bytes, ccMtlb.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            NSError *libErr = nil;
+            id<MTLLibrary> nmLib = [dev newLibraryWithData:dd error:&libErr];
+            assert(nmLib != nil && libErr == nil && nmLib.functionNames.count >= 60u);
+            NSError *ciErr = nil;
+            id ciLib = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+                [cklCls alloc], sel_registerName("initWithData:error:"), ccMtlb, &ciErr);
+            assert(ciLib != nil);
+            id origLib = object_getIvar(ciLib, libIvar);
+            object_setIvar(ciLib, libIvar, nmLib);
+            int created = 0;
+            for (NSString *kName in nmLib.functionNames) {
+                NSError *kErr = nil;
+                id k = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
+                    cikCls, sel_registerName("kernelWithFunctionName:fromCIKernelLibrary:options:error:"),
+                    kName, ciLib, nil, &kErr);
+                assert(k != nil && kErr == nil);
+                ++created;
+            }
+            object_setIvar(ciLib, libIvar, origLib);
+            printf("PASS: AIRR stitchable reflection + all %d CCPortrait CoreImage CIKernels created on NMV2Library\n", created);
+            return;
+        }
+    }
+    printf("PASS: AIRR stitchable reflection (pointer/struct/array/texture/sampler/void)\n");
+}
+
+static void test_camera_imageblock_alignment_and_float_atomic_pipelines(id<MTLDevice> dev) {
+    NSString *msl = @R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct ImageBlockY { half y; };
+        struct ImageBlockInt { short4 v; };
+
+        // Matches warpFrameWithBlendingWeight (Phase 1 half + Phase 2 half2 slice in 8B-aligned imageblock)
+        // and dotFix (OOB halo writes discarded rather than clobbering border pixels).
+        kernel void cam_ib_reinterpret_and_oob(
+            imageblock<ImageBlockY, imageblock_layout_explicit> ib,
+            texture2d<half, access::write> outY [[texture(0)]],
+            texture2d<half, access::write> outUV [[texture(1)]],
+            ushort2 tid [[thread_position_in_threadgroup]])
+        {
+            ushort2 halo = tid - ushort2(1, 1);
+            ib.data(halo)->y = half(tid.x);
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outY.write(ib.slice(ib.data(ushort2(0, 0))->y), ushort2(0, 0));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x < 2 && tid.y < 2) {
+                *(threadgroup_imageblock half2 *)(ib.data(tid)) = half2(1.0h, 2.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outUV.write(ib.slice(*(threadgroup_imageblock half2 *)(ib.data(ushort2(0, 0))), ushort2(2, 2)), ushort2(0, 0));
+            }
+        }
+
+        // Matches StyleEngine / STF 2d_array imageblock slice + integer signed short4 slice.
+        kernel void cam_ib_array_and_int(
+            imageblock<ImageBlockInt, imageblock_layout_explicit> ib,
+            texture2d_array<short, access::write> outArr [[texture(0)]],
+            ushort2 tid [[thread_position_in_threadgroup]])
+        {
+            ib.data(tid)->v = short4(tid.x, tid.y, -1, 7);
+            threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+            if (tid.x == 0 && tid.y == 0) {
+                outArr.write(ib.slice(ib.data(ushort2(0, 0))->v), ushort2(0, 0), 0);
+            }
+        }
+
+        // Matches OpticalFlow / FRC float atomic_fetch_add_explicit -> CAS loop on Adreno 740.
+        kernel void cam_float_atomic_add(
+            device atomic_float *acc [[buffer(0)]],
+            uint gid [[thread_position_in_grid]],
+            ushort sg_idx [[simdgroup_index_in_threadgroup]],
+            ushort lane [[thread_index_in_simdgroup]])
+        {
+            atomic_fetch_add_explicit(&acc[gid & 3u], float(sg_idx + lane), memory_order_relaxed);
+        }
+    )";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    assert(lib != nil && err == nil);
+
+    id<MTLFunction> fnIb = [lib newFunctionWithName:@"cam_ib_reinterpret_and_oob"];
+    assert(fnIb != nil);
+    id<MTLComputePipelineState> psoIb = [dev newComputePipelineStateWithFunction:fnIb error:&err];
+    assert(psoIb != nil && err == nil);
+    // 4x4 imageblock with data_size=2 (half) MUST align per-pixel stride to 8B -> 4*4*8 = 128B (Apple Silicon parity).
+    assert([psoIb imageblockMemoryLengthForDimensions:MTLSizeMake(4, 4, 1)] == 128u);
+
+    id<MTLFunction> fnArr = [lib newFunctionWithName:@"cam_ib_array_and_int"];
+    assert(fnArr != nil);
+    id<MTLComputePipelineState> psoArr = [dev newComputePipelineStateWithFunction:fnArr error:&err];
+    assert(psoArr != nil && err == nil);
+    assert([psoArr imageblockMemoryLengthForDimensions:MTLSizeMake(4, 4, 1)] == 128u);
+
+    id<MTLFunction> fnFatom = [lib newFunctionWithName:@"cam_float_atomic_add"];
+    assert(fnFatom != nil);
+    id<MTLComputePipelineState> psoFatom = [dev newComputePipelineStateWithFunction:fnFatom error:&err];
+    assert(psoFatom != nil && err == nil);
+
+    printf("PASS: test_camera_imageblock_alignment_and_float_atomic_pipelines\n");
 }
 #endif
 
@@ -5457,8 +5709,12 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         }
     }
 
-    // 6. Bi-planar '420v' IOSurface with CASurface::metal_texture private YCbCr format (500) + Active RO -> RW.
+    // 6. Bi-planar '420v' IOSurface (#116): reject combined YCbCr requests without CSC (0, 500..505)
+    //    consistently with supportsYCBCRFormats/supportsExtendedYUVFormats == NO, while explicit
+    //    per-plane R8Unorm (plane 0) + RG8Unorm (plane 1) views and Active RO -> RW shadow fallback succeed.
     {
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsYCBCRFormats)) == NO);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsExtendedYUVFormats)) == NO);
         const NSUInteger yw = 256, yh = 128;
         const NSUInteger uvw = yw / 2, uvh = yh / 2;
         NSArray *planes = @[
@@ -5488,25 +5744,54 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         };
         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
         assert(ySurf != nullptr);
-        MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+        const MTLPixelFormat rejectedYcbcrFmts[] = {
+            MTLPixelFormatInvalid,
+            (MTLPixelFormat)500,
+            (MTLPixelFormat)501,
+            (MTLPixelFormat)502,
+            (MTLPixelFormat)503,
+            (MTLPixelFormat)504,
+            (MTLPixelFormat)505,
+        };
+        for (MTLPixelFormat yf : rejectedYcbcrFmts) {
+            MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
+                                                                                             width:yw
+                                                                                            height:yh
+                                                                                         mipmapped:NO];
+            yDesc.usage = MTLTextureUsageShaderRead;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+            yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+        }
+        MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                        width:yw
                                                                                       height:yh
                                                                                    mipmapped:NO];
         yRo.usage = MTLTextureUsageShaderRead;
-        MTLTextureDescriptor *yRw = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+        MTLTextureDescriptor *yRw = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                        width:yw
                                                                                       height:yh
                                                                                    mipmapped:NO];
         yRw.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        MTLTextureDescriptor *uvRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+                                                                                        width:uvw
+                                                                                       height:uvh
+                                                                                    mipmapped:NO];
+        uvRo.usage = MTLTextureUsageShaderRead;
         @autoreleasepool {
             id<MTLTexture> tRo = [dev newTextureWithDescriptor:yRo iosurface:ySurf plane:0];
             assert(tRo != nil);
+            id<MTLTexture> tUv = [dev newTextureWithDescriptor:uvRo iosurface:ySurf plane:1];
+            assert(tUv != nil);
             id<MTLTexture> tRw = [dev newTextureWithDescriptor:yRw iosurface:ySurf plane:0];
             assert(tRw != nil);
             BOOL yShadow = NO, yRoFlag = YES;
             assert(nm_v2_host_test_texture_backing_info(tRw, &yShadow, &yRoFlag, nullptr));
             assert(yShadow && !yRoFlag);
             tRo = nil;
+            tUv = nil;
             tRw = nil;
         }
         CFRelease(ySurf);
@@ -5892,6 +6177,510 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+// Helper to parse PKT4 + CP_CONTEXT_REG_BUNCH writes to REG_A6XX_RB_A2D_BLT_CNTL (0x8c00)
+// with non-zero rotation in an emitted A740 PM4 stream (excluding ROTATE_0 A2D clear fills).
+static std::vector<uint32_t> extract_a2d_blt_cntl_nonzero_rotates(const uint32_t *words, uint32_t count) {
+    std::vector<uint32_t> rots;
+    auto checkReg = [&](uint32_t reg, uint32_t val) {
+        if (reg == REG_A6XX_RB_A2D_BLT_CNTL) {
+            const uint32_t rot = (val & A6XX_RB_A2D_BLT_CNTL_ROTATE__MASK) >> A6XX_RB_A2D_BLT_CNTL_ROTATE__SHIFT;
+            if (rot != (uint32_t)ROTATE_0) {
+                rots.push_back(rot);
+            }
+        }
+    };
+    uint32_t i = 0;
+    while (i < count) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            const uint32_t cnt = hdr & 0x7Fu;
+            assert(i + 1u + cnt <= count);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                checkReg(reg + k, words[i + 1u + k]);
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            assert(i + 1u + cnt <= count);
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                assert((cnt & 1u) == 0u);
+                for (uint32_t k = 0; k < cnt; k += 2u) {
+                    checkReg(words[i + 1u + k], words[i + 2u + k]);
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            assert(false && "Unexpected PM4 packet type");
+        }
+    }
+    return rots;
+}
+
+static IOSurfaceRef create_test_swapchain_iosurface(size_t w, size_t h) {
+    const size_t bpr = ((w * 4u) + 63u) & ~63u;
+    const size_t allocSize = bpr * h;
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(w),
+        (__bridge NSString *)kIOSurfaceHeight: @(h),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u), // 'BGRA'
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    return surf;
+}
+
+static void run_single_pass(id<MTLCommandQueue> q, id<MTLTexture> rt, MTLLoadAction loadAction) {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    assert(cb != nil);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt;
+    rpd.colorAttachments[0].loadAction = loadAction;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, 0.6, 1.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    assert(enc != nil);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+}
+
+static void test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion(id<MTLDevice> dev) {
+    NmV2Device *rawDev = nm_v2_host_test_raw_device(dev);
+    assert(rawDev != nullptr);
+
+    // Enable simulated compositor + DPU UBWC scanout mode 2 with RAII restore.
+    struct RestoreGuard {
+        NmV2Device *d;
+        ~RestoreGuard() {
+            nm_v2_host_test_ubwc_inject_no_resources(d, 0);
+            nm_v2_host_test_ubwc_set_ubw0_unsupported(d, 0);
+            nm_v2_host_test_set_dpu_ubwc_mode(d, 0);
+            nm_v2_host_test_set_ubwc_mode_override(-1);
+            nm_v2_host_test_set_ws_proc_override(-1);
+        }
+    } guard{rawDev};
+
+    nm_v2_host_test_set_ws_proc_override(1);
+    nm_v2_host_test_set_ubwc_mode_override(2);
+    assert(nm_v2_host_test_set_dpu_ubwc_mode(rawDev, 2) == NM_V2_OK);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    // 640x1024 'BGRA' (>= 512x512, >= 1 MiB, !nativeSize): exact deferred WS-UBWC path of 1206x2622.
+    IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
+    const uint32_t surfId = IOSurfaceGetID(surf);
+    assert(surfId != 0u);
+
+    MTLTextureDescriptor *portraitDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:640
+                                                          height:1024
+                                                       mipmapped:NO];
+    portraitDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    portraitDesc.storageMode = MTLStorageModeShared;
+
+    MTLTextureDescriptor *landscapeDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:1024
+                                                          height:640
+                                                       mipmapped:NO];
+    landscapeDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    landscapeDesc.storageMode = MTLStorageModeShared;
+
+    // 1. Portrait promote -> release to _idleIoSurfaceLru (simulating pre-rotation idle companion).
+    @autoreleasepool {
+        id<MTLTexture> pTex = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex != nil);
+        assert(nm_v2_host_test_texture_layout(pTex) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex, nullptr));
+
+        run_single_pass(q, pTex, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex) == NM_LAYOUT_UBWC_4);
+
+        CFTypeRef tag = IOSurfaceCopyValue(surf, CFSTR("Opd2404UbwcSurfId"));
+        assert(tag != nullptr);
+        CFRelease(tag);
+
+        uint32_t paired = 0, unpairs = 0;
+        uint64_t lastHandle = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, &unpairs, &lastHandle) == NM_V2_OK);
+        assert(paired == 1u);
+    }
+    // Companion root must now sit idle in _idleIoSurfaceLru.
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 1u);
+
+    // 2. Rotate to Landscape (p0RotMode == 1, p0GpuRotEligible == YES):
+    //    MUST synchronously evict _idleIoSurfaceLru companion, strip tags, AND emit "UBW0" on anchor BO handle!
+    uint32_t unpairsBefore = 0;
+    assert(nm_v2_host_test_ubwc_mock_stats(rawDev, nullptr, &unpairsBefore, nullptr) == NM_V2_OK);
+    @autoreleasepool {
+        id<MTLTexture> lTex = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lTex != nil);
+
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        uint64_t anchorHandle = 0;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(lTex, &rotMode, &logInit, &initBlits, &anchorHandle));
+        assert(rotMode == 1u);
+        assert(logInit == NO);
+        assert(initBlits == 0u);
+        assert(anchorHandle != 0ULL);
+
+        // Idle companion evicted synchronously; userspace tags stripped; kernel paired count == 0; UBW0 on anchor!
+        assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 0u);
+        assert(IOSurfaceCopyValue(surf, CFSTR("Opd2404UbwcSurfId")) == nullptr);
+        assert(IOSurfaceCopyValue(surf, CFSTR("Opd2404Ubwc4")) == nullptr);
+
+        uint32_t paired = 99, unpairs = 0;
+        uint64_t lastHandle = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, &unpairs, &lastHandle) == NM_V2_OK);
+        assert(paired == 0u);
+        assert(unpairs == unpairsBefore + 1u);
+        assert(lastHandle == anchorHandle);
+
+        run_single_pass(q, lTex, MTLLoadActionClear);
+    }
+
+    // 3. Return to Portrait immediately (< 5s TTL): MUST re-promote to UBWC4 cleanly!
+    @autoreleasepool {
+        id<MTLTexture> pTex2 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex2 != nil);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex2, nullptr));
+        run_single_pass(q, pTex2, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex2) == NM_LAYOUT_UBWC_4);
+        uint32_t paired = 0;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, nullptr, nullptr) == NM_V2_OK);
+        assert(paired == 1u);
+
+        // 4. Rotate while pTex2 (active companion!) is STILL alive in an autorelease pool:
+        //    "UBW0" must immediately clear kernel gUbwcEntries[], and when pTex2 subsequently
+        //    releases it MUST skip _idleIoSurfaceLru (marked _ubwcUnpaired) instead of lingering!
+        id<MTLTexture> lTex2 = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lTex2 != nil);
+        uint32_t pairedWhileActive = 99;
+        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &pairedWhileActive, nullptr, nullptr) == NM_V2_OK);
+        assert(pairedWhileActive == 0u);
+        pTex2 = nil; // Release old portrait wrapper -> must NOT enter _idleIoSurfaceLru!
+        assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 0u);
+        lTex2 = nil;
+    }
+
+    // 5. Transient NM_V2_ERR_NO_RESOURCES recovery without permanently clearing _wsUbwcCandidate:
+    //    Inject 3 consecutive NO_RESOURCES:
+    //      - Frame 1: initial pair fails (#1), immediate unpair+retry fails (#2) -> stays candidate, retries=1.
+    //      - Frame 2: initial pair fails (#3), immediate unpair+retry SUCCEEDS -> promoted to UBWC_4!
+    @autoreleasepool {
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 3) == NM_V2_OK);
+        id<MTLTexture> pTex3 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex3 != nil);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, nullptr));
+
+        run_single_pass(q, pTex3, MTLLoadActionClear);
+        uint8_t pairRetries = 0;
+        assert(nm_v2_host_test_texture_layout(pTex3) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, &pairRetries) == YES);
+        assert(pairRetries == 1u);
+
+        run_single_pass(q, pTex3, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_layout(pTex3) == NM_LAYOUT_UBWC_4);
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex3, &pairRetries) == NO);
+        assert(pairRetries == 0u);
+    }
+
+    // 6. Bounded retry budget: persistent NO_RESOURCES stops retrying after 8 frames.
+    @autoreleasepool {
+        id<MTLTexture> lUnpair = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lUnpair != nil);
+        lUnpair = nil;
+
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 32) == NM_V2_OK);
+        id<MTLTexture> pTex4 = [dev newTextureWithDescriptor:portraitDesc iosurface:surf plane:0];
+        assert(pTex4 != nil);
+        for (uint8_t f = 1u; f <= 7u; ++f) {
+            run_single_pass(q, pTex4, MTLLoadActionClear);
+            uint8_t retries = 0;
+            assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex4, &retries) == YES);
+            assert(retries == f);
+        }
+        run_single_pass(q, pTex4, MTLLoadActionClear);
+        uint8_t retries = 0;
+        assert(nm_v2_host_test_texture_ws_ubwc_candidate(pTex4, &retries) == NO);
+        assert(retries == 8u);
+        assert(nm_v2_host_test_ubwc_inject_no_resources(rawDev, 0) == NM_V2_OK);
+    }
+
+    // 7. Older kernel returning kIOReturnUnsupported on "UBW0" must be non-fatal and silent.
+    @autoreleasepool {
+        assert(nm_v2_host_test_ubwc_set_ubw0_unsupported(rawDev, 1) == NM_V2_OK);
+        id<MTLTexture> lOldKernel = [dev newTextureWithDescriptor:landscapeDesc iosurface:surf plane:0];
+        assert(lOldKernel != nil);
+        run_single_pass(q, lOldKernel, MTLLoadActionClear);
+        assert(nm_v2_host_test_ubwc_set_ubw0_unsupported(rawDev, 0) == NM_V2_OK);
+    }
+
+    CFRelease(surf);
+    printf("PASS: UBWC rotation companion eviction, UBW0 kernel unpair, Portrait re-promotion, and transient NO_RESOURCES recovery\n");
+}
+
+static void test_gpu_rot_logical_init_on_first_load_vs_clear(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
+    MTLTextureDescriptor *rot90Desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:1024
+                                                          height:640
+                                                       mipmapped:NO];
+    rot90Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    rot90Desc.storageMode = MTLStorageModeShared;
+
+    std::vector<uint32_t> pm4Words(8192u, 0u);
+
+    // 1. MTLLoadActionClear on first pass MUST skip redundant reverse-blit and mark initialized.
+    @autoreleasepool {
+        id<MTLTexture> tClear = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        assert(tClear != nil);
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tClear, &rotMode, &logInit, &initBlits, nullptr));
+        assert(rotMode == 1u && logInit == NO && initBlits == 0u);
+
+        run_single_pass(q, tClear, MTLLoadActionClear);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tClear, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 0u);
+
+        uint32_t wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        // Only the commit-time forward writeback (logical -> phys, ROTATE_90); ZERO reverse init blit!
+        assert(rots.size() == 1u && rots[0] == (uint32_t)ROTATE_90);
+    }
+    // tClear's owned logical BO is now recycled into _idleOwnedTexBos!
+    assert(nm_v2_host_test_owned_tex_pool_count(dev) > 0ULL);
+
+    // 2. MTLLoadActionLoad on a newly wrapped rotated texture (popped from pool) MUST emit
+    //    exactly ONE inverse-rotated A2D blit (physView -> logicalRes) with ROTATE_270 (3)
+    //    before the pass + forward ROTATE_90 writeback at commit, and subsequent Load passes
+    //    on the same texture MUST NOT re-emit the inverse blit.
+    @autoreleasepool {
+        id<MTLTexture> tLoad = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        assert(tLoad != nil);
+        uint8_t rotMode = 0;
+        BOOL logInit = YES;
+        uint32_t initBlits = 99;
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(rotMode == 1u && logInit == NO && initBlits == 0u);
+
+        run_single_pass(q, tLoad, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 1u);
+
+        uint32_t wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        assert(rots.size() == 2u);
+        assert(rots[0] == (uint32_t)ROTATE_270); // Pre-pass inverse init (phys -> logical)
+        assert(rots[1] == (uint32_t)ROTATE_90);  // Commit-time forward writeback (logical -> phys)
+
+        // Second Load pass on the same wrapper reuses initialized logicalRes (zero extra init blits).
+        run_single_pass(q, tLoad, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tLoad, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 1u);
+        wc = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+        rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+        assert(rots.size() == 1u && rots[0] == (uint32_t)ROTATE_90);
+    }
+
+    // 3. Verify exact inverse hardware rotation for rotMode == 3 (270 -> ROTATE_90) and
+    //    rotMode == 2 (180 -> ROTATE_180) when MTLTextureDescriptor supports setRotation:.
+    SEL setRotSel = sel_registerName("setRotation:");
+    if ([rot90Desc respondsToSelector:setRotSel]) {
+        @autoreleasepool {
+            MTLTextureDescriptor *rot270Desc = [rot90Desc copy];
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rot270Desc, setRotSel, 3u);
+            id<MTLTexture> t270 = [dev newTextureWithDescriptor:rot270Desc iosurface:surf plane:0];
+            assert(t270 != nil);
+            uint8_t rotMode = 0;
+            BOOL logInit = YES;
+            uint32_t initBlits = 0;
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t270, &rotMode, &logInit, &initBlits, nullptr));
+            assert(rotMode == 3u && logInit == NO);
+            run_single_pass(q, t270, MTLLoadActionLoad);
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t270, &rotMode, &logInit, &initBlits, nullptr));
+            assert(logInit == YES && initBlits == 1u);
+            uint32_t wc = 0;
+            assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+            auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+            assert(rots.size() == 2u && rots[0] == (uint32_t)ROTATE_90 && rots[1] == (uint32_t)ROTATE_270);
+        }
+        @autoreleasepool {
+            MTLTextureDescriptor *rot180Desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:640
+                                                                  height:1024
+                                                               mipmapped:NO];
+            rot180Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            rot180Desc.storageMode = MTLStorageModeShared;
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rot180Desc, setRotSel, 2u);
+            id<MTLTexture> t180 = [dev newTextureWithDescriptor:rot180Desc iosurface:surf plane:0];
+            assert(t180 != nil);
+            uint8_t rotMode = 0;
+            BOOL logInit = YES;
+            uint32_t initBlits = 0;
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t180, &rotMode, &logInit, &initBlits, nullptr));
+            assert(rotMode == 2u && logInit == NO);
+            run_single_pass(q, t180, MTLLoadActionLoad);
+            assert(nm_v2_host_test_texture_gpu_rot_stats(t180, &rotMode, &logInit, &initBlits, nullptr));
+            assert(logInit == YES && initBlits == 1u);
+            uint32_t wc = 0;
+            assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4Words.data(), (uint32_t)pm4Words.size(), &wc));
+            auto rots = extract_a2d_blt_cntl_nonzero_rotates(pm4Words.data(), wc);
+            assert(rots.size() == 2u && rots[0] == (uint32_t)ROTATE_180 && rots[1] == (uint32_t)ROTATE_180);
+        }
+    }
+
+    CFRelease(surf);
+    printf("PASS: GPU-rotated IOSurface logical init reverse-blit on first MTLLoadActionLoad (and skip on Clear)\n");
+}
+
+extern "C" void nm_v2_host_test_set_pso_cache_override(const char *dir, int metalNaming);
+extern "C" void nm_v2_host_test_get_pso_cache_stats(uint32_t *q, uint32_t *hit, uint32_t *miss, uint32_t *store);
+extern "C" void nm_v2_host_test_reset_pso_cache_stats(void);
+extern "C" void nm_v2_host_test_clear_pipeline_cache(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_read_pso_sds(id<MTLRenderPipelineState> psoObj,
+                                             uint32_t *outSds,
+                                             uint32_t maxSds,
+                                             uint32_t *outSdsCount,
+                                             uint32_t *outBinCount,
+                                             uint64_t *outVsVa,
+                                             uint64_t *outFsVa);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device,
+                                                             const char *name,
+                                                             NSUInteger fnType,
+                                                             const uint64_t slotMask[4],
+                                                             uint32_t maxSlot,
+                                                             BOOL fsUsesDescSet1);
+
+static void test_persistent_pso_disk_cache_sharded_and_metal_sandbox(id<MTLDevice> dev) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"nmv2-pso-cache-test-%d-%u", (int)getpid(), arc4random()]];
+    assert([fm createDirectoryAtPath:tmpRoot withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    const uint64_t vsSlots[4] = {0x1ULL, 0ULL, 0ULL, 0ULL};
+    const uint64_t fsSlots[4] = {0x3ULL, 0ULL, 0ULL, 0ULL};
+    id<MTLFunction> vs = nm_v2_host_test_make_reflected_fn(dev, "pso_cache_vs", MTLFunctionTypeVertex, vsSlots, 1u, NO);
+    id<MTLFunction> fs = nm_v2_host_test_make_reflected_fn(dev, "pso_cache_fs", MTLFunctionTypeFragment, fsSlots, 2u, YES);
+    assert(vs && fs);
+
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    desc.colorAttachments[0].blendingEnabled = YES;
+    desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const BOOL metalNaming = (mode == 1);
+        NSString *dir = [tmpRoot stringByAppendingPathComponent:
+                         (metalNaming ? @"com.apple.metal/pso-v1" : @"pso-sharded")];
+        assert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+        nm_v2_host_test_set_pso_cache_override(dir.fileSystemRepresentation, metalNaming ? 1 : 0);
+        nm_v2_host_test_reset_pso_cache_stats();
+        nm_v2_host_test_clear_pipeline_cache(dev);
+
+        // 1. Cold miss -> compiles + persists to disk
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso1 != nil && err == nil);
+        uint32_t q = 0, hit = 0, miss = 0, store = 0;
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 1u && hit == 0u && miss == 1u && store == 1u);
+
+        uint32_t sds1[64]{};
+        uint32_t sds1Cnt = 0u, bin1Cnt = 0u;
+        uint64_t vsVa1 = 0ULL, fsVa1 = 0ULL;
+        assert(nm_v2_host_test_read_pso_sds(pso1, sds1, 64u, &sds1Cnt, &bin1Cnt, &vsVa1, &fsVa1));
+        assert(sds1Cnt > 0u && vsVa1 != 0ULL && fsVa1 != 0ULL);
+
+        // Verify expected on-disk file layout and zero orphaned .tmp files
+        NSString *foundFile = nil;
+        uint32_t subDirCount = 0u;
+        NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+        for (NSString *rel in en) {
+            NSString *full = [dir stringByAppendingPathComponent:rel];
+            BOOL isD = NO;
+            [fm fileExistsAtPath:full isDirectory:&isD];
+            if (isD) {
+                subDirCount += 1u;
+                continue;
+            }
+            assert(![rel hasSuffix:@".tmp"]);
+            foundFile = full;
+        }
+        assert(foundFile != nil);
+        if (metalNaming) {
+            assert(subDirCount == 0u);
+            NSString *base = foundFile.lastPathComponent;
+            assert([base hasPrefix:@"functions"] && [base hasSuffix:@".data"]);
+        } else {
+            assert(subDirCount == 2u);
+            assert([foundFile hasSuffix:@".nmpso"]);
+        }
+
+        // 2. Simulate process restart by clearing in-memory pipeline cache -> warm disk HIT
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso2 != nil && err == nil && pso2 != pso1);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 2u && hit == 1u && miss == 1u && store == 1u);
+
+        uint32_t sds2[64]{};
+        uint32_t sds2Cnt = 0u, bin2Cnt = 0u;
+        uint64_t vsVa2 = 0ULL, fsVa2 = 0ULL;
+        assert(nm_v2_host_test_read_pso_sds(pso2, sds2, 64u, &sds2Cnt, &bin2Cnt, &vsVa2, &fsVa2));
+        assert(sds2Cnt == sds1Cnt && bin2Cnt == bin1Cnt);
+        assert(vsVa2 != 0ULL && fsVa2 != 0ULL && vsVa2 != vsVa1 && fsVa2 != fsVa1);
+        // Host-mock SDS embeds live 32-bit VAs at words[1], words[2]
+        assert(sds2[0] == sds1[0] && sds2[1] == (uint32_t)vsVa2 && sds2[2] == (uint32_t)fsVa2 && sds2[3] == sds1[3]);
+
+        // 3. Corrupt on-disk cache file -> must reject and atomically self-heal!
+        NSMutableData *corrupt = [NSMutableData dataWithContentsOfFile:foundFile];
+        assert(corrupt.length > 128u);
+        ((uint8_t *)corrupt.mutableBytes)[corrupt.length - 1u] ^= 0xFFu;
+        assert([corrupt writeToFile:foundFile atomically:YES]);
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso3 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso3 != nil && err == nil);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 3u && hit == 1u && miss == 2u && store == 2u);
+
+        // 4. Subsequent cold in-memory load hits the self-healed file cleanly
+        nm_v2_host_test_clear_pipeline_cache(dev);
+        id<MTLRenderPipelineState> pso4 = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        assert(pso4 != nil && err == nil);
+        nm_v2_host_test_get_pso_cache_stats(&q, &hit, &miss, &store);
+        assert(q == 4u && hit == 2u && miss == 2u && store == 2u);
+    }
+
+    nm_v2_host_test_set_pso_cache_override(nullptr, 0);
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS: Persistent PSO disk cache (sharded .nmpso + flat Seatbelt functions<u64>.data, BO VA re-patch, tamper self-heal)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5925,6 +6714,8 @@ int main() {
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
         NMV2_RUN_TEST(test_stitched_long_function_name_and_coreimage_hdr_dag, dev);
+        NMV2_RUN_TEST(test_airr_stitchable_reflection_and_portrait_cikernels, dev);
+        NMV2_RUN_TEST(test_camera_imageblock_alignment_and_float_atomic_pipelines, dev);
 #endif
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
@@ -5958,6 +6749,9 @@ int main() {
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
+        NMV2_RUN_TEST(test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion, dev);
+        NMV2_RUN_TEST(test_gpu_rot_logical_init_on_first_load_vs_clear, dev);
+        NMV2_RUN_TEST(test_persistent_pso_disk_cache_sharded_and_metal_sandbox, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
