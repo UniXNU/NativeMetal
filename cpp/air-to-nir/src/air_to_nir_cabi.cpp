@@ -614,7 +614,7 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -3011,6 +3011,44 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             static_cast<uint32_t>(vars[i].regid) | (static_cast<uint32_t>(vars[i].compmask & 0xFu) << 8);
         out_link->vs_out_reg[i / 2u] |= (half_word << ((i & 1u) * 16u));
         out_link->vs_vpc_dst[i / 4u] |= (static_cast<uint32_t>(vars[i].loc) << ((i & 3u) * 8u));
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
+        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+    if (res.status != NM_AIR_OK) {
+        out_shader->error_detail_utf8 = dup_string(res.error_detail);
+        return res.status;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+    if (!out_shader->ir3_bytes) {
+        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+    out_shader->ir3_byte_count = res.ir3_bytes.size();
+
+    bool oom = false;
+    out_shader->reflection = res.reflection;
+    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    if (oom) {
+        nm_air_shader_free(out_shader);
+        out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
 }
