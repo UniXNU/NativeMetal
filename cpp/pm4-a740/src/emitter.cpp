@@ -1551,7 +1551,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> pool_dedup;
             IbWriter scratch_gw{[] {
                 IbLimits lim{};
-                lim.max_dwords_per_ib = 512u;
+                lim.max_dwords_per_ib = 0u; // Defer allocation until the first scratch group.
                 lim.max_bo_refs_per_ib = 0u;
                 lim.max_relocs_per_ib = 0u;
                 lim.max_segments = 1u;
@@ -1640,6 +1640,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 return off;
             }
             NmEmitStatus begin_scratch_group(uint32_t max_dwords, uint32_t budget_dwords) {
+                // Keep one allocation even when a small group precedes a larger one.
+                scratch_gw.reserve_words(512u);
                 scratch_gw.reset_scratch(chip_id, max_dwords);
                 NmEmitStatus st = scratch_gw.ensure_budget(budget_dwords, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
                 if (st == NM_EMIT_OK) st = scratch_gw.begin_pass(pass_id, true);
