@@ -2651,6 +2651,49 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                                  : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
             use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
         }
+        if (!use_cs_nosalu) {
+            // Adreno 740/750 SALU (r48..r55) cannot execute cat3 mad.f32 / mad.f16;
+            // compute kernels with FMA-heavy loops (>= 8 fma/mad/fmuladd calls or
+            // >= 16 FAdd/FMul BinOps) thrash SALU with mul+add+(ss)+mov swaps instead
+            // of issuing native vector mad.f32/mad.f16.
+            const nm::air::AirFunction *efn = nullptr;
+            for (const auto &fn : mod.functions) {
+                if (!fn.is_declaration &&
+                    (fn.value_id == entry->func_val_id || fn.name == entry->func_name)) {
+                    efn = &fn;
+                    break;
+                }
+            }
+            if (efn) {
+                uint32_t fma_ops = 0u;
+                for (const auto &bb : efn->blocks) {
+                    for (const auto &ins : bb.insts) {
+                        if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
+                            const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
+                            if (cal && (cal->name.find("fma") != std::string::npos ||
+                                        cal->name.find("mad") != std::string::npos ||
+                                        cal->name.find("fmuladd") != std::string::npos)) {
+                                if (++fma_ops >= 8u) {
+                                    use_cs_nosalu = true;
+                                    break;
+                                }
+                            }
+                        } else if (ins.kind == nm::air::InstKind::BinOp &&
+                                   (ins.opcode == 0u /* Add/FAdd */ || ins.opcode == 2u /* Mul/FMul */)) {
+                            if (++fma_ops >= 16u) {
+                                use_cs_nosalu = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (use_cs_nosalu) break;
+                }
+            }
+        }
+        if (const char *nosalu_env = std::getenv("NM_AIR_CS_NOSALU")) {
+            if (nosalu_env[0] == '1') use_cs_nosalu = true;
+            else if (nosalu_env[0] == '0') use_cs_nosalu = false;
+        }
     }
     void *ir3_handle = use_gfx_preamble
         ? compiler->ir3_gfx
