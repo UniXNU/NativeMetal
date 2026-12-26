@@ -16021,6 +16021,39 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
         assert(body_cache_inv >= 1u);
 
         nm_pm4_a740_result_free(&res);
+
+        // Exercise the same per-draw SDS scratch writer with 128- then 320-word limits.
+        cmds = {bp};
+        add_bind(2u, pso1_off, pso1_sz, sds1_va);
+        auto add_state = [&](uint16_t opcode, const auto &payload) {
+            auto [off, size] = push_pod(payload);
+            NmCommandRecord c{};
+            c.opcode = opcode;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1u;
+            c.payload_offset = off;
+            c.payload_bytes = size;
+            cmds.push_back(c);
+        };
+        NmDepthStencilPayload ds{};
+        ds.depth_test_enable = 1u;
+        ds.depth_compare_func = NM_COMPARE_LESS;
+        add_state(NM_CMD_SET_DEPTH_STENCIL_STATE, ds);
+        const uint32_t constants[4] = {1u, 2u, 3u, 4u};
+        add_state(NM_CMD_SET_GRAPHICS_CONSTANTS, constants);
+        for (int k = 0; k < 16; ++k) add_draw();
+        cmds.push_back(ep);
+        blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        // add_ib2_in_ib2_sds_patch marks draw-state addresses with bit 31.
+        uint32_t groups = 0u;
+        for (uint32_t i = 0; i < res.ib2_patch_count; ++i) {
+            if (res.ib2_patches[i].ib1_word_offset & 0x80000000u) ++groups;
+        }
+        const char *disable_sds = std::getenv("NATIVE_METAL_DISABLE_PER_DRAW_SDS");
+        const bool disabled = disable_sds && *disable_sds && *disable_sds != '0';
+        assert(groups == (disabled ? 0u : 2u));
+        nm_pm4_a740_result_free(&res);
     }
 
     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
