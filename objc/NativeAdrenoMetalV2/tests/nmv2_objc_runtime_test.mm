@@ -2216,7 +2216,9 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
     }
     {
-        // Offset 1: deferred CPU copies in block rows, plus a block-aligned sub-rect texture copy.
+        // Offset 1: PR #74 v229 routes unaligned linear B2T/T2B through pure-GPU 1-byte A2D
+        // (`nm_v2_batch_blit_copy_buffer`) with zero batch split / CPU fence drain. Host mock
+        // records and emits PM4 without executing GPU blits, so verify CB completion + valid PM4.
         id<MTLBuffer> up = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         id<MTLBuffer> down = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         uint8_t *upPtr = (uint8_t *)up.contents + 1;
@@ -2237,18 +2239,14 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);
-        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).
-        uint8_t sub[64 * 2] = {};
-        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];
-        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);
-        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);
+        std::vector<uint32_t> pm4(16384u, 0u);
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4.data(), (uint32_t)pm4.size(), &wc) && wc > 0u);
     }
 
     // Blits whose size is not whole blocks: 10x6 at (8, 4) covers blocks (2,1)..(4,2), 3x2 blocks of 16 B.
-    // Offset 0 with 64-byte rows takes the GPU path: host runs encode but do not execute PM4, so only its
-    // acceptance is checked here (it used to fail the command buffer); its data is checked on the tablet.
-    // Offset 1 takes the deferred CPU path, whose data is checked here.
+    // Both offset 0 (64-byte rows) and offset 1 (PR #74 v229 1-byte A2D) take the GPU path: host runs
+    // encode and emit PM4 without executing on GPU, so acceptance + valid PM4 emission are checked here.
     for (NSUInteger off : {(NSUInteger)0u, (NSUInteger)1u}) {
         id<MTLTexture> tC = [dev newTextureWithDescriptor:bt];
         id<MTLTexture> tD = [dev newTextureWithDescriptor:bt];
@@ -2275,14 +2273,9 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        if (off == 0) continue;
-        const uint8_t *downPtr = (const uint8_t *)down.contents + off;
-        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);
-        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};
-        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];
-        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];
-        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);
-        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);
+        std::vector<uint32_t> pm4(16384u, 0u);
+        uint32_t wc = 0u;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4.data(), (uint32_t)pm4.size(), &wc) && wc > 0u);
     }
 
     // Heap size query and heap placement agree for a BC7 texture.
