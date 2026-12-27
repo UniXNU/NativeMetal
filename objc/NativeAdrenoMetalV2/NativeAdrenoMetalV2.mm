@@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <list>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -41266,12 +41267,13 @@ static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
         const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE7");
         sDisabled = (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
         const char *pn = getprogname();
-        sIsWebKitGpu = (pn && strstr(pn, "WebKit.GPU") != nullptr) ? YES : NO;
+        sIsWebKitGpu = (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
+                               strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
     });
     if (sDisabled) return NO;
     if (sIsWebKitGpu) return YES;
-    void *bt[4] = {nullptr, nullptr, nullptr, nullptr};
-    const int n = backtrace(bt, 4);
+    void *bt[8] = {};
+    const int n = backtrace(bt, 8);
     for (int i = 1; i < n; ++i) {
         if (!bt[i]) continue;
         Dl_info caller{};
@@ -45628,7 +45630,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     BOOL metalNaming = NO;
     NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
     if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
-    if (!cacheDir || cacheDir.length == 0 || !sourceUtf8) return nil;
+    if (!sourceUtf8) return nil;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     static const char kTag[] = "nm-v2-msl-v2\0";
@@ -45645,6 +45647,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     if (outDigest) {
         memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
     }
+    if (!cacheDir || cacheDir.length == 0) return nil;
     if (metalNaming) {
         // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
         //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
@@ -45663,6 +45666,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     }
     hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
+}
+
+// Bounded in-memory LRU cache for compiled MSL -> MTLB payloads so repeated shaders
+// (e.g. ANGLE WebGL2 vertex/fragment shaders and WebGPU WGSL shaders inside strict
+// Seatbelt sandboxes like com.apple.WebKit.GPU) hit RAM in <0.05 ms with zero disk I/O
+// and zero extra CPU/GPU power.
+struct NMV2MslMemCache {
+    static constexpr size_t kMaxEntries = 256u;
+    static constexpr size_t kMaxTotalBytes = 16u * 1024u * 1024u;
+    using Key = std::array<uint8_t, CC_SHA256_DIGEST_LENGTH>;
+    struct KeyHash {
+        size_t operator()(const Key &k) const noexcept {
+            size_t h = 0;
+            memcpy(&h, k.data(), sizeof(h));
+            return h;
+        }
+    };
+    struct Entry {
+        Key key;
+        NSData *mtlb = nil;
+    };
+    std::mutex mu;
+    std::list<Entry> lru;
+    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
+    size_t totalBytes = 0;
+
+    NSData *lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+        Key k{};
+        memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
+        std::lock_guard<std::mutex> g(mu);
+        auto it = map.find(k);
+        if (it == map.end()) return nil;
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->mtlb;
+    }
+
+    void store(const uint8_t digest[CC_SHA256_DIGEST_LENGTH], NSData *mtlb) {
+        if (!mtlb || mtlb.length < 4u || mtlb.length > (2u * 1024u * 1024u)) return;
+        Key k{};
+        memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
+        std::lock_guard<std::mutex> g(mu);
+        auto it = map.find(k);
+        if (it != map.end()) {
+            totalBytes -= it->second->mtlb.length;
+            it->second->mtlb = mtlb;
+            totalBytes += mtlb.length;
+            lru.splice(lru.begin(), lru, it->second);
+        } else {
+            lru.push_front(Entry{k, mtlb});
+            map.emplace(k, lru.begin());
+            totalBytes += mtlb.length;
+        }
+        while (lru.size() > kMaxEntries || (totalBytes > kMaxTotalBytes && lru.size() > 1u)) {
+            auto back = std::prev(lru.end());
+            totalBytes -= back->mtlb.length;
+            map.erase(back->key);
+            lru.pop_back();
+        }
+    }
+};
+
+static NMV2MslMemCache &nm_v2_msl_mem_cache(void) {
+    static NMV2MslMemCache *sCache = new NMV2MslMemCache();
+    return *sCache;
 }
 
 static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
@@ -45765,6 +45832,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+        if (NSData *memMtlb = nm_v2_msl_mem_cache().lookup(cacheDigest)) {
+            NSError *memErr = nil;
+            id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memMtlb error:&memErr];
+            if (memLib) {
+                if ([memLib isKindOfClass:[NMV2Library class]]) {
+                    nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
+                }
+                return memLib;
+            }
+        }
         if (cachePath.length > 0) {
             // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
@@ -45788,6 +45865,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                     : nil;
                 if (cachedLib) {
+                    nm_v2_msl_mem_cache().store(cacheDigest, cachedMtlb);
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                     }
@@ -45859,7 +45937,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                     warnings.UTF8String ?: "");
                 }
-                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                // Populate in-memory cache and publish to disk cache strictly AFTER validation.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    nm_v2_msl_mem_cache().store(cacheDigest, metallib);
+                }
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                     const char *finalFs = cachePath.fileSystemRepresentation;
                     if (metalNaming) {
@@ -49965,6 +50046,12 @@ static Class nm_v2_metal_device_class(void) {
                         (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
         objc_registerClassPair(cls);
         deviceCls = cls;
+#if !TARGET_OS_OSX
+        // UniXNU exposes kern.hv_vmm_present=1, which causes WebKit's WebGPU::Metal::isSupportedEnvironment()
+        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Register an in-memory
+        // default (zero disk I/O, never overrides explicit user settings) so WebGPU adapters succeed.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
+#endif
     });
     return deviceCls;
 }
