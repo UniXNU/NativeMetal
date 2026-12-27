@@ -44804,6 +44804,34 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+#if !TARGET_OS_OSX
+static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
+    static BOOL sDisabled = NO;
+    static BOOL sIsWebKitGpu = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE7");
+        sDisabled = (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
+        const char *pn = getprogname();
+        sIsWebKitGpu = (pn && strstr(pn, "WebKit.GPU") != nullptr) ? YES : NO;
+    });
+    if (sDisabled) return NO;
+    if (sIsWebKitGpu) return YES;
+    void *bt[4] = {nullptr, nullptr, nullptr, nullptr};
+    const int n = backtrace(bt, 4);
+    for (int i = 1; i < n; ++i) {
+        if (!bt[i]) continue;
+        Dl_info caller{};
+        if (dladdr(bt[i], &caller) && caller.dli_fname &&
+            (strstr(caller.dli_fname, "libANGLE-shared.dylib") != nullptr ||
+             strstr(caller.dli_fname, "/WebGPU.framework/") != nullptr)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+#endif
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
@@ -44833,7 +44861,8 @@ static inline Class nm_v2_device_superclass(void) {
             const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
             if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
             const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+            if (e && e[0] != '\0') return (e[0] != '0') ? YES : NO;
+            return nm_v2_is_webkit_gpu_or_angle_caller();
 #endif
         }
 #if !TARGET_OS_OSX
@@ -44892,6 +44921,9 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #endif
         case MTLGPUFamilyApple4: {
+#if !TARGET_OS_OSX
+            if (nm_v2_is_webkit_gpu_or_angle_caller()) return YES;
+#endif
             // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
             // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
             // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
@@ -44909,6 +44941,15 @@ static inline Class nm_v2_device_superclass(void) {
             }();
             return sWsApple4;
         }
+#if !TARGET_OS_OSX
+        case MTLGPUFamilyApple5:
+        case MTLGPUFamilyApple6:
+        case MTLGPUFamilyApple7:
+            // ANGLE Metal (WebGL2 / OpenGL ES 3.0 + ASTC/ETC2/BC/FP16/FP32/4xMSAA/Aniso/FloatLinear)
+            // and WebKit WebGPU require Apple4..Apple7 on iOS; scope strictly to WebKit.GPU / ANGLE /
+            // WebGPU so SpringBoard / RenderBox / QuartzCore never assume Apple-private tile shaders.
+            return nm_v2_is_webkit_gpu_or_angle_caller();
+#endif
         default: {
             static const int sTestAppleFam = []() {
                 const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
