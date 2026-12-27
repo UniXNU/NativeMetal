@@ -118,6 +118,7 @@ extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
+extern "C" void *nm_v2_host_test_texture_swap_cpu_ptr(id<MTLTexture> tex, void *ptr);
 extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOptions *options);
 extern "C" NSString *nm_v2_host_test_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8);
 extern "C" void nm_v2_host_test_iosurface_idle_stats(id<MTLDevice> device,
@@ -646,6 +647,38 @@ static void test_tiled_subrect_texture_copy(id<MTLDevice> dev) {
     if (cb.error) fprintf(stderr, "sub-rect copy: %s\n", cb.error.localizedDescription.UTF8String);
     assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
     printf("PASS: sub-rect copyFromTexture between UBWC textures\n");
+}
+
+// The same for private linear textures at byte offsets the direct blit cannot express: a glyph atlas with one byte
+// per pixel, copied into a second one (Maps grows its label atlas this way).
+static void test_private_linear_unaligned_subrect_copy(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                  width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> a = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> b = [dev newTextureWithDescriptor:td];
+    assert(a != nil && b != nil);
+    assert(nm_v2_host_test_texture_layout(a) == 0 && nm_v2_host_test_texture_layout(b) == 0);   // NM_LAYOUT_LINEAR
+    void *cpuA = nm_v2_host_test_texture_swap_cpu_ptr(a, nullptr), *cpuB = nm_v2_host_test_texture_swap_cpu_ptr(b, nullptr);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(3, 5, 0)
+             sourceSize:MTLSizeMake(13, 11, 1) toTexture:b destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(7, 9, 0)];
+    // Overlapping ranges of one texture.
+    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1, 1, 0)
+             sourceSize:MTLSizeMake(30, 30, 1) toTexture:a destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(6, 6, 0)];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    nm_v2_host_test_texture_swap_cpu_ptr(a, cpuA);
+    nm_v2_host_test_texture_swap_cpu_ptr(b, cpuB);
+    if (cb.error) fprintf(stderr, "linear sub-rect copy: %s\n", cb.error.localizedDescription.UTF8String);
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: unaligned sub-rect copyFromTexture between private linear textures\n");
 }
 
 // A command buffer that fails must still signal the events it encoded; otherwise waiters (a later
@@ -8567,6 +8600,7 @@ int main() {
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+        NMV2_RUN_TEST(test_private_linear_unaligned_subrect_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);

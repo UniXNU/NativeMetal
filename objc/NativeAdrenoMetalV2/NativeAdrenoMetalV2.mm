@@ -35534,6 +35534,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
 
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
+        // Private linear textures whose region is not 4B/64B aligned (Maps' 1-byte glyph atlases), or overlapping
+        // ranges: the direct blit above cannot express them and there is no CPU mapping. Go through a 64B-pitched
+        // staging BO; A2D takes the x/y origins in texels, so only the level base and pitch need 64B alignment.
+        if (s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR &&
+            [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                                 sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                    toTexture:d destinationSlice:destinationSlice
+                             destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+            return;
+        }
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
         }
@@ -54153,6 +54163,15 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
     fn->_glirBitcodeType = bitcodeType;
     fn->_glirCompiled = NO;
     return fn;
+}
+
+// Swaps a texture's CPU mapping and returns the old one: the mock transport maps private textures too, the device does not.
+extern "C" void *nm_v2_host_test_texture_swap_cpu_ptr(id<MTLTexture> tex, void *ptr) {
+    if (![tex isKindOfClass:[NMV2Texture class]]) return nullptr;
+    NMV2Texture *t = (NMV2Texture *)tex;
+    void *old = (void *)t->_res.cpu_ptr;
+    t->_res.cpu_ptr = (decltype(t->_res.cpu_ptr))ptr;
+    return old;
 }
 
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex) {
