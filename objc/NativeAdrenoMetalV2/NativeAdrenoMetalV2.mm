@@ -44962,7 +44962,7 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
 // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
 static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
     if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
-    return qos < QOS_CLASS_UTILITY ? QOS_CLASS_UTILITY : qos;
+    return qos < QOS_CLASS_USER_INITIATED ? QOS_CLASS_USER_INITIATED : qos;
 }
 
 static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
@@ -45436,8 +45436,49 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
     static NSString *sDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
-                                              nullptr, YES, nullptr) copy];
+        NSString *writable = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
+                                                           nullptr, YES, nullptr);
+#if !TARGET_OS_OSX
+        // On iOS/iPadOS 27, strict Seatbelt sandboxes (such as com.apple.WebKit.GPU) cannot write
+        // Clang's monolithic_metal.pcm into process-private directories, causing every cold shader
+        // compile to re-parse metal_stdlib from scratch (~1.1s each). Clang cleanly consumes a
+        // read-only prebuilt module cache (-fmodules-cache-path), so prefer a ready shared system
+        // or bundle msl-modules cache whenever the process-private dir is unavailable or cold.
+        BOOL writableReady = NO;
+        if (writable.length > 0) {
+            NSString *ts = [writable stringByAppendingPathComponent:@"modules.timestamp"];
+            writableReady = (access(ts.fileSystemRepresentation, R_OK) == 0);
+        }
+        if (!writableReady) {
+            static constexpr const char *kSharedMslModDir =
+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules";
+            static constexpr const char *kSharedMslModTs =
+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules/modules.timestamp";
+            if (access(kSharedMslModTs, R_OK) == 0 && access(kSharedMslModDir, R_OK | X_OK) == 0) {
+                sDir = [[NSString stringWithUTF8String:kSharedMslModDir] copy];
+                return;
+            }
+            static constexpr const char *kSysExtMslModDir =
+                "/System/Library/Extensions/msl-modules";
+            static constexpr const char *kSysExtMslModTs =
+                "/System/Library/Extensions/msl-modules/modules.timestamp";
+            if (access(kSysExtMslModTs, R_OK) == 0 && access(kSysExtMslModDir, R_OK | X_OK) == 0) {
+                sDir = [[NSString stringWithUTF8String:kSysExtMslModDir] copy];
+                return;
+            }
+            NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
+            NSString *resPath = bundle ? bundle.resourcePath : nil;
+            if (resPath.length > 0) {
+                NSString *bundleModDir = [resPath stringByAppendingPathComponent:@"msl-modules"];
+                NSString *bundleModTs = [bundleModDir stringByAppendingPathComponent:@"modules.timestamp"];
+                if (access(bundleModTs.fileSystemRepresentation, R_OK) == 0) {
+                    sDir = [bundleModDir copy];
+                    return;
+                }
+            }
+        }
+#endif
+        sDir = [writable copy];
     });
     return sDir;
 }
