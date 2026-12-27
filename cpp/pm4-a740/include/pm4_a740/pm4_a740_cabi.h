@@ -142,6 +142,53 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result);
+
+/* P1: Zero-copy structured CommandBatch view (eliminates flat wire_buf serialization & re-validation). */
+#define NM_PM4_VIEW_FLAG_TRUSTED_INPROCESS (1u << 0)
+
+typedef struct NmCommandBatchView {
+    uint64_t feature_bits;
+    uint64_t address_space_generation;
+    uint64_t batch_id;
+    uint32_t backend_kind;
+    uint32_t flags;
+    uint32_t view_flags;
+    uint32_t command_count;
+    uint32_t resource_count;
+    uint32_t reloc_count;
+    uint32_t fence_count;
+    uint32_t payload_bytes;
+    const NmCommandRecord *commands;
+    const NmResourceDescriptor *resources;
+    const NmRelocEntry *relocs;
+    const NmFenceDependency *fences;
+    const uint8_t *payload;
+} NmCommandBatchView;
+
+/* P2: Direct Pm4RingArena target for zero-copy single-segment IB1 + packed/patched IB2 emission. */
+typedef struct NmPm4DirectRingTarget {
+    uint8_t *ring_cpu_ptr;         /* IN: 64B-aligned start of reserved contiguous ring window */
+    uint64_t ring_gpu_iova;        /* IN: corresponding GPU IOVA */
+    uint32_t ring_capacity_bytes;  /* IN: available contiguous bytes in window */
+    uint32_t out_used_bytes;       /* OUT: 64B-aligned bytes consumed (0 if fell back to TLS) */
+    uint32_t out_ib1_bytes;        /* OUT: IB1 byte length (sub.buffers[0].bytes) */
+    uint32_t out_seg_flags;        /* OUT: segment 0 flags */
+    uint32_t out_direct_used;      /* OUT: 1 if written directly to ring, 0 if fell back to TLS */
+    uint32_t out_saw_fb_candidate; /* OUT: 1 if linear FB adapt observed a candidate */
+} NmPm4DirectRingTarget;
+
+/* Zero-copy in-process emit from Rust slice pointers with optional direct Pm4RingArena write.
+ * When `direct_ring` is non-NULL and `direct_ring->out_direct_used == 1`, PM4 IB1+IB2 has been
+ * written and patched directly into `ring_cpu_ptr` and TLS is NOT borrowed (no release needed).
+ * Otherwise `out_result` borrows TLS as in `nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq`. */
+NmEmitStatus nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
+    const NmCommandBatchView *view,
+    uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config,
+    const NmPm4OqConfig *oq_config,
+    NmPm4DirectRingTarget *direct_ring,
+    NmPm4SegmentedResult *out_result);
+
 void nm_pm4_a740_release_borrowed(void);
 
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */

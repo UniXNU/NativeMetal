@@ -229,6 +229,8 @@ pub mod command_flags {
     pub const SAFE_SPLIT_POINT: u16 = 1 << 1;
     pub const REQUIRES_CACHE_FLUSH: u16 = 1 << 2;
     pub const REQUIRES_CACHE_INVALIDATE: u16 = 1 << 3;
+    pub const HAS_UAV_WRITE: u16 = 1 << 4;
+    pub const CS_WRITES_UBWC: u16 = 1 << 5;
     pub const BLIT_ROTATE_SHIFT: u16 = 8;
     pub const BLIT_ROTATE_MASK: u16 = 3 << 8;
 }
@@ -238,6 +240,8 @@ pub mod batch_flags {
     pub const DIAG_TRACE_ENABLED: u32 = 1 << 1;
     pub const ALLOW_GMEM_BINNING: u32 = 1 << 2;
     pub const ALLOW_UBWC: u32 = 1 << 3;
+    pub const SKIP_RELOC_TABLES: u32 = 1 << 4;
+    pub const HAS_LARGE_PASS: u32 = 1 << 5;
 }
 
 /// Bit definitions for `NmRenderPassAttachmentDesc::flags` (combined `Depth32FloatStencil8` stencil actions

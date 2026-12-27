@@ -218,6 +218,8 @@ enum NmCommandFlags {
     NM_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
     NM_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
     NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
+    NM_CMD_FLAG_HAS_UAV_WRITE             = 1u << 4,
+    NM_CMD_FLAG_CS_WRITES_UBWC            = 1u << 5,
     NM_CMD_FLAG_BLIT_ROTATE_SHIFT         = 8u,
     NM_CMD_FLAG_BLIT_ROTATE_MASK          = 3u << 8u,
 };
@@ -227,6 +229,8 @@ enum NmBatchFlags {
     NM_BATCH_FLAG_DIAG_TRACE_ENABLED  = 1u << 1,
     NM_BATCH_FLAG_ALLOW_GMEM_BINNING  = 1u << 2,
     NM_BATCH_FLAG_ALLOW_UBWC          = 1u << 3,
+    NM_BATCH_FLAG_SKIP_RELOC_TABLES   = 1u << 4,
+    NM_BATCH_FLAG_HAS_LARGE_PASS      = 1u << 5,
 };
 
 enum NmIbSegmentFlags {

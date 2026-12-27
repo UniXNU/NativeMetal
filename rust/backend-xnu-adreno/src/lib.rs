@@ -76,6 +76,20 @@ pub struct IbSubmitSegment<'a> {
     pub ib2_patches: &'a [Ib2Patch],
 }
 
+/// P2: Pre-reserved contiguous window inside `Pm4RingArena` for zero-copy C++ direct emission.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectRingWindow {
+    pub slice_start: usize,
+    pub cpu_ptr: *mut u8,
+    pub gpu_iova: u64,
+    pub capacity_bytes: usize,
+    pub as_generation: u64,
+}
+
+// SAFETY: Exclusively owned by the single thread that set `pm4_ring_direct_pinned == true`
+// under `DeviceInner`; no concurrent submit, retire-reset, or purge mutates `pm4_ring` while pinned.
+unsafe impl Send for DirectRingWindow {}
+
 /// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
 pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
 /// Exact A7XX PM4 Type-7 packet header for `CP_SET_DRAW_STATE` (opcode `0x43`, count `3`).
@@ -502,6 +516,17 @@ pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreparedSegRange {
+    ib1_byte_len: usize,
+    total_bytes: usize,
+    aligned_64: usize,
+    placed_start: usize,
+    placed_end: usize,
+    patch_start: usize,
+    patch_end: usize,
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -535,6 +560,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// True while an unlocked tunnel submit ioctl has reserved a slice in `pm4_ring`,
     /// preventing concurrent idle-sweep/purge calls from freeing the ring while in flight.
     pm4_ring_submit_pinned: bool,
+    /// True while an unlocked Phase-2 C++ direct emitter owns a free window in `pm4_ring`
+    /// without holding `submit_ioctl_lock` (concurrent Phase-3 submits cleanly use pooled IB BOs).
+    pm4_ring_direct_pinned: bool,
     is_ws_process: bool,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
@@ -565,6 +593,10 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// O(N^2) IB2 patch scans and per-submit heap allocations while holding `d.inner`).
     submit_used_spans: Vec<(usize, usize)>,
     submit_ib2_place_map: metal_plan::FxHashMap<(u32, u32), usize>,
+    submit_resolved_imports: Vec<(u64, u32, bool, u64)>,
+    submit_placed_ib2: Vec<(u32, u32, usize)>,
+    submit_patch_entries: Vec<(usize, usize)>,
+    submit_prepared_segs: Vec<PreparedSegRange>,
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
@@ -709,6 +741,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pm4_ring_initial_bytes,
             pm4_ring_promoted: false,
             pm4_ring_submit_pinned: false,
+            pm4_ring_direct_pinned: false,
             is_ws_process,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
@@ -733,6 +766,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             status_epoch_valid,
             submit_used_spans: Vec::new(),
             submit_ib2_place_map: metal_plan::FxHashMap::default(),
+            submit_resolved_imports: Vec::new(),
+            submit_placed_ib2: Vec::new(),
+            submit_patch_entries: Vec::new(),
+            submit_prepared_segs: Vec::new(),
         })
     }
 
@@ -1246,7 +1283,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// PERF-2 + R5: Lazy adaptive persistent coherent PM4 ring arena (`256 KiB` initial for light
     /// clients, promoted on demand to `4 MiB`; `4 MiB` immediate for WindowServer).
     fn ensure_pm4_ring_for_bytes(&mut self, needed_bytes: usize) -> bool {
-        if !self.pm4_ring_enabled {
+        if !self.pm4_ring_enabled || self.pm4_ring_direct_pinned {
             return false;
         }
         let target_bytes = if self.pm4_ring_promoted || needed_bytes > (self.pm4_ring_initial_bytes / 2) {
@@ -1491,7 +1528,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let should_free = match self.pm4_ring.as_mut() {
             Some(r) => {
-                if self.pm4_ring_submit_pinned {
+                if self.pm4_ring_submit_pinned || self.pm4_ring_direct_pinned {
                     r.pending_purge = true;
                     false
                 } else if force || r.in_flight.is_empty() {
@@ -1574,7 +1611,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     break;
                 }
             }
-            if ring.in_flight.is_empty() {
+            if ring.in_flight.is_empty()
+                && !self.pm4_ring_direct_pinned
+                && !self.pm4_ring_submit_pinned
+            {
                 ring.tail = 0;
                 if ring.pending_purge {
                     free_now = true;
@@ -1586,7 +1626,206 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
+    /// P2: Retire completed spans, ensure `pm4_ring` exists, pin it against concurrent idle sweeps,
+    /// and return the largest contiguous 64B-aligned free window for zero-copy C++ direct emission.
+    pub fn begin_direct_ring_window(&mut self) -> Option<DirectRingWindow> {
+        if !self.pm4_ring_enabled || self.pm4_ring_submit_pinned || self.pm4_ring_direct_pinned {
+            return None;
+        }
+        self.retire_completed_ibs_from_status_page();
+        if !self.ensure_pm4_ring_for_bytes(64 * 1024) {
+            return None;
+        }
+        let ring = self.pm4_ring.as_ref()?;
+        if ring.pending_purge || ring.as_generation != self.address_space_generation {
+            return None;
+        }
+        let cap = ring.size_bytes;
+        let (slice_start, raw_avail) = if ring.in_flight.is_empty() {
+            (0usize, cap.saturating_sub(IB2_BLOCK_ALIGN_BYTES))
+        } else {
+            let head = ring.in_flight.front()?.start;
+            if ring.tail >= head {
+                let tail_space = cap.saturating_sub(ring.tail);
+                let head_space = head.saturating_sub(IB2_BLOCK_ALIGN_BYTES);
+                if tail_space >= head_space {
+                    (ring.tail, tail_space)
+                } else {
+                    (0usize, head_space)
+                }
+            } else {
+                (ring.tail, head.saturating_sub(ring.tail).saturating_sub(IB2_BLOCK_ALIGN_BYTES))
+            }
+        };
+        let avail = (raw_avail.min(PM4_RING_MAX_SUBMIT_BYTES)) & !(IB2_BLOCK_ALIGN_BYTES - 1);
+        if avail < 4096 || slice_start.checked_add(avail).is_none_or(|e| e > cap) {
+            return None;
+        }
+        let cpu_ptr = unsafe { ring.cpu_ptr.add(slice_start) };
+        let gpu_iova = ring.iova.wrapping_add(slice_start as u64);
+        let as_generation = ring.as_generation;
+        self.pm4_ring_direct_pinned = true;
+        Some(DirectRingWindow {
+            slice_start,
+            cpu_ptr,
+            gpu_iova,
+            capacity_bytes: avail,
+            as_generation,
+        })
+    }
+
+    /// Release a reserved direct-ring window without advancing `ring.tail` (used on fallback/error).
+    pub fn abort_direct_ring_window(&mut self) {
+        self.pm4_ring_direct_pinned = false;
+    }
+
+    /// P2: Commit a single-segment PM4 submission already written & patched directly into
+    /// `Pm4RingArena` at `slice_start` (zero IB1 copy, zero IB2 re-validation, zero Vec allocs).
+    pub fn prepare_submit_direct_ring_with_manifest(
+        &mut self,
+        slice_start: usize,
+        used_bytes: usize,
+        ib1_bytes: usize,
+        scoped_imports: &[ScopedImportAccess],
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
+        self.pm4_ring_direct_pinned = false;
+        if used_bytes == 0
+            || ib1_bytes == 0
+            || ib1_bytes > used_bytes
+            || (used_bytes & (IB2_BLOCK_ALIGN_BYTES - 1)) != 0
+        {
+            return Err(XnuAdrenoError::InvalidArgument("invalid direct ring submit bounds"));
+        }
+        if let Some(wf) = wait_fence {
+            self.validate_wait_fence(wf)?;
+        }
+        let (ring_handle, ring_iova, ring_ptr, ring_cap) = match self.pm4_ring.as_ref() {
+            Some(r) if r.as_generation == self.address_space_generation => {
+                (r.handle, r.iova, r.cpu_ptr, r.size_bytes)
+            }
+            _ => {
+                return Err(XnuAdrenoError::InvalidArgument("direct ring invalidated before commit"));
+            }
+        };
+        let Some(new_tail) = slice_start.checked_add(used_bytes) else {
+            return Err(XnuAdrenoError::InvalidArgument("direct ring tail overflow"));
+        };
+        if new_tail > ring_cap {
+            return Err(XnuAdrenoError::InvalidArgument("direct ring slice out of bounds"));
+        }
+
+        let coherent = self.owned_is_coherent();
+        if coherent {
+            arm64_release_store_barrier();
+        } else {
+            arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, used_bytes);
+            self.cpu_clean_count += 1;
+        }
+
+        let use_manifest = self.manifest_submit_active();
+        let manifest_flex_active = self.manifest_flex_active();
+        let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
+        let mut resolved_imports = core::mem::take(&mut self.submit_resolved_imports);
+        resolved_imports.clear();
+        let mut imports_all_valid = true;
+        if use_manifest || self.scoped_submit_supported {
+            for entry in scoped_imports {
+                if let Some(bo) = self.bos.get(&entry.token.id) {
+                    if bo.token != entry.token || bo.as_generation != self.address_space_generation {
+                        imports_all_valid = false;
+                        break;
+                    }
+                    let needs_manifest = bo.is_imported
+                        && (bo.descriptor.visibility.coherency_mode
+                            != CoherencyMode::OwnedCoherent as u32
+                            || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE) != 0
+                            || entry.is_write);
+                    if needs_manifest {
+                        let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
+                        if pages_u64 == 0
+                            || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
+                        {
+                            imports_all_valid = false;
+                            break;
+                        }
+                        let pages = pages_u64 as u32;
+                        if let Some(existing) =
+                            resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
+                        {
+                            existing.2 |= entry.is_write;
+                            if existing.3 != entry.cpu_tag {
+                                existing.3 = 0;
+                            }
+                        } else {
+                            resolved_imports.push((
+                                bo.handle,
+                                pages,
+                                entry.is_write,
+                                entry.cpu_tag,
+                            ));
+                        }
+                    }
+                } else {
+                    imports_all_valid = false;
+                    break;
+                }
+            }
+        }
+        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
+            && self.scoped_submit_supported
+            && imports_all_valid
+            && 1 + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+        {
+            Some(
+                resolved_imports
+                    .iter()
+                    .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 }))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut sub = NativeAdrenoAbiSubmit {
+            buffer_count: 1,
+            reserved: 0,
+            queue: self.queue_id,
+            wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
+            wait_timeout_ns,
+            ..NativeAdrenoAbiSubmit::default()
+        };
+        sub.buffers[0] = NativeAdrenoAbiSubmitBuffer {
+            handle: ring_handle,
+            iova: ring_iova.wrapping_add(slice_start as u64),
+            bytes: ib1_bytes as u64,
+        };
+        let manifest_seq = if use_manifest && imports_all_valid {
+            self.manifest_seq = self.manifest_seq.wrapping_add(1);
+            self.manifest_seq
+        } else {
+            0
+        };
+        self.pm4_ring_submit_pinned = true;
+        Ok(PreparedKernelSubmit {
+            sub,
+            resolved_imports,
+            imports_all_valid,
+            use_manifest,
+            manifest_flex_active,
+            kernel_has_seed,
+            manifest_seq,
+            scoped_entries,
+            ring_commit: Some((slice_start, used_bytes, new_tail)),
+            uploaded: Vec::new(),
+        })
+    }
+
     fn reserve_pm4_ring_slice(&self, req_bytes: usize) -> Option<(usize, usize)> {
+        if self.pm4_ring_direct_pinned || self.pm4_ring_submit_pinned {
+            return None;
+        }
         let ring = self.pm4_ring.as_ref()?;
         if ring.pending_purge
             || ring.as_generation != self.address_space_generation
@@ -3199,9 +3438,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ..NativeAdrenoAbiSubmit::default()
         };
 
-        // (handle, cpu_token, cpu_ptr, iova, bo_sz)
-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(segments.len());
+        // (handle, cpu_token, cpu_ptr, iova, bo_sz) — zero alloc on PM4 ring fast path
+        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> = Vec::new();
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
 
@@ -3498,6 +3736,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if ring_commit.is_none() {
+        uploaded.reserve(segments.len());
         for (idx, (seg, prep)) in segments.iter().zip(prepared_segs.iter()).enumerate() {
             let ib1_words = seg.ib1_words;
             let ib1_byte_len = prep.ib1_byte_len;
@@ -3884,7 +4123,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let use_manifest = self.manifest_submit_active();
         let manifest_flex_active = self.manifest_flex_active();
         let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
-        let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut resolved_imports = core::mem::take(&mut self.submit_resolved_imports);
+        resolved_imports.clear();
         let mut imports_all_valid = true;
         if use_manifest || self.scoped_submit_supported {
             for entry in scoped_imports {
@@ -3952,19 +4192,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             wait_timeout_ns,
             ..NativeAdrenoAbiSubmit::default()
         };
-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(segments.len());
+        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> = Vec::new();
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
 
-        struct PreparedSeg {
-            ib1_byte_len: usize,
-            total_bytes: usize,
-            aligned_64: usize,
-            placed_ib2: Vec<(u32, u32, usize)>,
-            patch_entries: Vec<(usize, usize)>,
-        }
-        let mut prepared_segs: Vec<PreparedSeg> = Vec::with_capacity(segments.len());
+        let mut prepared_segs = core::mem::take(&mut self.submit_prepared_segs);
+        prepared_segs.clear();
+        let mut placed_ib2_all = core::mem::take(&mut self.submit_placed_ib2);
+        placed_ib2_all.clear();
+        let mut patch_entries_all = core::mem::take(&mut self.submit_patch_entries);
+        patch_entries_all.clear();
         let mut total_ring_bytes: usize = 0;
         let mut used_spans = core::mem::take(&mut self.submit_used_spans);
         let mut ib2_place_map = core::mem::take(&mut self.submit_ib2_place_map);
@@ -3975,14 +4212,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     Some(n) if n > 0 => n,
                     _ => return Err(XnuAdrenoError::EmptySubmission),
                 };
-                let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
-                let mut patch_entries: Vec<(usize, usize)> = Vec::new();
+                let placed_start = placed_ib2_all.len();
+                let patch_start = patch_entries_all.len();
                 let mut total_bytes = ib1_byte_len;
                 if !seg.ib2_patches.is_empty() {
                     let mut cursor = ib1_byte_len;
                     used_spans.clear();
                     ib2_place_map.clear();
-                    patch_entries.reserve(seg.ib2_patches.len());
+                    patch_entries_all.reserve(seg.ib2_patches.len());
                     let mut max_pkt_end: usize = 0;
                     let mut last_parent_idx: usize = 0;
                     for p in seg.ib2_patches {
@@ -4024,8 +4261,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 ));
                             }
                             in_ib2_needs_align64 = valid_fs_tex || valid_fs_tex_base;
+                            let seg_placed = &placed_ib2_all[placed_start..];
                             let mut found_bo: Option<usize> = None;
-                            if let Some(&(b_off, b_cnt, b_bo)) = placed_ib2.get(last_parent_idx) {
+                            if let Some(&(b_off, b_cnt, b_bo)) = seg_placed.get(last_parent_idx) {
                                 let bo_s = b_off as usize;
                                 let bo_e = bo_s + (b_cnt as usize);
                                 if dst_w >= bo_s && dst_w + 2 <= bo_e {
@@ -4033,7 +4271,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 }
                             }
                             if found_bo.is_none() {
-                                for (pi, &(b_off, b_cnt, b_bo)) in placed_ib2.iter().enumerate() {
+                                for (pi, &(b_off, b_cnt, b_bo)) in seg_placed.iter().enumerate() {
                                     let bo_s = b_off as usize;
                                     let bo_e = bo_s + (b_cnt as usize);
                                     if dst_w >= bo_s && dst_w + 2 <= bo_e {
@@ -4108,7 +4346,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             let ib2_bytes = ib2_cnt
                                 .checked_mul(4)
                                 .ok_or(XnuAdrenoError::InvalidArgument("IB2 byte overflow"))?;
-                            if let Some(last) = placed_ib2.last_mut() {
+                            let seg_last = if placed_ib2_all.len() > placed_start {
+                                placed_ib2_all.last_mut()
+                            } else {
+                                None
+                            };
+                            if let Some(last) = seg_last {
                                 if last.0.checked_add(last.1) == Some(p.ib2_word_offset)
                                     && last.2 + (last.1 as usize) * 4 == cursor
                                 {
@@ -4122,7 +4365,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 } else {
                                     let next_cur = cursor.checked_add(ib2_bytes)
                                         .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                                    placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, cursor));
+                                    placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, cursor));
                                     ib2_place_map.insert(key, cursor);
                                     let off_here = cursor;
                                     cursor = next_cur;
@@ -4131,7 +4374,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             } else {
                                 let next_cur = cursor.checked_add(ib2_bytes)
                                     .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                                placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, cursor));
+                                placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, cursor));
                                 ib2_place_map.insert(key, cursor);
                                 let off_here = cursor;
                                 cursor = next_cur;
@@ -4148,12 +4391,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             let next_cur = aligned_cur
                                 .checked_add(ib2_bytes)
                                 .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                            placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
+                            placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
                             ib2_place_map.insert(key, aligned_cur);
                             cursor = next_cur;
                             aligned_cur
                         };
-                        patch_entries.push((dst_bo_off, bo_off));
+                        patch_entries_all.push((dst_bo_off, bo_off));
                     }
                     total_bytes = cursor;
                 }
@@ -4164,12 +4407,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 total_ring_bytes = total_ring_bytes
                     .checked_add(aligned_64)
                     .ok_or(XnuAdrenoError::InvalidArgument("IB total size overflow"))?;
-                prepared_segs.push(PreparedSeg {
+                prepared_segs.push(PreparedSegRange {
                     ib1_byte_len,
                     total_bytes,
                     aligned_64,
-                    placed_ib2,
-                    patch_entries,
+                    placed_start,
+                    placed_end: placed_ib2_all.len(),
+                    patch_start,
+                    patch_end: patch_entries_all.len(),
                 });
             }
             Ok(())
@@ -4182,7 +4427,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if ib2_place_map.capacity() <= 4096 {
             self.submit_ib2_place_map = ib2_place_map;
         }
-        prep_res?;
+        if let Err(e) = prep_res {
+            placed_ib2_all.clear();
+            if placed_ib2_all.capacity() <= 4096 {
+                self.submit_placed_ib2 = placed_ib2_all;
+            }
+            patch_entries_all.clear();
+            if patch_entries_all.capacity() <= 4096 {
+                self.submit_patch_entries = patch_entries_all;
+            }
+            prepared_segs.clear();
+            if prepared_segs.capacity() <= 256 {
+                self.submit_prepared_segs = prepared_segs;
+            }
+            resolved_imports.clear();
+            if resolved_imports.capacity() <= 256 {
+                self.submit_resolved_imports = resolved_imports;
+            }
+            return Err(e);
+        }
 
         let mut ring_commit: Option<(usize, usize, usize)> = None;
         if total_ring_bytes <= PM4_RING_MAX_SUBMIT_BYTES
@@ -4203,7 +4466,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             seg_ptr,
                             prep.ib1_byte_len,
                         );
-                        for &(src_off, word_cnt, bo_off) in &prep.placed_ib2 {
+                        for &(src_off, word_cnt, bo_off) in &placed_ib2_all[prep.placed_start..prep.placed_end] {
                             let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
                             core::ptr::copy_nonoverlapping(
                                 src_ptr,
@@ -4211,7 +4474,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 (word_cnt as usize) * 4,
                             );
                         }
-                        for &(dst_bo_off, target_bo_off) in &prep.patch_entries {
+                        for &(dst_bo_off, target_bo_off) in &patch_entries_all[prep.patch_start..prep.patch_end] {
                             let target_iova = seg_iova.wrapping_add(target_bo_off as u64);
                             let lo = (target_iova as u32).to_le_bytes();
                             let hi = ((target_iova >> 32) as u32).to_le_bytes();
@@ -4249,10 +4512,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if ring_commit.is_none() {
+            uploaded.reserve(segments.len());
             for (idx, (seg, prep)) in segments.iter().zip(prepared_segs.iter()).enumerate() {
                 let ib1_words = seg.ib1_words;
                 let ib1_byte_len = prep.ib1_byte_len;
-                let placed_ib2 = &prep.placed_ib2;
+                let placed_ib2 = &placed_ib2_all[prep.placed_start..prep.placed_end];
+                let patch_entries = &patch_entries_all[prep.patch_start..prep.patch_end];
                 let total_bytes = prep.total_bytes;
                 let page_sz = u64::from(ADRENO740_PAGE_BYTES);
                 let aligned_sz = match (total_bytes as u64).checked_add(page_sz - 1) {
@@ -4402,7 +4667,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
                         core::ptr::copy_nonoverlapping(src_ptr, ptr.add(bo_off), (word_cnt as usize) * 4);
                     }
-                    for &(dst_bo_off, target_bo_off) in &prep.patch_entries {
+                    for &(dst_bo_off, target_bo_off) in patch_entries {
                         let target_iova = iova.wrapping_add(target_bo_off as u64);
                         let lo = (target_iova as u32).to_le_bytes();
                         let hi = ((target_iova >> 32) as u32).to_le_bytes();
@@ -4422,6 +4687,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 };
                 uploaded.push((handle, Some(cpu_token), Some(ptr), iova, bo_sz));
             }
+        }
+
+        placed_ib2_all.clear();
+        if placed_ib2_all.capacity() <= 4096 {
+            self.submit_placed_ib2 = placed_ib2_all;
+        }
+        patch_entries_all.clear();
+        if patch_entries_all.capacity() <= 4096 {
+            self.submit_patch_entries = patch_entries_all;
+        }
+        prepared_segs.clear();
+        if prepared_segs.capacity() <= 256 {
+            self.submit_prepared_segs = prepared_segs;
         }
 
         let manifest_seq = if use_manifest {
@@ -4448,10 +4726,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// commit the retired fence span (or release uploaded IBs on error).
     pub fn finish_prepared_submit(
         &mut self,
-        prep: PreparedKernelSubmit,
+        mut prep: PreparedKernelSubmit,
         outcome: RawSubmitOutcome,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
         self.pm4_ring_submit_pinned = false;
+        prep.resolved_imports.clear();
+        if prep.resolved_imports.capacity() <= 256 {
+            self.submit_resolved_imports = prep.resolved_imports;
+        }
         if outcome.disable_manifest_flex {
             self.manifest_flex_supported = false;
         }

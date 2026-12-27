@@ -5527,7 +5527,13 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
-            const enum gl_access_qualifier gacc = ptr.is_constant_space
+            const bool is_ro_direct_ga =
+                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                ((opts_.global_addr_buffer_mask & (1u << ptr.metal_index)) != 0u) &&
+                (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
+                (!module_has_device_writes_ ||
+                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
+            const enum gl_access_qualifier gacc = (ptr.is_constant_space || is_ro_direct_ga)
                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
                 : (!(ptr.access & NM_AIR_ACCESS_WRITE)
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
@@ -9158,10 +9164,6 @@ private:
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const bool is_quad = starts_with(op, "air.quad_");
-            if (!is_quad && func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             const bool is_fp = contains(op, "f32") || contains(op, "f16");
             const bool is_s = contains(op, ".s.");
             nir_op rop = nir_op_iadd;
@@ -9172,6 +9174,19 @@ private:
             else if (contains(op, "_and."))     rop = nir_op_iand;
             else if (contains(op, "_or."))      rop = nir_op_ior;
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
+            if (!is_quad && func_uses_sgm_) {
+                // Virtual 32-lane simdgroup reduction on 64/128-lane Adreno wave:
+                // XOR masks {16, 8, 4, 2, 1} stay strictly within each 32-lane half-wave.
+                out.ssa = apply_per_comp(v, [&](nir_def *c) {
+                    nir_def *acc = c;
+                    for (uint32_t mask : {16u, 8u, 4u, 2u, 1u}) {
+                        nir_def *peer = _nir_build_shuffle_xor(&b_, acc, nir_imm_int(&b_, mask));
+                        acc = nir_build_alu2(&b_, rop, acc, peer);
+                    }
+                    return acc;
+                });
+                return true;
+            }
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
             ridx.cluster_size = is_quad ? 4u : 0u;

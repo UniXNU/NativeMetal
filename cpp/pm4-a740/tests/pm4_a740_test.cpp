@@ -17658,7 +17658,8 @@ int main(int argc, char **argv) {
             assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) >= 2u);
         }
 
-        // 4. A750 isolation: A750 seg 0 MUST keep full prologue invalidates & CACHE_CLEAN close tail.
+        // 4. A750 isolation: A750 seg 0 uses fast static-init prologue (1x open_segment invalidate,
+        //    2x when NM_FAST_STATIC_INIT=0) while keeping the full CACHE_CLEAN close tail.
         {
             nm::pm4::IbLimits lim{};
             lim.emit_ib1_preamble = true;
@@ -17668,8 +17669,8 @@ int main(int argc, char **argv) {
             assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out;
             assert(w.finish(out) == NM_EMIT_OK);
-            assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) >= 2u);
-            assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) >= 2u);
+            assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) >= (fast_init_off ? 2u : 1u));
+            assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) >= (fast_init_off ? 2u : 1u));
             assert(count_ev7_bu(out.words, CACHE_CLEAN) >= 1u);
         }
 
