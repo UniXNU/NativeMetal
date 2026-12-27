@@ -2695,11 +2695,18 @@ pub extern "C" fn nm_v2_device_get_info(
         };
         let di = g.backend.device_info();
         let params = g.backend.params();
+        let chip_id = if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID };
         unsafe {
             *out_info = NmV2DeviceInfo {
-                chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
+                chip_id,
                 gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
-                gpu_core_count: 8,
+                gpu_core_count: if chip_id == native_metal_schema::ADRENO732_CHIP_ID {
+                    6
+                } else if chip_id == 0x4305_0C01 {
+                    12
+                } else {
+                    8
+                },
                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
                 va_start: di.va_start,
                 va_size: di.va_size,
@@ -13922,10 +13929,12 @@ fn batch_commit_impl(
                     }
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+                let vsc_default_on =
+                    is_a750 || d.chip_id == native_metal_schema::ADRENO732_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !vsc_default_on
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
