@@ -45968,6 +45968,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
         }
+        // If Clang failed while using a read-only shared -fmodules-cache-path (e.g. an exotic
+        // language version or macro combination whose PCM hash is not pre-populated), retry once
+        // without -fmodules-cache-path so compilation never fails on a read-only module cache.
+        if ((!metallib || metallib.length < 4u) &&
+            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
+            const char *fallbackOptStr = cacheKeyArgs.UTF8String ?: "";
+            const uint64_t fbOptBytes = (uint64_t)strlen(fallbackOptStr) + 1ULL;
+            std::vector<uint8_t> fbReq((size_t)(16ULL + sourceBytes + fbOptBytes), 0u);
+            memcpy(fbReq.data(), &sourceBytes, 8);
+            memcpy(fbReq.data() + 8, &fbOptBytes, 8);
+            memcpy(fbReq.data() + 16, srcUtf8.bytes, srcUtf8.length);
+            memcpy(fbReq.data() + 16 + sourceBytes, fallbackOptStr, (size_t)fbOptBytes);
+            NSString *fbWarn = nil;
+            NSString *fbFail = nil;
+            NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
+            if (fbMtlb && fbMtlb.length >= 4u) {
+                metallib = fbMtlb;
+                warnings = fbWarn;
+                failure = nil;
+            }
+        }
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
