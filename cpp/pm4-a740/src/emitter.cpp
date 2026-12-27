@@ -2559,18 +2559,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         const char *p = getprogname();
                         if (!p) return false;
                         return strcmp(p, "WindowServer") == 0 ||
+                               strcmp(p, "WindowManager") == 0 ||
+                               strcmp(p, "WindowManagerControlsExtension") == 0 ||
                                strcmp(p, "loginwindow") == 0 ||
                                strcmp(p, "Dock") == 0 ||
                                strcmp(p, "DockHelper") == 0 ||
                                strcmp(p, "com.apple.dock.extra") == 0 ||
                                strcmp(p, "com.apple.dock.external.extra.arm64") == 0 ||
+                               strcmp(p, "Apps") == 0 ||
                                strcmp(p, "ControlCenter") == 0 ||
                                strcmp(p, "SystemUIServer") == 0 ||
                                strcmp(p, "NotificationCenter") == 0 ||
                                strcmp(p, "WallpaperAgent") == 0 ||
                                strcmp(p, "WallpaperImageEx") == 0 ||
+                               strcmp(p, "WallpaperVideoExtension") == 0 ||
                                strcmp(p, "Finder") == 0 ||
                                strcmp(p, "Spotlight") == 0 ||
+                               strcmp(p, "SpotlightSettingsIntentsExtension") == 0 ||
                                strcmp(p, "CoreServicesUIAgent") == 0 ||
                                strcmp(p, "iconservicesagent") == 0;
 #else

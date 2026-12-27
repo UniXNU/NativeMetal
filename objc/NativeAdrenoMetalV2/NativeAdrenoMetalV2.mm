@@ -2209,7 +2209,7 @@ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
-        if (nm_v2_is_large_uma_macos()) return 256ULL * 1024ULL * 1024ULL;
+        if (nm_v2_is_large_uma_macos()) return 384ULL * 1024ULL * 1024ULL;
 #if TARGET_OS_OSX
         return 128ULL * 1024ULL * 1024ULL;
 #endif
@@ -2228,7 +2228,7 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (single < maxPool) ? single : maxPool;
 }
-static constexpr size_t kNMV2OwnedTexPoolMaxCount = 160u;
+static constexpr size_t kNMV2OwnedTexPoolMaxCount = 224u;
 static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
     if (nm_v2_is_window_server_proc()) {
         return nm_v2_is_large_uma_macos()
@@ -2480,6 +2480,7 @@ static char kNMV2PresentQueueKey = 0;
     uint32_t _refCount;           // Top-level wrapper refcount (protected by st->_shadowCond)
     NMV2IoSurfaceShadowRootState _state;
     BOOL _reserved;               // Cross-thread exclusive reservation (protected by st->_shadowCond)
+    uint32_t _readReservations;   // Active concurrent pure-read GPU reservations (protected by st->_shadowCond)
     BOOL _pendingWriteback;       // YES while active submitted shadow write has not yet published
     uint32_t _pendingCommittedWriteCount; // #510 P1 #6: committed CBs that will write this shadow root
     BOOL _shadowHasValidData;     // YES iff shadow BO matches IOSurface at _lastSyncedSeed
@@ -2522,6 +2523,7 @@ struct NMV2CmdPhysAccess {
 @public
     NMV2IoSurfaceShadowRoot *_root;
     uint32_t _accessFlags; // bitwise OR of NMV2ShadowAccessFlags
+    BOOL _acquiredExclusive; // YES if this entry holds _root->_reserved; NO if it holds _root->_readReservations
     std::vector<NmV2ResourceInfo> _directTokens;
 }
 @end
@@ -2927,7 +2929,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 384u : 64u;
+    return nm_v2_is_window_server_proc() ? (nm_v2_is_large_uma_macos() ? 512u : 384u) : 64u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -2937,24 +2939,32 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    // Aligned with upstream sheng v348 (256/128 MiB) and scaled for 3392x2400 panels
-    // (3x rotating fullscreen CAMetalLayer BGRA8 drawables = ~93 MiB; 320/160 MiB on 16 GB UMA
-    // prevents per-frame BO_IMPORT + BO_MAP + SMMU TLBIASID + dc cvac churn).
+    // Aligned with upstream sheng v348 (256/128 MiB) and scaled for 3392x2400 panels + Stage Manager
+    // (multiple open apps x rotating BGRA8 swapchains; 512/160 MiB on 16 GB UMA eliminates per-switch
+    // BO_IMPORT + BO_MAP + SMMU TLBIASID + dc cvac churn during Stage Manager transitions).
     if (nm_v2_is_window_server_proc()) {
-        return nm_v2_is_large_uma_macos() ? (320ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+        return nm_v2_is_large_uma_macos() ? (512ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
     }
     return nm_v2_is_large_uma_macos() ? (160ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
-    return nm_v2_is_window_server_proc()
-        ? (5000ULL * 1000ULL * 1000ULL)
-        : (1500ULL * 1000ULL * 1000ULL);
+    if (nm_v2_is_window_server_proc()) {
+        return nm_v2_is_large_uma_macos()
+            ? (12000ULL * 1000ULL * 1000ULL)
+            : (5000ULL * 1000ULL * 1000ULL);
+    }
+    return 1500ULL * 1000ULL * 1000ULL;
 }
 // v437: Grace TTL for cross-process app swapchain IOSurfaces in WindowServer whose process-local
 // CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
-// producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 7-33ms later!
+// producer app (Weather, Safari, Finder, Stage Manager apps) still owns and re-presents them.
 static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
-    return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
+    if (nm_v2_is_window_server_proc()) {
+        return nm_v2_is_large_uma_macos()
+            ? (4000ULL * 1000ULL * 1000ULL)
+            : (1000ULL * 1000ULL * 1000ULL);
+    }
+    return 0ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
@@ -5249,8 +5259,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         const BOOL allowBestFit = (kind == NM_RES_TEXTURE_2D && layout == NM_LAYOUT_UBWC_4 && !sDisableTexPoolBestFit);
         size_t bestIdx = pool.size();
         uint64_t bestBytes = UINT64_MAX;
+        const BOOL isWsBestFit = nm_v2_is_window_server_proc();
         const uint64_t maxFitBytes = allowBestFit
-            ? ((allocBytes <= 256ULL * 1024ULL)
+            ? ((allocBytes <= 256ULL * 1024ULL || isWsBestFit)
                    ? ((allocBytes <= maxSingle / 2ULL) ? (allocBytes * 2ULL) : maxSingle)
                    : ((allocBytes + (allocBytes >> 1) < maxSingle && allocBytes + (allocBytes >> 1) >= allocBytes)
                           ? (allocBytes + (allocBytes >> 1))
@@ -7026,7 +7037,7 @@ nmv2_ios_root_unlocked:
     if (root->_refCount > 0u) {
         root->_refCount -= 1u;
     }
-    if (root->_refCount == 0u && !root->_reserved && !root->_pendingWriteback &&
+    if (root->_refCount == 0u && !root->_reserved && root->_readReservations == 0u && !root->_pendingWriteback &&
         root->_pendingCommittedWriteCount == 0u && !root->_faulted &&
         root->_state != NMV2IoSurfaceShadowRootStateDestroying) {
         root->_state = NMV2IoSurfaceShadowRootStateDestroying;
@@ -7161,6 +7172,7 @@ nmv2_ios_root_unlocked:
         r->_shadowHasValidData = NO;
         r->_pendingWriteback = NO;
         r->_reserved = NO;
+        r->_readReservations = 0u;
         [_liveShadowRoots removeObjectIdenticalTo:r];
     }
     { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
@@ -7184,7 +7196,7 @@ nmv2_ios_root_unlocked:
             if (outFaulted) *outFaulted = YES;
             return NO;
         }
-        if (!root->_reserved && !root->_pendingWriteback &&
+        if (!root->_reserved && root->_readReservations == 0u && !root->_pendingWriteback &&
             ![self _hasInFlightDirectAccessOverlappingLocked:root->_physRange writesOnly:NO skipLeaseId:0ULL]) {
             root->_reserved = YES;
             [_shadowCond unlock];
@@ -7199,7 +7211,7 @@ nmv2_ios_root_unlocked:
     __attribute__((objc_precise_lifetime)) NMV2IoSurfaceShadowRoot *toDestroy = nil;
     [_shadowCond lock];
     root->_reserved = NO;
-    if (!root->_faulted && root->_refCount == 0u && !root->_pendingWriteback &&
+    if (!root->_faulted && root->_refCount == 0u && root->_readReservations == 0u && !root->_pendingWriteback &&
         root->_pendingCommittedWriteCount == 0u &&
         root->_state != NMV2IoSurfaceShadowRootStateDestroying) {
         root->_state = NMV2IoSurfaceShadowRootStateDestroying;
@@ -7344,13 +7356,33 @@ nmv2_ios_root_unlocked:
 
         BOOL anyBusy = NO;
         for (NMV2ShadowSyncEntry *e in merged) {
-            if (e->_root->_reserved ||
-                [self _hasInFlightDirectAccessOverlappingLocked:e->_root->_physRange
-                                                     writesOnly:NO
-                                               gpuSubmittedOnly:NO
-                                                    skipLeaseId:0ULL]) {
-                anyBusy = YES;
-                break;
+            NMV2IoSurfaceShadowRoot *r = e->_root;
+            const BOOL isPureShadowRead = (e->_accessFlags == kNMV2ShadowAccessShadowRead);
+            BOOL wantSharedRead = NO;
+            if (isPureShadowRead && r->_shadowHasValidData && r->_iosurface != nullptr &&
+                !r->_pendingWriteback && r->_pendingCommittedWriteCount == 0u &&
+                IOSurfaceGetSeed(r->_iosurface) == r->_lastSyncedSeed &&
+                ![self _hasInFlightDirectAccessOverlappingLocked:r->_physRange
+                                                      writesOnly:NO
+                                                gpuSubmittedOnly:NO
+                                                     skipLeaseId:0ULL]) {
+                wantSharedRead = YES;
+            }
+            e->_acquiredExclusive = !wantSharedRead;
+            if (wantSharedRead) {
+                if (r->_reserved) {
+                    anyBusy = YES;
+                    break;
+                }
+            } else {
+                if (r->_reserved || r->_readReservations != 0u ||
+                    [self _hasInFlightDirectAccessOverlappingLocked:r->_physRange
+                                                         writesOnly:NO
+                                                   gpuSubmittedOnly:NO
+                                                        skipLeaseId:0ULL]) {
+                    anyBusy = YES;
+                    break;
+                }
             }
         }
         if (anyBusy) {
@@ -7360,7 +7392,11 @@ nmv2_ios_root_unlocked:
 
         // Atomically claim ALL reservations and register direct-access lease under the SAME lock!
         for (NMV2ShadowSyncEntry *e in merged) {
-            e->_root->_reserved = YES;
+            if (e->_acquiredExclusive) {
+                e->_root->_reserved = YES;
+            } else {
+                e->_root->_readReservations += 1u;
+            }
             if ((e->_accessFlags & (kNMV2ShadowAccessShadowWrite | kNMV2ShadowAccessDirectWrite)) != 0u) {
                 e->_root->_pendingWriteback = YES;
             }
@@ -7767,9 +7803,14 @@ nmv2_ios_root_unlocked:
     for (NMV2ShadowSyncEntry *e in entries) {
         NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
         if (!r) continue;
-        r->_pendingWriteback = NO;
-        r->_reserved = NO;
-        if (!r->_faulted && r->_refCount == 0u && r->_pendingCommittedWriteCount == 0u &&
+        if (e->_acquiredExclusive) {
+            r->_pendingWriteback = NO;
+            r->_reserved = NO;
+        } else if (r->_readReservations > 0u) {
+            r->_readReservations -= 1u;
+        }
+        if (!r->_faulted && r->_refCount == 0u && !r->_reserved && r->_readReservations == 0u &&
+            r->_pendingCommittedWriteCount == 0u &&
             r->_state != NMV2IoSurfaceShadowRootStateDestroying) {
             r->_state = NMV2IoSurfaceShadowRootStateDestroying;
             [_liveShadowRoots removeObjectIdenticalTo:r];
@@ -7824,6 +7865,13 @@ nmv2_ios_root_unlocked:
             BOOL needsUpload = NO;
             [_shadowCond lock];
             needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
+            if (needsUpload && !e->_acquiredExclusive) {
+                // Concurrent read-only batch observed a mid-race producer seed bump after acquiring
+                // a shared read reservation: never mutate `r->_res.cpu_ptr` while sibling readers
+                // may be sampling it; sample the intact previous frame and let the next batch take
+                // an exclusive upload reservation cleanly.
+                needsUpload = NO;
+            }
             [_shadowCond unlock];
             BOOL copyOk = YES;
             if (needsUpload) {
@@ -7868,8 +7916,23 @@ nmv2_ios_root_unlocked:
                 [_shadowCond lock];
                 r->_lastSyncedSeed = curSeed;
                 r->_shadowHasValidData = YES;
+                if (e->_acquiredExclusive && e->_accessFlags == kNMV2ShadowAccessShadowRead) {
+                    // Downgrade pure-read upload reservation to shared read before GPU submit so
+                    // back-to-back WindowServer/Stage Manager frames pipeline without blocking!
+                    r->_reserved = NO;
+                    r->_readReservations += 1u;
+                    e->_acquiredExclusive = NO;
+                    [_shadowCond broadcast];
+                }
                 [_shadowCond unlock];
                 _diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
+            } else if (e->_acquiredExclusive && e->_accessFlags == kNMV2ShadowAccessShadowRead) {
+                [_shadowCond lock];
+                r->_reserved = NO;
+                r->_readReservations += 1u;
+                e->_acquiredExclusive = NO;
+                [_shadowCond broadcast];
+                [_shadowCond unlock];
             }
         }
         if ((e->_accessFlags & (kNMV2ShadowAccessDirectRead | kNMV2ShadowAccessDirectWrite)) != 0u &&
@@ -15356,20 +15419,38 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
+    static const BOOL sDisableA840UiColorUbwc = []() {
+        const char *prog = getprogname();
+        if (!prog) return NO;
+        return (strstr(prog, "iconservices") != nullptr ||
+                strstr(prog, "QuickLook") != nullptr ||
+                strstr(prog, "quicklook") != nullptr ||
+                strstr(prog, "Thumbnail") != nullptr ||
+                strstr(prog, "Spotlight") != nullptr ||
+                strcmp(prog, "Apps") == 0 ||
+                strcmp(prog, "Dock") == 0 ||
+                strcmp(prog, "DockHelper") == 0 ||
+                strcmp(prog, "com.apple.dock.extra") == 0 ||
+                strcmp(prog, "com.apple.dock.external.extra.arm64") == 0 ||
+                strcmp(prog, "CoreServicesUIAgent") == 0 ||
+                strcmp(prog, "ControlCenter") == 0 ||
+                strcmp(prog, "NotificationCenter") == 0 ||
+                strcmp(prog, "SystemUIServer") == 0 ||
+                strcmp(prog, "WindowManager") == 0 ||
+                strcmp(prog, "WindowManagerControlsExtension") == 0 ||
+                strcmp(prog, "Finder") == 0) ? YES : NO;
+    }();
     static const BOOL sDisableHeapCsOnlyUbwc = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
         if (e && e[0] != '\0') {
             return (e[0] != '0') ? YES : NO;
         }
-        // A840 / FAST_SYNC: compute-only (!isRt && isStorage, usage=0x3) MTLHeap UBWC_4 textures
-        // suffer flag-plane sync corruption (8px stray shadow dots in CoreImage 256x256 icon blurs).
-        // Scope TILE6_3 fallback to icon/thumbnail generators only so WindowServer and all other
-        // apps keep full UBWC_4 compression and 120 Hz desktop/Stage Manager smoothness.
+        // A840 / FAST_SYNC: compute-only (!isRt && isStorage, usage=0x3) UBWC_4 textures suffer
+        // flag-plane sync corruption (stray shadow dots / color blocks in CoreImage icon blurs,
+        // Spotlight/Apps drawers, and WindowServer Liquid Glass compute blur passes). Route them
+        // cleanly to TILE6_3 while keeping WindowServer RT surfaces (isRt=YES) on full UBWC_4!
         const char *prog = getprogname();
-        if (prog && (strstr(prog, "iconservices") != nullptr ||
-                     strstr(prog, "QuickLook") != nullptr ||
-                     strstr(prog, "quicklook") != nullptr ||
-                     strstr(prog, "Thumbnail") != nullptr)) {
+        if (prog && (sDisableA840UiColorUbwc || strcmp(prog, "WindowServer") == 0)) {
             return YES;
         }
         return NO;
@@ -15409,7 +15490,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isSmallHeapRt =
         ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
     const BOOL wantUbwc =
-        !sDisableHeapUbwc && !isSmallHeapRt &&
+        !sDisableHeapUbwc && !isSmallHeapRt && !(isA840 && sDisableA840UiColorUbwc) &&
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
          (!isRt && isStorage && !sDisableHeapCsOnlyUbwc));
     if (wantUbwc) {
@@ -23509,7 +23590,23 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         submittedFence = lastAsyncSegFence;
     }
     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
-    const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
+    BOOL hasAnyTailShadowWrite = NO;
+    if (tailReservationsHeld && mergedTailShadowSyncs.count > 0) {
+        for (NMV2ShadowSyncEntry *e in mergedTailShadowSyncs) {
+            if (e && ((e->_accessFlags & (kNMV2ShadowAccessShadowWrite | kNMV2ShadowAccessDirectWrite)) != 0u)) {
+                hasAnyTailShadowWrite = YES;
+                break;
+            }
+        }
+    }
+    // Pure read-only shadow IOSurface batches (e.g. WindowServer compositing non-64B-pitched
+    // Stage Manager thumbnails/popovers) need ZERO post-GPU writeback and NEVER wait on
+    // `_shadowCond` in `_finalizeShadowEntriesAfterRetire:`. Retire their shared read reservations
+    // asynchronously on `st->_completionQueue` so `rt-submit` & `finishExternalUpdate` stay 100%
+    // non-blocking and triple-buffered!
+    const BOOL needSyncRetire =
+        hasShadowedPresent ||
+        (tailReservationsHeld && (hasAnyTailShadowWrite || !(st && st->_completionQueue)));
 
     // v79: Scheduled-time CAMetalDrawable presentation on single-ring IO-coherent hardware.
     // Once nm_v2_batch_commit has enqueued the GPU commands (ending with CCU_CLEAN + CACHE_FLUSH7
@@ -23541,8 +23638,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const char *p = getprogname();
         if (!p) return NO;
         return (strcmp(p, "WindowServer") == 0 ||
+                strcmp(p, "WindowManager") == 0 ||
+                strcmp(p, "WindowManagerControlsExtension") == 0 ||
                 strcmp(p, "loginwindow") == 0 ||
                 strcmp(p, "Dock") == 0 ||
+                strcmp(p, "DockHelper") == 0 ||
+                strcmp(p, "com.apple.dock.extra") == 0 ||
+                strcmp(p, "com.apple.dock.external.extra.arm64") == 0 ||
+                strcmp(p, "Apps") == 0 ||
                 strcmp(p, "ControlCenter") == 0 ||
                 strcmp(p, "SystemUIServer") == 0 ||
                 strcmp(p, "NotificationCenter") == 0 ||
@@ -23656,6 +23759,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                       tailDirectLeaseId:0ULL];
         }
     } else if (submittedFence != 0 && st && st->_dev) {
+        NSArray<NMV2ShadowSyncEntry *> *asyncTailShadowSyncs = tailReservationsHeld ? mergedTailShadowSyncs : nil;
+        const BOOL asyncTailResHeld = tailReservationsHeld;
         if (st->_completionQueue) {
             [st _dispatchCompletion:^{
                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
@@ -23666,8 +23771,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 [self _completeWithWaitCode:finalRc
                                fenceRetired:(allSubmittedFencesRetired && tailRetired)
                                 deviceState:st
-                            tailShadowSyncs:nil
-                       tailReservationsHeld:NO
+                            tailShadowSyncs:asyncTailShadowSyncs
+                       tailReservationsHeld:asyncTailResHeld
                                tailCommitOk:tailCommitOk
                           tailDirectLeaseId:tailDirectLeaseId];
             }];
@@ -23680,18 +23785,20 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             [self _completeWithWaitCode:finalRc
                            fenceRetired:(allSubmittedFencesRetired && tailRetired)
                             deviceState:st
-                        tailShadowSyncs:nil
-                   tailReservationsHeld:NO
+                        tailShadowSyncs:asyncTailShadowSyncs
+                   tailReservationsHeld:asyncTailResHeld
                            tailCommitOk:tailCommitOk
                       tailDirectLeaseId:tailDirectLeaseId];
         }
     } else if (hasAnyPresent && st && st->_completionQueue) {
+        NSArray<NMV2ShadowSyncEntry *> *asyncTailShadowSyncs = tailReservationsHeld ? mergedTailShadowSyncs : nil;
+        const BOOL asyncTailResHeld = tailReservationsHeld;
         [st _dispatchCompletion:^{
             [self _completeWithWaitCode:commitRc
                            fenceRetired:allSubmittedFencesRetired
                             deviceState:st
-                        tailShadowSyncs:nil
-                   tailReservationsHeld:NO
+                        tailShadowSyncs:asyncTailShadowSyncs
+                   tailReservationsHeld:asyncTailResHeld
                            tailCommitOk:tailCommitOk
                       tailDirectLeaseId:tailDirectLeaseId];
         }];
@@ -23699,8 +23806,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [self _completeWithWaitCode:commitRc
                        fenceRetired:allSubmittedFencesRetired
                         deviceState:st
-                    tailShadowSyncs:nil
-               tailReservationsHeld:NO
+                    tailShadowSyncs:(tailReservationsHeld ? mergedTailShadowSyncs : nil)
+               tailReservationsHeld:tailReservationsHeld
                        tailCommitOk:tailCommitOk
                   tailDirectLeaseId:tailDirectLeaseId];
     }
@@ -23897,9 +24004,16 @@ static inline void nm_v2_wait_ws_commit_cb(void) {
         if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
             BOOL canAsync = NO;
             NMV2_LOCK(self) {
+                BOOL hasCurShadowWrite = NO;
+                for (NMV2ShadowSyncEntry *se in _curBatchShadowSyncs) {
+                    if (se && ((se->_accessFlags & (kNMV2ShadowAccessShadowWrite | kNMV2ShadowAccessDirectWrite)) != 0u)) {
+                        hasCurShadowWrite = YES;
+                        break;
+                    }
+                }
                 canAsync = (_presentedDrawables.count == 0 &&
                             !_hasEventWaits &&
-                            _curBatchShadowSyncs.count == 0 &&
+                            !hasCurShadowWrite &&
                             _committedShadowWriteRoots.count == 0 &&
                             _error == nil);
             }
@@ -25862,8 +25976,14 @@ static BOOL nm_v2_a2d_direct_formats_compatible(uint16_t sFmt, uint16_t dFmt) {
         const char *p = getprogname();
         if (!p) return false;
         return strcmp(p, "WindowServer") == 0 ||
+               strcmp(p, "WindowManager") == 0 ||
+               strcmp(p, "WindowManagerControlsExtension") == 0 ||
                strcmp(p, "loginwindow") == 0 ||
                strcmp(p, "Dock") == 0 ||
+               strcmp(p, "DockHelper") == 0 ||
+               strcmp(p, "com.apple.dock.extra") == 0 ||
+               strcmp(p, "com.apple.dock.external.extra.arm64") == 0 ||
+               strcmp(p, "Apps") == 0 ||
                strcmp(p, "ControlCenter") == 0 ||
                strcmp(p, "SystemUIServer") == 0 ||
                strcmp(p, "NotificationCenter") == 0 ||
@@ -33138,10 +33258,19 @@ static inline Class nm_v2_device_superclass(void) {
         const BOOL isWs = (prog && strcmp(prog, "WindowServer") == 0);
         uint64_t defCap = 0ULL;
         if (isWs) {
-            defCap = phys / 32ULL; // ~240-440 MiB (keeps CA/WindowServer working set lean)
-            const uint64_t wsCap = 512ULL * 1024ULL * 1024ULL;
-            if (defCap > wsCap) defCap = wsCap;
-            if (defCap < 128ULL * 1024ULL * 1024ULL) defCap = 128ULL * 1024ULL * 1024ULL;
+            if (nm_v2_is_large_uma_macos()) {
+                // 16 GB / 3392x2400 tablets: WindowServer idle IOKit+IOSurface footprint is already ~500 MiB,
+                // and Stage Manager 3D thumbnails + 62 MiB RGBA16F backdrop blurs easily reach 700-900 MiB.
+                // Capping at 432 MiB (phys/32) forced QuartzCore's set_surface() into synchronous finish()
+                // (waitUntilCompleted) + surface eviction thrashing on every frame! 1.5 GiB stays lean while
+                // keeping Stage Manager completely free of working-set stalls.
+                defCap = 1536ULL * 1024ULL * 1024ULL;
+            } else {
+                defCap = phys / 16ULL;
+                const uint64_t wsCap = 768ULL * 1024ULL * 1024ULL;
+                if (defCap > wsCap) defCap = wsCap;
+                if (defCap < 256ULL * 1024ULL * 1024ULL) defCap = 256ULL * 1024ULL * 1024ULL;
+            }
         } else if (phys <= 9ULL * 1024ULL * 1024ULL * 1024ULL) {
             defCap = phys / 4ULL;
             const uint64_t appCap = 1536ULL * 1024ULL * 1024ULL;
@@ -33856,10 +33985,43 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         const char *e = getenv("NATIVE_METAL_DISABLE_A840_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
+    static const BOOL sA840UiNoColorUbwcTex = []() {
+        const char *prog = getprogname();
+        if (!prog) return NO;
+        return (strstr(prog, "iconservices") != nullptr ||
+                strstr(prog, "QuickLook") != nullptr ||
+                strstr(prog, "quicklook") != nullptr ||
+                strstr(prog, "Thumbnail") != nullptr ||
+                strstr(prog, "Spotlight") != nullptr ||
+                strcmp(prog, "Apps") == 0 ||
+                strcmp(prog, "Dock") == 0 ||
+                strcmp(prog, "DockHelper") == 0 ||
+                strcmp(prog, "com.apple.dock.extra") == 0 ||
+                strcmp(prog, "com.apple.dock.external.extra.arm64") == 0 ||
+                strcmp(prog, "CoreServicesUIAgent") == 0 ||
+                strcmp(prog, "ControlCenter") == 0 ||
+                strcmp(prog, "NotificationCenter") == 0 ||
+                strcmp(prog, "SystemUIServer") == 0 ||
+                strcmp(prog, "WindowManager") == 0 ||
+                strcmp(prog, "WindowManagerControlsExtension") == 0 ||
+                strcmp(prog, "Finder") == 0) ? YES : NO;
+    }();
+    static const BOOL sIsWsTex = []() {
+        const char *prog = getprogname();
+        return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
+    }();
+    const BOOL isCsOnlyColor =
+        !isDepthStencil &&
+        ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&
+        ((desc.usage & MTLTextureUsageShaderWrite) != 0);
+    const BOOL skipA840ColorUbwc =
+        isA840 && !isDepthStencil &&
+        (sA840UiNoColorUbwcTex || (sIsWsTex && isCsOnlyColor));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
         !(isA840 && sDisableA840UbwcTex) &&
+        !skipA840ColorUbwc &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&

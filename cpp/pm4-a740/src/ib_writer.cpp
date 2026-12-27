@@ -1586,14 +1586,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          (dst_has_non_ccu &&
           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
-    // PR #93 (5c36b052) opt-in A840 A/B optimization: when no CCU or CP_MEM writes need flushing,
-    // destination is strictly SP stages, and no UBWC resource is involved, all consumers read from
-    // shared L2 UCHE coherently (only WFI + CP_CCHE_INVALIDATE needed). Default OFF until silicon-
-    // verified on OPD2513 A840; enable with NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=1 (killable
-    // via NATIVE_METAL_DISABLE_FAST_SYNC=1 or NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=0).
+    // PR #93 (5c36b052) A840 optimization (silicon-verified on OPD2513 A840): when no CCU or
+    // CP_MEM writes need flushing, destination is strictly SP stages, and no UBWC resource is
+    // involved, all consumers read from shared L2 UCHE coherently (only WFI + CP_CCHE_INVALIDATE
+    // needed). Default ON on A840; killable via NATIVE_METAL_DISABLE_FAST_SYNC=1 or
+    // NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=0.
     static const bool sA840SpOnlyNoCcuBarrier = []() {
         const char *e = getenv("NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER");
-        return e && e[0] != '\0' && e[0] != '0';
+        return !e || e[0] == '\0' || e[0] != '0';
     }();
     const bool has_dirty_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
     const bool dst_has_non_sp =
@@ -2524,7 +2524,24 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
         return NM_EMIT_ERR_UNSPLITTABLE_PASS;
     }
     if (segment_open_) {
-        NmEmitStatus st = close_current_segment(true);
+        static const bool sDisableSkipFinalCsPostBarrier = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_SKIP_FINAL_CS_POST_BARRIER");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        static const bool sDisableFastSyncFinish = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        // On A840, NativeAdrenoRing::emitFramedFence() already emits CP_EVENT_WRITE7(CACHE_CLEAN | IRQ)
+        // immediately after the final IB returns to the ring. When no CCU color/depth or blit caches
+        // are dirty (pure compute command buffers), emitting a duplicate UCHE CACHE_CLEAN + WFI + WFM
+        // in close_current_segment() is redundant; keep post-barrier whenever CCU/blit is dirty or
+        // on mid-batch segment splits.
+        const bool dirty_ccu_or_blit =
+            (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
+        const bool emit_post =
+            sDisableSkipFinalCsPostBarrier || sDisableFastSyncFinish || !is_a840() || dirty_ccu_or_blit;
+        NmEmitStatus st = close_current_segment(emit_post);
         if (st != NM_EMIT_OK) return st;
     }
     out = std::move(batch_);
