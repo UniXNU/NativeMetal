@@ -8381,6 +8381,178 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
     printf("PASS: UBWC concurrency, constructor guards, volatile mip VA rebase, and compute split invariants\n");
 }
 
+extern "C" void nm_v2_test_age_idle_iosurface_roots_ns(id devObj, uint64_t deltaNs);
+extern "C" void nm_v2_test_sweep_expired_iosurface_roots(id devObj);
+extern "C" BOOL nm_v2_test_purge_idle_iosurface_roots_mempressure(id devObj);
+extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
+extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj);
+
+static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath(id<MTLDevice> dev) {
+    // 1. Verify _hasIosurfaceBacking fast-path flag on non-IOSurface vs IOSurface textures and views.
+    {
+        MTLTextureDescriptor *privTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:128 height:128 mipmapped:NO];
+        privTd.storageMode = MTLStorageModePrivate;
+        privTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> privTex = [dev newTextureWithDescriptor:privTd];
+        assert(privTex != nil);
+        assert(nm_v2_test_tex_has_iosurface_backing(privTex) == NO);
+        id<MTLTexture> privView = [privTex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+        assert(privView != nil);
+        assert(nm_v2_test_tex_has_iosurface_backing(privView) == NO);
+
+        NSDictionary *sProps = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(128u),
+            (__bridge NSString *)kIOSurfaceHeight: @(128u),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(512u),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(512u * 128u),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+        };
+        IOSurfaceRef sLin = IOSurfaceCreate((__bridge CFDictionaryRef)sProps);
+        assert(sLin != nullptr);
+        MTLTextureDescriptor *iosTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:128 height:128 mipmapped:NO];
+        iosTd.storageMode = MTLStorageModeShared;
+        iosTd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> iosTex = [dev newTextureWithDescriptor:iosTd iosurface:sLin plane:0];
+        assert(iosTex != nil);
+        assert(nm_v2_test_tex_has_iosurface_backing(iosTex) == YES);
+        id<MTLTexture> iosView = [iosTex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+        assert(iosView != nil);
+        assert(nm_v2_test_tex_has_iosurface_backing(iosView) == YES);
+        iosView = nil;
+        iosTex = nil;
+        CFRelease(sLin);
+    }
+
+    // 2. Verify a live externally-owned UBWC4 companion publisher (simulating event-driven RDP /
+    //    Windows App 3000x2030 CAMetalLayer drawable) survives >1.5s idle TTL sweeps AND routine
+    //    memory-pressure purges without untagging Opd2404UbwcSurfId, while disposable non-publisher
+    //    idle IOSurfaces still expire & purge normally, and the publisher reclaims cleanly once
+    //    its external anchor owner releases it.
+    nm_v2_host_test_set_ws_proc_override(0); // Non-WindowServer client process (1.5s idle TTL)
+    nm_v2_host_test_set_ubwc_mode_override(2);
+    NSDictionary *rdpProps = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(3000u),
+        (__bridge NSString *)kIOSurfaceHeight: @(2030u),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(12032u),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(12032u * 2030u),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+    };
+    IOSurfaceRef rdpAnchor = IOSurfaceCreate((__bridge CFDictionaryRef)rdpProps);
+    assert(rdpAnchor != nullptr);
+    const uint32_t rdpSurfId = IOSurfaceGetID(rdpAnchor);
+    assert(rdpSurfId != 0u);
+
+    NSDictionary *dispProps = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(256u),
+        (__bridge NSString *)kIOSurfaceHeight: @(256u),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(1024u),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(1024u * 256u),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+    };
+    IOSurfaceRef dispSurf = IOSurfaceCreate((__bridge CFDictionaryRef)dispProps);
+    assert(dispSurf != nullptr);
+
+    MTLTextureDescriptor *rdpTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:3000 height:2030 mipmapped:NO];
+    rdpTd.storageMode = MTLStorageModeShared;
+    rdpTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+
+    MTLTextureDescriptor *dispTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256 height:256 mipmapped:NO];
+    dispTd.storageMode = MTLStorageModeShared;
+    dispTd.usage = MTLTextureUsageShaderRead;
+
+    int64_t compIdBefore = 0;
+    @autoreleasepool {
+        id<MTLTexture> rdpTex = [dev newTextureWithDescriptor:rdpTd iosurface:rdpAnchor plane:0];
+        assert(rdpTex != nil);
+        assert(nm_v2_test_tex_has_iosurface_backing(rdpTex) == YES);
+        // Simulate compute write (Windows App bilinear_scaleup / pixel_doubler) + release drawable.
+        if (nm_v2_host_test_texture_layout(rdpTex) != NM_LAYOUT_UBWC_4) {
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rdpTex;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+            [re endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        assert(nm_v2_host_test_texture_layout(rdpTex) == NM_LAYOUT_UBWC_4);
+        CFTypeRef tagVal = IOSurfaceCopyValue(rdpAnchor, CFSTR("Opd2404UbwcSurfId"));
+        assert(tagVal != nullptr && CFGetTypeID(tagVal) == CFNumberGetTypeID());
+        assert(CFNumberGetValue((CFNumberRef)tagVal, kCFNumberSInt64Type, &compIdBefore) && compIdBefore > 0);
+        CFRelease(tagVal);
+
+        // Also cache a disposable non-publisher IOSurface in _idleIoSurfaceLru.
+        id<MTLTexture> dispTex = [dev newTextureWithDescriptor:dispTd iosurface:dispSurf plane:0];
+        assert(dispTex != nil);
+    }
+    // Both entered _idleIoSurfaceLru; UBWC4 publisher must be present.
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, rdpSurfId) == 1u);
+
+    // Age idle roots by 60 seconds (40x past the 1.5s non-WS idle TTL) and sweep:
+    // Disposable non-publisher expires, while live externally-owned UBWC4 publisher MUST survive!
+    nm_v2_test_age_idle_iosurface_roots_ns(dev, 60ULL * 1000ULL * 1000ULL * 1000ULL);
+    nm_v2_test_sweep_expired_iosurface_roots(dev);
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, rdpSurfId) == 1u);
+    {
+        CFTypeRef tagAfterSweep = IOSurfaceCopyValue(rdpAnchor, CFSTR("Opd2404UbwcSurfId"));
+        assert(tagAfterSweep != nullptr);
+        int64_t idNow = 0;
+        assert(CFNumberGetValue((CFNumberRef)tagAfterSweep, kCFNumberSInt64Type, &idNow) && idNow == compIdBefore);
+        CFRelease(tagAfterSweep);
+    }
+
+    // Re-add disposable surface and trigger memory-pressure purge (preserveLivePublishers=YES):
+    // Disposable surface must be purged while the live UBWC4 companion publisher & tag survive!
+    @autoreleasepool {
+        id<MTLTexture> dispTex2 = [dev newTextureWithDescriptor:dispTd iosurface:dispSurf plane:0];
+        assert(dispTex2 != nil);
+    }
+    assert(nm_v2_test_idle_iosurface_count(dev) >= 2u);
+    (void)nm_v2_test_purge_idle_iosurface_roots_mempressure(dev);
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, rdpSurfId) == 1u);
+    {
+        CFTypeRef tagAfterMemP = IOSurfaceCopyValue(rdpAnchor, CFSTR("Opd2404UbwcSurfId"));
+        assert(tagAfterMemP != nullptr);
+        int64_t idNow = 0;
+        assert(CFNumberGetValue((CFNumberRef)tagAfterMemP, kCFNumberSInt64Type, &idNow) && idNow == compIdBefore);
+        CFRelease(tagAfterMemP);
+    }
+
+    // Re-importing the anchor after idle + memory pressure must seamlessly reuse the identical companion.
+    @autoreleasepool {
+        id<MTLTexture> rdpTex2 = [dev newTextureWithDescriptor:rdpTd iosurface:rdpAnchor plane:0];
+        assert(rdpTex2 != nil);
+        assert(nm_v2_host_test_texture_layout(rdpTex2) == NM_LAYOUT_UBWC_4);
+        CFTypeRef tagReuse = IOSurfaceCopyValue(rdpAnchor, CFSTR("Opd2404UbwcSurfId"));
+        assert(tagReuse != nullptr);
+        int64_t idReuse = 0;
+        assert(CFNumberGetValue((CFNumberRef)tagReuse, kCFNumberSInt64Type, &idReuse) && idReuse == compIdBefore);
+        CFRelease(tagReuse);
+    }
+
+    // Drop external ownership of rdpAnchor -> sweep MUST now reclaim the companion cleanly (zero leak)!
+    CFRelease(rdpAnchor);
+    rdpAnchor = nullptr;
+    nm_v2_test_age_idle_iosurface_roots_ns(dev, 60ULL * 1000ULL * 1000ULL * 1000ULL);
+    nm_v2_test_sweep_expired_iosurface_roots(dev);
+    assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, rdpSurfId) == 0u);
+
+    CFRelease(dispSurf);
+    nm_v2_host_test_set_ws_proc_override(-1);
+    nm_v2_host_test_set_ubwc_mode_override(-1);
+    printf("PASS: live UBWC4 publisher survives 60s idle TTL + mempressure + reclaims on anchor release; _hasIosurfaceBacking fastpath verified\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8456,6 +8628,7 @@ int main() {
         NMV2_RUN_TEST(test_ubwc_companion_state_machine, dev);
         NMV2_RUN_TEST(test_fault_precedence_over_display_cancel_and_nocopy_rate_limit, dev);
         NMV2_RUN_TEST(test_ubwc_concurrency_and_backing_invariants, dev);
+        NMV2_RUN_TEST(test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
