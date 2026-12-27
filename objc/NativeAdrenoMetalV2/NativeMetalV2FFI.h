@@ -510,6 +510,11 @@ int32_t nm_v2_batch_set_graphics_constants_indirect(NmV2CommandBatch *batch, uin
 int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                           uint64_t pool_id, uint32_t pool_gen,
                                           uint16_t pool_kind, uint16_t pool_flags);
+int32_t nm_v2_batch_set_graphics_bindless_pair(NmV2CommandBatch *batch,
+                                               uint32_t slot0, uint64_t pool0_id, uint32_t pool0_gen,
+                                               uint16_t pool0_kind, uint16_t pool0_flags,
+                                               uint32_t slot1, uint64_t pool1_id, uint32_t pool1_gen,
+                                               uint16_t pool1_kind, uint16_t pool1_flags);
 int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t slot,
                                              uint64_t pool_id, uint32_t pool_gen,
                                              uint16_t pool_kind, uint16_t pool_flags,
@@ -665,8 +670,20 @@ int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint1
 int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
                                          uint32_t mip_levels, uint32_t array_layers,
                                          NmV2LinearMipLayout *out_layout);
+typedef struct NmV2UseResourceItem {
+    uint64_t token_id;
+    uint32_t token_gen;
+    uint16_t token_kind;
+    uint16_t token_flags;
+    uint32_t usage_flags;
+    uint32_t reserved;
+} NmV2UseResourceItem;
+
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+int32_t nm_v2_batch_use_resources_batch(NmV2CommandBatch *batch,
+                                        const NmV2UseResourceItem *items,
+                                        uint32_t count);
 int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent);
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
                                               uint64_t ind_id, uint32_t ind_gen,
@@ -1062,11 +1079,13 @@ int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
                                              uint32_t max_dwords,
                                              uint32_t *out_written_dwords);
 enum {
-    NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
-    NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,
-    NM_V2_COMPUTE_BUNDLE_IMM_CONSTS = 1u << 2,
-    NM_V2_COMPUTE_BUNDLE_DP_CONSTS  = 1u << 3,
-    NM_V2_COMPUTE_BUNDLE_DISPATCH   = 1u << 4,
+    NM_V2_COMPUTE_BUNDLE_BINDLESS          = 1u << 0,
+    NM_V2_COMPUTE_BUNDLE_CONSTS_UBO        = 1u << 1,
+    NM_V2_COMPUTE_BUNDLE_IMM_CONSTS        = 1u << 2,
+    NM_V2_COMPUTE_BUNDLE_DP_CONSTS         = 1u << 3,
+    NM_V2_COMPUTE_BUNDLE_DISPATCH          = 1u << 4,
+    NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT = 1u << 5,
+    NM_V2_COMPUTE_BUNDLE_TIER2             = 1u << 6,
 };
 
 typedef struct NmV2ComputeBundle {
@@ -1115,6 +1134,27 @@ typedef struct NmV2ComputeBundle {
     uint32_t bound_count;
     uint32_t push_const_bytes;
     const uint8_t *push_consts;
+    /* P1: Optional Indirect Compute Dispatch + Tier-2 bindless heap binding */
+    uint64_t ind_id;
+    uint32_t ind_gen;
+    uint16_t ind_kind;
+    uint16_t ind_flags;
+    uint64_t ind_offset;
+    uint32_t ind_num_wg_constid;
+    uint32_t _pad_ind;
+    uint64_t scratch_id;
+    uint32_t scratch_gen;
+    uint16_t scratch_kind;
+    uint16_t scratch_flags;
+    uint64_t scratch_offset;
+    uint64_t tier2_tex_id;
+    uint32_t tier2_tex_gen;
+    uint16_t tier2_tex_kind;
+    uint16_t tier2_tex_flags;
+    uint64_t tier2_smp_id;
+    uint32_t tier2_smp_gen;
+    uint16_t tier2_smp_kind;
+    uint16_t tier2_smp_flags;
 } NmV2ComputeBundle;
 
 int32_t nm_v2_batch_commit_compute_bundle(
@@ -1251,5 +1291,196 @@ uint64_t nm_v2_host_test_resource_kernel_handle(NmV2Device *dev, uint64_t token_
 #ifdef __cplusplus
 }
 #endif
+
+#if defined(NM_V2_INLINE_FORMAT_HELPERS) && NM_V2_INLINE_FORMAT_HELPERS
+/* Bit-exact static-inline mirrors of rust/metal-plan/src/layout.rs &
+ * rust/native-metal-v2-ffi/src/lib.rs format helpers (eliminates 114+ stateless FFI calls). */
+static inline uint16_t nm_v2_inline_map_mtl_pixel_format(uint64_t mtl_fmt) {
+    switch (mtl_fmt) {
+        case 1:
+        case 10: case 11: case 12: case 13: case 14:
+        case 20: case 22: case 23: case 24: case 25:
+        case 30: case 31: case 32: case 33: case 34:
+        case 40: case 41: case 42: case 43:
+        case 53: case 54: case 55:
+        case 60: case 62: case 63: case 64: case 65:
+        case 70: case 71: case 72: case 73: case 74:
+        case 80: case 81:
+        case 90: case 91: case 92: case 93: case 94:
+        case 103: case 104: case 105:
+        case 110: case 112: case 113: case 114: case 115:
+        case 123: case 124: case 125:
+        case 130: case 131: case 132: case 133: case 134: case 135:
+        case 140: case 141: case 142: case 143:
+        case 150: case 151: case 152: case 153:
+        case 170: case 172: case 174: case 176: case 178: case 179:
+        case 180: case 181: case 182: case 183:
+        case 186: case 187: case 188: case 189: case 190:
+        case 192: case 193: case 194: case 195: case 196: case 197: case 198: case 199: case 200:
+        case 204: case 205: case 206: case 207: case 208:
+        case 210: case 211: case 212: case 213: case 214: case 215: case 216: case 217: case 218:
+        case 222: case 223: case 224: case 225: case 226:
+        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235: case 236:
+        case 240: case 241:
+        case 250: case 252: case 253: case 260:
+            return (uint16_t)mtl_fmt;
+        case 300: return 70;
+        case 301: return 71;
+        case 302: return 72;
+        case 303: return 73;
+        case 304: return 74;
+        case 313: return 113;
+        case 314: return 114;
+        case 315: return 115;
+        case 323: return 123;
+        case 324: return 124;
+        case 325: return 125;
+        default: return 0;
+    }
+}
+
+static inline uint32_t nm_v2_inline_bytes_per_pixel(uint16_t pixel_format) {
+    switch (pixel_format) {
+        case 1:
+        case 10: case 11: case 12: case 13: case 14:
+        case 253:
+            return 1u;
+        case 20: case 22: case 23: case 24: case 25:
+        case 30: case 31: case 32: case 33: case 34:
+        case 40: case 41: case 42: case 43:
+        case 240: case 241: case 250:
+            return 2u;
+        case 53: case 54: case 55:
+        case 60: case 62: case 63: case 64: case 65:
+        case 70: case 71: case 72: case 73: case 74:
+        case 80: case 81:
+        case 90: case 91: case 92: case 93: case 94:
+        case 252:
+            return 4u;
+        case 103: case 104: case 105:
+        case 110: case 112: case 113: case 114: case 115:
+        case 260:
+            return 8u;
+        case 123: case 124: case 125:
+            return 16u;
+        default:
+            return 0u;
+    }
+}
+
+static inline uint32_t nm_v2_inline_format_block_info(uint16_t pixel_format,
+                                                      uint32_t *out_block_w,
+                                                      uint32_t *out_block_h,
+                                                      uint32_t *out_bytes_per_block) {
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    switch (pixel_format) {
+        case 130: case 131: case 140: case 141:
+        case 170: case 172: case 180: case 181: case 182: case 183:
+            bw = 4u; bh = 4u; bpb = 8u; break;
+        case 132: case 133: case 134: case 135:
+        case 142: case 143: case 150: case 151: case 152: case 153:
+        case 174: case 176: case 178: case 179:
+        case 186: case 204: case 222:
+            bw = 4u; bh = 4u; bpb = 16u; break;
+        case 187: case 205: case 223: bw = 5u;  bh = 4u;  bpb = 16u; break;
+        case 188: case 206: case 224: bw = 5u;  bh = 5u;  bpb = 16u; break;
+        case 189: case 207: case 225: bw = 6u;  bh = 5u;  bpb = 16u; break;
+        case 190: case 208: case 226: bw = 6u;  bh = 6u;  bpb = 16u; break;
+        case 192: case 210: case 228: bw = 8u;  bh = 5u;  bpb = 16u; break;
+        case 193: case 211: case 229: bw = 8u;  bh = 6u;  bpb = 16u; break;
+        case 194: case 212: case 230: bw = 8u;  bh = 8u;  bpb = 16u; break;
+        case 195: case 213: case 231: bw = 10u; bh = 5u;  bpb = 16u; break;
+        case 196: case 214: case 232: bw = 10u; bh = 6u;  bpb = 16u; break;
+        case 197: case 215: case 233: bw = 10u; bh = 8u;  bpb = 16u; break;
+        case 198: case 216: case 234: bw = 10u; bh = 10u; bpb = 16u; break;
+        case 199: case 217: case 235: bw = 12u; bh = 10u; bpb = 16u; break;
+        case 200: case 218: case 236: bw = 12u; bh = 12u; bpb = 16u; break;
+        default: {
+            uint32_t bpp = nm_v2_inline_bytes_per_pixel(pixel_format);
+            if (bpp > 0u) { bw = 1u; bh = 1u; bpb = bpp; }
+            break;
+        }
+    }
+    if (out_block_w) *out_block_w = bw;
+    if (out_block_h) *out_block_h = bh;
+    if (out_bytes_per_block) *out_bytes_per_block = bpb;
+    return bpb > 0u ? 1u : 0u;
+}
+
+static inline uint32_t nm_v2_inline_is_bc_format(uint16_t pixel_format) {
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    nm_v2_inline_format_block_info(pixel_format, &bw, &bh, &bpb);
+    return (bpb > 0u && (bw > 1u || bh > 1u)) ? 1u : 0u;
+}
+
+static inline uint32_t nm_v2_inline_block_width(uint16_t pixel_format) {
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    nm_v2_inline_format_block_info(pixel_format, &bw, &bh, &bpb);
+    return bpb > 0u ? bw : 1u;
+}
+
+static inline uint32_t nm_v2_inline_block_height(uint16_t pixel_format) {
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    nm_v2_inline_format_block_info(pixel_format, &bw, &bh, &bpb);
+    return bpb > 0u ? bh : 1u;
+}
+
+static inline uint32_t nm_v2_inline_block_size_bytes(uint16_t pixel_format) {
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    nm_v2_inline_format_block_info(pixel_format, &bw, &bh, &bpb);
+    return bpb;
+}
+
+static inline uint32_t nm_v2_inline_required_linear_bytes_per_row_msaa(uint16_t pixel_format,
+                                                                       uint32_t width,
+                                                                       uint32_t sample_count) {
+    uint32_t samples = (sample_count == 0u) ? 1u : sample_count;
+    uint32_t bw = 0u, bh = 0u, bpb = 0u;
+    nm_v2_inline_format_block_info(pixel_format, &bw, &bh, &bpb);
+    if (bpb > 0u && (bw > 1u || bh > 1u)) {
+        if (samples > 1u) return 0u;
+        uint32_t w = (width == 0u) ? 1u : width;
+        uint32_t blocks_x = (uint32_t)(((uint64_t)w + (uint64_t)bw - 1ULL) / (uint64_t)bw);
+        uint64_t raw64 = (uint64_t)blocks_x * (uint64_t)bpb;
+        uint32_t raw = (raw64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)raw64;
+        uint32_t rem = raw & 63u;
+        if (rem == 0u) return raw;
+        uint32_t add = 64u - rem;
+        return (raw > UINT32_MAX - add) ? UINT32_MAX : (raw + add);
+    }
+    uint32_t bpp = nm_v2_inline_bytes_per_pixel(pixel_format);
+    uint32_t bpp_eff = (bpp == 0u) ? 1u : bpp;
+    uint32_t align;
+    if (samples > 1u) {
+        uint64_t ma64 = 16ULL * (uint64_t)bpp_eff * (uint64_t)samples;
+        uint32_t ma = (ma64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)ma64;
+        align = (ma > 64u) ? ma : 64u;
+    } else {
+        align = (bpp >= 8u) ? 512u : 256u;
+    }
+    uint32_t w = (width == 0u) ? 1u : width;
+    uint64_t raw64 = (uint64_t)w * (uint64_t)bpp_eff * (uint64_t)samples;
+    uint32_t raw = (raw64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)raw64;
+    uint32_t rem = raw % align;
+    if (rem == 0u) return raw;
+    uint32_t add = align - rem;
+    return (raw > UINT32_MAX - add) ? UINT32_MAX : (raw + add);
+}
+
+static inline uint32_t nm_v2_inline_required_linear_bytes_per_row(uint16_t pixel_format,
+                                                                  uint32_t width) {
+    return nm_v2_inline_required_linear_bytes_per_row_msaa(pixel_format, width, 1u);
+}
+
+#define nm_v2_map_mtl_pixel_format             nm_v2_inline_map_mtl_pixel_format
+#define nm_v2_bytes_per_pixel                  nm_v2_inline_bytes_per_pixel
+#define nm_v2_format_block_info                nm_v2_inline_format_block_info
+#define nm_v2_is_bc_format                     nm_v2_inline_is_bc_format
+#define nm_v2_block_width                      nm_v2_inline_block_width
+#define nm_v2_block_height                     nm_v2_inline_block_height
+#define nm_v2_block_size_bytes                 nm_v2_inline_block_size_bytes
+#define nm_v2_required_linear_bytes_per_row_msaa nm_v2_inline_required_linear_bytes_per_row_msaa
+#define nm_v2_required_linear_bytes_per_row    nm_v2_inline_required_linear_bytes_per_row
+#endif /* NM_V2_INLINE_FORMAT_HELPERS */
 
 #endif /* NATIVE_METAL_V2_FFI_H */

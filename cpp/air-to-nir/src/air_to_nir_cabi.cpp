@@ -614,9 +614,17 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
+        // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+        // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+        // with pre-merge disk caches.
+        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
+        if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
+        if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
+        if (env_off("NM_IR3_HOIST_MUL")) tag += "-nohoistmul";
+        if (env_off("NM_IR3_SIMPLIFY_CONST_MUL")) tag += "-nosimpcmul";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";

@@ -46,12 +46,14 @@ bool log_fast_sync_enabled() {
     return sLog;
 }
 
-bool a750_concurrent_bin_enabled() {
-    static const bool sEnabled = []() {
+int a750_concurrent_bin_mode() {
+    static const int sMode = []() -> int {
         const char *e = std::getenv("NM_A750_CONCURRENT_BIN");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] == '0' && e[1] == '\0') return 0; // force off
+        if (e && e[0] == '2' && e[1] == '\0') return 2; // force on for all CBs
+        return 1; // auto: enable only on batches with >=2 large multi-draw color passes
     }();
-    return sEnabled;
+    return sMode;
 }
 
 bool a750_coalesce_sds_enabled() {
@@ -199,6 +201,9 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     limits_.max_segments = 1u;
     limits_.emit_ib1_preamble = false;
     limits_.skip_reloc_tables = true;
+    direct_words_ = nullptr;
+    direct_len_ = 0u;
+    direct_cap_ = 0u;
     batch_.words.clear();
     batch_.segments.clear();
     batch_.bo_refs.clear();
@@ -289,9 +294,12 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     if (batch_.segments.size() >= limits_.max_segments) {
         return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
     }
+    if (!batch_.segments.empty() && direct_words_ != nullptr) {
+        spill_direct_to_vec();
+    }
     NmIbSegmentDesc seg{};
     seg.ib_index = static_cast<uint32_t>(batch_.segments.size());
-    seg.word_offset = static_cast<uint32_t>(batch_.words.size());
+    seg.word_offset = word_count();
     seg.word_count = 0;
     seg.bo_ref_start = static_cast<uint32_t>(batch_.bo_refs.size());
     seg.bo_ref_count = 0;
@@ -665,7 +673,7 @@ NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]
     const bool can_coalesce =
         a750_coalesce_sds_enabled() &&
         last_sds_hdr_word_ != UINT32_MAX &&
-        last_sds_end_word_ == static_cast<uint32_t>(batch_.words.size()) &&
+        last_sds_end_word_ == word_count() &&
         (last_sds_payload_dwords_ + 3u) <= 96u &&
         (last_sds_gid_mask_ & gbit) == 0u;
     if (can_coalesce) {
@@ -673,21 +681,24 @@ NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]
         if (st != NM_EMIT_OK) return st;
         append_claimed_words(entry, 3u);
         last_sds_payload_dwords_ += 3u;
-        batch_.words[last_sds_hdr_word_] =
-            pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE),
-                         static_cast<uint16_t>(last_sds_payload_dwords_));
-        last_sds_end_word_ = static_cast<uint32_t>(batch_.words.size());
+        patch_word(last_sds_hdr_word_,
+                   pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE),
+                                static_cast<uint16_t>(last_sds_payload_dwords_)));
+        last_sds_end_word_ = word_count();
         last_sds_gid_mask_ |= gbit;
         return NM_EMIT_OK;
     }
-    const uint32_t hdr_idx = static_cast<uint32_t>(batch_.words.size());
+    const uint32_t hdr_idx = word_count();
     const NmEmitStatus st = claim_ib1_words(4u);
     if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE), 3u));
-    append_claimed_words(entry, 3u);
+    uint32_t *dst = alloc_words(4u);
+    dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE), 3u);
+    dst[1] = entry[0];
+    dst[2] = entry[1];
+    dst[3] = entry[2];
     if (a750_coalesce_sds_enabled()) {
         last_sds_hdr_word_ = hdr_idx;
-        last_sds_end_word_ = static_cast<uint32_t>(batch_.words.size());
+        last_sds_end_word_ = word_count();
         last_sds_payload_dwords_ = 3u;
         last_sds_gid_mask_ = gbit;
     } else {
@@ -889,9 +900,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));
     break_sds_coalesce();
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + total_dwords);
-    uint32_t *dst = batch_.words.data() + base;
+    uint32_t *dst = alloc_words(total_dwords);
     *dst++ = hdr;
     for (size_t i = 0; i < count; ++i) {
         *dst++ = reg_vals[i].first;
@@ -974,7 +983,7 @@ NmEmitStatus IbWriter::emit_a750_bv_wait_for_br(bool force) {
         0u,
         CP_WAIT_REG_MEM_3_REF(1u),
         CP_WAIT_REG_MEM_4_MASK(~0u),
-        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0u),
+        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
     };
     st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar_1, 6);
     if (st != NM_EMIT_OK) return st;
@@ -987,7 +996,7 @@ NmEmitStatus IbWriter::emit_a750_bv_wait_for_br(bool force) {
         0u,
         CP_WAIT_REG_MEM_3_REF(0u),
         CP_WAIT_REG_MEM_4_MASK(~0u),
-        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0u),
+        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
     };
     st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar_0, 6);
     if (st != NM_EMIT_OK) return st;
@@ -2336,7 +2345,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
     //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
     const bool fast_prologue =
-        !is_a750() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
+        !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
         (batch_.segments.size() == 1u);
     NmEmitStatus st = NM_EMIT_OK;
     if (!fast_prologue) {
@@ -2610,8 +2619,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     //   arm Hardware Concurrent Binning (BV + BR) with BR_OFFSET = 2, initialize shared on-chip
     //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
     // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
+    const int cb_mode = a750_concurrent_bin_mode();
     const bool enable_cb =
-        a750 && a750_concurrent_bin_enabled() &&
+        a750 &&
+        (cb_mode == 2 || (cb_mode == 1 && batch_allow_concurrent_bin_)) &&
         limits_.vsc_bo_va != 0ULL &&
         limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
     if (enable_cb) {
@@ -2645,7 +2656,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             0u,
             CP_WAIT_REG_MEM_3_REF(0u),
             CP_WAIT_REG_MEM_4_MASK(~0u),
-            CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0u),
+            CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
         };
         st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar, 6);
         if (st != NM_EMIT_OK) return st;

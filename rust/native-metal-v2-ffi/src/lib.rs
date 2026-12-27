@@ -215,6 +215,43 @@ struct NmPm4SegmentedResult {
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+const NM_PM4_VIEW_FLAG_TRUSTED_INPROCESS: u32 = 1 << 0;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+#[repr(C)]
+struct NmCommandBatchView {
+    feature_bits: u64,
+    address_space_generation: u64,
+    batch_id: u64,
+    backend_kind: u32,
+    flags: u32,
+    view_flags: u32,
+    command_count: u32,
+    resource_count: u32,
+    reloc_count: u32,
+    fence_count: u32,
+    payload_bytes: u32,
+    commands: *const native_metal_schema::NmCommandRecord,
+    resources: *const NmResourceDescriptor,
+    relocs: *const native_metal_schema::NmRelocEntry,
+    fences: *const native_metal_schema::NmFenceDependency,
+    payload: *const u8,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+#[repr(C)]
+struct NmPm4DirectRingTarget {
+    ring_cpu_ptr: *mut u8,
+    ring_gpu_iova: u64,
+    ring_capacity_bytes: u32,
+    out_used_bytes: u32,
+    out_ib1_bytes: u32,
+    out_seg_flags: u32,
+    out_direct_used: u32,
+    out_saw_fb_candidate: u32,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 unsafe extern "C" {
     fn nm_pm4_a740_emit_batch_inprocess_borrowed(
         batch_bytes: *const u8,
@@ -229,6 +266,14 @@ unsafe extern "C" {
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         oq_config: *const NmPm4OqConfig,
+        out_result: *mut NmPm4SegmentedResult,
+    ) -> i32;
+    fn nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
+        view: *const NmCommandBatchView,
+        expected_as_generation: u64,
+        config: *const NmPm4EmitConfig,
+        oq_config: *const NmPm4OqConfig,
+        direct_ring: *mut NmPm4DirectRingTarget,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a740_release_borrowed();
@@ -649,6 +694,13 @@ const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+    | native_metal_schema::batch_flags::ALLOW_UBWC
+    | native_metal_schema::batch_flags::SKIP_RELOC_TABLES;
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
@@ -1429,7 +1481,8 @@ pub struct NmV2Device {
     status_page_ptr: Option<usize>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
-    pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
+    has_pending_cpu_writes: std::sync::atomic::AtomicBool,
+    pending_cpu_writes: FastMutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
     /// `nm_v2_resource_destroy` deferral when `inner` is contended by `submit` (e.g. idle pool trim).
     has_pending_destroys: std::sync::atomic::AtomicBool,
@@ -1789,10 +1842,14 @@ impl NmV2Device {
     }
     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
         self.drain_pending_heap_ops(g);
+        if !self.has_pending_cpu_writes.load(Ordering::Acquire) {
+            return;
+        }
         let toks = {
             let Ok(mut pw) = self.pending_cpu_writes.lock() else {
                 return;
             };
+            self.has_pending_cpu_writes.store(false, Ordering::Relaxed);
             if pw.is_empty() {
                 return;
             }
@@ -1941,7 +1998,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         queue_id,
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
-        pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+        has_pending_cpu_writes: std::sync::atomic::AtomicBool::new(false),
+        pending_cpu_writes: FastMutex::new(Vec::with_capacity(64)),
         has_pending_destroys: std::sync::atomic::AtomicBool::new(false),
         pending_destroys: Mutex::new(Vec::with_capacity(64)),
         has_pending_heap_ops: std::sync::atomic::AtomicBool::new(false),
@@ -5534,6 +5592,7 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
         pw.push((tok, None));
+        d.has_pending_cpu_writes.store(true, Ordering::Release);
         NM_V2_OK
     })
 }
@@ -5563,6 +5622,7 @@ pub unsafe extern "C" fn nm_v2_resources_mark_cpu_written_batch(
         };
         let slice = unsafe { std::slice::from_raw_parts(infos, count) };
         pw.reserve(count);
+        let mut pushed = false;
         for info in slice {
             if info.token_id != 0 {
                 let tok = token_from_raw(
@@ -5572,7 +5632,11 @@ pub unsafe extern "C" fn nm_v2_resources_mark_cpu_written_batch(
                     info.token_flags,
                 );
                 pw.push((tok, None));
+                pushed = true;
             }
+        }
+        if pushed {
+            d.has_pending_cpu_writes.store(true, Ordering::Release);
         }
         NM_V2_OK
     })
@@ -5604,6 +5668,7 @@ pub unsafe extern "C" fn nm_v2_resource_mark_cpu_written_range(
         };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
         pw.push((tok, Some((byte_offset, byte_len))));
+        d.has_pending_cpu_writes.store(true, Ordering::Release);
         NM_V2_OK
     })
 }
@@ -7535,6 +7600,41 @@ pub extern "C" fn nm_v2_batch_set_depth_stencil_ex(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_set_graphics_bindless_pair(
+    batch: *mut NmV2CommandBatch,
+    slot0: u32,
+    pool0_id: u64,
+    pool0_gen: u32,
+    pool0_kind: u16,
+    pool0_flags: u16,
+    slot1: u32,
+    pool1_id: u64,
+    pool1_gen: u32,
+    pool1_kind: u16,
+    pool1_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || pool0_id == 0 || pool1_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok0 = token_from_raw(pool0_id, pool0_gen, pool0_kind, pool0_flags);
+        let tok1 = token_from_raw(pool1_id, pool1_gen, pool1_kind, pool1_flags);
+        if p.set_graphics_bindless_with_refs_iter(slot0, tok0, core::iter::empty()).is_err() {
+            return NM_V2_ERR_PLAN;
+        }
+        match p.set_graphics_bindless_with_refs_iter(slot1, tok1, core::iter::empty()) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_graphics_bindless(
     batch: *mut NmV2CommandBatch,
     slot: u32,
@@ -8570,6 +8670,39 @@ pub extern "C" fn nm_v2_compute_tiled63_mip_layout(
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NmV2UseResourceItem {
+    pub token_id: u64,
+    pub token_gen: u32,
+    pub token_kind: u16,
+    pub token_flags: u16,
+    pub usage_flags: u32,
+    pub reserved: u32,
+}
+
+#[inline]
+fn decode_use_resource_mask(is_write: u32) -> u32 {
+    let mut mask = if (is_write & 1) != 0 {
+        ACCESS_READ | ACCESS_WRITE
+    } else {
+        ACCESS_READ
+    };
+    if (is_write & 0x100) != 0 {
+        mask |= metal_plan::USE_RESOURCE_STAGE_VERTEX;
+    }
+    if (is_write & 0x200) != 0 {
+        mask |= metal_plan::USE_RESOURCE_STAGE_FRAGMENT;
+    }
+    if (is_write & 0x400) != 0 {
+        mask |= metal_plan::USE_RESOURCE_STAGE_COMPUTE;
+    }
+    if (is_write & 0x800) != 0 {
+        mask |= metal_plan::USE_RESOURCE_LEASE_ONLY;
+    }
+    mask
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_use_resource(
     batch: *mut NmV2CommandBatch,
@@ -8587,24 +8720,46 @@ pub extern "C" fn nm_v2_batch_use_resource(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut mask = if (is_write & 1) != 0 {
-            ACCESS_READ | ACCESS_WRITE
-        } else {
-            ACCESS_READ
-        };
-        if (is_write & 0x100) != 0 {
-            mask |= metal_plan::USE_RESOURCE_STAGE_VERTEX;
-        }
-        if (is_write & 0x200) != 0 {
-            mask |= metal_plan::USE_RESOURCE_STAGE_FRAGMENT;
-        }
-        if (is_write & 0x400) != 0 {
-            mask |= metal_plan::USE_RESOURCE_STAGE_COMPUTE;
-        }
-        if (is_write & 0x800) != 0 {
-            mask |= metal_plan::USE_RESOURCE_LEASE_ONLY;
-        }
+        let mask = decode_use_resource_mask(is_write);
         p.use_resource(token_from_raw(res_id, res_gen, res_kind, res_flags), mask);
+        NM_V2_OK
+    })
+}
+
+/// P1: Record N `useResource`/`useHeap` declarations in a single FFI call and a single `b.plan` lock.
+///
+/// # Safety
+/// `batch` must be valid, and when `count > 0`, `items` must be valid for `count` contiguous reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_use_resources_batch(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2UseResourceItem,
+    count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if items.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(items, count as usize) };
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        for it in slice {
+            if it.token_id != 0 {
+                let mask = decode_use_resource_mask(it.usage_flags);
+                p.use_resource(
+                    token_from_raw(it.token_id, it.token_gen, it.token_kind, it.token_flags),
+                    mask,
+                );
+            }
+        }
         NM_V2_OK
     })
 }
@@ -9928,6 +10083,8 @@ pub const NM_V2_COMPUTE_BUNDLE_CONSTS_UBO: u32 = 1 << 1;
 pub const NM_V2_COMPUTE_BUNDLE_IMM_CONSTS: u32 = 1 << 2;
 pub const NM_V2_COMPUTE_BUNDLE_DP_CONSTS: u32 = 1 << 3;
 pub const NM_V2_COMPUTE_BUNDLE_DISPATCH: u32 = 1 << 4;
+pub const NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT: u32 = 1 << 5;
+pub const NM_V2_COMPUTE_BUNDLE_TIER2: u32 = 1 << 6;
 
 #[repr(C)]
 pub struct NmV2ComputeBundle {
@@ -9976,6 +10133,26 @@ pub struct NmV2ComputeBundle {
     pub bound_count: u32,
     pub push_const_bytes: u32,
     pub push_consts: *const u8,
+    pub ind_id: u64,
+    pub ind_gen: u32,
+    pub ind_kind: u16,
+    pub ind_flags: u16,
+    pub ind_offset: u64,
+    pub ind_num_wg_constid: u32,
+    pub _pad_ind: u32,
+    pub scratch_id: u64,
+    pub scratch_gen: u32,
+    pub scratch_kind: u16,
+    pub scratch_flags: u16,
+    pub scratch_offset: u64,
+    pub tier2_tex_id: u64,
+    pub tier2_tex_gen: u32,
+    pub tier2_tex_kind: u16,
+    pub tier2_tex_flags: u16,
+    pub tier2_smp_id: u64,
+    pub tier2_smp_gen: u32,
+    pub tier2_smp_kind: u16,
+    pub tier2_smp_flags: u16,
 }
 
 /// R15-2: Commit a compute dispatch and its preceding bindless/UBO/constants ops in a single FFI
@@ -10022,11 +10199,29 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
         if (f & NM_V2_COMPUTE_BUNDLE_DP_CONSTS) != 0 && (bnd.dp_byte_len == 0 || bnd.dp_data.is_null()) {
             return NM_V2_ERR_INVALID_ARG;
         }
+        if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH) != 0 && (f & NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH) != 0 {
             if (bnd.last_lx != 0 && bnd.last_lx > bnd.lx)
                 || (bnd.last_ly != 0 && bnd.last_ly > bnd.ly)
                 || (bnd.last_lz != 0 && bnd.last_lz > bnd.lz)
             {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if bnd.bound_count > 0
+                && (bnd.bound_ids.is_null()
+                    || bnd.bound_gens.is_null()
+                    || bnd.bound_kinds.is_null())
+            {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if bnd.push_const_bytes > 0 && bnd.push_consts.is_null() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+        }
+        if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT) != 0 {
+            if bnd.ind_id == 0 {
                 return NM_V2_ERR_INVALID_ARG;
             }
             if bnd.bound_count > 0
@@ -10075,6 +10270,26 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
                     iter,
                 )?;
             }
+            if (f & NM_V2_COMPUTE_BUNDLE_TIER2) != 0 {
+                if bnd.tier2_tex_id != 0 {
+                    let tok = token_from_raw(
+                        bnd.tier2_tex_id,
+                        bnd.tier2_tex_gen,
+                        bnd.tier2_tex_kind,
+                        bnd.tier2_tex_flags,
+                    );
+                    let _ = p.set_compute_bindless(2u32, tok);
+                }
+                if bnd.tier2_smp_id != 0 {
+                    let tok = token_from_raw(
+                        bnd.tier2_smp_id,
+                        bnd.tier2_smp_gen,
+                        bnd.tier2_smp_kind,
+                        bnd.tier2_smp_flags,
+                    );
+                    let _ = p.set_compute_bindless(3u32, tok);
+                }
+            }
             if (f & NM_V2_COMPUTE_BUNDLE_CONSTS_UBO) != 0 {
                 let ubo_tok = token_from_raw(bnd.ubo_id, bnd.ubo_gen, bnd.ubo_kind, bnd.ubo_flags);
                 p.set_shader_ubo(5u32, bnd.ubo_idx, ubo_tok, bnd.ubo_offset, bnd.ubo_size)?;
@@ -10087,7 +10302,65 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
                 let bytes = unsafe { core::slice::from_raw_parts(bnd.dp_data, bnd.dp_byte_len as usize) };
                 p.set_graphics_constants_slice(5u32, bnd.dp_dst_off_vec4s, bytes)?;
             }
-            if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH) != 0 {
+            if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT) != 0 {
+                let n = bnd.bound_count as usize;
+                let mut bound: Vec<(NmResourceToken, u32)> = Vec::with_capacity(n);
+                if n > 0 {
+                    let mut ordered: Vec<(u32, NmResourceToken, u32)> = Vec::with_capacity(n);
+                    let mut sorted = true;
+                    let mut prev_slot = 0u32;
+                    for i in 0..n {
+                        let id = unsafe { *bnd.bound_ids.add(i) };
+                        if id == 0 {
+                            continue;
+                        }
+                        let generation = unsafe { *bnd.bound_gens.add(i) };
+                        let kind = unsafe { *bnd.bound_kinds.add(i) };
+                        let slot = if !bnd.bound_slots.is_null() {
+                            unsafe { *bnd.bound_slots.add(i) }
+                        } else {
+                            i as u32
+                        };
+                        let access = if bnd.bound_is_write.is_null() || unsafe { *bnd.bound_is_write.add(i) } != 0 {
+                            ACCESS_READ | ACCESS_WRITE
+                        } else {
+                            ACCESS_READ
+                        };
+                        if !ordered.is_empty() && slot < prev_slot {
+                            sorted = false;
+                        }
+                        prev_slot = slot;
+                        ordered.push((slot, token_from_raw(id, generation, kind, 0), access));
+                    }
+                    if !sorted {
+                        ordered.sort_by_key(|&(slot, _, _)| slot);
+                    }
+                    bound.extend(ordered.into_iter().map(|(_, tok, acc)| (tok, acc)));
+                }
+                let pc = if bnd.push_const_bytes > 0 {
+                    unsafe { core::slice::from_raw_parts(bnd.push_consts, bnd.push_const_bytes as usize).to_vec() }
+                } else {
+                    Vec::new()
+                };
+                let scratch = if bnd.scratch_id != 0 {
+                    Some((
+                        token_from_raw(bnd.scratch_id, bnd.scratch_gen, bnd.scratch_kind, bnd.scratch_flags),
+                        bnd.scratch_offset,
+                    ))
+                } else {
+                    None
+                };
+                p.dispatch_compute_indirect_with_scratch(
+                    token_from_raw(bnd.ind_id, bnd.ind_gen, bnd.ind_kind, bnd.ind_flags),
+                    bnd.ind_offset,
+                    [bnd.lx, bnd.ly, bnd.lz],
+                    bnd.ind_num_wg_constid,
+                    None,
+                    bound,
+                    pc,
+                    scratch,
+                )?;
+            } else if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH) != 0 {
                 let pc = if bnd.push_const_bytes > 0 {
                     unsafe { core::slice::from_raw_parts(bnd.push_consts, bnd.push_const_bytes as usize) }
                 } else {
@@ -10363,6 +10636,13 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             };
         }
 
+        commit_draw_bundle_slow(batch, bnd)
+    })
+}
+
+#[inline(never)]
+fn commit_draw_bundle_slow(batch: *mut NmV2CommandBatch, bnd: &NmV2DrawBundle) -> i32 {
+        let f = bnd.flags;
         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
         let cached_pso_ref = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && !bnd.cached_pso.is_null() {
             if bnd.cached_cull_mode > 2 {
@@ -10882,7 +11162,6 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             Ok(()) => NM_V2_OK,
             Err(rc) => rc,
         }
-    })
 }
 
 #[unsafe(no_mangle)]
@@ -11164,9 +11443,7 @@ fn batch_commit_impl(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                | native_metal_schema::batch_flags::ALLOW_UBWC,
+            XNU_BATCH_FLAGS,
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -11191,7 +11468,7 @@ fn batch_commit_impl(
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
         let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs());
-        let mut plan_to_checkin: Option<CommandPlan> = None;
+        let mut plan_to_checkin: Option<CommandPlan>;
         // Probe profiler env/trigger files strictly OUTSIDE `d.inner.lock()` so VFS `stat()`
         // syscalls and `Instant::now()` never stall the Phase 1 critical section when profiling is off.
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -11275,7 +11552,9 @@ fn batch_commit_impl(
             let mut s = d.checkout_prepare_scratch();
             s.reset(est_res, taken_plan.pass_count() + 1);
             if let Some(ref mut pv) = prepared_vecs_opt {
-                pv.prepare_for_batch(est_res, est_ops);
+                let skip_relocs =
+                    (XNU_BATCH_FLAGS & native_metal_schema::batch_flags::SKIP_RELOC_TABLES) != 0;
+                pv.prepare_for_batch_ex(est_res, est_ops, skip_relocs);
             }
             Some(s)
         } else {
@@ -11289,6 +11568,65 @@ fn batch_commit_impl(
         let dedup_off = *BL_DEDUP_DISABLED.get_or_init(|| {
             matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
         });
+        // Cache diagnostic env flags once per process (zero per-submit libc getenv locking).
+        struct CommitDiagEnv {
+            dump_commit: bool,
+            skip_compute: bool,
+            skip_shaders: bool,
+            dump_pm4_dir: Option<String>,
+            dump_min: u64,
+            dump_max: u64,
+            dump_custom_range: bool,
+            dump_large_cs_min: usize,
+            dump_render_only: bool,
+            skip_batch_id: Option<u64>,
+            skip_huge_words: usize,
+        }
+        static COMMIT_DIAG_ENV: std::sync::OnceLock<CommitDiagEnv> = std::sync::OnceLock::new();
+        let diag = COMMIT_DIAG_ENV.get_or_init(|| CommitDiagEnv {
+            dump_commit: std::env::var("NATIVE_METAL_DUMP_COMMIT")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false),
+            skip_compute: std::env::var("NATIVE_METAL_SKIP_COMPUTE")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false),
+            skip_shaders: std::env::var("NATIVE_METAL_SKIP_SHADERS")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false),
+            dump_pm4_dir: std::env::var("NATIVE_METAL_DUMP_PM4_DIR")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            dump_min: std::env::var("NATIVE_METAL_DUMP_BATCH_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+            dump_max: std::env::var("NATIVE_METAL_DUMP_BATCH_MAX")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64),
+            dump_custom_range: std::env::var("NATIVE_METAL_DUMP_BATCH_MIN").is_ok()
+                || std::env::var("NATIVE_METAL_DUMP_BATCH_MAX").is_ok(),
+            dump_large_cs_min: std::env::var("NATIVE_METAL_DUMP_LARGE_CS_MIN_CMDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            dump_render_only: std::env::var("NATIVE_METAL_DUMP_RENDER_ONLY").as_deref() == Ok("1"),
+            skip_batch_id: std::env::var("NATIVE_METAL_SKIP_BATCH_ID")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            skip_huge_words: std::env::var("NATIVE_METAL_SKIP_HUGE_WORDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        });
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let diag_allows_direct = diag.dump_pm4_dir.is_none()
+            && !diag.skip_compute
+            && !diag.skip_shaders
+            && diag.skip_batch_id.is_none()
+            && diag.skip_huge_words == 0;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let want_direct_ring = pin_in_phase1 && diag_allows_direct && !taken_plan.is_empty();
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let empty_pre_status = if !disable_empty_batch_elide
             && taken_plan.is_empty()
@@ -11300,7 +11638,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg) = {
+        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -11941,8 +12279,50 @@ fn batch_commit_impl(
             if vsc_va != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg)
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+            let direct_ring_win = if want_direct_ring {
+                g.backend.begin_direct_ring_window()
+            } else {
+                None
+            };
+            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+            let direct_ring_win: Option<()> = None;
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        struct DirectRingPinGuard<'a> {
+            inner: &'a std::sync::Mutex<DeviceInner>,
+            active: bool,
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        impl DirectRingPinGuard<'_> {
+            fn disarm(&mut self) {
+                self.active = false;
+            }
+            fn abort_locked(&mut self, g: &mut DeviceInner) {
+                if self.active {
+                    self.active = false;
+                    g.backend.abort_direct_ring_window();
+                }
+            }
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        impl Drop for DirectRingPinGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.backend.abort_direct_ring_window();
+                    }
+                }
+            }
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let mut direct_ring_pin = DirectRingPinGuard {
+            inner: &d.inner,
+            active: direct_ring_win.is_some(),
+        };
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let _ = direct_ring_win;
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
             active: bool,
@@ -12129,6 +12509,7 @@ fn batch_commit_impl(
         if let Some(p) = plan_to_checkin.take() {
             d.checkin_plan(p);
         }
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let wire_buf = d.checkout_wire_buf();
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = (
@@ -12147,9 +12528,9 @@ fn batch_commit_impl(
             0u64
         };
         let prof_t_dedup = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
-        // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
-        // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
-        // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
+        // Phase 2 (UNLOCKED): Emit A740/A750 PM4 directly from Rust slices (`NmCommandBatchView`)
+        // into `Pm4RingArena` (zero `wire_buf` serialization, zero wire re-validation, zero IB1 copy)
+        // completely outside `d.inner.lock()`!
         if !bl_cpu_ptrs.is_empty() {
             let _ = prepared.dedup_graphics_bindless_by_content(|tok| {
                 bl_cpu_ptrs
@@ -12178,6 +12559,7 @@ fn batch_commit_impl(
         } else {
             None
         };
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
             Ok((mut fb, rv)) => {
                 if let Some(leases) = saved_pinned_leases {
@@ -12196,21 +12578,30 @@ fn batch_commit_impl(
                 return NM_V2_ERR_PLAN;
             }
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let prof_ser_us = 0u64;
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+        let _ = prof_t0;
         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        struct BorrowedPm4Guard(NmPm4SegmentedResult);
+        struct BorrowedPm4Guard {
+            res: NmPm4SegmentedResult,
+            borrowed: bool,
+        }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         impl Drop for BorrowedPm4Guard {
             fn drop(&mut self) {
-                unsafe {
-                    nm_pm4_a740_release_borrowed();
+                if self.borrowed {
+                    unsafe {
+                        nm_pm4_a740_release_borrowed();
+                    }
                 }
             }
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let borrowed_pm4 = {
+        let (mut frozen, recycled_vecs, borrowed_pm4, direct_emit_out, fb_adapt_captured) = {
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
@@ -12285,44 +12676,104 @@ fn batch_commit_impl(
                 ib2_patch_count: 0,
                 _pad6: 0,
             };
+            let mut direct_target = match direct_ring_win {
+                Some(w) if w.as_generation == as_gen => NmPm4DirectRingTarget {
+                    ring_cpu_ptr: w.cpu_ptr,
+                    ring_gpu_iova: w.gpu_iova,
+                    ring_capacity_bytes: w.capacity_bytes as u32,
+                    out_used_bytes: 0,
+                    out_ib1_bytes: 0,
+                    out_seg_flags: 0,
+                    out_direct_used: 0,
+                    out_saw_fb_candidate: 0,
+                },
+                _ => NmPm4DirectRingTarget {
+                    ring_cpu_ptr: core::ptr::null_mut(),
+                    ring_gpu_iova: 0,
+                    ring_capacity_bytes: 0,
+                    out_used_bytes: 0,
+                    out_ib1_bytes: 0,
+                    out_seg_flags: 0,
+                    out_direct_used: 0,
+                    out_saw_fb_candidate: 0,
+                },
+            };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
-            if prof_ts_va != 0 && frozen.command_count > 0 {
+            let cmd_cnt = prepared.commands().len();
+            if prof_ts_va != 0 && cmd_cnt > 0 {
                 let arm_slots = 2048u32 | if prof_want_ctrs { 0x8000_0000u32 } else { 0u32 };
                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, arm_slots); }
             }
-            unsafe {
-                nm_pm4_a740_linear_fb_adapt_arm(
-                    fb_adapt_cfg.0.as_ptr(),
-                    fb_adapt_cfg.1,
-                    fb_adapt_cfg.2.as_ptr(),
-                    fb_adapt_cfg.3,
-                    fb_adapt_cfg.4,
-                    if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
-                );
-            }
-            let rc = unsafe {
-                if let Some(ref oq) = oq_cfg {
-                    nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
-                        frozen.batch_bytes.as_ptr(),
-                        frozen.batch_bytes.len(),
-                        as_gen,
-                        &cfg,
-                        oq,
-                        &mut seg_res,
-                    )
-                } else {
-                    nm_pm4_a740_emit_batch_inprocess_borrowed(
-                        frozen.batch_bytes.as_ptr(),
-                        frozen.batch_bytes.len(),
-                        as_gen,
-                        &cfg,
-                        &mut seg_res,
-                    )
-                }
-            };
-            if rc != 0 {
+            let fb_adapt_armed = fb_adapt_cfg.1 > 0 || fb_adapt_cfg.3 > 0 || fb_adapt_cfg.4 != 0;
+            if fb_adapt_armed {
                 unsafe {
-                    nm_pm4_a740_linear_fb_adapt_take(core::ptr::null_mut(), 0, core::ptr::null_mut());
+                    nm_pm4_a740_linear_fb_adapt_arm(
+                        fb_adapt_cfg.0.as_ptr(),
+                        fb_adapt_cfg.1,
+                        fb_adapt_cfg.2.as_ptr(),
+                        fb_adapt_cfg.3,
+                        fb_adapt_cfg.4,
+                        if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
+                    );
+                }
+            }
+            let view = NmCommandBatchView {
+                feature_bits: prepared.feature_bits(),
+                address_space_generation: prepared.address_space_generation,
+                batch_id: prepared.batch_id,
+                backend_kind: prepared.backend_kind() as u32,
+                flags: prepared.batch_flags(),
+                view_flags: NM_PM4_VIEW_FLAG_TRUSTED_INPROCESS,
+                command_count: prepared.commands().len() as u32,
+                resource_count: prepared.resources().len() as u32,
+                reloc_count: prepared.relocs().len() as u32,
+                fence_count: prepared.fences().len() as u32,
+                payload_bytes: prepared.payload().len() as u32,
+                commands: if prepared.commands().is_empty() {
+                    core::ptr::null()
+                } else {
+                    prepared.commands().as_ptr()
+                },
+                resources: if prepared.resources().is_empty() {
+                    core::ptr::null()
+                } else {
+                    prepared.resources().as_ptr()
+                },
+                relocs: if prepared.relocs().is_empty() {
+                    core::ptr::null()
+                } else {
+                    prepared.relocs().as_ptr()
+                },
+                fences: if prepared.fences().is_empty() {
+                    core::ptr::null()
+                } else {
+                    prepared.fences().as_ptr()
+                },
+                payload: if prepared.payload().is_empty() {
+                    core::ptr::null()
+                } else {
+                    prepared.payload().as_ptr()
+                },
+            };
+            let rc = unsafe {
+                nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
+                    &view,
+                    as_gen,
+                    &cfg,
+                    oq_cfg.as_ref().map_or(core::ptr::null(), |o| o as *const NmPm4OqConfig),
+                    &mut direct_target,
+                    &mut seg_res,
+                )
+            };
+            let (mut fb, rv) = prepared.into_frozen_zero_copy();
+            if let Some(leases) = saved_pinned_leases {
+                fb.leases = leases;
+            }
+            if rc != 0 {
+                if fb_adapt_armed {
+                    unsafe {
+                        nm_pm4_a740_linear_fb_adapt_take(core::ptr::null_mut(), 0, core::ptr::null_mut());
+                    }
                 }
                 let pm4_detail = unsafe {
                     let p = nm_pm4_a740_last_error_detail();
@@ -12333,35 +12784,58 @@ fn batch_commit_impl(
                     }
                 };
                 if let Ok(mut g) = d.inner.lock() {
+                    direct_ring_pin.abort_locked(&mut g);
                     if pin_in_phase1 {
-                        let freed = g.registry.unpin_prepared_leases(&frozen.leases);
+                        let freed = g.registry.unpin_prepared_leases(&fb.leases);
                         g.finish_retired_tokens(freed);
                     }
                     g.last_error = format!(
-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        "nm_pm4_a740_emit_batch_view status={} [{}] cmds={} leases={} gmem={} sysmem={}",
                         rc,
                         pm4_detail,
-                        frozen.batch_bytes.len(),
-                        frozen.command_count,
-                        frozen.leases.len(),
-                        frozen.telemetry.gmem_pass_count,
-                        frozen.telemetry.sysmem_pass_count
+                        fb.command_count,
+                        fb.leases.len(),
+                        fb.telemetry.gmem_pass_count,
+                        fb.telemetry.sysmem_pass_count
                     );
                 }
-                d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
-                d.checkin_prepared_vecs(recycled_vecs);
+                d.checkin_prepared_vecs(rv);
                 return NM_V2_ERR_EMIT;
             }
-            BorrowedPm4Guard(seg_res)
-        };
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let fb_adapt_captured = {
-            let mut probes = [NmPm4LinearFbProbeEntry::default(); 16];
-            let mut saw_cand = 0u32;
-            let n = unsafe {
-                nm_pm4_a740_linear_fb_adapt_take(probes.as_mut_ptr(), 16, &mut saw_cand)
-            } as usize;
-            (saw_cand != 0, probes[..n].to_vec())
+            let fb_cap = if fb_adapt_armed {
+                let mut probes = [NmPm4LinearFbProbeEntry::default(); 16];
+                let mut saw_cand = 0u32;
+                let n = unsafe {
+                    nm_pm4_a740_linear_fb_adapt_take(probes.as_mut_ptr(), 16, &mut saw_cand)
+                } as usize;
+                let v = if n > 0 { probes[..n].to_vec() } else { Vec::new() };
+                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v)
+            } else {
+                (direct_target.out_saw_fb_candidate != 0, Vec::new())
+            };
+            let direct_used = direct_target.out_direct_used != 0;
+            let direct_out = if direct_used {
+                direct_ring_win.map(|w| {
+                    (
+                        w.slice_start,
+                        direct_target.out_used_bytes as usize,
+                        direct_target.out_ib1_bytes as usize,
+                        direct_target.out_seg_flags,
+                    )
+                })
+            } else {
+                None
+            };
+            (
+                fb,
+                rv,
+                BorrowedPm4Guard {
+                    res: seg_res,
+                    borrowed: !direct_used,
+                },
+                direct_out,
+                fb_cap,
+            )
         };
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let prof_captured = if prof_ts_va != 0 && frozen.command_count > 0 {
@@ -12384,13 +12858,10 @@ fn batch_commit_impl(
             None
         };
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let seg_res = &borrowed_pm4.0;
+        let seg_res = &borrowed_pm4.res;
 
-        // Return `wire_buf` right after emission; `recycled_vecs` & `scratch` are returned by
-        // `scratch_guard` once Phase 3a finishes (after `d.inner` drops) to reuse `pending_cache_prep`
-        // capacity and read `written_view_roots` with zero allocations.
-        #[cfg(not(any(test, feature = "host-mock")))]
-        d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+        // `recycled_vecs` & `scratch` are returned by `scratch_guard` once Phase 3a finishes
+        // (after `d.inner` drops) to reuse `pending_cache_prep` capacity with zero allocations.
         if used_unlocked {
             scratch_guard.recycled_vecs = Some(recycled_vecs);
         } else {
@@ -12401,8 +12872,8 @@ fn batch_commit_impl(
         }
         let prof_emit_us = prof_t1.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t2 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
-        // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
-        // across the blocking kernel submit ioctl while preserving strict FIFO ring order.
+        // Lock ordering: always acquire `submit_ioctl_lock` strictly in Phase 3 (BEFORE `d.inner`)
+        // so concurrent threads NEVER serialize during unlocked Phase 1b (`plan`) or Phase 2 (`emit`)!
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let _submit_ioctl_guard = if d.wait_fence_handle.is_some() {
             match d.submit_ioctl_lock.lock() {
@@ -12613,57 +13084,6 @@ fn batch_commit_impl(
             }
         }
 
-        // Cache diagnostic env flags once per process (zero per-submit libc getenv locking).
-        struct CommitDiagEnv {
-            dump_commit: bool,
-            skip_compute: bool,
-            skip_shaders: bool,
-            dump_pm4_dir: Option<String>,
-            dump_min: u64,
-            dump_max: u64,
-            dump_custom_range: bool,
-            dump_large_cs_min: usize,
-            dump_render_only: bool,
-            skip_batch_id: Option<u64>,
-            skip_huge_words: usize,
-        }
-        static COMMIT_DIAG_ENV: std::sync::OnceLock<CommitDiagEnv> = std::sync::OnceLock::new();
-        let diag = COMMIT_DIAG_ENV.get_or_init(|| CommitDiagEnv {
-            dump_commit: std::env::var("NATIVE_METAL_DUMP_COMMIT")
-                .map(|v| !v.is_empty() && v != "0")
-                .unwrap_or(false),
-            skip_compute: std::env::var("NATIVE_METAL_SKIP_COMPUTE")
-                .map(|v| !v.is_empty() && v != "0")
-                .unwrap_or(false),
-            skip_shaders: std::env::var("NATIVE_METAL_SKIP_SHADERS")
-                .map(|v| !v.is_empty() && v != "0")
-                .unwrap_or(false),
-            dump_pm4_dir: std::env::var("NATIVE_METAL_DUMP_PM4_DIR")
-                .ok()
-                .filter(|v| !v.is_empty()),
-            dump_min: std::env::var("NATIVE_METAL_DUMP_BATCH_MIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1),
-            dump_max: std::env::var("NATIVE_METAL_DUMP_BATCH_MAX")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(64),
-            dump_custom_range: std::env::var("NATIVE_METAL_DUMP_BATCH_MIN").is_ok()
-                || std::env::var("NATIVE_METAL_DUMP_BATCH_MAX").is_ok(),
-            dump_large_cs_min: std::env::var("NATIVE_METAL_DUMP_LARGE_CS_MIN_CMDS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            dump_render_only: std::env::var("NATIVE_METAL_DUMP_RENDER_ONLY").as_deref() == Ok("1"),
-            skip_batch_id: std::env::var("NATIVE_METAL_SKIP_BATCH_ID")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-            skip_huge_words: std::env::var("NATIVE_METAL_SKIP_HUGE_WORDS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-        });
         let dump_commit = diag.dump_commit;
         let skip_compute = diag.skip_compute;
         let skip_shaders = diag.skip_shaders;
@@ -12793,7 +13213,8 @@ fn batch_commit_impl(
         // allocs!). On macOS unlocked-ioctl submits with >=1 segment, fuse `active_leases += 1`
         // pinning into the exact same pass (eliminating the separate `pin_prepared_leases` pass!).
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let pre_pin_leases = pin_in_phase1 || (d.wait_fence_handle.is_some() && seg_res.segment_count > 0);
+        let pre_pin_leases = pin_in_phase1
+            || (d.wait_fence_handle.is_some() && (direct_emit_out.is_some() || seg_res.segment_count > 0));
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let pre_pin_leases = pin_in_phase1;
         let prepared_submit = {
@@ -12905,7 +13326,8 @@ fn batch_commit_impl(
         }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        if seg_res.segment_count == 0
+        if direct_emit_out.is_none()
+            && seg_res.segment_count == 0
             && !disable_empty_batch_elide
             && g.last_submitted_fence > 0
             && (if g.backend.status_page_active() {
@@ -12930,6 +13352,7 @@ fn batch_commit_impl(
                 let freed = g.registry.unpin_prepared_leases(&elided_leases);
                 g.finish_retired_tokens(freed);
             }
+            direct_ring_pin.abort_locked(&mut g);
             lrz_commit_pin.disarm_locked(&mut g);
             vsc_commit_pin.disarm_locked(&mut g);
             drop(borrowed_pm4);
@@ -12948,7 +13371,57 @@ fn batch_commit_impl(
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let fence = {
-            let submit_res = if seg_res.segment_count == 0 {
+            let submit_res = if let Some((slice_start, used_bytes, ib1_bytes, _seg_flags)) = direct_emit_out {
+                // P2 zero-copy fast path: PM4 IB1 + patched IB2 already live in `Pm4RingArena`!
+                // Zero TLS copy, zero `validate_and_slice_segments_with_ib2`, zero Vec allocs.
+                if let Some((connect, selector)) = d.wait_fence_handle {
+                    if !pre_pin_leases {
+                        g.registry.pin_prepared_leases(prepared_submit.leases());
+                    }
+                    direct_ring_pin.disarm();
+                    let prep = match g.backend.prepare_submit_direct_ring_with_manifest(
+                        slice_start,
+                        used_bytes,
+                        ib1_bytes,
+                        &scoped_imports,
+                        None,
+                        5_000_000_000,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
+                            g.finish_retired_tokens(freed);
+                            drop(borrowed_pm4);
+                            g.last_error = format!("prepare_submit_direct_ring failed: {:?}", e);
+                            return NM_V2_ERR_BACKEND;
+                        }
+                    };
+                    drop(borrowed_pm4);
+                    drop(g);
+                    let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
+                        connect, selector, &prep,
+                    );
+                    g = match d.inner.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return NM_V2_ERR_FAULT,
+                    };
+                    let r = g.backend.finish_prepared_submit(prep, outcome);
+                    match r {
+                        Ok(f) => (f, true),
+                        Err(e) => {
+                            let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
+                            g.finish_retired_tokens(freed);
+                            g.last_error = format!("submit_direct_ring failed: {:?}", e);
+                            return NM_V2_ERR_BACKEND;
+                        }
+                    }
+                } else {
+                    direct_ring_pin.abort_locked(&mut g);
+                    g.last_error = "direct ring path requires tunnel wait_fence_handle".to_string();
+                    return NM_V2_ERR_BACKEND;
+                }
+            } else if seg_res.segment_count == 0 {
+                direct_ring_pin.abort_locked(&mut g);
                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
                 let nop = [0x7010_0001u32, 0u32];
                 let r = g
@@ -12966,6 +13439,7 @@ fn batch_commit_impl(
                     }
                 }
             } else {
+                direct_ring_pin.abort_locked(&mut g);
                 // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
                 if seg_res.segments.is_null()

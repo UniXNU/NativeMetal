@@ -3548,30 +3548,31 @@ impl CommandPlan {
         mut vecs: PreparedVecs,
         rebuild_vecs: bool,
     ) -> Result<PreparedInProcessBatch, PlanError> {
-        let orig_n = scratch.resolved_meta.descriptors.len();
+        let orig_n = self.explicit_leases.len();
         let est_res = orig_n.max(16);
         let est_ops = self.ops.len().max(16);
+        let skip_relocs = (self.batch_flags & batch_flags::SKIP_RELOC_TABLES) != 0;
         if rebuild_vecs {
             scratch.reset_keeping_meta(est_res, self.next_pass_id as usize);
-            vecs.prepare_for_batch(est_res, est_ops);
+            vecs.prepare_for_batch_ex(est_res, est_ops, skip_relocs);
             vecs.resources.reserve(orig_n);
             let reg_id = registry.registry_id();
             let epoch = registry.domain_epoch();
-            for i in 0..orig_n {
-                let desc = scratch.resolved_meta.descriptors[i];
-                let dom = scratch.resolved_meta.alias_domains[i];
+            scratch.res_index_by_id.reserve(orig_n);
+            for (tok, access) in self.explicit_leases.iter() {
+                let managed = registry.get_live(tok)?;
+                let desc = managed.descriptor;
+                let idx = vecs.resources.len() as u32;
                 vecs.resources.push(desc);
-                scratch.hazards.seed_alias_domain(reg_id, epoch, desc.token, dom);
-                if let Some((tok, access)) = self.explicit_leases.iter().nth(i) {
-                    debug_assert_eq!(tok, desc.token);
-                    let needs_clean = (desc.visibility.capability_flags
-                        & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
-                        != 0
-                        || desc.visibility.coherency_mode
-                            == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
-                    if needs_clean || (access & ACCESS_WRITE) != 0 {
-                        vecs.pending_cache_prep.push((desc, access));
-                    }
+                scratch.res_index_by_id.insert((tok.id, tok.generation), idx);
+                scratch.hazards.seed_alias_domain(reg_id, epoch, tok, managed.alias_domain);
+                let needs_clean = (desc.visibility.capability_flags
+                    & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                    != 0
+                    || desc.visibility.coherency_mode
+                        == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                if needs_clean || (access & ACCESS_WRITE) != 0 {
+                    vecs.pending_cache_prep.push((desc, access));
                 }
             }
         }
@@ -3728,28 +3729,18 @@ impl CommandPlan {
         }
         self.committed = true;
 
-        let registry: RegistryView<'_> = match registry_opt {
-            Some(r) => RegistryView::Live(r),
-            None => RegistryView::Snap(&scratch.resolved_meta),
-        };
-        let as_gen = registry.address_space_generation();
+        let skip_relocs = (self.batch_flags & batch_flags::SKIP_RELOC_TABLES) != 0;
         if !pre_resolved {
             let est_res = self.explicit_leases.len().max(16);
             let est_ops = self.ops.len().max(16);
             scratch.reset_keeping_meta(est_res, self.next_pass_id as usize);
-            vecs.prepare_for_batch(est_res, est_ops);
+            vecs.prepare_for_batch_ex(est_res, est_ops, skip_relocs);
         }
-        let registry: RegistryView<'_> = match registry_opt {
-            Some(r) => RegistryView::Live(r),
-            None => RegistryView::Snap(&scratch.resolved_meta),
-        };
-        let mut resources = vecs.resources;
         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
         let res_index_by_id = &mut scratch.res_index_by_id;
         let mut cache_actions: Vec<CacheAction> = Vec::new();
         let mut pending_cache_prep = vecs.pending_cache_prep;
         let mut commands = vecs.commands;
-        let mut relocs = vecs.relocs;
         let mut fences = vecs.fences;
         let mut payload = vecs.payload;
         let hazards = &mut scratch.hazards;
@@ -3774,8 +3765,8 @@ impl CommandPlan {
                 {
                     return Err(PlanError::Emit(EmitStatus::InvalidArgument));
                 }
-                let idx = resources.len() as u32;
-                resources.push(managed.descriptor);
+                let idx = vecs.resources.len() as u32;
+                vecs.resources.push(managed.descriptor);
                 res_index_by_id.insert((tok.id, tok.generation), idx);
                 hazards.seed_alias_domain(reg_id, reg_epoch, tok, managed.alias_domain);
                 let needs_clean = (managed.descriptor.visibility.capability_flags
@@ -3789,46 +3780,115 @@ impl CommandPlan {
             }
         }
 
+        enum ResourceTable<'a> {
+            Live(&'a mut Vec<NmResourceDescriptor>),
+            Snap(&'a [NmResourceDescriptor]),
+        }
+        impl<'a> ResourceTable<'a> {
+            #[inline(always)]
+            fn len(&self) -> usize {
+                match self {
+                    Self::Live(v) => v.len(),
+                    Self::Snap(s) => s.len(),
+                }
+            }
+            #[inline(always)]
+            fn push_live(&mut self, desc: NmResourceDescriptor) -> Result<u32, PlanError> {
+                match self {
+                    Self::Live(v) => {
+                        let idx = v.len() as u32;
+                        v.push(desc);
+                        Ok(idx)
+                    }
+                    Self::Snap(_) => Err(PlanError::NeedsLiveRegistry),
+                }
+            }
+        }
+        impl<'a> core::ops::Index<usize> for ResourceTable<'a> {
+            type Output = NmResourceDescriptor;
+            #[inline(always)]
+            fn index(&self, idx: usize) -> &Self::Output {
+                match self {
+                    Self::Live(v) => &v[idx],
+                    Self::Snap(s) => &s[idx],
+                }
+            }
+        }
+        struct RelocSink<'a> {
+            vec: &'a mut Vec<NmRelocEntry>,
+            skip: bool,
+        }
+        impl<'a> RelocSink<'a> {
+            #[inline(always)]
+            fn push(&mut self, entry: NmRelocEntry) {
+                if !self.skip {
+                    self.vec.push(entry);
+                }
+            }
+            #[inline(always)]
+            fn len(&self) -> usize {
+                self.vec.len()
+            }
+        }
+
+        let (registry, mut resources): (RegistryView<'_>, ResourceTable<'_>) = match registry_opt {
+            Some(r) => (RegistryView::Live(r), ResourceTable::Live(&mut vecs.resources)),
+            None => (
+                RegistryView::Snap(&scratch.resolved_meta, vecs.resources.as_slice()),
+                ResourceTable::Snap(vecs.resources.as_slice()),
+            ),
+        };
+        let as_gen = registry.address_space_generation();
+        let mut relocs = RelocSink {
+            vec: &mut vecs.relocs,
+            skip: skip_relocs,
+        };
+
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2 / v412: Packed 16-byte 2-slot MRU cache + `#[cold]` miss path so `ensure_res`
-        // stays small and avoids out-of-line `pacibsp`/8-reg-spill prologues on hot draws.
+        // R16-2 / v504: 256-slot direct-mapped generation-stamped L1 cache (4 KiB) in
+        // `PrepareScratch` so multi-resource draws (10-25 bound textures/UBOs per draw)
+        // hit in ~2 cycles instead of missing a 2-slot MRU and probing `FxHashMap` 15k+/submit.
         #[cold]
         #[inline(never)]
         fn ensure_res_miss(
             registry_opt: Option<&ResourceRegistry>,
             tok: NmResourceToken,
             key: (u64, u32),
-            resources: &mut Vec<NmResourceDescriptor>,
+            resources: &mut ResourceTable<'_>,
             map: &mut crate::FxHashMap<(u64, u32), u32>,
         ) -> Result<u32, PlanError> {
             let live_reg = registry_opt.ok_or(PlanError::NeedsLiveRegistry)?;
             let managed = live_reg.get_live(tok)?;
-            let idx = resources.len() as u32;
-            resources.push(managed.descriptor);
+            let idx = resources.push_live(managed.descriptor)?;
             map.insert(key, idx);
             Ok(idx)
         }
-        let mut last_res0: (u64, u32, u32) = (0, 0, 0);
-        let mut last_res1: (u64, u32, u32) = (0, 0, 0);
+        if scratch.ensure_res_dm.len() != 256 {
+            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
+            scratch.ensure_res_gen = 0;
+        }
+        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
+        if scratch.ensure_res_gen == 0 {
+            scratch.ensure_res_dm.fill((0, 0, 0, 0));
+            scratch.ensure_res_gen = 1;
+        }
+        let ensure_res_dm = &mut scratch.ensure_res_dm;
+        let ensure_res_cur_gen = scratch.ensure_res_gen;
         let snap_index_opt = match registry {
-            RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+            RegistryView::Snap(meta, _) => Some(&meta.index_by_tok),
             RegistryView::Live(_) => None,
         };
         let mut ensure_res = |tok: NmResourceToken,
-                              resources: &mut Vec<NmResourceDescriptor>,
+                              resources: &mut ResourceTable<'_>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             let key = (tok.id, tok.generation);
-            if key.0 != 0 {
-                if last_res0.0 == key.0 && last_res0.1 == key.1 {
-                    return Ok(last_res0.2);
-                }
-                if last_res1.0 == key.0 && last_res1.1 == key.1 {
-                    core::mem::swap(&mut last_res0, &mut last_res1);
-                    return Ok(last_res0.2);
-                }
+            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
+            let ent = &mut ensure_res_dm[slot];
+            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
+                return Ok(ent.2);
             }
             let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
             let idx = if let Some(&i) = lookup_map.get(&key) {
@@ -3836,8 +3896,9 @@ impl CommandPlan {
             } else {
                 ensure_res_miss(registry_opt, tok, key, resources, map)?
             };
-            last_res1 = last_res0;
-            last_res0 = (key.0, key.1, idx);
+            if key.0 != 0 {
+                *ent = (key.0, key.1, idx, ensure_res_cur_gen);
+            }
             Ok(idx)
         };
 
@@ -4098,6 +4159,7 @@ impl CommandPlan {
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
         let pass_flags = &mut scratch.pass_flags;
         let pass_draw_counts = &mut scratch.pass_draw_counts;
+        let mut render_pass_count: u32 = 0;
         {
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
@@ -4126,8 +4188,8 @@ impl CommandPlan {
             };
             let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
                 match registry {
-                    RegistryView::Snap(meta) => meta.lookup_idx(tok).map_or((0, 0), |idx| {
-                        let d = &meta.descriptors[idx as usize];
+                    RegistryView::Snap(meta, descs) => meta.lookup_idx(tok).map_or((0, 0), |idx| {
+                        let d = &descs[idx as usize];
                         let va = d.gpu_addr.va;
                         (va, va.saturating_add(d.gpu_addr.size_bytes))
                     }),
@@ -4198,6 +4260,7 @@ impl CommandPlan {
                 }
                 match op {
                     PlannedOp::BeginPass { pass_id, desc, .. } => {
+                        render_pass_count = render_pass_count.saturating_add(1);
                         scan_pid = *pass_id;
                         scan_self_fb = false;
                         scan_color_fb = false;
@@ -4426,7 +4489,7 @@ impl CommandPlan {
         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
-        if allow_gmem_batch {
+        if allow_gmem_batch && render_pass_count >= 2 {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
                 &mut self.arenas,
@@ -4500,6 +4563,7 @@ impl CommandPlan {
         let pass_visibility = &self.pass_visibility;
         let pass_separate_stencil = &self.pass_separate_stencil;
         let mut cur_pass_vis_buf_size: u64 = 0;
+        let mut large_2m_color_pass_count: u32 = 0;
         // Per-op & per-pass scratch borrowed from `PrepareScratch` (zero per-batch Vec allocs).
         let ext2_relocs = &mut scratch.ext2_relocs;
         let vb_relocs = &mut scratch.vb_relocs;
@@ -4513,10 +4577,28 @@ impl CommandPlan {
         let hoist_att_domains = &mut scratch.hoist_att_domains;
         let hoist_seen = &mut scratch.hoist_seen;
         let hoist_targets = &mut scratch.hoist_targets;
-        let pass_read_synced = &mut scratch.pass_read_synced;
-        if !pass_read_synced.is_empty() {
-            pass_read_synced.clear();
-        }
+        let pass_read_synced_gen = &mut scratch.pass_read_synced_gen;
+        let pass_read_synced_cur_gen = &mut scratch.pass_read_synced_cur_gen;
+        let bump_pass_read_synced = |v: &mut Vec<u32>, cur: &mut u32| {
+            *cur = cur.wrapping_add(1);
+            if *cur == 0 {
+                v.fill(0);
+                *cur = 1;
+            }
+        };
+        let mark_pass_read_synced = |v: &mut Vec<u32>, cur: u32, ridx: u32| -> bool {
+            let i = ridx as usize;
+            if i >= v.len() {
+                v.resize(i + 1, 0);
+            }
+            if v[i] == cur {
+                false
+            } else {
+                v[i] = cur;
+                true
+            }
+        };
+        bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
         let mut in_concurrent_compute = false;
         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
         pending_concurrent_compute.clear();
@@ -4597,9 +4679,9 @@ impl CommandPlan {
              full_surface_write_covers: bool,
              hazards: &mut HazardTracker,
              commands: &mut Vec<NmCommandRecord>,
-             resources: &mut Vec<NmResourceDescriptor>,
+             resources: &mut ResourceTable<'_>,
              res_index_by_id: &mut crate::FxHashMap<(u64, u32), u32>,
-             relocs: &mut Vec<NmRelocEntry>,
+             relocs: &mut RelocSink<'_>,
              ubwc_inited: &mut Vec<u64>|
              -> Result<bool, PlanError> {
                 if tok.id == 0 || !registry.has_pending_ubwc_flag_inits() {
@@ -4752,9 +4834,7 @@ impl CommandPlan {
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
                     cur_pass_vis_buf_size = 0;
-                    if !pass_read_synced.is_empty() {
-                        pass_read_synced.clear();
-                    }
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
                     let mut pay_off = 0u32;
@@ -6281,6 +6361,14 @@ impl CommandPlan {
                         {
                             telemetry.depth_pass_count += 1;
                         }
+                        if pl.color_count > 0
+                            && u64::from(pl.render_width)
+                                .saturating_mul(u64::from(pl.render_height))
+                                >= 2_000_000
+                        {
+                            large_2m_color_pass_count =
+                                large_2m_color_pass_count.saturating_add(1);
+                        }
                         while payload.len() % 8 != 0 {
                             payload.push(0);
                         }
@@ -6393,9 +6481,7 @@ impl CommandPlan {
                     cur_pass_id = 0;
                     cur_pass_unsplittable = false;
                     cur_pass_vis_buf_size = 0;
-                    if !pass_read_synced.is_empty() {
-                        pass_read_synced.clear();
-                    }
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
                     let (
@@ -7002,7 +7088,9 @@ impl CommandPlan {
                     } else {
                         stage_mask::VERTEX | stage_mask::FRAGMENT
                     };
-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
+                    if cur_pass_id == 0
+                        || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, ridx)
+                    {
                         emit_barrier_if_needed(
                             hazards,
                             &mut commands,
@@ -7014,13 +7102,15 @@ impl CommandPlan {
                         );
                     }
                     ref_indices.clear();
+                    let mut bl_has_write = false;
                     for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                        ref_indices.push((idx, access));
+                        if !skip_relocs {
+                            ref_indices.push((idx, access));
+                        }
                         if (access & ACCESS_WRITE) != 0 {
-                            if !pass_read_synced.is_empty() {
-                        pass_read_synced.clear();
-                    }
+                            bl_has_write = true;
+                            bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                             emit_barrier_if_needed(
                                 hazards,
                                 &mut commands,
@@ -7030,7 +7120,13 @@ impl CommandPlan {
                                 bl_stage,
                                 access,
                             );
-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
+                        } else if cur_pass_id == 0
+                            || mark_pass_read_synced(
+                                pass_read_synced_gen,
+                                *pass_read_synced_cur_gen,
+                                idx,
+                            )
+                        {
                             emit_barrier_if_needed(
                                 hazards,
                                 &mut commands,
@@ -7045,7 +7141,11 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::SetGraphicsBindless as u16,
-                        flags: base_flags,
+                        flags: if bl_has_write {
+                            base_flags | command_flags::HAS_UAV_WRITE
+                        } else {
+                            base_flags
+                        },
                         pass_id: cur_pass_id,
                         resource_start: ridx,
                         resource_count: 1,
@@ -7053,23 +7153,25 @@ impl CommandPlan {
                         payload_bytes: 0,
                         inline_args: [u64::from(slot), va, req_bytes, 0, 0],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: ridx,
-                        offset_in_resource: offset,
-                        expected_va: va,
-                        access_flags: ACCESS_READ,
-                        reserved: 0,
-                    });
-                    for &(idx, access) in ref_indices.iter() {
+                    if !skip_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
-                            resource_index: idx,
-                            offset_in_resource: 0,
-                            expected_va: resources[idx as usize].gpu_addr.va,
-                            access_flags: access,
+                            resource_index: ridx,
+                            offset_in_resource: offset,
+                            expected_va: va,
+                            access_flags: ACCESS_READ,
                             reserved: 0,
                         });
+                        for &(idx, access) in ref_indices.iter() {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: idx,
+                                offset_in_resource: 0,
+                                expected_va: resources[idx as usize].gpu_addr.va,
+                                access_flags: access,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::SetComputeBindless {
@@ -7208,21 +7310,32 @@ impl CommandPlan {
                             return Err(EmitStatus::BoundsOverflow.into());
                         }
                         // C1-P1.1: register UBO read hazard for compute->draw/dispatch visibility.
+                        // Inside a render pass (stage 0/4), ST6_UBO reads go through SP/TP L2 UCHE
+                        // just like SetGraphicsBindless, so deduplicate per pass in O(1).
                         let ubo_stage = match stage {
                             0 => stage_mask::VERTEX,
                             4 => stage_mask::FRAGMENT,
                             5 => stage_mask::COMPUTE,
                             _ => stage_mask::ALL_COMMANDS,
                         };
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            buffer,
-                            ubo_stage,
-                            ACCESS_READ,
-                        );
+                        if cur_pass_id == 0
+                            || (stage != 0 && stage != 4)
+                            || mark_pass_read_synced(
+                                pass_read_synced_gen,
+                                *pass_read_synced_cur_gen,
+                                ridx,
+                            )
+                        {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                buffer,
+                                ubo_stage,
+                                ACCESS_READ,
+                            );
+                        }
                         let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
                         let cmd_idx = commands.len() as u32;
                         commands.push(NmCommandRecord {
@@ -7726,9 +7839,18 @@ impl CommandPlan {
                         );
                     }
                     bound_indices.clear();
+                    let mut cs_writes_ubwc = false;
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                        bound_indices.push((ridx, mask));
+                        if (mask & ACCESS_WRITE) != 0
+                            && resources[ridx as usize].layout
+                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                        {
+                            cs_writes_ubwc = true;
+                        }
+                        if !skip_relocs {
+                            bound_indices.push((ridx, mask));
+                        }
                         emit_compute_barrier_or_defer(
                             hazards,
                             &mut commands,
@@ -7752,7 +7874,11 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::DispatchCompute as u16,
-                        flags: base_flags,
+                        flags: if cs_writes_ubwc {
+                            base_flags | command_flags::CS_WRITES_UBWC
+                        } else {
+                            base_flags
+                        },
                         pass_id: cur_pass_id,
                         resource_start: bindless_ridx.unwrap_or(0),
                         resource_count: u32::from(bindless_ridx.is_some()),
@@ -7769,26 +7895,28 @@ impl CommandPlan {
                             bindless_va,
                         ],
                     });
-                    if let Some(idx) = bindless_ridx {
-                        relocs.push(NmRelocEntry {
-                            command_index: cmd_idx,
-                            resource_index: idx,
-                            offset_in_resource: 0,
-                            expected_va: bindless_va,
-                            access_flags: ACCESS_READ,
-                            reserved: 0,
-                        });
-                    }
-                    for &(ridx, mask) in bound_indices.iter() {
-                        let va = resources[ridx as usize].gpu_addr.va;
-                        relocs.push(NmRelocEntry {
-                            command_index: cmd_idx,
-                            resource_index: ridx,
-                            offset_in_resource: 0,
-                            expected_va: va,
-                            access_flags: mask,
-                            reserved: 0,
-                        });
+                    if !skip_relocs {
+                        if let Some(idx) = bindless_ridx {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: idx,
+                                offset_in_resource: 0,
+                                expected_va: bindless_va,
+                                access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
+                        for &(ridx, mask) in bound_indices.iter() {
+                            let va = resources[ridx as usize].gpu_addr.va;
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: ridx,
+                                offset_in_resource: 0,
+                                expected_va: va,
+                                access_flags: mask,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::DispatchComputeIndirect {
@@ -7918,9 +8046,18 @@ impl CommandPlan {
                         );
                     }
                     bound_indices.clear();
+                    let mut cs_ind_writes_ubwc = false;
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                        bound_indices.push((ridx, mask));
+                        if (mask & ACCESS_WRITE) != 0
+                            && resources[ridx as usize].layout
+                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                        {
+                            cs_ind_writes_ubwc = true;
+                        }
+                        if !skip_relocs {
+                            bound_indices.push((ridx, mask));
+                        }
                         emit_compute_barrier_or_defer(
                             hazards,
                             &mut commands,
@@ -7942,7 +8079,11 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::DispatchComputeIndirect as u16,
-                        flags: base_flags,
+                        flags: if cs_ind_writes_ubwc {
+                            base_flags | command_flags::CS_WRITES_UBWC
+                        } else {
+                            base_flags
+                        },
                         pass_id: cur_pass_id,
                         resource_start: ind_idx,
                         resource_count: 1,
@@ -7956,44 +8097,46 @@ impl CommandPlan {
                             scratch_va,
                         ],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: ind_idx,
-                        offset_in_resource: indirect_offset,
-                        expected_va: ind_va,
-                        access_flags: ACCESS_READ,
-                        reserved: 0,
-                    });
-                    if let Some((sidx, soff, sva)) = scratch_reloc {
+                    if !skip_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
-                            resource_index: sidx,
-                            offset_in_resource: soff,
-                            expected_va: sva,
-                            access_flags: ACCESS_READ | ACCESS_WRITE,
-                            reserved: 0,
-                        });
-                    }
-                    if let Some(idx) = bindless_ridx {
-                        relocs.push(NmRelocEntry {
-                            command_index: cmd_idx,
-                            resource_index: idx,
-                            offset_in_resource: 0,
-                            expected_va: bindless_va,
+                            resource_index: ind_idx,
+                            offset_in_resource: indirect_offset,
+                            expected_va: ind_va,
                             access_flags: ACCESS_READ,
                             reserved: 0,
                         });
-                    }
-                    for &(ridx, mask) in bound_indices.iter() {
-                        let va = resources[ridx as usize].gpu_addr.va;
-                        relocs.push(NmRelocEntry {
-                            command_index: cmd_idx,
-                            resource_index: ridx,
-                            offset_in_resource: 0,
-                            expected_va: va,
-                            access_flags: mask,
-                            reserved: 0,
-                        });
+                        if let Some((sidx, soff, sva)) = scratch_reloc {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: sidx,
+                                offset_in_resource: soff,
+                                expected_va: sva,
+                                access_flags: ACCESS_READ | ACCESS_WRITE,
+                                reserved: 0,
+                            });
+                        }
+                        if let Some(idx) = bindless_ridx {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: idx,
+                                offset_in_resource: 0,
+                                expected_va: bindless_va,
+                                access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
+                        for &(ridx, mask) in bound_indices.iter() {
+                            let va = resources[ridx as usize].gpu_addr.va;
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: ridx,
+                                offset_in_resource: 0,
+                                expected_va: va,
+                                access_flags: mask,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::BlitFillBuffer {
@@ -9076,9 +9219,7 @@ impl CommandPlan {
                     dst_stages,
                     res_hints,
                 } => {
-                    if !pass_read_synced.is_empty() {
-                        pass_read_synced.clear();
-                    }
+                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let mut bflags = base_flags;
                     if flush_cache {
                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
@@ -9348,6 +9489,10 @@ impl CommandPlan {
         {
             return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
         }
+        drop(relocs);
+        drop(resources);
+        let resources = vecs.resources;
+        let relocs = vecs.relocs;
         if let Some(cache_tracker) = cache_tracker {
             let live_reg = registry_opt.ok_or(PlanError::NeedsLiveRegistry)?;
             for (desc, access) in pending_cache_prep.drain(..) {
@@ -9406,7 +9551,11 @@ impl CommandPlan {
             batch_id: self.batch_id,
             backend_kind: self.backend_kind,
             feature_bits: self.feature_bits,
-            batch_flags: self.batch_flags,
+            batch_flags: if large_2m_color_pass_count >= 2 {
+                self.batch_flags | batch_flags::HAS_LARGE_PASS
+            } else {
+                self.batch_flags & !batch_flags::HAS_LARGE_PASS
+            },
             address_space_generation: as_gen,
             commands,
             resources,
@@ -9481,7 +9630,10 @@ pub struct PrepareScratch {
     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
+    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
+    ensure_res_gen: u32,
+    pass_read_synced_gen: Vec<u32>,
+    pass_read_synced_cur_gen: u32,
     ext2_relocs: Vec<(u32, u64)>,
     vb_relocs: Vec<(u32, u64, u64)>,
     ref_indices: Vec<(u32, u32)>,
@@ -9527,8 +9679,9 @@ impl PrepareScratch {
             self.hoist_seen.clear();
         }
         clear_and_cap(&mut self.hoist_targets);
-        if !self.pass_read_synced.is_empty() {
-            self.pass_read_synced.clear();
+        if self.pass_read_synced_gen.capacity() > 4096 {
+            self.pass_read_synced_gen = Vec::new();
+            self.pass_read_synced_cur_gen = 0;
         }
         clear_and_cap(&mut self.ext2_relocs);
         clear_and_cap(&mut self.vb_relocs);
@@ -9556,6 +9709,10 @@ pub struct PreparedVecs {
 
 impl PreparedVecs {
     pub fn prepare_for_batch(&mut self, est_res: usize, est_ops: usize) {
+        self.prepare_for_batch_ex(est_res, est_ops, false);
+    }
+
+    pub fn prepare_for_batch_ex(&mut self, est_res: usize, est_ops: usize, skip_relocs: bool) {
         self.resources.clear();
         if self.resources.capacity() < est_res {
             self.resources.reserve(est_res);
@@ -9569,9 +9726,11 @@ impl PreparedVecs {
             self.commands.reserve(est_ops);
         }
         self.relocs.clear();
-        let est_relocs = est_ops.saturating_mul(2);
-        if self.relocs.capacity() < est_relocs {
-            self.relocs.reserve(est_relocs);
+        if !skip_relocs {
+            let est_relocs = est_ops.saturating_mul(2);
+            if self.relocs.capacity() < est_relocs {
+                self.relocs.reserve(est_relocs);
+            }
         }
         self.fences.clear();
         self.payload.clear();
@@ -9747,6 +9906,73 @@ impl PreparedInProcessBatch {
             });
         }
         deduped
+    }
+
+    #[inline]
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
+    }
+
+    #[inline]
+    pub fn feature_bits(&self) -> u64 {
+        self.feature_bits
+    }
+
+    #[inline]
+    pub fn batch_flags(&self) -> u32 {
+        self.batch_flags
+    }
+
+    #[inline]
+    pub fn commands(&self) -> &[NmCommandRecord] {
+        &self.commands
+    }
+
+    #[inline]
+    pub fn resources(&self) -> &[NmResourceDescriptor] {
+        &self.resources
+    }
+
+    #[inline]
+    pub fn relocs(&self) -> &[NmRelocEntry] {
+        &self.relocs
+    }
+
+    #[inline]
+    pub fn fences(&self) -> &[NmFenceDependency] {
+        &self.fences
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// P1: Zero-copy finish for in-process emission via `NmCommandBatchView` (skips `wire_buf`
+    /// allocation & 5-table memcpy completely while returning `PreparedVecs` to the pool).
+    pub fn into_frozen_zero_copy(self) -> (FrozenBatch, PreparedVecs) {
+        let command_count = self.commands.len();
+        let vecs = PreparedVecs {
+            resources: self.resources,
+            pending_cache_prep: self.pending_cache_prep,
+            commands: self.commands,
+            relocs: self.relocs,
+            fences: self.fences,
+            payload: self.payload,
+        };
+        (
+            FrozenBatch {
+                batch_id: self.batch_id,
+                address_space_generation: self.address_space_generation,
+                batch_bytes: Vec::new(),
+                leases: self.leases,
+                required_cache_actions: self.required_cache_actions,
+                command_count,
+                telemetry: self.telemetry,
+                ubwc_flags_initialized: self.ubwc_flags_initialized,
+            },
+            vecs,
+        )
     }
 
     pub fn serialize_inprocess(self) -> Result<FrozenBatch, PlanError> {
