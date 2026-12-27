@@ -674,18 +674,62 @@ struct MockKernelBo {
     bytes: usize,
     iova: Option<u64>,
     imported_ptr: Option<*mut u8>,
+    backing_pa: Option<u64>,
+    host_read_only: bool,
     mapped_permissions: u32,
     backing: Vec<u8>,
     cpu_token: Option<u32>,
+    metadata_tag: [u8; 4],
+    metadata_bytes: u32,
+    ubwc_anchor_handle: u64,
+    ubwc_anchor_pa: u64,
+    anchor_comp_handle: u64,
+    anchor_comp_pa: u64,
+    anchor_comp_gen: u64,
 }
 
 // SAFETY: Used strictly under `&mut self` in single-owner tests.
 unsafe impl Send for MockKernelBo {}
 
+const MOCK_UBWC_MAX_ENTRIES: usize = 64;
+
+fn mock_ubwc_covers(layout: [u32; 4]) -> bool {
+    let [offset, pitch, flags, bytes] = layout;
+    let right = u64::from(pitch / 4);
+    let bottom = 1u64;
+    bytes <= (64u32 << 20)
+        && offset >= 4096
+        && offset < bytes
+        && (offset & 4095) == 0
+        && pitch != 0
+        && pitch <= 0xffff
+        && (pitch & 255) == 0
+        && flags != 0
+        && flags <= 0xffff
+        && (flags & 63) == 0
+        && right != 0
+        && bottom <= u64::from(bytes - offset) / u64::from(pitch)
+        && (right + 15) / 16 <= u64::from(flags)
+        && (bottom + 3) / 4 <= u64::from(offset / flags)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockUbwcCompanion {
+    pub anchor_addr: u64,
+    pub comp_handle: u64,
+    pub comp_addr: u64,
+    pub layout: [u32; 4],
+    pub comp_gen: u64,
+    pub ready: bool,
+    pub owned: bool,
+}
+
 pub struct MockXnuTransport {
     pub params_flags: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
+    /// Optional status returned as `IoKitError` from `SUBMIT` / `SUBMIT_MANIFEST` / `SUBMIT_MANIFEST_FLEX`.
+    pub force_submit_status: Option<i32>,
     pub fail_map_cpu_view: bool,
     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
@@ -726,6 +770,26 @@ pub struct MockXnuTransport {
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
+    /// Simulates operational DPU UBWC readiness (`native_adreno_dpu_ubwc_ready()`).
+    /// `"UBWI"` cleanup remains allowed even when this is `false`.
+    pub mock_dpu_ubwc_ready: bool,
+    /// Optional override for `native_adreno_ubwc_companion_state_ready()` (protocol capability).
+    /// When `None`, follows `(self.params_flags & params_flags::UBWC_COMPANION_STATE) != 0`.
+    pub mock_ubwc_state_ready: Option<bool>,
+    /// Optional simulated active DPU scanout slot physical addresses for `"DPUQ"`.
+    /// When `None`, `"DPUQ"` succeeds for any valid anchor while `mock_dpu_ubwc_ready` is true.
+    pub mock_scanout_slots: Option<std::collections::BTreeSet<u64>>,
+    /// Maps host virtual addresses to explicit physical identities for `BO_IMPORT` so distinct
+    /// virtual mappings can exercise PA-collision rules.
+    pub mock_import_pa_overrides: BTreeMap<u64, u64>,
+    /// Host virtual addresses whose `BO_IMPORT` simulates protection-fallback read-only import
+    /// (`entry->memory.readOnly()`).
+    pub mock_read_only_import_addrs: std::collections::BTreeSet<u64>,
+    pub ubwc_companions: BTreeMap<u64, MockUbwcCompanion>,
+    /// Direct `"UBW4"` registry entries keyed by anchor physical address: `(layout, users)`.
+    pub ubwc_direct_surfaces: BTreeMap<u64, ([u32; 4], u32)>,
+    pub ubwc_meta_events: Vec<([u8; 4], u64, u64)>,
+    pub ubwc_query_calls: u64,
     /// Simulated kernel `gUbwcEntries[]` mapping anchor host base address -> paired companion handle.
     pub ubwc_comp_by_anchor: BTreeMap<usize, u64>,
     /// Kernel BO handles that received `"UBW0"` `SET_METADATA` unpair calls.
@@ -757,6 +821,7 @@ impl Default for MockXnuTransport {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
             fail_method: None,
+            force_submit_status: None,
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
@@ -789,6 +854,15 @@ impl Default for MockXnuTransport {
             last_submitted_buffers: Vec::new(),
             status_page_box: sp,
             auto_retire_status_page: true,
+            mock_dpu_ubwc_ready: true,
+            mock_ubwc_state_ready: None,
+            mock_scanout_slots: None,
+            mock_import_pa_overrides: BTreeMap::new(),
+            mock_read_only_import_addrs: std::collections::BTreeSet::new(),
+            ubwc_companions: BTreeMap::new(),
+            ubwc_direct_surfaces: BTreeMap::new(),
+            ubwc_meta_events: Vec::new(),
+            ubwc_query_calls: 0,
             ubwc_comp_by_anchor: BTreeMap::new(),
             ubwc_unpair_handles: Vec::new(),
             ubwc_pair_no_resources_remaining: 0,
@@ -809,6 +883,86 @@ impl MockXnuTransport {
 
     pub fn bo_bytes(&self, handle: u64) -> Option<&[u8]> {
         self.bos.get(&handle).map(|b| b.backing.as_slice())
+    }
+
+    fn ubwc_state_ready(&self) -> bool {
+        self.mock_ubwc_state_ready
+            .unwrap_or((self.params_flags & params_flags::UBWC_COMPANION_STATE) != 0)
+    }
+
+    fn ubwc_entry_count(&self) -> usize {
+        self.ubwc_companions.len() + self.ubwc_direct_surfaces.len()
+    }
+
+    fn anchor_alias_paired(&self, self_handle: u64, anchor_pa: u64) -> bool {
+        self.bos.iter().any(|(&h, other)| {
+            h != self_handle
+                && other.imported_ptr.is_some()
+                && other.backing_pa == Some(anchor_pa)
+                && other.anchor_comp_handle != 0
+        })
+    }
+
+    fn clear_ubwc_companion_pair(&mut self, anchor_handle: u64, invalidate_registry: bool) -> bool {
+        let Some((anchor_pa, comp_handle, comp_gen)) = self.bos.get(&anchor_handle).map(|b| {
+            (
+                b.backing_pa.unwrap_or(0),
+                b.anchor_comp_handle,
+                b.anchor_comp_gen,
+            )
+        }) else {
+            return false;
+        };
+        let mut invalidated = false;
+        if invalidate_registry && anchor_pa != 0 && comp_handle != 0 && comp_gen != 0 {
+            let matched = self.ubwc_companions.get(&anchor_handle).is_some_and(|e| {
+                e.owned
+                    && e.anchor_addr == anchor_pa
+                    && e.comp_handle == comp_handle
+                    && e.comp_gen == comp_gen
+            });
+            if matched {
+                self.ubwc_companions.remove(&anchor_handle);
+                self.ubwc_comp_by_anchor.remove(&(anchor_pa as usize));
+                invalidated = true;
+            }
+        }
+        if comp_handle != 0 {
+            if let Some(comp) = self.bos.get_mut(&comp_handle) {
+                if comp.ubwc_anchor_handle == anchor_handle
+                    && comp.metadata_bytes == 12
+                    && comp.metadata_tag == *b"UBWP"
+                {
+                    comp.metadata_tag = [0; 4];
+                    comp.metadata_bytes = 0;
+                    comp.ubwc_anchor_handle = 0;
+                    comp.ubwc_anchor_pa = 0;
+                }
+            }
+        }
+        if let Some(anchor) = self.bos.get_mut(&anchor_handle) {
+            anchor.anchor_comp_handle = 0;
+            anchor.anchor_comp_pa = 0;
+            anchor.anchor_comp_gen = 0;
+        }
+        invalidated
+    }
+
+    fn clear_ubwc_direct_surface(&mut self, pa: u64) {
+        if pa == 0 {
+            return;
+        }
+        if let Some((_, users)) = self.ubwc_direct_surfaces.get_mut(&pa) {
+            if *users > 1 {
+                *users -= 1;
+                return;
+            }
+        }
+        if self.ubwc_direct_surfaces.remove(&pa).is_some()
+            && !self.ubwc_companions.values().any(|e| e.anchor_addr == pa)
+        {
+            self.ubwc_comp_by_anchor.remove(&(pa as usize));
+        }
     }
 
     pub fn publish_mock_status_page(
@@ -894,9 +1048,18 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         bytes: req.bytes as usize,
                         iova: None,
                         imported_ptr: None,
+                        backing_pa: None,
+                        host_read_only: false,
                         mapped_permissions: 0,
                         backing: vec![0u8; req.bytes as usize],
                         cpu_token: None,
+                        metadata_tag: [0; 4],
+                        metadata_bytes: 0,
+                        ubwc_anchor_handle: 0,
+                        ubwc_anchor_pa: 0,
+                        anchor_comp_handle: 0,
+                        anchor_comp_pa: 0,
+                        anchor_comp_gen: 0,
                     },
                 );
                 let rep = NativeAdrenoAbiBoAllocReply { handle: h };
@@ -915,15 +1078,30 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 }
                 let h = self.next_handle;
                 self.next_handle += 1;
+                let backing_pa = self
+                    .mock_import_pa_overrides
+                    .get(&req.address)
+                    .copied()
+                    .unwrap_or(req.address);
+                let host_read_only = self.mock_read_only_import_addrs.contains(&req.address);
                 self.bos.insert(
                     h,
                     MockKernelBo {
                         bytes: req.bytes as usize,
                         iova: None,
                         imported_ptr: Some(req.address as *mut u8),
+                        backing_pa: Some(backing_pa),
+                        host_read_only,
                         mapped_permissions: 0,
                         backing: Vec::new(),
                         cpu_token: None,
+                        metadata_tag: [0; 4],
+                        metadata_bytes: 0,
+                        ubwc_anchor_handle: 0,
+                        ubwc_anchor_pa: 0,
+                        anchor_comp_handle: 0,
+                        anchor_comp_pa: 0,
+                        anchor_comp_gen: 0,
                     },
                 );
                 let rep = NativeAdrenoAbiBoAllocReply { handle: h };
@@ -936,6 +1114,8 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 const K_IORETURN_NO_RESOURCES: i32 = 0xe000_02beu32 as i32;
                 const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
                 const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+                const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+                const K_IORETURN_NOT_FOUND: i32 = 0xe000_02f0u32 as i32;
                 if input.len() != size_of::<NativeAdrenoAbiMetadata>() {
                     return Err(XnuAdrenoError::AbiMismatch("bad metadata size"));
                 }
@@ -949,17 +1129,57 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         status: K_IORETURN_BAD_ARGUMENT,
                     });
                 }
-                let anchor_addr = self
-                    .bos
-                    .get(&req.handle)
-                    .and_then(|b| b.imported_ptr)
-                    .map(|p| p as usize)
-                    .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+                let Some((
+                    anchor_addr,
+                    anchor_bytes,
+                    anchor_ro,
+                    anchor_meta_tag,
+                    anchor_meta_bytes,
+                    anchor_comp_handle,
+                    anchor_comp_gen,
+                )) = self.bos.get(&req.handle).and_then(|b| {
+                    b.imported_ptr.map(|_| {
+                        (
+                            b.backing_pa.unwrap_or(0),
+                            b.bytes,
+                            b.host_read_only,
+                            b.metadata_tag,
+                            b.metadata_bytes,
+                            b.anchor_comp_handle,
+                            b.anchor_comp_gen,
+                        )
+                    })
+                }) else {
+                    return Err(XnuAdrenoError::InvalidBoHandle);
+                };
                 self.last_metadata_request = Some(req);
-                if req.bytes == 4 && &req.text[..4] == b"DPUQ" {
-                    return Ok(0);
+                // Mirror Adreno740 NativeAdrenoUserClient.cpp reserved-magic length guard BEFORE readiness checks.
+                if req.bytes >= 4 {
+                    let tag = &req.text[..4];
+                    let expected_len = match tag {
+                        b"DPUQ" | b"UBW0" => Some(4u32),
+                        b"UBW4" => Some(20u32),
+                        b"UBWC" | b"UBWQ" => Some(28u32),
+                        b"UBWP" => Some(36u32),
+                        b"UBWR" | b"UBWI" => Some(12u32),
+                        _ => None,
+                    };
+                    if let Some(exp) = expected_len {
+                        if req.bytes != exp {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        }
+                    }
                 }
                 if req.bytes == 4 && &req.text[..4] == b"UBW0" {
+                    if anchor_addr == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
                     if self.ubw0_unsupported {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
@@ -967,32 +1187,226 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         });
                     }
                     self.ubwc_unpair_handles.push(req.handle);
-                    self.ubwc_comp_by_anchor.remove(&anchor_addr);
+                    if anchor_meta_bytes == 20 && anchor_meta_tag == *b"UBW4" {
+                        self.clear_ubwc_direct_surface(anchor_addr);
+                        if let Some(b) = self.bos.get_mut(&req.handle) {
+                            b.metadata_tag = [0; 4];
+                            b.metadata_bytes = 0;
+                        }
+                    } else if anchor_comp_handle != 0 || anchor_comp_gen != 0 {
+                        // Owned pair: invalidate only this handle's exact tuple, never anchor-wide.
+                        let _ = self.clear_ubwc_companion_pair(req.handle, true);
+                    } else {
+                        // Legacy unpair: restrict removal to unowned entries so another owner's pair survives.
+                        self.ubwc_companions
+                            .retain(|_, e| e.owned || e.anchor_addr != anchor_addr);
+                        self.ubwc_direct_surfaces.remove(&anchor_addr);
+                        if !self
+                            .ubwc_companions
+                            .values()
+                            .any(|e| e.anchor_addr == anchor_addr)
+                        {
+                            self.ubwc_comp_by_anchor.remove(&(anchor_addr as usize));
+                        }
+                    }
                     return Ok(0);
                 }
-                if req.bytes == 28 && &req.text[..4] == b"UBWC" {
-                    let mut comp_handle_bytes = [0u8; 8];
-                    comp_handle_bytes.copy_from_slice(&req.text[4..12]);
-                    let comp_handle = u64::from_le_bytes(comp_handle_bytes);
-                    let mut total_bytes_arr = [0u8; 4];
-                    total_bytes_arr.copy_from_slice(&req.text[24..28]);
-                    let total_bytes = u32::from_le_bytes(total_bytes_arr) as usize;
-                    let Some(comp_bo) = self.bos.get(&comp_handle) else {
+                if req.bytes == 28 && &req.text[..4] == b"UBWQ" {
+                    if anchor_addr == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if !self.ubwc_state_ready() || !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    self.ubwc_query_calls += 1;
+                    let comp_handle = u64::from_le_bytes(req.text[4..12].try_into().unwrap());
+                    let layout = [
+                        u32::from_le_bytes(req.text[12..16].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[16..20].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[20..24].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[24..28].try_into().unwrap()),
+                    ];
+                    let Some(comp_addr) = (comp_handle != req.handle)
+                        .then(|| {
+                            self.bos
+                                .get(&comp_handle)
+                                .filter(|b| b.imported_ptr.is_some() && b.bytes >= layout[3] as usize)
+                                .and_then(|b| b.backing_pa)
+                        })
+                        .flatten()
+                        .filter(|&ca| ca != 0 && ca != anchor_addr)
+                    else {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
                             status: K_IORETURN_BAD_ARGUMENT,
                         });
                     };
-                    let Some(comp_ptr) = comp_bo.imported_ptr else {
+                    let matched = self.ubwc_companions.values().any(|e| {
+                        e.ready
+                            && e.anchor_addr == anchor_addr
+                            && e.comp_addr == comp_addr
+                            && e.layout == layout
+                    });
+                    if matched {
+                        return Ok(0);
+                    }
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_NOT_FOUND,
+                    });
+                }
+                if req.bytes == 12 && &req.text[..4] == b"UBWI" {
+                    if anchor_addr == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if !self.ubwc_state_ready() {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    let comp_gen = u64::from_le_bytes(req.text[4..12].try_into().unwrap());
+                    if comp_gen == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    self.ubwc_meta_events.push((*b"UBWI", req.handle, comp_gen));
+                    if anchor_comp_handle == 0 || anchor_comp_gen != comp_gen {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NOT_FOUND,
+                        });
+                    }
+                    let invalidated = self.clear_ubwc_companion_pair(req.handle, true);
+                    if invalidated {
+                        return Ok(0);
+                    }
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_NOT_FOUND,
+                    });
+                }
+                if req.bytes == 12 && &req.text[..4] == b"UBWR" {
+                    if anchor_addr == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if !self.ubwc_state_ready() || !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    let comp_gen = u64::from_le_bytes(req.text[4..12].try_into().unwrap());
+                    if comp_gen == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    self.ubwc_meta_events.push((*b"UBWR", req.handle, comp_gen));
+                    let comp_ok = anchor_comp_handle != 0
+                        && anchor_comp_gen == comp_gen
+                        && self.bos.get(&anchor_comp_handle).is_some_and(|c| {
+                            c.imported_ptr.is_some() && c.ubwc_anchor_handle == req.handle
+                        });
+                    if !comp_ok {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NOT_FOUND,
+                        });
+                    }
+                    match self.ubwc_companions.get_mut(&req.handle) {
+                        Some(entry)
+                            if entry.owned
+                                && entry.anchor_addr == anchor_addr
+                                && entry.comp_handle == anchor_comp_handle
+                                && entry.comp_gen == comp_gen =>
+                        {
+                            entry.ready = true;
+                            return Ok(0);
+                        }
+                        _ => {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NOT_FOUND,
+                            });
+                        }
+                    }
+                }
+                if req.bytes == 36 && &req.text[..4] == b"UBWP" {
+                    if anchor_addr == 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if !self.ubwc_state_ready() || !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    let comp_handle = u64::from_le_bytes(req.text[4..12].try_into().unwrap());
+                    let layout = [
+                        u32::from_le_bytes(req.text[12..16].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[16..20].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[20..24].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[24..28].try_into().unwrap()),
+                    ];
+                    let comp_gen = u64::from_le_bytes(req.text[28..36].try_into().unwrap());
+                    let Some((comp_addr, comp_anchor_handle, comp_meta_tag, comp_meta_bytes)) =
+                        (comp_gen != 0 && comp_handle != req.handle)
+                            .then(|| {
+                                self.bos
+                                    .get(&comp_handle)
+                                    .filter(|b| {
+                                        b.imported_ptr.is_some()
+                                            && !b.host_read_only
+                                            && b.bytes >= layout[3] as usize
+                                    })
+                                    .and_then(|b| {
+                                        b.backing_pa.map(|pa| {
+                                            (pa, b.ubwc_anchor_handle, b.metadata_tag, b.metadata_bytes)
+                                        })
+                                    })
+                            })
+                            .flatten()
+                            .filter(|&(ca, _, _, _)| ca != 0 && ca != anchor_addr)
+                    else {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
                             status: K_IORETURN_BAD_ARGUMENT,
                         });
                     };
-                    let comp_addr = comp_ptr as usize;
-                    if comp_handle == req.handle
-                        || comp_addr == anchor_addr
-                        || comp_bo.bytes < total_bytes
+                    if comp_anchor_handle != 0 && comp_anchor_handle != req.handle {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BUSY,
+                        });
+                    }
+                    if self.anchor_alias_paired(req.handle, anchor_addr) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BUSY,
+                        });
+                    }
+                    if anchor_comp_gen == comp_gen
+                        && anchor_comp_handle != 0
+                        && anchor_comp_handle != comp_handle
                     {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
@@ -1006,24 +1420,305 @@ impl XnuAdrenoTransport for MockXnuTransport {
                             status: K_IORETURN_NO_RESOURCES,
                         });
                     }
-                    if self
-                        .ubwc_comp_by_anchor
-                        .get(&anchor_addr)
-                        .is_some_and(|&existing| existing != comp_handle)
+                    if !mock_ubwc_covers(layout) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    let cross_collision = self.ubwc_companions.values().any(|e| {
+                        (e.owned && e.comp_gen == comp_gen && e.comp_handle != comp_handle)
+                            || (e.anchor_addr != anchor_addr
+                                && (e.comp_handle == comp_handle || e.comp_addr == comp_addr))
+                    });
+                    if cross_collision || self.ubwc_direct_surfaces.contains_key(&anchor_addr) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    let mut preserve_existing_ready = false;
+                    if let Some((&existing_handle, &existing)) = self
+                        .ubwc_companions
+                        .iter()
+                        .find(|(_, e)| e.anchor_addr == anchor_addr)
+                    {
+                        if !existing.owned || existing_handle != req.handle {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NO_RESOURCES,
+                            });
+                        }
+                        let layout_parity =
+                            existing.comp_addr == comp_addr && existing.layout == layout;
+                        if existing.comp_handle == comp_handle && existing.comp_gen == comp_gen {
+                            if !layout_parity {
+                                return Err(XnuAdrenoError::IoKitError {
+                                    method: abi_method,
+                                    status: K_IORETURN_NO_RESOURCES,
+                                });
+                            }
+                            preserve_existing_ready = true;
+                        } else if comp_gen > existing.comp_gen {
+                            // Mirror ShengDpu9Backend: reject layout-changing same-descriptor
+                            // higher-gen replacement with kIOReturnNoResources.
+                            if existing.comp_handle == comp_handle && !layout_parity {
+                                return Err(XnuAdrenoError::IoKitError {
+                                    method: abi_method,
+                                    status: K_IORETURN_NO_RESOURCES,
+                                });
+                            }
+                        } else {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NO_RESOURCES,
+                            });
+                        }
+                    } else if self.ubwc_entry_count() >= MOCK_UBWC_MAX_ENTRIES {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    if !preserve_existing_ready {
+                        if anchor_comp_handle != 0 || anchor_comp_gen != 0 {
+                            let _ = self.clear_ubwc_companion_pair(req.handle, false);
+                        }
+                        if comp_meta_bytes == 20 && comp_meta_tag == *b"UBW4" {
+                            self.clear_ubwc_direct_surface(comp_addr);
+                        }
+                        self.ubwc_comp_by_anchor.remove(&(comp_addr as usize));
+                        self.ubwc_comp_by_anchor.insert(anchor_addr as usize, comp_handle);
+                        self.ubwc_companions.insert(
+                            req.handle,
+                            MockUbwcCompanion {
+                                anchor_addr,
+                                comp_handle,
+                                comp_addr,
+                                layout,
+                                comp_gen,
+                                ready: false,
+                                owned: true,
+                            },
+                        );
+                    }
+                    if let Some(comp) = self.bos.get_mut(&comp_handle) {
+                        comp.metadata_tag = *b"UBWP";
+                        comp.metadata_bytes = 12;
+                        comp.ubwc_anchor_handle = req.handle;
+                        comp.ubwc_anchor_pa = anchor_addr;
+                    }
+                    if let Some(anchor) = self.bos.get_mut(&req.handle) {
+                        anchor.anchor_comp_handle = comp_handle;
+                        anchor.anchor_comp_pa = comp_addr;
+                        anchor.anchor_comp_gen = comp_gen;
+                    }
+                    self.ubwc_meta_events.push((*b"UBWP", req.handle, comp_gen));
+                    return Ok(0);
+                }
+                if req.bytes == 4 && &req.text[..4] == b"DPUQ" {
+                    if !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    if let Some(ref slots) = self.mock_scanout_slots {
+                        if !slots.contains(&anchor_addr) {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NOT_FOUND,
+                            });
+                        }
+                    }
+                    return Ok(0);
+                }
+                if req.bytes == 28 && &req.text[..4] == b"UBWC" {
+                    if !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    let comp_handle = u64::from_le_bytes(req.text[4..12].try_into().unwrap());
+                    let layout = [
+                        u32::from_le_bytes(req.text[12..16].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[16..20].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[20..24].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[24..28].try_into().unwrap()),
+                    ];
+                    let Some((comp_addr, comp_meta_tag, comp_meta_bytes)) = (comp_handle != req.handle)
+                        .then(|| {
+                            self.bos
+                                .get(&comp_handle)
+                                .filter(|b| {
+                                    b.imported_ptr.is_some()
+                                        && !b.host_read_only
+                                        && b.bytes >= layout[3] as usize
+                                })
+                                .and_then(|b| {
+                                    b.backing_pa
+                                        .map(|pa| (pa, b.metadata_tag, b.metadata_bytes))
+                                })
+                        })
+                        .flatten()
+                        .filter(|&(ca, _, _)| ca != 0 && ca != anchor_addr)
+                    else {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    };
+                    if self.anchor_alias_paired(req.handle, anchor_addr) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BUSY,
+                        });
+                    }
+                    if self.ubwc_pair_no_resources_remaining > 0 {
+                        self.ubwc_pair_no_resources_remaining -= 1;
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    if !mock_ubwc_covers(layout) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    if self.ubwc_companions.values().any(|e| {
+                        e.anchor_addr != anchor_addr
+                            && (e.comp_handle == comp_handle || e.comp_addr == comp_addr)
+                    }) || self.ubwc_direct_surfaces.contains_key(&anchor_addr)
                     {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
                             status: K_IORETURN_NO_RESOURCES,
                         });
                     }
-                    // Mirror kernel NativeAdrenoUserClient::setMetadata ("UBWC"):
-                    // clear any prior self-"UBW4" registration on the companion before pairing.
-                    self.ubwc_comp_by_anchor.remove(&comp_addr);
-                    self.ubwc_comp_by_anchor.insert(anchor_addr, comp_handle);
+                    let mut idempotent = false;
+                    if let Some(existing) = self
+                        .ubwc_companions
+                        .values()
+                        .find(|e| e.anchor_addr == anchor_addr)
+                        .copied()
+                    {
+                        if !existing.owned
+                            && existing.comp_handle == comp_handle
+                            && existing.comp_addr == comp_addr
+                            && existing.layout == layout
+                        {
+                            idempotent = true;
+                        } else {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NO_RESOURCES,
+                            });
+                        }
+                    } else if self.ubwc_entry_count() >= MOCK_UBWC_MAX_ENTRIES {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    if !idempotent {
+                        if anchor_comp_handle != 0 || anchor_comp_gen != 0 {
+                            let _ = self.clear_ubwc_companion_pair(req.handle, false);
+                        }
+                        if comp_meta_bytes == 20 && comp_meta_tag == *b"UBW4" {
+                            self.clear_ubwc_direct_surface(comp_addr);
+                        }
+                        self.ubwc_comp_by_anchor.remove(&(comp_addr as usize));
+                        self.ubwc_comp_by_anchor.insert(anchor_addr as usize, comp_handle);
+                        self.ubwc_companions.insert(
+                            req.handle,
+                            MockUbwcCompanion {
+                                anchor_addr,
+                                comp_handle,
+                                comp_addr,
+                                layout,
+                                comp_gen: 0,
+                                ready: true,
+                                owned: false,
+                            },
+                        );
+                    }
+                    if let Some(comp) = self.bos.get_mut(&comp_handle) {
+                        comp.metadata_tag = *b"UBWC";
+                        comp.metadata_bytes = 4;
+                        comp.ubwc_anchor_handle = 0;
+                        comp.ubwc_anchor_pa = 0;
+                    }
+                    self.ubwc_meta_events.push((*b"UBWC", req.handle, 0));
                     return Ok(0);
                 }
                 if req.bytes == 20 && &req.text[..4] == b"UBW4" {
-                    self.ubwc_comp_by_anchor.insert(anchor_addr, req.handle);
+                    if !self.mock_dpu_ubwc_ready {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_UNSUPPORTED,
+                        });
+                    }
+                    if (anchor_meta_bytes == 20 && anchor_meta_tag == *b"UBW4")
+                        || (anchor_meta_bytes == 4 && anchor_meta_tag == *b"UBWC")
+                        || (anchor_meta_bytes == 12 && anchor_meta_tag == *b"UBWP")
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BUSY,
+                        });
+                    }
+                    let layout = [
+                        u32::from_le_bytes(req.text[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[8..12].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[12..16].try_into().unwrap()),
+                        u32::from_le_bytes(req.text[16..20].try_into().unwrap()),
+                    ];
+                    if anchor_ro || anchor_addr == 0 || (layout[3] as usize) > anchor_bytes {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if !mock_ubwc_covers(layout)
+                        || self
+                            .ubwc_companions
+                            .values()
+                            .any(|e| e.anchor_addr == anchor_addr)
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_NO_RESOURCES,
+                        });
+                    }
+                    if let Some((existing_layout, users)) =
+                        self.ubwc_direct_surfaces.get_mut(&anchor_addr)
+                    {
+                        if *existing_layout == layout && *users != u32::MAX {
+                            *users += 1;
+                        } else {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NO_RESOURCES,
+                            });
+                        }
+                    } else {
+                        if self.ubwc_entry_count() >= MOCK_UBWC_MAX_ENTRIES {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NO_RESOURCES,
+                            });
+                        }
+                        self.ubwc_direct_surfaces.insert(anchor_addr, (layout, 1));
+                        self.ubwc_comp_by_anchor
+                            .insert(anchor_addr as usize, req.handle);
+                    }
+                    if let Some(b) = self.bos.get_mut(&req.handle) {
+                        b.metadata_tag = *b"UBW4";
+                        b.metadata_bytes = 20;
+                    }
                     return Ok(0);
                 }
                 Err(XnuAdrenoError::UnsupportedMethod(abi_method))
@@ -1140,11 +1835,42 @@ impl XnuAdrenoTransport for MockXnuTransport {
             method::BO_FREE => {
                 let mut req = NativeAdrenoAbiBoFree::default();
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if let Some(bo) = self.bos.get(&req.handle) {
+                    let bo_pa = bo.backing_pa.unwrap_or(0);
+                    let bo_meta_tag = bo.metadata_tag;
+                    let bo_meta_bytes = bo.metadata_bytes;
+                    let bo_ubwc_anchor = bo.ubwc_anchor_handle;
+                    let bo_has_owned_pair = bo.anchor_comp_handle != 0 || bo.anchor_comp_gen != 0;
+                    if bo_has_owned_pair {
+                        let _ = self.clear_ubwc_companion_pair(req.handle, true);
+                    }
+                    if bo_meta_bytes == 20 && bo_meta_tag == *b"UBW4" {
+                        self.clear_ubwc_direct_surface(bo_pa);
+                    } else if bo_meta_bytes == 12 && bo_meta_tag == *b"UBWP" && bo_ubwc_anchor != 0 {
+                        let _ = self.clear_ubwc_companion_pair(bo_ubwc_anchor, true);
+                    }
+                }
                 if let Some(bo) = self.bos.remove(&req.handle) {
+                    // Owned UBWP pairs clear on either endpoint BO_FREE, while legacy UBWC
+                    // registrations are descriptor-retained via companion BO (surviving temp anchor BO_FREE).
+                    let removed_owned_anchor = self
+                        .ubwc_companions
+                        .get(&req.handle)
+                        .filter(|e| e.owned)
+                        .map(|e| e.anchor_addr as usize);
+                    self.ubwc_companions.retain(|&anchor, e| {
+                        if e.owned {
+                            anchor != req.handle && e.comp_handle != req.handle
+                        } else {
+                            e.comp_handle != req.handle
+                        }
+                    });
                     if let Some(tok) = bo.cpu_token {
                         self.tokens.remove(&tok);
                     }
-                    self.ubwc_comp_by_anchor.retain(|_, &mut comp_h| comp_h != req.handle);
+                    self.ubwc_comp_by_anchor.retain(|&a_addr, &mut comp_h| {
+                        comp_h != req.handle && Some(a_addr) != removed_owned_anchor
+                    });
                     Ok(0)
                 } else {
                     Err(XnuAdrenoError::InvalidBoHandle)
@@ -1160,6 +1886,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
             }
             method::CLOSE_QUEUE => Ok(0),
             method::SUBMIT => {
+                if let Some(status) = self.force_submit_status {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status,
+                    });
+                }
                 let buffer_count: usize =
                     if input.len() == size_of::<NativeAdrenoAbiSubmit>() {
                         let mut req = NativeAdrenoAbiSubmit::default();
@@ -1251,6 +1983,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::SUBMIT_MANIFEST => {
+                if let Some(status) = self.force_submit_status {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status,
+                    });
+                }
                 if input.len() != size_of::<NativeAdrenoAbiSubmitManifest>() {
                     return Err(XnuAdrenoError::AbiMismatch("bad SUBMIT_MANIFEST size"));
                 }
@@ -1367,6 +2105,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     return Err(XnuAdrenoError::IoKitError {
                         method: abi_method,
                         status: K_IORETURN_UNSUPPORTED,
+                    });
+                }
+                if let Some(status) = self.force_submit_status {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status,
                     });
                 }
                 let bad = Err(XnuAdrenoError::IoKitError {

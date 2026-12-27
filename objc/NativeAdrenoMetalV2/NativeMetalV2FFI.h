@@ -20,10 +20,11 @@ enum {
     NM_V2_ERR_PLAN        = -3,
     NM_V2_ERR_EMIT        = -4,
     NM_V2_ERR_UNSUPPORTED = -5,
-    NM_V2_ERR_FAULT        = -6,
-    NM_V2_ERR_TIMEOUT      = -10,
-    NM_V2_ERR_NO_RESOURCES = -11,
-    NM_V2_ERR_PANIC        = -99,
+    NM_V2_ERR_FAULT             = -6,
+    NM_V2_ERR_TIMEOUT           = -10,
+    NM_V2_ERR_NO_RESOURCES      = -11,
+    NM_V2_ERR_DISPLAY_CANCELLED = -12,
+    NM_V2_ERR_PANIC             = -99,
 };
 
 typedef struct NmV2DeviceInfo {
@@ -105,6 +106,7 @@ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint6
 uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
@@ -170,6 +172,12 @@ int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
                                    uint16_t comp_kind, uint16_t comp_flags,
                                    uint32_t pixel_offset, uint32_t pixel_pitch,
                                    uint32_t flag_pitch, uint32_t total_bytes);
+int32_t nm_v2_query_ubwc_companion_address(NmV2Device *dev, uint64_t address,
+                                           uint64_t comp_id, uint32_t comp_gen,
+                                           uint16_t comp_kind, uint16_t comp_flags,
+                                           uint32_t pixel_offset, uint32_t pixel_pitch,
+                                           uint32_t flag_pitch, uint32_t total_bytes);
+int32_t nm_v2_device_has_quarantined_raw_bos(NmV2Device *dev);
 int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint64_t ios_id, uint32_t ios_gen,
                                            uint16_t ios_kind, uint16_t ios_flags,
@@ -177,6 +185,22 @@ int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint16_t comp_kind, uint16_t comp_flags,
                                            uint32_t pixel_offset, uint32_t pixel_pitch,
                                            uint32_t flag_pitch, uint32_t total_bytes);
+int32_t nm_v2_resource_pair_ubwc_companion_pending(NmV2Device *dev,
+                                                   uint64_t ios_id, uint32_t ios_gen,
+                                                   uint16_t ios_kind, uint16_t ios_flags,
+                                                   uint64_t comp_id, uint32_t comp_gen,
+                                                   uint16_t comp_kind, uint16_t comp_flags,
+                                                   uint32_t pixel_offset, uint32_t pixel_pitch,
+                                                   uint32_t flag_pitch, uint32_t total_bytes,
+                                                   uint64_t ubwc_gen);
+int32_t nm_v2_resource_commit_ubwc_companion(NmV2Device *dev,
+                                             uint64_t ios_id, uint32_t ios_gen,
+                                             uint16_t ios_kind, uint16_t ios_flags,
+                                             uint64_t ubwc_gen);
+int32_t nm_v2_resource_invalidate_ubwc_companion(NmV2Device *dev,
+                                                 uint64_t ios_id, uint32_t ios_gen,
+                                                 uint16_t ios_kind, uint16_t ios_flags,
+                                                 uint64_t ubwc_gen);
 int32_t nm_v2_resource_unpair_ubwc_anchor(NmV2Device *dev,
                                           uint64_t ios_id, uint32_t ios_gen,
                                           uint16_t ios_kind, uint16_t ios_flags);
