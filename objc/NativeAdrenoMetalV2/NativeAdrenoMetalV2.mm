@@ -3410,10 +3410,36 @@ static inline uint64_t nm_v2_owned_pool_max_single_bytes(void) {
     return nm_v2_large_bo_pool_enabled() ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+    static uint64_t sOverride = 0ULL;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *e = getenv("NM_V2_OWNED_POOL_MAX_MB");
+        if (e && e[0] != '\0') {
+            char *end = nullptr;
+            const unsigned long long mb = strtoull(e, &end, 10);
+            if (end && end != e && mb >= 16ULL && mb <= 2048ULL) {
+                sOverride = mb * 1024ULL * 1024ULL;
+            }
+        }
+    });
+    if (sOverride != 0ULL && !nm_v2_is_window_server_proc()) return sOverride;
     if (!nm_v2_large_bo_pool_enabled()) return 64ULL * 1024ULL * 1024ULL;
     return nm_v2_is_xlarge_uma_macos() ? (512ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
 }
 static inline size_t nm_v2_owned_pool_max_count(void) {
+    static size_t sOverride = 0u;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *e = getenv("NM_V2_OWNED_POOL_MAX_COUNT");
+        if (e && e[0] != '\0') {
+            char *end = nullptr;
+            const unsigned long long n = strtoull(e, &end, 10);
+            if (end && end != e && n >= 16ULL && n <= 4096ULL) {
+                sOverride = (size_t)n;
+            }
+        }
+    });
+    if (sOverride != 0u && !nm_v2_is_window_server_proc()) return sOverride;
     return nm_v2_large_bo_pool_enabled() ? 512u : kNMV2OwnedPoolMaxCount;
 }
 static inline uint64_t nm_v2_owned_pool_idle_ttl_ns(void) {
@@ -3447,6 +3473,19 @@ static inline NSUInteger nm_v2_small_buf_max_idle_slabs(void) {
     return nm_v2_fast_bo_pool_enabled() ? 256u : kNMV2SmallBufMaxIdleSlabs;
 }
 static inline size_t nm_v2_owned_pool_max_pending(void) {
+    static size_t sOverride = 0u;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *e = getenv("NM_V2_OWNED_POOL_MAX_PENDING");
+        if (e && e[0] != '\0') {
+            char *end = nullptr;
+            const unsigned long long n = strtoull(e, &end, 10);
+            if (end && end != e && n >= 16ULL && n <= 4096ULL) {
+                sOverride = (size_t)n;
+            }
+        }
+    });
+    if (sOverride != 0u && !nm_v2_is_window_server_proc()) return sOverride;
     return nm_v2_fast_bo_pool_enabled() ? 1024u : kNMV2OwnedPoolMaxPending;
 }
 static inline BOOL nm_v2_fast_spec_lut_enabled(void) {
