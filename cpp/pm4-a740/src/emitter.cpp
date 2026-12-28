@@ -4676,7 +4676,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 const bool indirect_ok_for_gmem =
                                     !has_indirect_draw ||
                                     (!sDisableSingleTileGmemOpt && plan.total_tiles == 1u) ||
-                                    (is_a750_chip && !sDisableA750IndirectVsc && !hw_vsc_disabled() &&
+                                    (!sDisableA750IndirectVsc && !hw_vsc_disabled() &&
                                      limits.vsc_bo_va != 0ULL &&
                                      limits.vsc_bo_bytes >= vsc_min_bo_bytes);
                                 // v174 A750 Smart GMEM+HW-VSC Policy (mirrors Android Qualcomm Vulkan / Turnip):
@@ -5981,11 +5981,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= vsc_min_bo_bytes;
                         // CP_DRAW_INDIRECT_MULTI already emits VIS_CULL(USE_VISIBILITY) matching Turnip,
-                        // so A750 multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
+                        // so multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
                         // use HW VSC binning + tile culling cleanly instead of replaying every draw per tile.
                         const bool vsc_indirect_ok =
-                            !pass_has_indirect_draw ||
-                            (limits.chip_id == NM_ADRENO750_CHIP_ID && !sDisableA750IndirectVsc);
+                            !pass_has_indirect_draw || !sDisableA750IndirectVsc;
                         const bool vsc_tile_draw_fit =
                             vsc_indirect_ok &&
                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
