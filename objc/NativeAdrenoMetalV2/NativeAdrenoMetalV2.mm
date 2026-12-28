@@ -770,6 +770,48 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     return nil;
 }
 
+// LC_UUID of this driver image: the linker derives it from the contents, as Turnip uses the ELF build id
+// for its pipeline cache UUID (tu_device.cc:67-126).
+static const uint8_t *nm_v2_image_uuid(void) {
+    static const uint8_t *uuid = []() -> const uint8_t * {
+        static const uint8_t kNone[16] = {};
+        Dl_info info{};
+        if (dladdr((const void *)&nm_v2_image_uuid, &info) == 0 || !info.dli_fbase) return kNone;
+        const auto *mh = (const struct mach_header_64 *)info.dli_fbase;
+        const auto *lc = (const struct load_command *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; ++i) {
+            if (lc->cmd == LC_UUID) return ((const struct uuid_command *)lc)->uuid;
+            lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+        }
+        return kNone;
+    }();
+    return uuid;
+}
+
+#if !TARGET_OS_OSX
+// Entries of another driver build can never hit again. When `<dir>/.tag` differs from `tag`, move the
+// directory aside, start an empty one and delete the old one in the background.
+static void nm_v2_drop_stale_cache_entries(NSString *dir, NSString *tag) {
+    NSString *tagPath = [dir stringByAppendingPathComponent:@".tag"];
+    NSString *stale = [dir stringByAppendingString:@".stale"];
+    NSString *have = [NSString stringWithContentsOfFile:tagPath encoding:NSUTF8StringEncoding error:nil];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![have isEqualToString:tag]) {
+        struct stat st{};
+        const mode_t mode = stat(dir.fileSystemRepresentation, &st) == 0 ? (st.st_mode & 0777) : 0755;
+        [fm removeItemAtPath:stale error:nil];
+        if (rename(dir.fileSystemRepresentation, stale.fileSystemRepresentation) != 0) return;
+        if (mkdir(dir.fileSystemRepresentation, mode) != 0 && errno != EEXIST) return;
+        [tag writeToFile:tagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    if (access(stale.fileSystemRepresentation, F_OK) == 0) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [[NSFileManager defaultManager] removeItemAtPath:stale error:nil];
+        });
+    }
+}
+#endif
+
 #if NM_V2_HAS_AIR_CACHE
 static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
     static char sCacheDir[1024] = {0};
@@ -860,6 +902,11 @@ static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
         BOOL metalNaming = NO;
         NSString *picked = nm_v2_pick_writable_cache_dir(airSubName,
                                                          "functions", NO, &metalNaming);
+#if !TARGET_OS_OSX
+        if (picked.length > 0 && !metalNaming) {
+            nm_v2_drop_stale_cache_entries(picked, @(nm_air_compiler_source_tag()));
+        }
+#endif
         if (picked.length > 0) {
             const char *utf8 = picked.fileSystemRepresentation;
             const size_t len = utf8 ? strlen(utf8) : 0u;
@@ -984,6 +1031,12 @@ static const char *nm_v2_pso_cache_dir_ex(BOOL *outMetalSandboxNaming) {
         BOOL metalNaming = NO;
         NSString *picked = nm_v2_pick_writable_cache_dir(psoSubName,
                                                          "functions", NO, &metalNaming);
+#if !TARGET_OS_OSX
+        if (picked.length > 0 && !metalNaming) {
+            nm_v2_drop_stale_cache_entries(
+                picked, [[NSUUID alloc] initWithUUIDBytes:nm_v2_image_uuid()].UUIDString);
+        }
+#endif
         if (picked.length > 0) {
             const char *utf8 = picked.fileSystemRepresentation;
             const size_t len = utf8 ? strlen(utf8) : 0u;
@@ -52642,6 +52695,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         CC_SHA256_Init(&pctx);
         static const char kPsoDomain[] = "NMPSOCACHE-V1";
         CC_SHA256_Update(&pctx, kPsoDomain, (CC_LONG)sizeof(kPsoDomain));
+        // The record holds PM4 words, so it is only valid for the driver build that emitted them.
+        CC_SHA256_Update(&pctx, nm_v2_image_uuid(), 16u);
         const uint32_t hdrWords[8] = {
             nm::pso_cache::kFormatVersion,
             psoChipId,

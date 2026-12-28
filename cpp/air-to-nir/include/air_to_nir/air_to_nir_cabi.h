@@ -481,6 +481,11 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+/* Identifies the compiler sources without the environment switches that nm_air_compiler_revision adds.
+ * Builds define NM_AIR_BUILD_ID as a digest of the air-to-nir sources, the Mesa commit and its patches, so
+ * that every cache key changes with any of them. */
+const char *nm_air_compiler_source_tag(void);
+
 const char *nm_air_compiler_revision(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,

@@ -449,6 +449,14 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 #endif
 }
 
+const char *nm_air_compiler_source_tag(void) {
+#ifdef NM_AIR_BUILD_ID
+    return "air-to-nir-v124-b" NM_AIR_BUILD_ID;
+#else
+    return "air-to-nir-v124";
+#endif
+}
+
 const char *nm_air_compiler_revision(void) {
     static const std::string sRev = []() {
         const bool no_alias = alias_rt_disabled();
@@ -618,7 +626,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v124-tpcap" + std::to_string(fstpcap) +
+        std::string tag = std::string(nm_air_compiler_source_tag()) + "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
