@@ -28,9 +28,10 @@ extern "C" {
 
 /* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
  * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
+ * A732 uses 8 slots x 1.0 MiB = 8 MiB (fits 3.2K / 4096^2 shadows within 8 GB RAM budget);
  * A740 uses 12 slots x 512 KiB = 6 MiB. */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
-    return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
+    return (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO732_CHIP_ID) ? 8u : 12u;
 }
 
 typedef struct NmPm4LrzSlot {

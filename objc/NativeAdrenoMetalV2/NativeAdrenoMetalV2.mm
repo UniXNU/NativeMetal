@@ -1401,7 +1401,7 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
         return NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO;
 }
 
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
@@ -22108,7 +22108,7 @@ static inline BOOL nm_v2_heap_cs_only_ubwc_allowed(uint32_t chipId) {
     if (e && e[0] != '\0') {
         return (e[0] == '0' && e[1] == '\0') ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO;
 }
 
 static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
@@ -22143,7 +22143,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isWsCpuAccessible = nm_v2_is_window_server_proc() && isCpuAccessibleMode;
     const BOOL sharedRtAllowed =
         (!isWsCpuAccessible && nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
-         ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage) : isRt));
+         ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? (isRt || isStorage) : isRt));
     if (mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||

@@ -1812,8 +1812,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         //    (0x000000..0x2ABFFF); always drain CCU_CLEAN_* with CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE
         //    BEFORE CCU_INVALIDATE_* and wait for CCU_INVALIDATE_* before reprogramming RB_CCU_CACHE_CNTL
         //    so dirty 16x4 SYSMEM CCU lines can never be discarded/clobbered before reaching DDR.
+        const bool is_a750_or_a732 = writer.is_a750() || writer.chip_id() == NM_ADRENO732_CHIP_ID;
         const bool a750_ccu_dirty =
-            !writer.is_a750() ||
+            !is_a750_or_a732 ||
             ((writer.dirty_domains() &
               (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
         if (a750_ccu_dirty) {
@@ -1821,7 +1822,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             if (st != NM_EMIT_OK) return st;
             st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
             if (st != NM_EMIT_OK) return st;
-            if (!writer.is_a750() || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+            if (!is_a750_or_a732 || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
                 st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
                 if (st != NM_EMIT_OK) return st;
             }
@@ -1834,7 +1835,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a750()) {
+        if (is_a750_or_a732) {
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3729,7 +3730,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         return atoi(e);
     }();
     const bool need_tile_end_wfi =
-        !writer.is_a750() ||
+        !(writer.is_a750() || writer.chip_id() == NM_ADRENO732_CHIP_ID) ||
         cp_blit_store_mask != 0u ||
         cp_blit_resolve_mask != 0u ||
         disable_sample_counter ||

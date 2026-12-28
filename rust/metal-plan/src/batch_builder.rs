@@ -11114,6 +11114,13 @@ fn single_draw_load_store_prefers_sysmem(
             && draw_count <= 6
         {
             return true;
+        } else if chip_id == 0x4303_0b00
+            && tiles == 1
+            && pass_pixels <= 65_536
+            && draw_count >= 1
+            && draw_count <= 4
+        {
+            return true;
         }
     }
     // Multi-tile Linear Load+Store single-RT passes on Adreno 750 (e.g. WindowServer's 3000x2120

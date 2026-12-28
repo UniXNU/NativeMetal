@@ -13859,12 +13859,12 @@ fn batch_commit_impl(
                             g.lrz_last_used = None;
                         }
                         // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
-                        // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
-                        let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
-                            12 * 1024 * 1024
-                        } else {
-                            6 * 1024 * 1024
+                        // and 4096x4096 shadow maps). A732: 8 MiB / 8 slots = 1 MiB/slot.
+                        // A740: 6 MiB / 12 active slots = 512 KiB/slot.
+                        let lrz_scratch_bytes_cfg: u64 = match d.chip_id {
+                            native_metal_schema::ADRENO750_CHIP_ID => 12 * 1024 * 1024,
+                            native_metal_schema::ADRENO732_CHIP_ID => 8 * 1024 * 1024,
+                            _ => 6 * 1024 * 1024,
                         };
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
@@ -14612,8 +14612,9 @@ fn batch_commit_impl(
                 if lrz_reset_tracker {
                     **tr = NmPm4LrzTracker::default();
                 }
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let active_slots: usize = if is_a750 { 8 } else { 12 };
+                let is_8slot_lrz = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
+                    || d.chip_id == native_metal_schema::ADRENO732_CHIP_ID;
+                let active_slots: usize = if is_8slot_lrz { 8 } else { 12 };
                 if lrz_scratch_va != 0 && lrz_scratch_bytes >= (active_slots as u32) * 0x2000 {
                     let slot_bytes = (lrz_scratch_bytes / (active_slots as u32)) & !0xFFF;
                     if tr.slot_bytes != slot_bytes || tr.slots[0].lrz_buf_va != lrz_scratch_va {
