@@ -5017,7 +5017,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             (commands[end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
                         const bool try_direct_sds =
                             !sDisablePerDrawSds && !sDisableDirectSdsPass1 &&
-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
                             limits.enable_gmem_ib2 &&
                             !hw_vsc_disabled() &&
                             limits.vsc_bo_va != 0ULL &&
@@ -6535,7 +6534,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
                                6ULL * static_cast<uint64_t>(gmem_active_tiles));
 
-                        // Adreno 750 Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes:
+                        // Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes (group ids 0..31, the
+                        // max_draw_states limit of Adreno 740):
                         // Outlines per-draw VFD/constants/bindless/UBO/depth-stencil/FS-prefetch into
                         // SDS groups (1..27) so CP skips executing state loads for VSC-culled draws
                         // across every tile instead of re-executing HLSQ/VFD loads for invisible geometry.
@@ -6595,7 +6595,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 }
                             }
                         } else if (!sDisablePerDrawSds &&
-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
                             use_hw_vsc &&
                             gmem_budget.use_ib2 &&
                             gmem_active_tiles >= 4u &&
