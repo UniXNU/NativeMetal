@@ -162,6 +162,7 @@ void dump_fs_hist() {
 
 namespace detail {
 std::atomic<uint8_t> g_fast_sync_log_active{0u};
+std::atomic<int> g_a740_generic_clear_override{-1};
 void count_fast_sync_inv7(NmBarrierOrigin origin) {
     g_fs_origin_inv7[static_cast<size_t>(origin)].fetch_add(1u, std::memory_order_relaxed);
 }

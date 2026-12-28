@@ -11958,6 +11958,10 @@ void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state) {
     nm::pm4::g_a740_3d_sysmem_1x_override.store(state, std::memory_order_relaxed);
 }
 
+void nm_pm4_a740_set_a740_generic_clear_override(int state) {
+    nm::pm4::detail::g_a740_generic_clear_override.store(state, std::memory_order_relaxed);
+}
+
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {
     nm::pm4::g_a740_prefer_sysmem_1x_override.store(state, std::memory_order_relaxed);
 }

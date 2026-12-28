@@ -604,8 +604,8 @@ bool is_sysmem_pure_int_format(uint16_t fmt) {
     }
 }
 
-// A750 hardware generic clear (Mesa freedreno_devices.py:849 has_generic_clear = True,
-// tu_clear_blit.cc:4423 use_generic_clear_for_image_clear):
+// A7XX hardware generic clear (Mesa freedreno_devices.py:815 has_generic_clear = True,
+// tu_clear_blit.cc:4456 use_generic_clear_for_image_clear):
 // Uses BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM (hardware UBWC fast-clear + concurrent MRT/DS
 // resolve group with zero post-clear WFI). Excludes RG8_* (r8g8_faulty_fast_clear_quirk),
 // RGB9E5 (which uses A2D R2D_INT32), and partial sub-rect clears whose extents are not
@@ -636,7 +636,7 @@ bool generic_clear_rect_aligned(const NmRenderPassAttachmentDesc &att,
     return true;
 }
 
-bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att,
+bool can_use_generic_clear_color(const NmRenderPassAttachmentDesc &att,
                                       uint32_t render_w, uint32_t render_h,
                                       uint32_t samples) {
     if (att.pixel_format == NM_FMT_NONE || att.pixel_format == NM_FMT_RGB9E5_FLOAT) {
@@ -1052,24 +1052,28 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
     if (init_st != NM_EMIT_OK) return init_st;
 
-    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use A750
+    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use the
     //    hardware generic clear (BLIT_EVENT_CLEAR + CLEAR_MODE_SYSMEM, Mesa has_generic_clear).
-    //    On Adreno 750, eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
+    //    Eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
     //    inside RM6_DIRECT_RENDER as a single hardware resolve group (Step 2.5 below) with
     //    hardware UBWC fast-clear and zero post-clear WFI before 3D draws.
     static const bool sDisableA750GenericClear = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    // Mesa 7a43431e65fe moved has_generic_clear to a7xx_base (freedreno_devices.py:815), so it covers
+    // Adreno 740 and 750.
+    const int a740_gen_clr = detail::g_a740_generic_clear_override.load(std::memory_order_relaxed);
+    const bool use_generic_clear =
+        (!writer.is_a750() && a740_gen_clr >= 0) ? (a740_gen_clr != 0) : !sDisableA750GenericClear;
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
-            use_a750_generic_clear &&
-            can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
+            use_generic_clear &&
+            can_use_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
             color_uses_generic_clear[i] = true;
             gen_color_clear = true;
         }
@@ -1082,11 +1086,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         !pl.has_depth_stencil ||
         generic_clear_rect_aligned(pl.depth_stencil, pl.render_width, pl.render_height, eff_samples);
     const bool z_uses_generic_clear =
-        will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
+        will_z_clear && use_generic_clear && ds_clear_rect_ok &&
         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
+    const bool s_uses_generic_clear = will_s_clear && use_generic_clear && ds_clear_rect_ok;
     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
 
     static const bool sDisableSysmemClearClip = []() {

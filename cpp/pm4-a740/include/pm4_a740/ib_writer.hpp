@@ -38,6 +38,7 @@ enum class NmBarrierOrigin : uint8_t {
 namespace detail {
 extern std::atomic<uint8_t> g_fast_sync_log_active;
 void count_fast_sync_inv7(NmBarrierOrigin origin);
+extern std::atomic<int> g_a740_generic_clear_override; // -1 = default, 0 = off, 1 = on
 } // namespace detail
 
 struct IbLimits {
