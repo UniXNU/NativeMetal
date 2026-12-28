@@ -3284,6 +3284,26 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
+// Boot argument nm-env=NAME:VALUE[,NAME:VALUE...] sets NATIVE_METAL_* / NM_* switches for processes
+// that cannot receive environment variables. Values already in the environment win.
+__attribute__((constructor(101))) static void nm_v2_init_env_from_bootargs(void) {
+    char args[2048] = {};
+    size_t sz = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
+    const char *tok = nm_v2_bootarg_token(args, "nm-env=");
+    if (!tok) return;
+    char list[1024] = {};
+    tok += strlen("nm-env=");
+    for (size_t i = 0; i + 1 < sizeof(list) && tok[i] && tok[i] != ' ' && tok[i] != '\t'; ++i) list[i] = tok[i];
+    char *save = nullptr;
+    for (char *entry = strtok_r(list, ",", &save); entry; entry = strtok_r(nullptr, ",", &save)) {
+        char *value = strchr(entry, ':');
+        if (!value) continue;
+        *value++ = '\0';
+        if (strncmp(entry, "NATIVE_METAL_", 13) == 0 || strncmp(entry, "NM_", 3) == 0) setenv(entry, value, 0);
+    }
+}
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
