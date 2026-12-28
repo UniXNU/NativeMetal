@@ -1597,9 +1597,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         const uint32_t bh_cap =
             (std::min(max_h, max_pixels / bw) / tile_align_h) * tile_align_h;
         if (bh_cap < tile_align_h) continue;
-        const uint32_t bh = bh_cap;
         const uint32_t tx = (rp->render_width + bw - 1u) / bw;
-        const uint32_t ty = (rp->render_height + bh - 1u) / bh;
+        const uint32_t ty = (rp->render_height + bh_cap - 1u) / bh_cap;
+        // Drop the height so the rows split the surface evenly at the same tile count
+        // (Mesa tu_util.cc:315-319).
+        const uint32_t bh = align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
         const uint32_t n_tiles = tx * ty;
         const uint32_t aspect = (bw > bh) ? (bw - bh) : (bh - bw);
         bool better = (n_tiles < best_tiles);
@@ -1621,18 +1623,6 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
             best_tx = tx;
         }
     }
-    if (prefer_wide_linear && best_w != 0u && best_h != 0u) {
-        // Balance vertical strip heights evenly across ty rows (e.g. 2120/5 -> 448
-        // instead of 512, matching Android SurfaceFlinger's exact 1536x448 layout).
-        const uint32_t ty = (rp->render_height + best_h - 1u) / best_h;
-        const uint32_t balanced_h =
-            align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
-        if (balanced_h >= tile_align_h && balanced_h < best_h &&
-            ((rp->render_height + balanced_h - 1u) / balanced_h) == ty) {
-            best_h = balanced_h;
-        }
-    }
-
     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
