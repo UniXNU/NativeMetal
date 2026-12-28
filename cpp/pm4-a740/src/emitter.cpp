@@ -7294,7 +7294,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             }
                             const NmA740GmemClipRect *tile_clip =
                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
-                            // Adreno 750 VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1511, tu_clear_blit.cc:5874):
+                            // VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1590 tu6_emit_cond_for_load_stores, all a7xx):
                             // When a HW-VSC GMEM pass has NO CLEAR attachments and NO MSAA resolve targets,
                             // an empty tile (zero visible draws) needs neither LOAD nor DRAW nor STORE —
                             // leaving DRAM contents bit-identical while skipping 100% of empty-tile bandwidth.
@@ -7367,7 +7367,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             const bool can_skip_empty_vsc_tiles =
                                 !sDisableVscEmptyTileSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
                                 vsc_plan.used_pipes > 0u &&
                                 !pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -7388,7 +7387,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 !sDisableVscEmptyTileSkip &&
                                 !sDisableVscPartialSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
                                 vsc_plan.used_pipes > 0u &&
                                 pass_has_any_clear &&
                                 !gmem_has_oq &&
