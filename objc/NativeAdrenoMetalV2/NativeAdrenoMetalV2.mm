@@ -133,6 +133,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -768,10 +769,9 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
 }
 
 #if NM_V2_HAS_AIR_CACHE
-// Bounded process-local in-memory LRU cache for compiled AIR -> IR3 shaders.
-// Eliminates repeated Mesa ir3 recompilations of identical shaders (e.g. ANGLE fullscreen
-// vertex shaders and WebGL2/WebGPU reloads) inside strict iOS Seatbelt sandboxes like
-// com.apple.WebKit.GPU where disk caches are unavailable, with zero extra power/heat.
+// Process-local LRU of compiled AIR -> IR3 shaders in front of the disk caches, the counterpart of
+// Turnip's vk_pipeline_cache_lookup_object (tu_pipeline.cc:1624). Holds at most kMaxEntries shaders and
+// kMaxTotalBytes of IR3 per process.
 struct NMV2AirMemCache {
     static constexpr size_t kMaxEntries = 512u;
     static constexpr size_t kMaxTotalBytes = 16u * 1024u * 1024u;
@@ -22992,6 +22992,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
         const bool captureDebug =
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
+        static std::atomic<uint32_t> sAirCacheMemHits{0};
         static std::atomic<uint32_t> sAirCacheWritableHits{0};
         static std::atomic<uint32_t> sAirCacheSysHits{0};
         static std::atomic<uint32_t> sAirCachePackHits{0};
@@ -23012,7 +23013,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             ast = NM_AIR_OK;
             cacheHit = true;
             memCacheHit = true;
-            sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+            sAirCacheMemHits.fetch_add(1u, std::memory_order_relaxed);
         }
         if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
@@ -23065,8 +23066,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
+                       "nmv2-air-cache q=%u mem=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
                        q,
+                       sAirCacheMemHits.load(std::memory_order_relaxed),
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
