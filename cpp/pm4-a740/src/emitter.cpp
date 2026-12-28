@@ -4720,8 +4720,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 // shadows (>64 draws) to SYS+LRZ executes VS once directly into the 3 MiB
                                 // Depth CCU with HW LRZ, while low-draw large shadows (e.g. 4096^2 8-14 draw
                                 // terrain shadow, rbCcu=79% in SYSMEM) stay in on-chip 3 MiB GMEM+VSC!
-                                const bool a750_depth_only_shadow_sysmem =
-                                    is_a750_chip && sShadowSysmem &&
+                                // Both chips have the same GMEM and CCU sizes (Mesa freedreno_devices.py
+                                // a7xx_base, num_ccu = 6), so the rule is shared.
+                                const bool depth_only_shadow_sysmem =
+                                    sShadowSysmem &&
                                     (rp.color_count == 0u) && rp.has_depth_stencil &&
                                     ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
                                     (rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) &&
@@ -4768,7 +4770,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                      (early_draw_count <= 8u));
                                 const bool a750_gmem_clear_ubwc =
                                     is_a750_chip && !sDisableA750VscGmem &&
-                                    !a750_depth_only_shadow_sysmem &&
+                                    !depth_only_shadow_sysmem &&
                                     has_tiled_or_ubwc && any_clear && !any_load &&
                                     indirect_ok_for_gmem && early_draw_count <= 4096u &&
                                     (rp.has_depth_stencil || rp.color_count >= 2u || has_hdr_float_color ||
@@ -4821,7 +4823,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                       !has_stored_linear_color && !any_load &&
                                       early_draw_count >= a740_vsc_promote_min_draws()));
                                 const bool keep_a750_vsc_transient =
-                                    !a750_depth_only_shadow_sysmem &&
+                                    !depth_only_shadow_sysmem &&
                                     (a750_gmem_clear_ubwc ||
                                      a740_gmem_clear_ubwc ||
                                      a740_vsc_gmem ||
@@ -4895,7 +4897,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 if (((is_a750_chip &&
                                       (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||
                                      (a740_prefer_sysmem_1x &&
-                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&
+                                      (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d))) &&
                                     !keep_a750_vsc_transient) {
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 } else if (!keep_a750_vsc_transient &&
