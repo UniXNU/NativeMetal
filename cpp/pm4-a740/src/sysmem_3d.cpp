@@ -2817,9 +2817,16 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .psizeloc = pl.psize_loc,
         .extrapos = 0,
     );
+    // Mesa QCTDD08049535_numnonposvar_alignment (tu_shader.cc:2805-2808, a7xx gen1/gen2 only):
+    // an odd number of varying vec4 slots must be padded by one vec4, otherwise varying storage
+    // is freed early and the FS can load garbage.
+    uint32_t num_nonpos_var = pl.num_nonpos_var;
+    if (!writer.is_a750() && ((((num_nonpos_var + 3u) / 4u) & 1u) != 0u)) {
+        num_nonpos_var += 4u;
+    }
     const auto vpc_ps = VPC_PS_CNTL(
         A7XX,
-        .numnonposvar = pl.num_nonpos_var,
+        .numnonposvar = num_nonpos_var,
         .primidloc = primid_loc,
         .varying = enable_varyings,
         .viewidloc = viewid_loc,
