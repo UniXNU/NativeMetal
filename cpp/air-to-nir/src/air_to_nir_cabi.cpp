@@ -155,7 +155,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -2737,6 +2737,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (std::getenv("NM_AIR_HARVEST_FC_LOG") && req->metallib_bytes && req->metallib_size > 0 &&
+        !lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *index =
+            nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size, owned);
+        if (index) {
+            const bool named = req->function_name && req->function_name[0] != '\0';
+            maybe_log_fc_harvest(req, index->arc,
+                                 named ? req->function_name
+                                       : (index->arc.functions.size() == 1 ? index->arc.functions[0].name : ""));
+        }
+    }
     return NM_AIR_OK;
 }
 
