@@ -12034,9 +12034,9 @@ struct NMV2FastSpecEntry {
     NSArray<NMV2Function *> *_linkedFunctions;
     NmV2ResourceInfo _shaderRes;
     NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
-    NMV2TransientBO *_pvtmemBO;
     uint32_t _pvtmemSizePerItem;
     uint32_t _pvtmemTotalSize;
+    uint64_t _pvtmemBoBytes;           // device scratch BO size, allocated by -_flushComputePipeline
     BOOL _pvtmemPerWave;
     BOOL _hasAirCompiled;
     uint32_t _constlenVec4s;
@@ -34768,9 +34768,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
-    if (pso->_pvtmemBO) {
-        nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
-    }
     _computePipelineDirty = YES;
     _hasLastDpWords = NO;
     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
@@ -34875,7 +34872,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return NO;
     }
-    const NmV2ResourceInfo pvtRes = _pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res : NmV2ResourceInfo{};
+    // PVT_MEM backs dispatches, so it is allocated by the first one that needs it. Processes that only
+    // build pipelines (cameracaptured preloads several thousand) are not charged up to 192 MiB for it.
+    NmV2ResourceInfo pvtRes{};
+    if (_pipeline->_pvtmemBoBytes != 0ULL) {
+        NMV2DeviceState *pvtSt = nm_v2_cb_device_state(_cmdBuf);
+        NMV2TransientBO *pvtBO =
+            [pvtSt _ensurePvtMemBOForTotalBytes:_pipeline->_pvtmemBoBytes
+                                        perItem:_pipeline->_pvtmemSizePerItem
+                                        perWave:_pipeline->_pvtmemPerWave];
+        if (!pvtBO) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
+                }
+            }
+            return NO;
+        }
+        nm_v2_cb_retain_fast(_cmdBuf, pvtBO);
+        pvtRes = pvtBO->_res;
+    }
     const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
         _cmdBuf->_batch,
         _pipeline->_shaderRes.token_id,
@@ -35589,9 +35606,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
-        if (activePipe->_pvtmemBO) {
-            nm_v2_cb_retain_fast(_cmdBuf, activePipe->_pvtmemBO);
-        }
         _computePipelineDirty = YES;
         _hasLastDpWords = NO;
         if (activePipe != origPipe) {
@@ -36386,7 +36400,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         _pipeline->_fullRegs, _pipeline->_halfRegs,
                         _pipeline->_sharedSizeBytes,
                         _pipeline->_pvtmemSizePerItem, _pipeline->_pvtmemTotalSize,
-                        (unsigned long long)(_pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res.gpu_va : 0ULL),
+                        (unsigned long long)_pipeline->_pvtmemBoBytes,
                         _pipeline->_wgidConstid, _pipeline->_wgsizeConstid, _pipeline->_wgoffsetConstid,
                         (unsigned)((_pipeline->_reflectFlags >> 8) & 1u),
                         _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
@@ -47162,18 +47176,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
 
-    // C2-P0.6: Ensure device-level A740 PVT_MEM scratch BO BEFORE publishing compute PSO.
-    NMV2TransientBO *pvtBO = nil;
+    // C2-P0.6: Validate the A740 PVT_MEM layout BEFORE publishing compute PSO.
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
+    uint64_t pvtTotalBo = 0ULL;
     if (fn->_pvtmemSizeBytes > 0u) {
-        uint64_t pvtTotalBo = 0ULL;
         if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
-            return nil;
-        }
-        pvtBO = [st _ensurePvtMemBOForTotalBytes:pvtTotalBo perItem:pvtPerItem perWave:fn->_pvtmemPerWave];
-        if (!pvtBO) {
-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
             return nil;
         }
     }
@@ -47207,7 +47215,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctions = [resolvedLinked copy];
     pso->_shaderRes = shaderInfo;
     pso->_shaderSlab = shaderSlab;
-    pso->_pvtmemBO = pvtBO;
+    pso->_pvtmemBoBytes = pvtTotalBo;
     pso->_pvtmemSizePerItem = pvtPerItem;
     pso->_pvtmemTotalSize = pvtPerSp;
     pso->_pvtmemPerWave = fn->_pvtmemPerWave;
