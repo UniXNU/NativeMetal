@@ -52069,6 +52069,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
     const uint32_t psoChipId = nm_v2_state_chip_id(st);
+    // Only passes with hardware binning use the binning vertex shader and its draw state.
+    static const BOOL sA740Vsc = nm_pm4_a740_feature_enabled("vsc") != 0;
+    const BOOL wantBinningPso = (psoChipId == NM_ADRENO750_CHIP_ID || sA740Vsc);
     const char *psoCompilerRev = nm_v2_compiler_rev_str();
     BOOL psoCacheMetalNaming = NO;
     const char *psoCacheDir = nm_v2_pso_cache_dir_ex(&psoCacheMetalNaming);
@@ -52794,7 +52797,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 #if NM_V2_HAS_AIR_COMPILER
     // Item 10: Compile & attach position-only VSC binning VS (Mesa ir3 v->binning) whenever
     // the full VS exports non-position varyings that can be stripped during HW-VSC binning.
-    if (!binFromCache && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    if (!binFromCache && wantBinningPso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -53026,7 +53029,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
-    if (!binFromCache && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+    if (!binFromCache && wantBinningPso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
         binTpl.fs_flags = 0u;
         binTpl.ps_sysval_regs = 0u;

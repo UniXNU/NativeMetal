@@ -162,7 +162,6 @@ void dump_fs_hist() {
 
 namespace detail {
 std::atomic<uint8_t> g_fast_sync_log_active{0u};
-std::atomic<int> g_a740_generic_clear_override{-1};
 void count_fast_sync_inv7(NmBarrierOrigin origin) {
     g_fs_origin_inv7[static_cast<size_t>(origin)].fetch_add(1u, std::memory_order_relaxed);
 }
@@ -2173,7 +2172,8 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (!has_dirty_uche() && !sSplitAllBarriersFb && (is_a750() || !sNoSubpassFence)) {
+    static const bool sA740SubpassFence = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
+    if (!has_dirty_uche() && !sSplitAllBarriersFb && (is_a750() || (sA740SubpassFence && !sNoSubpassFence))) {
         if (!sNoSubpassFence) {
             // Mesa has_subpass_fence (freedreno_devices.py a7xx_gen2 and a7xx_gen3,
             // tu_cmd_buffer.cc:478-526): in GMEM mode a single CP_EVENT_WRITE7(SUBPASS_FENCE) (0x35)

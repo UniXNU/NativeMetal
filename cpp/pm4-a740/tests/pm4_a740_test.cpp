@@ -16036,9 +16036,9 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 }
 
 int main(int argc, char **argv) {
-    // The A740 packet checks below cover the A2D clear path, which stays in use for formats the
-    // resolve engine cannot clear.
-    nm_pm4_a740_set_a740_generic_clear_override(0);
+    // Cover every opt-in Adreno 740 path except the generic clear: the A740 packet checks below expect the
+    // A2D clears, which stay in use for formats the resolve engine cannot clear.
+    setenv("NM_A740_ENABLE", "subpass-fence+vsc+vsc-indirect+vsc-fb+vsc-empty-skip+sds+short-present+gmem-full", 0);
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;

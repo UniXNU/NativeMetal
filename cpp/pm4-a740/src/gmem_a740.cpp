@@ -1531,11 +1531,8 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // Mesa tu_choose_gmem_layout (tu_clear_blit.cc:6204-6245): the colour CCU carveout is only
     // needed when a store or resolve goes through CP_BLIT; other passes tile over all of GMEM.
     const bool a750 = (chip_id == NM_ADRENO750_CHIP_ID);
-    static const bool sDisableFullLayout = []() {
-        const char *e = std::getenv("NATIVE_METAL_DISABLE_GMEM_FULL_LAYOUT");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    bool avoid_ccu = sDisableFullLayout || (samples > 1u && resolve_mask != 0u);
+    static const bool sFullLayout = nm_pm4_a740_feature_enabled("gmem-full") != 0;
+    bool avoid_ccu = !sFullLayout || (samples > 1u && resolve_mask != 0u);
     for (uint32_t i = 0; i < rp->color_count && !avoid_ccu; ++i) {
         avoid_ccu = rp->colors[i].pixel_format != NM_FMT_NONE &&
                     color_store_uses_cp_blit(rp->colors[i], samples, rp->render_width, rp->render_height);
@@ -3199,7 +3196,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
-        if (!writer.has_dirty_uche() && !sNoSubpassFenceTile) {
+        static const bool sA740SubpassFenceTile = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
+        if (!writer.has_dirty_uche() && !sNoSubpassFenceTile && (writer.is_a750() || sA740SubpassFenceTile)) {
             // SUBPASS_FENCE invalidates only the GMEM UCHE aperture with a slice-local wait. On
             // Adreno 750 (subpass_fence_cleans_resolve) it also cleans resolve/blit writes; Adreno 740
             // needs CCU_RESOLVE_CLEAN first (Mesa tu_cmd_buffer.cc:478-489).

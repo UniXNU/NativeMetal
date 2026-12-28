@@ -11984,7 +11984,14 @@ fn batch_commit_impl(
                         .is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                if !vsc_disabled {
+                // The emitter bins only when it receives a VSC BO.
+                static A740_VSC_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_chip_ok = is_a750
+                    || *A740_VSC_ENABLED.get_or_init(|| {
+                        std::env::var("NM_A740_ENABLE")
+                            .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "vsc"))
+                    });
+                if !vsc_disabled && vsc_chip_ok {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,

@@ -261,8 +261,10 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
 /* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
-/* Adreno 740 SYSMEM BLIT_EVENT_CLEAR (-1 = default, 0 = A2D clears, 1 = on). */
-void nm_pm4_a740_set_a740_generic_clear_override(int state);
+/* Non-zero when NM_A740_ENABLE lists `feature` ('+'-separated) or is "all". Hardware paths that Turnip uses
+ * on Adreno 740 but this driver has not yet run on a device start here. Features: generic-clear,
+ * subpass-fence, vsc, vsc-indirect, vsc-fb, vsc-empty-skip, sds, short-present, gmem-full. */
+int nm_pm4_a740_feature_enabled(const char *feature);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of

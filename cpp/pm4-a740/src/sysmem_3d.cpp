@@ -1063,9 +1063,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }();
     // Mesa 7a43431e65fe moved has_generic_clear to a7xx_base (freedreno_devices.py:815), so it covers
     // Adreno 740 and 750.
-    const int a740_gen_clr = detail::g_a740_generic_clear_override.load(std::memory_order_relaxed);
-    const bool use_generic_clear =
-        (!writer.is_a750() && a740_gen_clr >= 0) ? (a740_gen_clr != 0) : !sDisableA750GenericClear;
+    static const bool sA740GenericClear = nm_pm4_a740_feature_enabled("generic-clear") != 0;
+    const bool use_generic_clear = !sDisableA750GenericClear && (writer.is_a750() || sA740GenericClear);
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
