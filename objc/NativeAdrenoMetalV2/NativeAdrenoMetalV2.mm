@@ -23140,6 +23140,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         static std::atomic<uint32_t> sAirCacheSeedHits{0};
         static std::atomic<uint32_t> sAirCacheColdMisses{0};
         static std::atomic<uint32_t> sAirCacheTotalQueries{0};
+        static std::atomic<uint64_t> sAirCacheHitNs{0};
+        static std::atomic<uint64_t> sAirCacheColdNs{0};
+        const uint64_t lookupStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NmAirCacheKey cacheKey{};
         bool haveKey = false;
         bool cacheHit = false;
@@ -23192,18 +23195,23 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
         if (!cacheHit) {
             sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            sAirCacheHitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lookupStartNs,
+                                     std::memory_order_relaxed);
         }
         {
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
+                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u hit_ms=%llu cold_ms=%llu dir=%{public}s",
                        q,
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
                        sAirCacheSeedHits.load(std::memory_order_relaxed),
                        sAirCacheColdMisses.load(std::memory_order_relaxed),
+                       (unsigned long long)(sAirCacheHitNs.load(std::memory_order_relaxed) / 1000000u),
+                       (unsigned long long)(sAirCacheColdNs.load(std::memory_order_relaxed) / 1000000u),
                        cacheDir ? cacheDir : "none");
             }
         }
@@ -23246,8 +23254,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 } else {
                     std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
                     if (comp) {
+                        const uint64_t coldStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                         ast = nm_air_compile(comp.get(), &req, &compiled);
+                        const uint64_t coldNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - coldStartNs;
+                        sAirCacheColdNs.fetch_add(coldNs, std::memory_order_relaxed);
                         [st _releaseAirCompiler:std::move(comp)];
+                        os_log(nm_v2_os_log(),
+                               "nmv2-air-cold fn=%{public}s stage=%lu fcs=%u linked=%u flags=0x%x status=%d ms=%.1f",
+                               req.function_name ? req.function_name : "?", (unsigned long)fn->_functionType,
+                               req.func_constant_count,
+                               req.linked_function_count + req.stitched_function_count, req.flags, (int)ast,
+                               (double)coldNs / 1e6);
                     } else {
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                     }
