@@ -5964,7 +5964,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
 
                         // Plan Hardware VSC Tile Visibility Binning early so both regular 3D passes
-                        // and Adreno 750 deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
+                        // and deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
                         // can stay in on-chip 3 MiB GMEM with HW VSC + HW LRZ instead of spilling
                         // multi-MRT 4K/1440p G-buffers to SYSMEM LPDDR5X!
                         static const bool sDisableA750FbVsc = []() {
@@ -5990,9 +5990,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
-                        const bool vsc_fb_allowed =
-                            !is_fb_fetch_pass ||
-                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
+                        const bool vsc_fb_allowed = !is_fb_fetch_pass || !sDisableA750FbVsc;
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
                             !body_batch.words.empty() && vsc_fb_allowed &&
                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
@@ -6085,18 +6083,17 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     pending_fb_probe_sig = sig;
                                 }
                             }
-                            // Keep A750 multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
+                            // Keep multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
                             // (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU to DRAM across
                             // the full surface, turning 35-79 draw passes into 35-73ms!).
-                            const bool a750_vsc_fb_keep_gmem =
+                            const bool vsc_fb_keep_gmem =
                                 !sDisableA750FbVsc &&
-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
                                 vsc_pipes_ok &&
                                 !has_general_midpass_barrier &&
                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
                             const bool a750_large_loaded_fb_demote =
                                 !a750_linear_heavy_fb_keep_gmem &&
-                                !a750_vsc_fb_keep_gmem &&
+                                !vsc_fb_keep_gmem &&
                                 (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
                                 !rp.has_depth_stencil &&
@@ -6104,7 +6101,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 (gmem_active_tiles >= 2u || fb_rp_pixels >= 500000ULL);
                             if (!pre_vsc_fb_guard_disabled() &&
                                 !a750_linear_heavy_fb_keep_gmem &&
-                                !a750_vsc_fb_keep_gmem &&
+                                !vsc_fb_keep_gmem &&
                                 (fb_persistent_1x_ok ||
                                  a750_large_loaded_fb_demote ||
                                  (gmem_active_tiles > 4u &&
