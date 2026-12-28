@@ -5165,6 +5165,9 @@ impl CommandPlan {
                             }
                             hoist_targets.clear();
                             let mut last_hoist: ((u64, u32, u16, u16), usize) = ((0, 0, 0, 0), 0);
+                            // O(1) first-slot table (adapted from UniXNU-baldur pass-index):
+                            // avoids HashMap probing for the first 256 distinct tokens in a pass.
+                            let mut hoist_first = [u16::MAX; 256];
                             let mut add_hoist = |tok: NmResourceToken, stg: u32, acc: u32| {
                                 let r_stg = if (acc & (ACCESS_READ | ACCESS_EXEC)) != 0 { stg } else { 0 };
                                 let w_stg = if (acc & ACCESS_WRITE) != 0 { stg } else { 0 };
@@ -5178,16 +5181,27 @@ impl CommandPlan {
                                     entry.2 |= w_stg;
                                     return;
                                 }
-                                let idx = if let Some(&i) = hoist_seen.get(&key) {
+                                let slot = &mut hoist_first[(tok.id & 255) as usize];
+                                let next = hoist_targets.len();
+                                let idx = if *slot == u16::MAX && next < u16::MAX as usize {
+                                    *slot = next as u16;
+                                    hoist_targets.push((tok, r_stg, w_stg));
+                                    next
+                                } else if *slot != u16::MAX && hoist_targets[*slot as usize].0 == tok {
+                                    let i = *slot as usize;
+                                    let entry = &mut hoist_targets[i];
+                                    entry.1 |= r_stg;
+                                    entry.2 |= w_stg;
+                                    i
+                                } else if let Some(&i) = hoist_seen.get(&key) {
                                     let entry = &mut hoist_targets[i];
                                     entry.1 |= r_stg;
                                     entry.2 |= w_stg;
                                     i
                                 } else {
-                                    let i = hoist_targets.len();
-                                    hoist_seen.insert(key, i);
+                                    hoist_seen.insert(key, next);
                                     hoist_targets.push((tok, r_stg, w_stg));
-                                    i
+                                    next
                                 };
                                 last_hoist = (key, idx);
                             };
