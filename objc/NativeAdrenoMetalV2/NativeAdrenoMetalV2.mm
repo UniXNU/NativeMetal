@@ -1417,6 +1417,38 @@ static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     }
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
+#if NM_V2_HAS_AIR_COMPILER
+@interface NMV2MtlbIndexBox : NSObject {
+@public
+    NmAirMtlbIndex *_index;
+}
+@end
+@implementation NMV2MtlbIndexBox
+- (void)dealloc {
+    nm_air_mtlb_index_destroy(_index);
+}
+@end
+
+// Directory of an MTLB, parsed on first use and kept as long as the NSData that every function of the
+// library shares. nil when the data is not an MTLB (raw bitcode).
+static const NmAirMtlbIndex *nm_v2_mtlb_index(NSData *metallib) {
+    if (metallib.length == 0u) return nullptr;
+    static const char kKey = 0;
+    NMV2MtlbIndexBox *box = objc_getAssociatedObject(metallib, &kKey);
+    if (!box) {
+        static std::mutex sMu;
+        std::lock_guard<std::mutex> lk(sMu);
+        box = objc_getAssociatedObject(metallib, &kKey);
+        if (!box) {
+            box = [[NMV2MtlbIndexBox alloc] init];
+            box->_index = nm_air_mtlb_index_create((const uint8_t *)metallib.bytes, metallib.length);
+            objc_setAssociatedObject(metallib, &kKey, box, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return box->_index;
+}
+#endif
+
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
     const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
@@ -12999,6 +13031,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
     BOOL _hasFunctionConstantMetadata;
+    NMV2Function *_functionConstantSource; // Function this one was copied from while its metadata was still unread.
     BOOL _stitchReflectionParsed;
     NSArray *_stitchArguments;
     id _stitchReturnType;
@@ -22712,6 +22745,7 @@ struct AirLinkedCompileBundle {
         } else {
             al.metallib_bytes = lfBytes;
             al.metallib_size = lfLen;
+            al.metallib_index = nm_v2_mtlb_index(lf->_metallibData);
         }
         al.entry_name = internNS(lf->_name);
         if (lf->_constantValuesSnapshot) {
@@ -22888,6 +22922,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             } else {
                 req.metallib_bytes = fnBytes;
                 req.metallib_size = fnLen;
+                req.metallib_index = nm_v2_mtlb_index(fn->_metallibData);
             }
             req.function_name = fn->_name.UTF8String;
         } else {
@@ -24243,6 +24278,16 @@ struct NMV2ReflectionObjectBuilder {
 }
 - (void)_ensureFunctionConstantMetadata {
     [self _ensureGlirCompiled:nil];
+    NMV2Function *source = nil;
+    NMV2_LOCK(self) {
+        if (_hasFunctionConstantMetadata) return;
+        source = _functionConstantSource;
+        _functionConstantSource = nil;
+    }
+    if (source) {
+        [source _ensureFunctionConstantMetadata];
+        [self _copyFunctionConstantMetadataFrom:source];
+    }
     NMV2_LOCK(self) {
         if (_hasFunctionConstantMetadata) return;
         if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
@@ -24254,8 +24299,11 @@ struct NMV2ReflectionObjectBuilder {
 #if NM_V2_HAS_AIR_COMPILER
         NmAirFuncConstInfo *fcs = nullptr;
         uint32_t count = 0;
-        const NmAirStatus st = nm_air_metallib_list_function_constants(
-            (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
+        const NmAirMtlbIndex *mtlbIndex = nm_v2_mtlb_index(_metallibData);
+        const NmAirStatus st = mtlbIndex
+            ? nm_air_mtlb_index_list_function_constants(mtlbIndex, _name.UTF8String, &fcs, &count)
+            : nm_air_metallib_list_function_constants(
+                  (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
         if (st == NM_AIR_OK) {
             NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
                 [[NSMutableDictionary alloc] initWithCapacity:count];
@@ -24291,8 +24339,7 @@ struct NMV2ReflectionObjectBuilder {
     }
 }
 - (void)_copyFunctionConstantMetadataFrom:(NMV2Function *)proto {
-    if (!proto) return;
-    [proto _ensureFunctionConstantMetadata];
+    if (!proto || proto == self) return;
     NSDictionary<NSString *, MTLFunctionConstant *> *dict = nil;
     NSSet<NSNumber *> *indices = nil;
     BOOL hasMeta = NO;
@@ -24305,6 +24352,8 @@ struct NMV2ReflectionObjectBuilder {
         _functionConstantsDictionary = dict;
         _declaredFunctionConstantIndices = indices;
         _hasFunctionConstantMetadata = hasMeta;
+        // Reading the metadata decodes the function's bitcode, so leave it until something asks for it.
+        _functionConstantSource = hasMeta ? nil : proto;
     }
 }
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
@@ -25472,6 +25521,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
         fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
+        fn->_functionConstantSource = src->_hasFunctionConstantMetadata ? nil : src;
         fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
         fn->_stitchArguments = src->_stitchArguments;
         fn->_stitchReturnType = src->_stitchReturnType;

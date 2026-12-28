@@ -3,6 +3,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
+#include "mtlb_index.hpp"
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
@@ -617,7 +618,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v124-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -784,6 +785,36 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
+NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size) {
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (!metallib_bytes || metallib_size == 0) return nullptr;
+    (void)nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned);
+    return owned.release();
+}
+
+void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index) { delete index; }
+
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count);
+
+NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
+                                                      const char *function_name,
+                                                      NmAirFuncConstInfo **out_fcs,
+                                                      uint32_t *out_count) {
+    if (!index || !out_fcs || !out_count) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_fcs = nullptr;
+    *out_count = 0;
+    const nm::air::MtlbFunctionEntry *fe = nullptr;
+    if (function_name && function_name[0] != '\0') {
+        fe = index->find(function_name);
+    } else if (index->arc.functions.size() == 1) {
+        fe = &index->arc.functions[0];
+    }
+    if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) return NM_AIR_ERR_INVALID_BITCODE;
+    return list_function_constants(fe->bitcode_ptr, fe->bitcode_size, out_fcs, out_count);
+}
+
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
@@ -795,28 +826,22 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     *out_fcs = nullptr;
     *out_count = 0;
 
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (const NmAirMtlbIndex *index = nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned)) {
+        return nm_air_mtlb_index_list_function_constants(index, function_name, out_fcs, out_count);
+    }
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
-    nm::air::MtlbArchive arc;
     std::string err;
-
-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (function_name && function_name[0] != '\0') {
-            fe = arc.find_function(function_name);
-        } else if (arc.functions.size() == 1) {
-            fe = &arc.functions[0];
-        }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
-        }
-        bc_ptr = fe->bitcode_ptr;
-        bc_size = fe->bitcode_size;
-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+    if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
         return NM_AIR_ERR_INVALID_MTLB;
     }
+    return list_function_constants(bc_ptr, bc_size, out_fcs, out_count);
+}
 
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count) {
+    std::string err;
     struct FcListCache {
         std::mutex mu;
         std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
@@ -825,10 +850,9 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     uint8_t bc_digest[32]{};
     nm::air::sha256_bytes(bc_ptr, bc_size, bc_digest);
     std::string fc_key;
-    fc_key.reserve(32u + sizeof(size_t) + 64u);
+    fc_key.reserve(32u + sizeof(size_t));
     fc_key.append(reinterpret_cast<const char *>(bc_digest), 32u);
     fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
-    if (function_name) fc_key.append(function_name);
     {
         std::lock_guard<std::mutex> lk(fc_cache.mu);
         auto it = fc_cache.map.find(fc_key);

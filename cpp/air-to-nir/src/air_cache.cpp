@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/mtlb_parser.hpp"
+#include "mtlb_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -175,63 +176,30 @@ bool append_canon_fcs(std::vector<uint8_t> &buf,
     return true;
 }
 
-// Content hash of one MTLB function entry: the HASH tag when the archive carries one, else SHA-256 of
-// the bitcode.
-void mtlb_entry_fast_hash(const nm::air::MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
-    bool has_hdr_hash = false;
-    for (size_t i = 0; i < 32u; ++i) {
-        if (fe.sha256[i] != 0u) {
-            has_hdr_hash = true;
-            break;
-        }
-    }
-    if (has_hdr_hash) {
-        std::memcpy(out_hash, fe.sha256, 32u);
-    } else if (fe.bitcode_ptr && fe.bitcode_size > 0) {
-        nm::air::sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
-    } else {
-        std::memset(out_hash, 0, 32u);
-    }
-}
-
 void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
     std::memset(out_hash, 0, 32);
     std::string sym = lf.symbol_name ? lf.symbol_name : "";
     out_entry = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
     if (lf.metallib_bytes && lf.metallib_size > 0) {
-        nm::air::MtlbArchive arc;
-        std::string err;
-        if (nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
-            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : arc.find_function(out_entry);
-            if (!fe && arc.functions.size() == 1) {
-                fe = &arc.functions[0];
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *idx =
+            nm::air::resolve_mtlb_index(lf.metallib_index, lf.metallib_bytes, lf.metallib_size, owned);
+        if (idx) {
+            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : idx->find(out_entry);
+            if (!fe && idx->arc.functions.size() == 1) {
+                fe = &idx->arc.functions[0];
                 out_entry = fe->name;
             }
             if (fe && fe->has_bitcode && fe->bitcode_ptr && fe->bitcode_size > 0) {
-                if (arc.functions.size() <= 1u) {
-                    nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, out_hash);
+                uint8_t primary_hash[32]{};
+                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
+                if (idx->arc.functions.size() <= 1u) {
+                    std::memcpy(out_hash, primary_hash, 32u);
                     return;
                 }
                 // nm_air_compile may resolve the linked function's own [[visible]] references against
                 // the other functions of this MTLB, so they are part of its identity.
-                uint8_t primary_hash[32]{};
-                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
-                std::map<std::string, std::array<uint8_t, 32>> sibs;
-                for (const auto &sfe : arc.functions) {
-                    if (&sfe == fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) continue;
-                    std::array<uint8_t, 32> sh{};
-                    mtlb_entry_fast_hash(sfe, sh.data());
-                    sibs[strip_vis_suffix(sfe.name)] = sh;
-                }
-                std::vector<uint8_t> hbuf;
-                hbuf.reserve(64u + sibs.size() * 48u);
-                put_bytes(hbuf, primary_hash, 32u);
-                put_u32(hbuf, static_cast<uint32_t>(sibs.size()));
-                for (const auto &[sn, sh] : sibs) {
-                    put_lstr(hbuf, sn);
-                    put_bytes(hbuf, sh.data(), 32u);
-                }
-                nm::air::sha256_bytes(hbuf.data(), hbuf.size(), out_hash);
+                nm::air::sha256_bytes_two_part(primary_hash, 32u, idx->digest, 32u, out_hash);
                 return;
             }
         }
@@ -519,15 +487,16 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     std::string target_fn = req->function_name ? req->function_name : "";
     uint8_t payload_hash[32]{};
     bool is_standalone_stitch = false;
-    nm::air::MtlbArchive primary_arc;
+    std::unique_ptr<NmAirMtlbIndex> owned_index;
+    const NmAirMtlbIndex *primary_idx = nullptr;
     const nm::air::MtlbFunctionEntry *primary_fe = nullptr;
     if (req->metallib_bytes && req->metallib_size > 0) {
-        std::string err;
-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
-            return NM_AIR_ERR_INVALID_MTLB;
-        }
+        primary_idx = nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size,
+                                                  owned_index);
+        if (!primary_idx) return NM_AIR_ERR_INVALID_MTLB;
+        const nm::air::MtlbArchive &primary_arc = primary_idx->arc;
         const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (!target_fn.empty()) fe = primary_arc.find_function(target_fn);
+        if (!target_fn.empty()) fe = primary_idx->find(target_fn);
         else if (primary_arc.functions.size() == 1) {
             fe = &primary_arc.functions[0];
             target_fn = fe->name;
@@ -754,26 +723,39 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         }
     }
 
-    // The other functions of the caller's MTLB (excluding itself and any symbol explicitly provided by
-    // req->linked_functions / req->stitched_functions) can be resolved as [[visible]] functions by
-    // nm_air_compile, so they are part of the key, sorted by name.
-    std::map<std::string, std::array<uint8_t, 32>> sibling_map;
-    if (primary_fe && primary_arc.functions.size() > 1u) {
-        for (const auto &sfe : primary_arc.functions) {
+    // The other functions of the caller's MTLB can be resolved as [[visible]] functions by nm_air_compile,
+    // so they are part of the key. A symbol that req->linked_functions / req->stitched_functions provides
+    // replaces the MTLB's own function, whose bytes are then irrelevant: list the remaining ones by name.
+    // Otherwise the digest of the whole MTLB covers them.
+    const size_t primary_fn_count = primary_fe ? primary_idx->arc.functions.size() : 0u;
+    bool overridden = false;
+    if (primary_fn_count > 1u) {
+        for (const auto &[sym, lc] : lf_map) overridden = overridden || primary_idx->by_symbol.count(sym) != 0u;
+        for (const auto &[sym, sg] : sg_map) overridden = overridden || primary_idx->by_symbol.count(sym) != 0u;
+    }
+    if (primary_fn_count <= 1u) {
+        put_u32(buf, 0u);
+    } else if (!overridden) {
+        put_u32(buf, 1u);
+        put_bytes(buf, primary_idx->digest, 32u);
+    } else {
+        std::map<std::string, std::array<uint8_t, 32>> sibling_map;
+        for (const auto &sfe : primary_idx->arc.functions) {
             if (&sfe == primary_fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) {
                 continue;
             }
             const std::string sym = strip_vis_suffix(sfe.name);
             if (lf_map.count(sym) || sg_map.count(sym)) continue;
             std::array<uint8_t, 32> sh{};
-            mtlb_entry_fast_hash(sfe, sh.data());
+            nm::air::mtlb_entry_hash(sfe, sh.data());
             sibling_map[sym] = sh;
         }
-    }
-    put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
-    for (const auto &[sym, sh] : sibling_map) {
-        put_lstr(buf, sym);
-        put_bytes(buf, sh.data(), 32u);
+        put_u32(buf, 2u);
+        put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
+        for (const auto &[sym, sh] : sibling_map) {
+            put_lstr(buf, sym);
+            put_bytes(buf, sh.data(), 32u);
+        }
     }
 
     nm::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);

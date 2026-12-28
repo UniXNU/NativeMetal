@@ -145,6 +145,11 @@ typedef struct NmAirFuncConstValue {
     uint8_t  data[32];
 } NmAirFuncConstValue;
 
+/* Parsed directory of one MTLB: function names, bitcode ranges and content digests. Create it once per
+ * metallib buffer; it is immutable and may be used from any thread. The buffer must outlive every call
+ * that receives the index. */
+typedef struct NmAirMtlbIndex NmAirMtlbIndex;
+
 typedef struct NmAirLinkedFunction {
     /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
     const char    *symbol_name;
@@ -159,6 +164,8 @@ typedef struct NmAirLinkedFunction {
     /* Optional per-linked-function Metal function constants (zero-init safe). */
     const NmAirFuncConstValue *func_constants;
     uint32_t                   func_constant_count;
+    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
+    const NmAirMtlbIndex      *metallib_index;
 } NmAirLinkedFunction;
 
 typedef struct NmAirVisibleFunctionTable {
@@ -226,6 +233,9 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
+    const NmAirMtlbIndex            *metallib_index;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -482,6 +492,15 @@ void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
 
 /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
  * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
+/* Returns NULL when the buffer holds no readable MTLB. */
+NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size);
+void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index);
+
+/* As nm_air_metallib_list_function_constants, without parsing the MTLB again. */
+NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
+                                                      const char *function_name,
+                                                      NmAirFuncConstInfo **out_fcs,
+                                                      uint32_t *out_count);
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
