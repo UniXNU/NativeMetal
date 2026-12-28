@@ -1482,18 +1482,14 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 
 // Chip-aware Shared-RT UBWC 4.0 policy:
 // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
-// Default OFF on macOS Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
-// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON). Default ON on A750
-// and on iOS Adreno 740 (verified 11/11 UniXNU-Bench pass, +30% IOSurface blit, +58% mesh throughput).
+// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
     }
-#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
-    if (chipId == NM_ADRENO740_CHIP_ID) return YES;
-#endif
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
@@ -20673,7 +20669,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                 return NM_LAYOUT_TILED_6_3;
             }
         } else if (mips == 1 && slices == 1 && desc.width >= 16 && desc.height >= 16 &&
-                   (nm_v2_is_bc_format(fmt) != 0u ||
+                   ((nm_v2_is_bc_format(fmt) != 0u &&
+                     (chipId == NM_ADRENO750_CHIP_ID || !isCpuAccessibleMode)) ||
                     desc.storageMode == MTLStorageModePrivate ||
                     desc.storageMode == MTLStorageModeMemoryless ||
                     sharedRtAllowed)) {
@@ -45611,7 +45608,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
     const BOOL isSharedSrTiled =
-        ((chipId == NM_ADRENO740_CHIP_ID || isA750) && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
@@ -46106,13 +46103,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     }
     // v264: Single-mip, single-slice 2D color textures ineligible for UBWC (e.g. BC/ASTC compressed
     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
-    // stay on the fast linear small-slab path below.
+    // stay on the fast linear small-slab path below. On Adreno 740 this covers Private/Memoryless textures only
+    // (Shared ones keep CPU copies in replaceRegion:/getBytes:), with the same 16384-pixel minimum as UBWC above
+    // for formats that are not block-compressed.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
+    const BOOL t63SingleLevel = isA750
+        ? (isBc || isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)
+        : (isSharedRtUbwc ||
+           (isPrivOrMem && (isBc || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL)));
     if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
-        (isBc || isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)) {
+        t63SingleLevel) {
         NmA740Tiled63Layout tiled{};
         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                            1u, 1u, &tiled) == NM_EMIT_OK) {
