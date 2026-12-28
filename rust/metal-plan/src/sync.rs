@@ -136,19 +136,11 @@ impl CacheOwnershipTracker {
         // strictly to Phase 3 (under `d.inner` lock: `root_cleaned_cpu_gen` updates ONLY AFTER
         // `backend.make_gpu_visible` returns `Ok(())`, and `GpuDirty` updates ONLY AFTER
         // `backend.submit` returns `Ok(fence)`), so aborted/failed commits never corrupt state.
-        let is_host_import = desc.visibility.coherency_mode
-            == CoherencyMode::HostImportExplicitMaint as u32
-            || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0;
-        let is_cpu_writable_buf_or_heap = desc.visibility.cpu_access_mask != 0
-            && (desc.visibility.capability_flags & visibility_flags::NO_CPU_MAP) == 0
-            && (desc.token.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || desc.token.kind == native_metal_schema::ResourceKind::Heap as u16);
-        let may_have_untracked_cpu_writes = needs_clean
-            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && (is_host_import || is_cpu_writable_buf_or_heap);
+        let is_non_iosurface_host_import = needs_clean
+            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let action = if needs_clean
             && (owner == CacheOwner::CpuDirty
-                || (may_have_untracked_cpu_writes
+                || (is_non_iosurface_host_import
                     && owner != CacheOwner::GpuDirty
                     && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
         {
