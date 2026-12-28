@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/mtlb_parser.hpp"
+#include "mtlb_index.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -495,6 +496,62 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
     }
 
     return true;
+}
+
+void mtlb_entry_hash(const MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
+    bool has_hdr_hash = false;
+    for (size_t i = 0; i < 32u; ++i) {
+        if (fe.sha256[i] != 0u) {
+            has_hdr_hash = true;
+            break;
+        }
+    }
+    if (has_hdr_hash) {
+        std::memcpy(out_hash, fe.sha256, 32u);
+    } else if (fe.bitcode_ptr && fe.bitcode_size > 0) {
+        sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
+    } else {
+        std::memset(out_hash, 0, 32u);
+    }
+}
+
+const NmAirMtlbIndex *resolve_mtlb_index(const NmAirMtlbIndex *given, const uint8_t *bytes, size_t size,
+                                         std::unique_ptr<NmAirMtlbIndex> &owned) {
+    if (given && given->describes(bytes, size)) return given;
+    auto idx = std::make_unique<NmAirMtlbIndex>();
+    std::string err;
+    if (!parse_mtlb(bytes, size, false, idx->arc, err)) return nullptr;
+    idx->bytes = bytes;
+    idx->size = size;
+    const auto &fns = idx->arc.functions;
+    static constexpr std::string_view kVis = ".MTL_VISIBLE_FN_REF";
+    std::vector<std::pair<std::string_view, std::array<uint8_t, 32>>> entries;
+    entries.reserve(fns.size());
+    idx->by_name.reserve(fns.size());
+    idx->by_symbol.reserve(fns.size());
+    for (uint32_t i = 0; i < fns.size(); ++i) {
+        const std::string_view name = fns[i].name;
+        std::string_view sym = name;
+        if (sym.size() > kVis.size() && sym.substr(sym.size() - kVis.size()) == kVis) sym.remove_suffix(kVis.size());
+        idx->by_name.emplace(name, i);
+        idx->by_symbol.emplace(sym, i);
+        if (fns.size() > 1u && fns[i].has_bitcode && fns[i].bitcode_ptr && fns[i].bitcode_size > 0) {
+            entries.emplace_back(sym, std::array<uint8_t, 32>{});
+            mtlb_entry_hash(fns[i], entries.back().second.data());
+        }
+    }
+    std::sort(entries.begin(), entries.end());
+    std::vector<uint8_t> buf;
+    buf.reserve(entries.size() * 80u);
+    for (const auto &[sym, sh] : entries) {
+        const uint32_t n = static_cast<uint32_t>(sym.size());
+        for (int shift = 0; shift < 32; shift += 8) buf.push_back(static_cast<uint8_t>(n >> shift));
+        buf.insert(buf.end(), sym.begin(), sym.end());
+        buf.insert(buf.end(), sh.begin(), sh.end());
+    }
+    sha256_bytes(buf.data(), buf.size(), idx->digest);
+    owned = std::move(idx);
+    return owned.get();
 }
 
 } // namespace nm::air
