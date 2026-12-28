@@ -1513,7 +1513,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         return env && env[0] && env[0] != '0';
     }();
     const bool present_only = !force_full_present && limits.emit_ib1_preamble &&
-        limits.chip_id == NM_ADRENO750_CHIP_ID && hdr.command_count == 1 &&
+        hdr.command_count == 1 &&
         commands[0].opcode == NM_CMD_PRESENT_SCANOUT;
     IbWriter writer(limits, std::move(out), present_only);
     if (direct_ring && direct_ring->ring_cpu_ptr &&
