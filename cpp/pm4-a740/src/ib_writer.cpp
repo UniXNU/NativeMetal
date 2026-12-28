@@ -2426,7 +2426,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
         SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
         SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
-        A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
+        // Mesa c534b8df8331: bit 21 is required on A740; leaving it clear causes random GPU hangs.
+        A6XX_SP_DBG_ECO_CNTL(.dword = a750 ? 0x10000000u : 0x10200000u),
         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
         PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
         PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
