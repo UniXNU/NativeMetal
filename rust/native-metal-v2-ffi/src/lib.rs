@@ -11978,20 +11978,12 @@ fn batch_commit_impl(
                         lrz_reset = true;
                     }
                 }
-                static VSC_OVERRIDE: std::sync::OnceLock<i8> = std::sync::OnceLock::new();
-                let vsc_override = *VSC_OVERRIDE.get_or_init(|| {
-                    match std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref() {
-                        Ok(v) if !v.is_empty() && v != "0" => 1,
-                        Ok("0") => 0,
-                        _ => -1,
-                    }
+                static VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
+                    std::env::var("NATIVE_METAL_DISABLE_HW_VSC")
+                        .is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let vsc_disabled = if vsc_override >= 0 {
-                    vsc_override != 0
-                } else {
-                    !is_a750
-                };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,

@@ -15054,22 +15054,13 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             return words;
         };
 
-        const bool a740_sys1x_off = []() {
-            const char *e = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
-            return e && e[0] == '0' && e[1] == '\0';
-        }();
         NmPm4PassEmitStats st_a740{};
         const auto w_a740 = run_chip(NM_ADRENO740_CHIP_ID, st_a740);
-        if (a740_sys1x_off) {
-            assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) == 0u);
-        } else {
-            assert(st_a740.sysmem_emitted == 1u && st_a740.gmem_emitted == 0u);
-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 1u);
-        }
-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 0u);
-        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) == 0u);
+        assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+        assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
+        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) >= 2u);
 
         NmPm4PassEmitStats st_a750{};
         const auto w_a750 = run_chip(NM_ADRENO750_CHIP_ID, st_a750);
@@ -15315,8 +15306,6 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             cfg.max_segments = 128u;
             cfg.chip_id = NM_ADRENO740_CHIP_ID;
             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-            cfg.vsc_bo_va = 0x00000001C0000000ULL;
-            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
 
             nm_pm4_a740_set_a740_gmem_clear_ubwc_override(override_val);
             nm_pm4_a740_reset_pass_emit_stats();
