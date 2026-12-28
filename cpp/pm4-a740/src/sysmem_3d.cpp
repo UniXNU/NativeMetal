@@ -4516,7 +4516,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
                 // Stencil test happens after LRZ is written, so if stencil could reject fragments
                 // we cannot write LRZ on this draw.
                 draw_disable_lrz_write = true;
-                if (sDisableLrzV126) {
+                // The binning pass writes LRZ for the whole render pass before any tile is drawn,
+                // so a later LRZ write may cull earlier draws that this one depends on
+                // (Mesa tu_lrz.cc:1488 "Stencil may kill fragments").
+                if (sDisableLrzV126 || lrz.is_gmem_binning) {
                     lrz.disable_write_for_rp = true;
                 }
             }
@@ -4532,12 +4535,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
         }
 
         if (sDisableLrzV126 || lrz.is_gmem_binning) {
+            // Mesa tu_lrz.cc:1503-1537: a draw that reads the destination (blending, partial colour
+            // write or framebuffer fetch) and writes depth ends LRZ writes for the render pass.
             if (lrz.pipe_blend_reads_or_partial && z_write) {
-                if (lrz.is_gmem_binning) {
-                    draw_disable_lrz_write = true;
-                } else {
-                    lrz.disable_write_for_rp = true;
-                }
+                lrz.disable_write_for_rp = true;
             }
             if (lrz.pipe_all_color_writes_skipped && z_write) {
                 if (lrz.color_written_with_z_test) {

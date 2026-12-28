@@ -2975,7 +2975,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         pstate.lrz.zmode_dirty = true;
                     }
                     if (pstate.lrz.active) {
-                        bool blend_or_partial = false;
+                        // Framebuffer fetch reads earlier draws like blending does (Mesa cc3586074d5c,
+                        // tu_lrz.cc:1528-1537).
+                        bool blend_or_partial = reads_fb;
                         bool any_color_written = false;
                         if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
                             const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
