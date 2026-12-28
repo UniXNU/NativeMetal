@@ -1528,8 +1528,21 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+    // Mesa tu_choose_gmem_layout (tu_clear_blit.cc:6204-6245): the colour CCU carveout is only
+    // needed when a store or resolve goes through CP_BLIT; other passes tile over all of GMEM.
+    const bool a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+    static const bool sDisableFullLayout = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_GMEM_FULL_LAYOUT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    bool avoid_ccu = sDisableFullLayout || (samples > 1u && resolve_mask != 0u);
+    for (uint32_t i = 0; i < rp->color_count && !avoid_ccu; ++i) {
+        avoid_ccu = rp->colors[i].pixel_format != NM_FMT_NONE &&
+                    color_store_uses_cp_blit(rp->colors[i], samples, rp->render_width, rp->render_height);
+    }
     const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+        avoid_ccu ? (a750 ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES)
+                  : (a750 ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A740_GMEM_TOTAL_BYTES);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
