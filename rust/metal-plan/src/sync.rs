@@ -624,11 +624,13 @@ pub struct HazardTracker {
     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
     heap_state_pool: Vec<HeapHazardState>,
-    /// R7: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
-    /// guarding a 256-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
-    /// Vertex and Fragment reads of the same UBO/texture never self-evict each other.
-    whole_gen: u64,
-    heap_gen: u64,
+    /// Reads still match the full token and stage. A write invalidates the stripe
+    /// for the *backing* root, including every view. Collisions cost a miss only.
+    /// Keep a shared stripe for all heap/subrange hazards.
+    // A shared upper word invalidates every stripe in O(1) at batch and
+    // registry boundaries. A local counter wrap advances the upper word.
+    ro_epoch: u64,
+    ro_versions: [u32; 65],
     ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 256],
     /// R7/v410: 512-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
     /// (O(1) single-slot probe; retained across `clear()`, seeded in `prepare_batch_impl`, invalidated on epoch bump).
@@ -643,8 +645,8 @@ impl Default for HazardTracker {
             root_states: FxHashMap::default(),
             heap_states: FxHashMap::default(),
             heap_state_pool: Vec::new(),
-            whole_gen: 1,
-            heap_gen: 1,
+            ro_epoch: 1 << 32,
+            ro_versions: [0; 65],
             ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 256],
             domain_cache: [None; 512],
             cached_reg_id: 0,
@@ -654,6 +656,31 @@ impl Default for HazardTracker {
 }
 
 impl HazardTracker {
+    const HEAP_STRIPE: usize = 64;
+
+    #[inline]
+    fn read_version(&self, stripe: usize) -> u64 {
+        self.ro_epoch | u64::from(self.ro_versions[stripe])
+    }
+
+    #[inline]
+    fn invalidate_reads(&mut self, stripe: usize) {
+        let version = &mut self.ro_versions[stripe];
+        *version = version.wrapping_add(1);
+        if *version == 0 {
+            self.invalidate_all_reads();
+        }
+    }
+
+    #[inline]
+    fn invalidate_all_reads(&mut self) {
+        self.ro_epoch = self.ro_epoch.wrapping_add(1 << 32);
+        if self.ro_epoch == 0 {
+            self.ro_cache.fill((0, 0, 0, 0, 0, 0, 0, 0));
+            self.ro_epoch = 1 << 32;
+        }
+    }
+
     #[inline]
     fn root_key(tok: NmResourceToken) -> (u64, u32, u16, u16) {
         (tok.id, tok.generation, tok.kind, tok.flags)
@@ -813,8 +840,7 @@ impl HazardTracker {
         let mut flush_gpu_writes = false;
         let mut invalidate_gpu_reads = false;
 
-        // R5: Invalidate both `ro_cache` (via whole_gen + heap_gen) and `domain_cache` BEFORE the
-        // `ro_cache` fast-path whenever the registry instance or its membership/epoch changed.
+        // Invalidate before any fast-path lookup when the registry changes.
         let reg_id = registry.registry_id();
         let dom_epoch = registry.domain_epoch();
         if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
@@ -823,27 +849,16 @@ impl HazardTracker {
             if dom_epoch == 0 {
                 self.domain_cache = [None; 512];
             }
-            self.whole_gen = self.whole_gen.wrapping_add(1);
-            self.heap_gen = self.heap_gen.wrapping_add(1);
-            if self.whole_gen == 0 || self.heap_gen == 0 {
-                if self.whole_gen == 0 {
-                    self.whole_gen = 1;
-                }
-                if self.heap_gen == 0 {
-                    self.heap_gen = 1;
-                }
-                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
-            }
+            self.invalidate_all_reads();
         }
 
         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
 
-        // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
-        // check instead of linear scan.
+        // Exact read-only hit without repeating the registry and alias lookup.
         if !cur_writes && (push_access || !clear_history) {
             let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
-            let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+            let expected_gen = self.read_version(dom as usize);
             if id == token.id
                 && g == token.generation
                 && k == token.kind
@@ -859,8 +874,10 @@ impl HazardTracker {
         let mut domain_is_heap = false;
         let mut touches_cross_domain = false;
 
+        let backing_id;
         match self.lookup_alias_domain(registry, token) {
             AliasDomain::WholeRoot(root) => {
+                backing_id = root.id;
                 let rkey = Self::root_key(root);
                 if !push_access && !clear_history {
                     if let Some(entry) = self.root_states.get(&rkey) {
@@ -993,6 +1010,7 @@ impl HazardTracker {
                 }
             }
             AliasDomain::WholeHeap(heap_tok) => {
+                backing_id = heap_tok.id;
                 domain_is_heap = true;
                 touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_tok));
                 let hkey = Self::heap_key(heap_tok);
@@ -1064,6 +1082,7 @@ impl HazardTracker {
                 }
             }
             AliasDomain::HeapUnrangedChild { heap_token, .. } => {
+                backing_id = heap_token.id;
                 domain_is_heap = true;
                 touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_token));
                 let hkey = Self::heap_key(heap_token);
@@ -1113,6 +1132,7 @@ impl HazardTracker {
                 }
             }
             AliasDomain::HeapRange(hr) => {
+                backing_id = hr.heap_token.id;
                 domain_is_heap = true;
                 if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
                     touches_cross_domain = true;
@@ -1339,34 +1359,21 @@ impl HazardTracker {
             }
         }
 
+        let stripe = Self::domain_slot(backing_id) % Self::HEAP_STRIPE;
         if cur_writes || (clear_history && src_stages != 0) {
-            let bump_whole = !domain_is_heap || touches_cross_domain;
-            let bump_heap = domain_is_heap || touches_cross_domain;
-            if bump_whole {
-                self.whole_gen = self.whole_gen.wrapping_add(1);
-                if self.whole_gen == 0 {
-                    self.whole_gen = 1;
-                    for slot in &mut self.ro_cache {
-                        if slot.7 == 0 {
-                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
-                        }
-                    }
-                }
+            if !domain_is_heap || touches_cross_domain {
+                self.invalidate_reads(stripe);
             }
-            if bump_heap {
-                self.heap_gen = self.heap_gen.wrapping_add(1);
-                if self.heap_gen == 0 {
-                    self.heap_gen = 1;
-                    for slot in &mut self.ro_cache {
-                        if slot.7 != 0 {
-                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
-                        }
-                    }
-                }
+            if domain_is_heap || touches_cross_domain {
+                self.invalidate_reads(Self::HEAP_STRIPE);
             }
         } else if push_access && src_stages == 0 {
-            let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
-            let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+            let dom = if domain_is_heap || touches_cross_domain {
+                Self::HEAP_STRIPE
+            } else {
+                stripe
+            };
+            let mgen = self.read_version(dom);
             let idx = Self::ro_slot(token.id, stage_mask);
             self.ro_cache[idx] = (
                 token.id,
@@ -1376,7 +1383,7 @@ impl HazardTracker {
                 stage_mask,
                 access_mask,
                 mgen,
-                dom,
+                dom as u8,
             );
         }
 
@@ -1399,17 +1406,7 @@ impl HazardTracker {
         // `domain_cache` entries are tagged with `(registry_id, domain_epoch)` and invalidated in
         // `record_access_inner` whenever either changes, so skipping zero-fill here preserves warm
         // alias-domain hits across submits.
-        self.whole_gen = self.whole_gen.wrapping_add(1);
-        self.heap_gen = self.heap_gen.wrapping_add(1);
-        if self.whole_gen == 0 || self.heap_gen == 0 {
-            if self.whole_gen == 0 {
-                self.whole_gen = 1;
-            }
-            if self.heap_gen == 0 {
-                self.heap_gen = 1;
-            }
-            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
-        }
+        self.invalidate_all_reads();
         for (_, mut st) in self.heap_states.drain() {
             if self.heap_state_pool.len() < 128
                 && st.ranges.capacity() <= 8192
@@ -1461,3 +1458,6 @@ impl HazardTracker {
         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
     }
 }
+
+#[cfg(test)]
+mod read_stripe_tests;
