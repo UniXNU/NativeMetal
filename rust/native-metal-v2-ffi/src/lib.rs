@@ -3692,11 +3692,10 @@ fn resource_create_view_impl(
         height,
         stride_bytes,
     };
-    // Sub-range mip/slice/buffer views on non-UBWC parents retain their exact `(offset, size)`
+    // Sub-range mip/slice/buffer views (of UBWC parents: the range of their pixels) retain their exact `(offset, size)`
     // byte range in `ResourceRegistry` / `HazardTracker` so disjoint mip-chain/slice passes
     // (Hi-Z pyramid, Bloom, FSR2 mip downsamples) never trigger false whole-texture WFI barriers.
-    let sub_range = if parent_desc.layout != ImageLayout::Ubwc4 as u16
-        && view_size_bytes > 0
+    let sub_range = if view_size_bytes > 0
         && view_size_bytes < parent_desc.gpu_addr.size_bytes
     {
         Some(metal_plan::HeapSubRange {
