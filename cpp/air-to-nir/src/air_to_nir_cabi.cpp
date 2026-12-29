@@ -19,6 +19,27 @@
 
 namespace {
 
+// Test the pinned Mesa header here, before any weak fallback definitions in
+// ir3_pipeline.cpp. The optional loop-unroll hook is specific to the IR3 patch.
+#ifdef NM_AIR_HAS_MESA
+template <typename Shader>
+constexpr bool has_ir3_opt = requires(Shader *s) { ir3_nir_cap_icache_loop_unroll(s); };
+constexpr auto kBackend = has_ir3_opt<nir_shader> ? "-ir3opt1" : "-ir3stock";
+#else
+constexpr auto kBackend = "-nomesa";
+#endif
+
+// Freeze routing and cache identity together, including for legacy revisions.
+char nosalu_override(bool compute) {
+    auto mode = [](const char *name) {
+        const char *v = std::getenv(name);
+        return v && (*v == '0' || *v == '1') ? *v : 'a';
+    };
+    static const char cs = mode("NM_AIR_CS_NOSALU");
+    static const char fs = mode("NM_AIR_FS_NOSALU");
+    return compute ? cs : fs;
+}
+
 bool alias_rt_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_ALIAS_RT");
@@ -449,7 +470,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_revision(void) {
-    static const std::string sRev = []() {
+    static const std::string base_revision = []() {
         const bool no_alias = alias_rt_disabled();
         const bool no_pre = preamble_consts_disabled();
         if (legacy_v34_revision()) {
@@ -702,6 +723,9 @@ const char *nm_air_compiler_revision(void) {
         const size_t pos = base.find("-a750r3");
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();
+    // air_cache hashes this string and checks it again in the checksummed payload.
+    static const std::string sRev = base_revision + kBackend + "-nosalu" +
+                                    nosalu_override(true) + nosalu_override(false);
     return sRev.c_str();
 }
 
@@ -2707,11 +2731,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 }
             }
         }
-        const char *nosalu_env = std::getenv(is_compute ? "NM_AIR_CS_NOSALU" : "NM_AIR_FS_NOSALU");
-        if (nosalu_env) {
-            if (nosalu_env[0] == '1') use_cs_nosalu = true;
-            else if (nosalu_env[0] == '0') use_cs_nosalu = false;
-        }
+        const char mode = nosalu_override(is_compute);
+        if (mode != 'a') use_cs_nosalu = mode == '1';
     }
     void *ir3_handle = use_gfx_preamble
         ? compiler->ir3_gfx
