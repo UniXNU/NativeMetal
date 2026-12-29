@@ -120,7 +120,12 @@ bool a740_gmem_clear_ubwc_enabled() {
     if (ov >= 0) return ov != 0;
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC");
-        return env && env[0] != '\0' && env[0] != '0';
+        if (env && env[0] != '\0') return env[0] != '0';
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        return true;
+#else
+        return false;
+#endif
     }();
     return enabled;
 }
