@@ -291,13 +291,6 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-bool fsync_fd(int fd) {
-#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
-    return ::fsync(fd) == 0;
-}
-
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
     return cache_dir &&
            (std::strstr(cache_dir, "/com.apple.metal/") != nullptr ||
@@ -976,10 +969,11 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
         }
     }
 
+    // Rebuildable cache validated by SHA-256 on load: atomic write -> close -> rename
+    // avoids two synchronous journal flushes per cold shader compile.
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!wrote || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
@@ -987,13 +981,6 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
     if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
-    }
-
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
     }
     return NM_AIR_CACHE_STORED;
 }
