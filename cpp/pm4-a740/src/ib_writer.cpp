@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "a740_tuning.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "native_metal/fence_contract.h"
 
@@ -1264,7 +1265,11 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     }();
     const bool disable_fast_clear_sync =
         (sFastClearSyncOv >= 0) ? (sFastClearSyncOv != 0) : !is_a750();
-    if (disable_fast_clear_sync || fast_sync_disabled()) {
+    static const int sweep = a740_sweep_value("NATIVE_METAL_A740_CLEAR_SYNC_MASK", 0, 15);
+    const bool experiment = limits_.chip_id == NM_ADRENO740_CHIP_ID && sweep >= 0 &&
+                            sFastClearSyncOv != 1;
+    if (fast_sync_disabled() || (experiment ? (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u
+                                            : disable_fast_clear_sync)) {
         // With generic stages the full barrier cleans every dirty CCU domain
         // before any invalidate. Only a color clean can intervene here.
         const bool cleans_depth = !barrier_ccu_flushed_ &&
@@ -1278,10 +1283,12 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         }
         return emit_a740_barrier(true, true, true);
     }
-    // Mesa Turnip tu_clear_blit.cc:5401-5411 exact SYSMEM A2D clear sync:
-    // A2D writes through CCU color. Flush CCU color (+ CCU depth if ds_cleared) and invalidate
-    // ONLY the cleared CCU domain(s) behind a single WFI. ZERO CACHE_CLEAN and ZERO
-    // CACHE_INVALIDATE7 so L2 UCHE textures/shaders/VBs and untouched CCU domains stay hot!
+    // Opt-in mask adds events to the short CCU-only path. Never discard
+    // dirty UCHE lines for an invalidate-only experiment.
+    const unsigned mask = experiment ? static_cast<unsigned>(sweep) : 0u;
+    const bool resolve = (mask & 1u) != 0u;
+    const bool invalidate = (mask & 4u) != 0u;
+    const bool clean = (mask & 2u) != 0u || (invalidate && has_dirty_uche());
     struct ScopedBarrierEmit {
         bool &flag;
         explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
@@ -1299,11 +1306,19 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
+    if (resolve) {
+        st = emit_ev(CCU_RESOLVE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (clean) {
+        st = emit_ev(CACHE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
     static const bool sSplitAllBarriersClr = []() {
         const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750();
+    const bool split_clr_sync = sSplitAllBarriersClr || is_a750() || (mask & 8u) != 0u;
     if (split_clr_sync) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
@@ -1318,9 +1333,23 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         st = emit_ev(CCU_INVALIDATE_COLOR);
         if (st != NM_EMIT_OK) return st;
     }
+    if (invalidate) {
+        st = emit_ev(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (!split_clr_sync && (resolve || clean)) {
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+    dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+    if (!experiment || resolve) dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
+    if (clean) {
+        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+        barrier_uche_flushed_ = true;
+        pending_me_wait_ = true;
+    }
     ccu_color_multi_mrt_or_layered_ = false;
     if (ds_cleared) {
         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
@@ -1332,9 +1361,9 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
         barrier_ccu_invalidated_ = true;
     }
-    // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
-    // still invalidates stale UCHE lines on the next read barrier.
-    barrier_uche_invalidated_ = false;
+    // Keep invalidation pending for the next TPL1 reader when omitted here.
+    barrier_uche_invalidated_ = invalidate;
+    if (invalidate) barrier_cche_invalidated_ = true;
     barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }

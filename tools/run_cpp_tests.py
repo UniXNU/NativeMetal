@@ -248,6 +248,25 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             assert clear.index("event CCU_CLEAN_DEPTH") < clear.index("event CCU_INVALIDATE_DEPTH")
         print("PASS: cffdump shader and indirect waits, single depth clean before invalidate")
 
+        if not legacy and not env_on("NATIVE_METAL_SPLIT_ALL_BARRIERS"):
+            def sweep(mask: str, kind: str = "clear") -> str:
+                return decode_sync(kind, NATIVE_METAL_A740_CLEAR_SYNC_MASK=mask,
+                                   NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC="")
+
+            for mask in range(16):
+                stream = sweep(hex(mask))
+                for bit, event in [(1, "CCU_RESOLVE_CLEAN"), (2, "CACHE_CLEAN"), (4, "CACHE_INVALIDATE7")]:
+                    assert stream.count("event " + event) == int(bool(mask & bit))
+                assert stream.count("event CCU_CLEAN_DEPTH") == 1
+                assert stream.count("opcode: CP_WAIT_FOR_IDLE ") == 1 + int(bool(mask & 8))
+                if mask & 8:
+                    assert stream.index("opcode: CP_WAIT_FOR_IDLE ") < stream.index("event CCU_INVALIDATE_DEPTH")
+            dirty = sweep("4", "clear-uche")
+            assert dirty.index("event CACHE_CLEAN") < dirty.index("event CACHE_INVALIDATE7")
+            for invalid in ("-1", "16", "0x", "2x"):
+                assert "opcode: CP_WAIT_FOR_ME " in sweep(invalid)
+            print("PASS: cffdump all 16 A740 clear masks, dirty UCHE protection and invalid input fallback")
+
         check_writeback(out_full, writeback)
         if not legacy:
             fallback = td_path / "legacy_flush.rd"
