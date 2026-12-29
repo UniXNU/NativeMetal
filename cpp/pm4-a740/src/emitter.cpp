@@ -1569,8 +1569,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_IND_UCHE_LOOKAHEAD");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
-        if ((commands[idx].flags & NM_CMD_FLAG_CS_WRITES_UBWC) != 0u) {
+    // Layout is relevant to the UBWC quirk, not to storage-image dirtiness.
+    // Release batches may carry only the planner flags. Also accept write
+    // relocations from producers that do not supply the newer image bit.
+    auto cs_cmd_writes_image = [&](uint32_t idx, bool ubwc_only) -> bool {
+        const uint32_t flags = NM_CMD_FLAG_CS_WRITES_UBWC |
+                               (ubwc_only ? 0u : uint32_t(NM_CMD_FLAG_CS_WRITES_IMAGE));
+        if ((commands[idx].flags & flags) != 0u) {
             return true;
         }
         if (hdr.reloc_count == 0u) {
@@ -1580,7 +1585,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         for (const auto &rel : rspan) {
             if ((rel.access_flags & 2u) != 0u &&
                 rel.resource_index < hdr.resource_count &&
-                resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4) {
+                (resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4 ||
+                 (!ubwc_only && resources[rel.resource_index].token.kind != NM_RES_BUFFER))) {
                 return true;
             }
         }
@@ -1619,14 +1625,14 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                     return false;
                 case NM_CMD_DISPATCH_COMPUTE:
-                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
+                    return a740_ubwc_uche_ok || !cs_cmd_writes_image(j, true);
                 case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
                     // Indirect args buffer writes always emit a `rh & 64u` (INDIRECT_READ)
                     // barrier, which returned false above (and is excluded at the caller).
                     // When no INDIRECT_READ barrier intervenes, CP's indirect args buffer is
                     // already clean in DDR and shader SSBOs remain L2-UCHE coherent.
                     return !sDisableCsIndUcheLookahead &&
-                           (a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j));
+                           (a740_ubwc_uche_ok || !cs_cmd_writes_image(j, true));
                 default:
                     return false;
             }
@@ -8525,7 +8531,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     t_prof.cur_barriers = 0u;
                     t_prof.entries.push_back(pe);
                 }
-                if (cs_cmd_touches_ubwc(ci)) {
+                if (cs_cmd_writes_image(ci, false)) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
                 if (cs_instrlen_wa) {
@@ -8812,7 +8818,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     t_prof.cur_barriers = 0u;
                     t_prof.entries.push_back(pe);
                 }
-                if (cs_cmd_touches_ubwc(ci)) {
+                if (cs_cmd_writes_image(ci, false)) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
                 if (cs_instrlen_wa) {
