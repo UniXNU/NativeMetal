@@ -5927,6 +5927,15 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         assert(sharedRt != nil);
         assert(nm_v2_host_test_texture_layout(sharedRt) == NM_LAYOUT_LINEAR);
 
+        // A power-of-two RGBA target must not enter the Shared read-only fast path.
+        MTLTextureDescriptor *rgba = [sharedRtDesc copy];
+        rgba.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLTexture> rgbaRt = [dev newTextureWithDescriptor:rgba];
+        assert(rgbaRt && nm_v2_host_test_texture_layout(rgbaRt) == NM_LAYOUT_LINEAR);
+        rgba.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> rgbaRead = [dev newTextureWithDescriptor:rgba];
+        assert(rgbaRead && nm_v2_host_test_texture_layout(rgbaRead) == NM_LAYOUT_UBWC_4);
+
         MTLTextureDescriptor *privRtDesc = [sharedRtDesc copy];
         privRtDesc.storageMode = MTLStorageModePrivate;
         id<MTLTexture> privRt = [dev newTextureWithDescriptor:privRtDesc];

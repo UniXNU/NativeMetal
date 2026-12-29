@@ -20506,14 +20506,21 @@ static inline BOOL nm_v2_diag_sky_enabled() {
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
-static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLTextureDescriptor *desc, uint16_t fmt) {
     static const int sEnv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)
-                       : ((chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    if (sEnv >= 0) return sEnv != 0;
+    // Keep direct CPU block-row uploads and readbacks for A740 BC atlases.
+    // Tiled transfers require GPU blits even for Shared and Managed storage.
+    if (chipId == NM_ADRENO740_CHIP_ID && nm_v2_is_bc_format(fmt) &&
+        nm_v2_cpu_accessible_storage(desc.storageMode)) return NO;
+    // Preserve the small linear slab path for single-level 2D textures.
+    if (chipId == NM_ADRENO740_CHIP_ID && desc.textureType == MTLTextureType2D &&
+        desc.mipmapLevelCount <= 1 && (uint64_t)desc.width * desc.height < 16384ULL) return NO;
+    return chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO750_CHIP_ID;
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -20690,7 +20697,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v264: Enable Adreno 750 TILE6_3 (TILE_ALL) for multi-mip, multi-slice (2DArray/Cube),
     // BC/ASTC compressed, and Private/ShaderRead heap color textures so TPL1/UCHE get full 2D
     // macrotile cache locality instead of LINEAR thrashing.
-    if (nm_v2_tiled63_mips_enabled(chipId) &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         if ((mips > 1 || slices > 1) && (desc.width >= 16 || desc.height >= 16)) {
@@ -45684,6 +45691,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         ((chipId == NM_ADRENO740_CHIP_ID || isA750) && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
+         (chipId != NM_ADRENO740_CHIP_ID ||
+          !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
          srRawBytes >= 131072ULL);
@@ -46074,7 +46083,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId) &&
+        if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -46178,7 +46187,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
     // stay on the fast linear small-slab path below.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
-    if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
