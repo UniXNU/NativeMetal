@@ -25504,8 +25504,8 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 
 // A new NMV2Function with the compiled IR3 and reflection of `src`, for handing out a cached compile:
 // callers may set label / specializedName / constant values on it without touching `src`. Every ivar
-// except the lock and the label is copied; the compiled AIR shader is borrowed from `src` (kept alive
-// through `_airCompiledOwner`) instead of duplicated.
+// except the lock and the label is copied. The clone retains the original shader owner, either
+// a cache entry or the function that compiled it.
 static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     if (!src) return nil;
     NMV2Function *fn = [[NMV2Function alloc] init];
@@ -54147,6 +54147,36 @@ extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib,
 extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn) {
     return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
 }
+
+#if NM_V2_HAS_AIR_CACHE
+extern "C" BOOL nm_v2_host_test_clone_cache_owner(void) {
+    std::weak_ptr<const NmAirCompiledShader> owner;
+    @autoreleasepool {
+        NMV2Function *clone;
+        @autoreleasepool {
+            NMV2AirMemCache cache;
+            NmAirCacheKey key{};
+            uint8_t bytes[] = {7, 0, 0, 0};
+            NmAirCompiledShader shader{};
+            shader.ir3_bytes = bytes;
+            shader.ir3_byte_count = sizeof(bytes);
+            cache.store(key, &shader);
+            NMV2Function *src = [[NMV2Function alloc] init];
+            src->_airCacheOwner = cache.lookup(key);
+            if (!src->_airCacheOwner) return NO;
+            owner = src->_airCacheOwner;
+            src->_airCompiled = *src->_airCacheOwner;
+            src->_hasAirCompiled = YES;
+            clone = nm_v2_clone_compiled_function(src);
+        }
+        if (!clone || owner.expired() || clone->_airCompiledOwner ||
+            clone->_airCacheOwner != owner.lock() || !clone->_hasAirCompiled ||
+            clone->_airCompiled.ir3_bytes != clone->_airCacheOwner->ir3_bytes ||
+            clone->_airCompiled.ir3_bytes[0] != 7) return NO;
+    }
+    return owner.expired();
+}
+#endif
 
 extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
     if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);

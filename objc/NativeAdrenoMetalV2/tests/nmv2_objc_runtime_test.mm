@@ -173,6 +173,7 @@ extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCom
 extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
                                                             const uint8_t fcHash[32], uint64_t *outHits,
                                                             uint64_t *outMisses);
+extern "C" BOOL nm_v2_host_test_clone_cache_owner(void);
 extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn);
 extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
                                                              const NmAirInspectedReflection *refl);
@@ -1138,7 +1139,12 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     assert(nm_v2_host_test_library_spec_cache_roundtrip(lib, @"blur_kernel", fcHash, &hits, &misses));
     assert(misses == 1ULL && hits == 2ULL);
 
-    // Fill every ivar of a function with a distinct value and check the clone reproduces each one (an
+#if !defined(NM_V2_NO_AIR_COMPILER)
+    // A shared_ptr needs a real control block. Verify its lifetime separately
+    // instead of overwriting it with the byte pattern used for plain fields.
+    assert(nm_v2_host_test_clone_cache_owner());
+#endif
+    // Fill the remaining ivars with distinct values and check the clone reproduces each one (an
     // ivar added later but not copied fails here). The lock and the label are per object.
     Class fnCls = objc_getClass("NMV2Function");
     id src = [[fnCls alloc] init];
@@ -1148,7 +1154,7 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     for (unsigned i = 0; i < count; ++i) {
         const char *name = ivar_getName(ivars[i]);
         const char *enc = ivar_getTypeEncoding(ivars[i]);
-        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label") || !strcmp(name, "_airCacheOwner")) continue;
         if (enc[0] == '@') {
             id v = !strcmp(name, "_device") ? (id)dev : [NSString stringWithFormat:@"value-of-%s", name];
             keepAlive.push_back(v);
@@ -1170,7 +1176,7 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     for (unsigned i = 0; i < count; ++i) {
         const char *name = ivar_getName(ivars[i]);
         const char *enc = ivar_getTypeEncoding(ivars[i]);
-        if (!strcmp(name, "_lock") || !strcmp(name, "_label")) continue;
+        if (!strcmp(name, "_lock") || !strcmp(name, "_label") || !strcmp(name, "_airCacheOwner")) continue;
         BOOL same = NO;
         if (enc[0] == '@') {
             id a = object_getIvar(src, ivars[i]);
