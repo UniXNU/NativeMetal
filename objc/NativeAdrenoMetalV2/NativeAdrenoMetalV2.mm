@@ -5089,9 +5089,6 @@ static id nm_v2_publish_pipeline(NMV2DeviceState *st, NSString *key, id pso) {
     evicted = nil;
     return pso;
 }
-static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
-    return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
-}
 static inline IOSurfaceRef nm_v2_root_owner_surface(NMV2IoSurfaceRoot *r) {
     if (!r) return nullptr;
     if (r->_ubwcAnchorSurface) return r->_ubwcAnchorSurface;
