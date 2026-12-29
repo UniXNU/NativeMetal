@@ -44851,6 +44851,45 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
     return hash ? hash : 1ULL;
 }
 
+// While /private/var/ngpu/trace-ycbcr exists, the compositor logs the textures it makes of YCbCr surfaces and, for each
+// use of one, whether the RGB copy was filled again. The hash is that of nm_v2_ycbcr_sample_hash, which a decoded frame of a
+// file reproduces, and rgb is what the copy held before. 6000 lines after the file was created or touched.
+static bool nm_v2_ycbcr_trace_on(void) {
+    static std::atomic<uint64_t> sNextCheckNs{0};
+    static std::atomic<uint64_t> sRequest{0};
+    static std::atomic<uint64_t> sServed{0};
+    static std::atomic<uint32_t> sLines{0};
+    if (!nm_v2_is_window_server_proc()) return false;
+    const uint64_t now = nm_v2_uptime_ns();
+    uint64_t next = sNextCheckNs.load(std::memory_order_relaxed);
+    if (now >= next && sNextCheckNs.compare_exchange_strong(next, now + 200000000ull)) {
+        struct stat st{};
+        sRequest.store(stat("/private/var/ngpu/trace-ycbcr", &st) == 0
+                           ? (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec + 1u : 0u);
+    }
+    const uint64_t request = sRequest.load(std::memory_order_relaxed);
+    if (!request) return false;
+    if (sServed.exchange(request, std::memory_order_relaxed) != request) sLines.store(0u, std::memory_order_relaxed);
+    return sLines.fetch_add(1u, std::memory_order_relaxed) < 6000u;
+}
+
+static void nm_v2_trace_ycbcr_use(NMV2Texture *tex, NMV2YcbcrRgbEntry *entry, uint32_t seed, uint64_t hash, uint64_t cbSeq,
+                                  const char *what) {
+    if (__builtin_expect(!nm_v2_ycbcr_trace_on(), 1)) return;
+    uint32_t rgb[4] = {};
+    NMV2Texture *copy = entry->_rgbTex;
+    if (const uint8_t *base = copy ? (const uint8_t *)copy->_res.cpu_ptr : nullptr) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint64_t at = (uint64_t)((entry->_height * (i + 1u)) / 5u) * copy->_bytesPerRow + (uint64_t)(entry->_width / 3u) * 4u;
+            if (at + 4u <= copy->_res.size_bytes) memcpy(&rgb[i], base + at, 4u);
+        }
+    }
+    os_log_error(nm_v2_os_log(), "nmv2-ycbcr use surf=%u entry=%p fmt=%u seed=%u/%u hash=%llx/%llx forced=%d cb=%llu rgb=%x,%x,%x,%x %{public}s",
+                 entry->_surfId, entry, entry->_ycbcrFmt, entry->_lastSeed.load(std::memory_order_relaxed), seed,
+                 (unsigned long long)entry->_lastSampleHash.load(std::memory_order_relaxed), (unsigned long long)hash,
+                 entry->_forceRefresh.load(std::memory_order_relaxed), (unsigned long long)cbSeq, rgb[0], rgb[1], rgb[2], rgb[3], what);
+}
+
 static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
                                                             OSType fourcc,
                                                             uint32_t width,
@@ -45137,6 +45176,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
                          entry->_lastSeed.load(std::memory_order_relaxed) == curSeed &&
                          curHash != 0ULL &&
                          entry->_lastSampleHash.load(std::memory_order_relaxed) == curHash, 1)) {
+        nm_v2_trace_ycbcr_use(tex, entry, curSeed, curHash, cbSeq, "unchanged");
         if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
         return;
     }
@@ -45176,6 +45216,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
             hashNow != 0ULL &&
             entry->_lastSampleHash.load(std::memory_order_relaxed) == hashNow &&
             entry->_lastMatrixKey.load(std::memory_order_relaxed) == matKey) {
+            nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq, "unchanged under the lock");
             if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
             return;
         }
@@ -45201,6 +45242,8 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
         // Submit synchronously to the kernel FIFO ring on the calling thread (ZERO GPU wait!)
         // so the compute convert is guaranteed ahead of the caller's render pass in hardware order.
         [(NMV2CommandQueue *)q _commitBuffer:cb preferInline:YES];
+        nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq,
+                              cb->_submitDoneAtomic.load(std::memory_order_acquire) ? "converted" : "converted, not submitted yet");
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
@@ -47781,6 +47824,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
     }
     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
+    if (__builtin_expect(planeCount == 2 && nm_v2_ycbcr_trace_on(), 0)) {
+        os_log_error(nm_v2_os_log(), "nmv2-ycbcr texture surf=%u fourcc=%x format=%llu plane=%lu %lux%lu usage=%lx seed=%u shadows=%u",
+                     IOSurfaceGetID(iosurface), (unsigned)surfFourCC, (unsigned long long)rawMtlFmt, (unsigned long)plane,
+                     (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.usage, IOSurfaceGetSeed(iosurface),
+                     st->_liveShadowRootCount.load(std::memory_order_relaxed));
+    }
     if (nm_v2_planar::isKernelRead(rawMtlFmt)) {
         return nm_v2_new_packed_planar_texture((id<MTLDevice>)self, desc, iosurface, plane);
     }
