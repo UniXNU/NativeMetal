@@ -5811,9 +5811,8 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         }
     }
 
-    // 6. Bi-planar '420v' IOSurface (#116): reject combined YCbCr requests without CSC (0, 500..505)
-    //    consistently with supportsYCBCRFormats/supportsExtendedYUVFormats == NO, while explicit
-    //    per-plane R8Unorm (plane 0) + RG8Unorm (plane 1) views and Active RO -> RW shadow fallback succeed.
+    // Read-only combined 420v requests require the GPU color conversion path.
+    // Explicit plane views work in both builds. Combined writes are unsupported.
     {
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsYCBCRFormats)) == NO);
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsExtendedYUVFormats)) == NO);
@@ -5846,7 +5845,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         };
         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
         assert(ySurf != nullptr);
-        const MTLPixelFormat rejectedYcbcrFmts[] = {
+        const MTLPixelFormat combinedYcbcrFmts[] = {
             MTLPixelFormatInvalid,
             (MTLPixelFormat)500,
             (MTLPixelFormat)501,
@@ -5855,13 +5854,21 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             (MTLPixelFormat)504,
             (MTLPixelFormat)505,
         };
-        for (MTLPixelFormat yf : rejectedYcbcrFmts) {
+        for (MTLPixelFormat yf : combinedYcbcrFmts) {
             MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:yf
                                                                                              width:yw
                                                                                             height:yh
                                                                                          mipmapped:NO];
             yDesc.usage = MTLTextureUsageShaderRead;
-            assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+            @autoreleasepool {
+                id<MTLTexture> combined = [dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0];
+#if defined(NM_V2_NO_AIR_COMPILER)
+                assert(combined == nil);
+#else
+                assert(combined && combined.width == yw && combined.height == yh);
+                assert(combined.iosurface == ySurf && combined.iosurfacePlane == 0);
+#endif
+            }
             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
