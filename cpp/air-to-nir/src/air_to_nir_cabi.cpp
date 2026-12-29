@@ -455,7 +455,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_source_tag(void) {
-#define NM_AIR_VERSION "air-to-nir-v125" // raise it with every change of the generated code
+#define NM_AIR_VERSION "air-to-nir-v126" // raise it with every change of the generated code
 #ifdef NM_AIR_BUILD_ID
     return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
 #else

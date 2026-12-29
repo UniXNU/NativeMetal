@@ -12237,6 +12237,23 @@ private:
                 ++alloca_state.mutations;
             }
         };
+        // Offset of a load or store within the object that a chain starts from. The start can be a parameter of an inlined
+        // function whose argument already points into the object, at a constant or run-time offset. The offset within a
+        // resource array has to be known: every element has its own descriptor slot.
+        auto trace_chain = [&](uint32_t start_vid, uint32_t fallback_pointee_tid, uint64_t &out_bo, bool &out_is_const,
+                               uint32_t &out_root_vid) {
+            trace_const_ptr_chain(fn, start_vid, fallback_pointee_tid, out_bo, out_is_const, out_root_vid);
+            if (!out_is_const) return;
+            auto it = an.ptr_templates.find(out_root_vid);
+            if (it == an.ptr_templates.end()) return;
+            uint64_t start = 0u;
+            if (it->second.byte_offset) {
+                if (eval_const_u64(it->second.byte_offset, start)) out_bo += start;
+                else out_is_const = false;
+            } else if (it->second.is_resource_array_ptr) {
+                out_is_const = false;
+            }
+        };
         std::unordered_set<uint32_t> known_alloca_roots;
         std::unordered_set<uint32_t> known_argbuf_roots;
         for (const auto &[vid, pr] : an.ptr_templates) {
@@ -12491,7 +12508,7 @@ private:
                         uint64_t dst_bo = 0u;
                         bool is_const_off = false;
                         uint32_t root_vid = 0u;
-                        trace_const_ptr_chain(fn, dst_vid, 0u, dst_bo, is_const_off, root_vid);
+                        trace_chain(dst_vid, 0u, dst_bo, is_const_off, root_vid);
                         const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
 
                         for (const auto &dp : dst_bases) {
@@ -12558,8 +12575,8 @@ private:
                                 uint64_t dst_bo = 0u, src_bo = 0u;
                                 bool dst_const = false, src_const = false;
                                 uint32_t dst_root = 0u, src_root = 0u;
-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, dst_bo, dst_const, dst_root);
-                                trace_const_ptr_chain(fn, inst.operands[1], 0u, src_bo, src_const, src_root);
+                                trace_chain(inst.operands[0], 0u, dst_bo, dst_const, dst_root);
+                                trace_chain(inst.operands[1], 0u, src_bo, src_const, src_root);
                                 const bool dst_exact = dst_const && (known_alloca_roots.count(dst_root) != 0u);
                                 for (const auto &dp : dst_bases) {
                                     if (dp.kind != PtrKind::LocalAlloca) continue;
@@ -12760,7 +12777,7 @@ private:
                                 uint64_t load_bo = 0u;
                                 bool is_const_off = false;
                                 uint32_t root_vid = 0u;
-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                                trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                                 const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                                 for (const auto &base_p : src_bases) {
                                     if (base_p.kind != PtrKind::LocalAlloca) continue;
@@ -12902,7 +12919,7 @@ private:
                         uint64_t load_bo = 0u;
                         bool is_const_off = false;
                         uint32_t root_vid = 0u;
-                        trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                        trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                         const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                         for (const auto &base_p : src_bases) {
                             if (base_p.kind == PtrKind::BufferArray) {
@@ -12983,7 +13000,7 @@ private:
                                 bool ab_const = is_const_off;
                                 uint32_t ab_root = root_vid;
                                 if (!ab_const && base_p.pointee_tid != 0u) {
-                                    trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                    trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                 }
                                 const bool ab_exact = ab_const && (known_argbuf_roots.count(ab_root) != 0u);
                                 bool matched_any_ab = false;
@@ -13067,7 +13084,7 @@ private:
                                     bool ab_const = is_const_off;
                                     uint32_t ab_root = root_vid;
                                     if (!ab_const && base_p.pointee_tid != 0u) {
-                                        trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                        trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                     }
                                     if (ab_const && ab_bo <= 0xFFFFu &&
                                         an.ptr_templates.count(ab_root) != 0u &&
