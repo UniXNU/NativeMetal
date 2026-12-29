@@ -157,6 +157,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
 #include "NativeMetalPlanar.h"
+#include "NativeMetalCameraCompression.h"
 #include "planar/NativeMetalPlanarAir.h"
 #include "NativeMetalPsoCache.hpp"
 #include "native_metal/command_batch.h"
@@ -1665,6 +1666,11 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     if (n <= 0) return;
     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+}
+
+__attribute__((constructor)) static void nm_v2_camera_compression_init(void) {
+    const int rc = nm_v2_camera_compression::disable();
+    if (rc != 0) os_log(OS_LOG_DEFAULT, "nmv2-camera: Apple buffer compression off rc=%d", rc);
 }
 
 // Log each distinct (code, message) error once per process, so a refusal is visible even when the
