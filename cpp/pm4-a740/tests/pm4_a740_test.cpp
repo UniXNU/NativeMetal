@@ -16162,6 +16162,14 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
 }
 
+static bool expect_a740_texture_shortcut(bool image_write) {
+    const char *disable = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+    const char *strict = std::getenv("NATIVE_METAL_A740_CS_TEX_UCHE_STRICT_IMG");
+    if (disable && *disable && *disable != '0') return false;
+    if (strict && !std::strcmp(strict, "1")) return !image_write;
+    return disable && *disable == '0';
+}
+
 int main(int argc, char **argv) {
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
@@ -17438,9 +17446,7 @@ int main(int argc, char **argv) {
                                           NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out;
             assert(w.finish(out) == NM_EMIT_OK);
-            const char *cs_tex_env = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
-            const bool a740_cs_tex_disabled =
-                (cs_tex_env && cs_tex_env[0] != '\0') ? (cs_tex_env[0] != '0') : true;
+            const bool a740_cs_tex_disabled = !expect_a740_texture_shortcut(false);
             if (!fast_sync_disabled && !shader_uche_disabled && !a740_cs_tex_disabled) {
                 assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
                 assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 1u);
@@ -17545,9 +17551,7 @@ int main(int argc, char **argv) {
         check_me_wait(NM_STAGE_ALL_COMMANDS, 0, true);
         check_me_wait(0, 0, true);
 
-        const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
-        const bool a740_cs_tex_disabled_bs =
-            (cs_tex_env_bs && cs_tex_env_bs[0] != '\0') ? (cs_tex_env_bs[0] != '0') : true;
+        const bool a740_cs_tex_disabled_bs = !expect_a740_texture_shortcut(true);
         // 1. A740 UBWC4 COMPUTE -> COMPUTE (res_hints = 1u | 2u) after pure SP UCHE/image write:
         //    defaults to full CACHE_CLEAN/INVALIDATE7 on A740 (CS texture Fast Path A opt-in via
         //    NATIVE_METAL_DISABLE_CS_TEX_UCHE=0).
@@ -17847,7 +17851,7 @@ int main(int argc, char **argv) {
 
         // 5. Stage-scoped Compute MTLFence (NM_CMD_SIGNAL_FENCE / NM_CMD_WAIT_FENCE with
         //    inline_args[0]==0, inline_args[1]==COMPUTE|(COMPUTE<<32), inline_args[2]==1|2|128):
-        //    emitter.cpp's direct-compute lookahead bypasses the cs_tex_uche decision in ib_writer.cpp.
+        //    direct-compute lookahead must honor the same texture policy as ordinary barriers.
         {
             const uint64_t as_gen = 995;
             std::vector<NmResourceDescriptor> ress = {
@@ -17882,18 +17886,38 @@ int main(int argc, char **argv) {
             wait.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
                                   (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
             wait.inline_args[2] = 1ULL | 2ULL | 128ULL;
-            auto b = build_batch(as_gen, {bind, disp, sig, wait, disp}, ress,
-                                 {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
-            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
-            NmPm4SegmentedResult res{};
-            assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
-            std::vector<uint32_t> words(res.words, res.words + res.word_count);
-            if (!fast_sync_off && !fast_init_off && !fast_end_off && !scoped_fence_off && !ubwc_uche_off) {
-                assert(count_pkt7_bu(words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) >= 1u);
-                assert(count_ev7_bu(words, CACHE_FLUSH7) == 0u);
-                assert(count_ev7_bu(words, CACHE_INVALIDATE7) == 0u);
+            ress.push_back(make_res(9952, NM_RES_TEXTURE_2D, 0x199600000ULL, 4096, as_gen,
+                                    NM_FMT_BGRA8_UNORM, 32, 32, 128, NM_LAYOUT_LINEAR));
+            ress.push_back(make_res(9953, NM_RES_BUFFER, 0x199700000ULL, 4096, as_gen));
+            for (bool indirect : {false, true}) {
+                for (unsigned mode = 0; mode < 4; ++mode) {
+                    auto producer = disp;
+                    if (indirect) {
+                        producer.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+                        producer.resource_start = 2;
+                        producer.resource_count = 1;
+                        producer.inline_args[0] = ress[2].gpu_addr.va;
+                        producer.inline_args[1] = 8ULL | (8ULL << 32);
+                        producer.inline_args[2] = 1ULL | (0xFCULL << 32);
+                        producer.inline_args[3] = 0;
+                    }
+                    std::vector<NmRelocEntry> rels;
+                    if (mode == 1) producer.flags |= NM_CMD_FLAG_CS_WRITES_IMAGE;
+                    if (mode == 2) producer.flags |= NM_CMD_FLAG_CS_WRITES_UBWC;
+                    if (mode == 3) rels.push_back({1, 1, 0, ress[1].gpu_addr.va, 2, 0});
+                    auto b = build_batch(as_gen, {bind, producer, sig, wait, disp}, ress, rels, {}, {});
+                    NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+                    NmPm4SegmentedResult res{};
+                    assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+                    std::vector<uint32_t> words(res.words, res.words + res.word_count);
+                    if (!fast_sync_off && !fast_init_off && !fast_end_off && !scoped_fence_off && !ubwc_uche_off) {
+                        const bool shortcut = expect_a740_texture_shortcut(mode != 0);
+                        assert((count_pkt7_bu(words, CP_CCHE_INVALIDATE) != 0) == shortcut);
+                        assert(count_ev7_bu(words, CACHE_INVALIDATE7) == (shortcut ? 0u : 1u));
+                    }
+                    nm_pm4_a740_result_free(&res);
+                }
             }
-            nm_pm4_a740_result_free(&res);
         }
 
         // 6. Empty-batch P0-1 profiler guard: 0-command batch MUST still produce segment_count == 0

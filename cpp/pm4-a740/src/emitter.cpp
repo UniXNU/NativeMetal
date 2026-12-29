@@ -1592,6 +1592,16 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         }
         return false;
     };
+    // Lookahead must not bypass the A740 image/texture policy or consume
+    // a generic/indirect barrier before the CP has seen its writeback.
+    auto allow_cs_lookahead = [&](uint32_t dst, uint32_t hints) {
+        if (dst == 0u || (dst & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) != 0u ||
+            (hints & 64u) != 0u) return false;
+        if (writer.is_a750()) return (hints & 8u) == 0u;
+        const bool texture = (hints & (1u | 2u | 8u)) != 0u ||
+                             (writer.dirty_domains() & IbWriter::NM_DIRTY_IMAGE_WRITE) != 0u;
+        return !texture || writer.cs_tex_uche_enabled();
+    };
     auto next_work_is_direct_compute = [&](uint32_t from_ci) -> bool {
         for (uint32_t j = from_ci + 1u; j < hdr.command_count; ++j) {
             const NmCommandRecord &nc = commands[j];
@@ -10877,14 +10887,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const uint32_t res_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
                 st = writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
-                const bool dst_is_sp_only_or_generic =
-                    (dst_stages == 0u) ||
-                    ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
                 if (!sDisableCsUcheLookahead &&
                     !writer.in_pass() &&
-                    dst_is_sp_only_or_generic &&
-                    (res_hints & 64u) == 0u &&
-                    (!writer.is_a750() || (res_hints & 8u) == 0u) &&
+                    allow_cs_lookahead(dst_stages, res_hints) &&
                     (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
                     (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
@@ -11002,6 +11007,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (st != NM_EMIT_OK) return st;
                 if (event_va == 0ULL &&
                     !sDisableCsUcheLookahead &&
+                    allow_cs_lookahead(static_cast<uint32_t>(cmd.inline_args[1] >> 32u),
+                                       static_cast<uint32_t>(cmd.inline_args[2])) &&
                     (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();

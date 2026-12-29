@@ -1024,6 +1024,26 @@ bool IbWriter::fast_sync_enabled() {
     return !fast_sync_disabled();
 }
 
+bool IbWriter::cs_tex_uche_enabled() const {
+    // On Adreno 740, skipping CACHE_CLEAN + CACHE_INVALIDATE7 on shader->shader texture barriers
+    // (emitting WFI + CP_CCHE_INVALIDATE only) leaves stale TPL1/UCHE texture lines across
+    // WindowServer BlurStateCompute -> CASDFLayer passes on macOS 27.3. Default disabled on A740
+    // (opt back in explicitly via NATIVE_METAL_DISABLE_CS_TEX_UCHE=0); keep A750 unchanged.
+    static const int sCsTexUcheOv = []() -> int {
+        const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+        if (!e || e[0] == '\0') return -1;
+        return (e[0] != '0') ? 1 : 0;
+    }();
+    static const bool strict_image = [] {
+        const char *e = std::getenv("NATIVE_METAL_A740_CS_TEX_UCHE_STRICT_IMG");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (limits_.chip_id == NM_ADRENO740_CHIP_ID && strict_image) {
+        return sCsTexUcheOv != 1 && (dirty_domains_ & NM_DIRTY_IMAGE_WRITE) == 0u;
+    }
+    return sCsTexUcheOv >= 0 ? sCsTexUcheOv == 0 : is_a750();
+}
+
 NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
     return emit_a740_barrier_ex(flush_writes, invalidate_reads, clean_ccu, 0u, 0u, 0u);
 }
@@ -1527,16 +1547,6 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     //   bit 5 (32u):  pure_tex_no_cche (A750 local)
     //   bit 6 (64u):  INDIRECT_READ (CACHE_CLEAN-only on indirect CS)
     //   bit 7 (128u): is_explicit_untracked (untracked explicit memoryBarrierWithScope)
-    // On Adreno 740, skipping CACHE_CLEAN + CACHE_INVALIDATE7 on shader->shader texture barriers
-    // (emitting WFI + CP_CCHE_INVALIDATE only) leaves stale TPL1/UCHE texture lines across
-    // WindowServer BlurStateCompute -> CASDFLayer passes on macOS 27.3. Default disabled on A740
-    // (opt back in explicitly via NATIVE_METAL_DISABLE_CS_TEX_UCHE=0); keep A750 unchanged.
-    static const int sCsTexUcheOv = []() -> int {
-        const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
-        if (!e || e[0] == '\0') return -1;
-        return (e[0] != '0') ? 1 : 0;
-    }();
-    const bool disable_cs_tex_uche = (sCsTexUcheOv >= 0) ? (sCsTexUcheOv != 0) : !is_a750();
     static const bool sDisableShaderUcheFastSync = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
@@ -1589,7 +1599,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
            (((resource_hints & 8u) != 0u) &&
             heap_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)) ||
            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
-         (!disable_cs_tex_uche &&
+         (cs_tex_uche_enabled() &&
           ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
            (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
     if (cs_to_cs_buf) {

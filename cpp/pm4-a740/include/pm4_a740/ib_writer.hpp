@@ -638,6 +638,7 @@ public:
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
     // True unless NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy full-barrier fallback).
     static bool fast_sync_enabled();
+    [[nodiscard]] bool cs_tex_uche_enabled() const;
     void set_barrier_origin(NmBarrierOrigin o) { barrier_origin_ = o; }
     [[nodiscard]] NmBarrierOrigin barrier_origin() const { return barrier_origin_; }
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
