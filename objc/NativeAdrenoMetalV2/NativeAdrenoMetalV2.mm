@@ -4702,6 +4702,8 @@ struct NMV2YCbCrCscPipeline {
     NMV2Lock _ycbcrLock;
     id<MTLComputePipelineState> _ycbcrToRgbPso;
     BOOL _ycbcrPsoFailed;
+    NMV2Lock _dsResolveLock;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_dsResolvePsos;
     NSMutableArray *_ycbcrRgbCache; // bounded LRU of NMV2YcbcrRgbEntry (cap 16)
     NMV2Lock _lastRtQueueLock;      // Leaf lock ONLY for _lastRtRenderQueue (never nested!)
     std::atomic<uintptr_t> _lastRtRenderQueuePtr;
@@ -14716,6 +14718,8 @@ struct NMV2SingleSampleResolveCopy {
     uint8_t slot;       // 0..7 color, 8 depth, 9 stencil
     uint8_t aspectMask; // 0=color/full, 1=depth, 2=stencil, 3=depth+stencil
     BOOL active;
+    uint8_t depthFilter;   // MTLMultisampleDepthResolveFilter
+    uint8_t stencilFilter; // MTLMultisampleStencilResolveFilter
 };
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
@@ -33505,13 +33509,6 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
         uint32_t dStore = 0;
         if (depthAtt.resolveTexture != nil) {
-            if (!dSingleLowered) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"MSAA depth resolveTexture is not yet supported");
-                }
-                return nil;
-            }
             if (![depthAtt.resolveTexture isKindOfClass:[NMV2Texture class]]) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"depth resolveTexture is not a NativeAdrenoMetalV2 texture");
@@ -33571,7 +33568,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                  stCheck.storeAction == MTLStoreActionMultisampleResolve);
             const BOOL dExactDims =
                 (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
-            if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
+            if (dSingleLowered && depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
                 depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
                 (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
                 dtex = drtex;
@@ -33587,7 +33584,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 if (ssResolveCount < 10u) {
                     ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                         dtex, depthResolveTex, (uint32_t)dtex->_desc.width, (uint32_t)dtex->_desc.height,
-                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve)
+                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve),
+                        (uint8_t)depthAtt.depthResolveFilter, 0u
                     };
                 }
             }
@@ -33708,13 +33706,6 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL sSingleLowered = (sApiSamples > 1u && sSamples == 1u);
         uint32_t sStore = 0;
         if (stencilAtt.resolveTexture != nil) {
-            if (!sSingleLowered) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"MSAA stencil resolveTexture is not yet supported");
-                }
-                return nil;
-            }
             if (depthDirectSwapped && depth0Tex != nil &&
                 stencilAtt.texture == depthRawTex && stencilAtt.level == depthRawLevel &&
                 stencilAtt.slice == depthRawSlice) {
@@ -33765,7 +33756,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 const BOOL sDeferredResolve = (stencilAtt.storeAction == MTLStoreActionUnknown);
                 const BOOL sExactDims =
                     (srtex->_desc.width == stex->_desc.width && srtex->_desc.height == stex->_desc.height);
-                if (depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
+                if (sSingleLowered && depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
                     stencilAtt.loadAction != MTLLoadActionLoad && sExactDims &&
                     (srtex->_layout == NM_LAYOUT_TILED_6_3 ||
                      (srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 && srtex->_layout == NM_LAYOUT_UBWC_4))) {
@@ -33781,7 +33772,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     if (ssResolveCount < 10u) {
                         ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                             stex, stencilResolveTex, (uint32_t)stex->_desc.width, (uint32_t)stex->_desc.height,
-                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve)
+                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve),
+                            0u, (uint8_t)stencilAtt.stencilResolveFilter
                         };
                     }
                 }
@@ -39479,6 +39471,114 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
+// Multisample depth and stencil are resolved by drawing: the hardware only averages, and only colors.
+static id<MTLRenderPipelineState> nm_v2_ds_resolve_pso(id<MTLDevice> dev, const NMV2SingleSampleResolveCopy &c) {
+    const BOOL depth = (c.aspectMask & 1u) != 0u, stencil = (c.aspectMask & 2u) != 0u;
+    NMV2DeviceState *st = nm_v2_state(dev);
+    if (!dev || !st) return nil;
+    NSNumber *key = @(((uint64_t)c.dst.pixelFormat << 8) | (c.stencilFilter << 4) | (c.depthFilter << 2) | c.aspectMask);
+    NMV2_LOCK_RAW(st->_dsResolveLock) {
+        id<MTLRenderPipelineState> pso = st->_dsResolvePsos[key];
+        if (pso) return pso;
+    }
+    NSString *pick = c.depthFilter == MTLMultisampleDepthResolveFilterMin ? @"v < d"
+                   : c.depthFilter == MTLMultisampleDepthResolveFilterMax ? @"v > d" : @"false";
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct O { %@ %@ };\n"
+        @"vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+        @"fragment O f(float4 p [[position]] %@ %@) {\n"
+        @"    O o; uint2 q = uint2(p.xy); uint n = 0;\n"
+        @"    %@\n"
+        @"    %@\n"
+        @"    return o;\n"
+        @"}\n",
+        depth ? @"float d [[depth(any)]];" : @"", stencil ? @"uint s [[stencil]];" : @"",
+        depth ? @", depth2d_ms<float> D [[texture(0)]]" : @"", stencil ? @", texture2d_ms<uint> S [[texture(1)]]" : @"",
+        depth ? [NSString stringWithFormat:@"float d = D.read(q, 0); for (uint i = 1; i < D.get_num_samples(); i++) "
+                                           @"{ float v = D.read(q, i); if (%@) { d = v; n = i; } } o.d = d;", pick] : @"",
+        stencil ? [NSString stringWithFormat:@"o.s = S.read(q, %@).x;", c.stencilFilter ? @"n" : @"0"] : @""];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        nm_v2_oslog_err("depth/stencil resolve library failed: %s", err.localizedDescription.UTF8String);
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"v"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"f"];
+    if (c.dst->_nmPixelFormat != NM_FMT_STENCIL8) pd.depthAttachmentPixelFormat = c.dst.pixelFormat;
+    if (c.dst->_nmPixelFormat == NM_FMT_STENCIL8 || c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        pd.stencilAttachmentPixelFormat = c.dst.pixelFormat;
+    }
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) {
+        nm_v2_oslog_err("depth/stencil resolve pipeline failed: %s", err.localizedDescription.UTF8String);
+        return nil;
+    }
+    NMV2_LOCK_RAW(st->_dsResolveLock) {
+        if (!st->_dsResolvePsos) st->_dsResolvePsos = [NSMutableDictionary dictionary];
+        st->_dsResolvePsos[key] = pso;
+    }
+    return pso;
+}
+
+static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleSampleResolveCopy &c, NSUInteger layers) {
+    id<MTLDevice> dev = c.src->_device;
+    id<MTLRenderPipelineState> pso = nm_v2_ds_resolve_pso(dev, c);
+    if (!pso) return NO;
+    const BOOL depth = (c.aspectMask & 1u) != 0u, stencil = (c.aspectMask & 2u) != 0u;
+    const BOOL combined = c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+    dd.depthWriteEnabled = depth;
+    if (stencil) {
+        MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+        sd.depthStencilPassOperation = MTLStencilOperationReplace;
+        dd.frontFaceStencil = dd.backFaceStencil = sd;
+    }
+    id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dd];
+    for (NSUInteger layer = 0; layer < layers; ++layer) {
+        const NSRange level = NSMakeRange(0, 1), slice = NSMakeRange(layer, 1);
+        id<MTLTexture> d = nil, s = nil;
+        if (depth) {
+            d = layers == 1u ? (id<MTLTexture>)c.src
+                             : [c.src newTextureViewWithPixelFormat:c.src.pixelFormat
+                                                        textureType:MTLTextureType2DMultisample
+                                                             levels:level slices:slice];
+        }
+        if (stencil) {
+            s = [c.src newTextureViewWithPixelFormat:combined ? MTLPixelFormatX32_Stencil8 : c.src.pixelFormat
+                                         textureType:MTLTextureType2DMultisample
+                                              levels:level slices:slice];
+        }
+        if ((depth && !d) || (stencil && !s)) return NO;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        // The other plane of a combined format stays.
+        if (depth || combined) {
+            rp.depthAttachment.texture = c.dst;
+            rp.depthAttachment.slice = layer;
+            rp.depthAttachment.loadAction = depth ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+        }
+        if (stencil || combined) {
+            rp.stencilAttachment.texture = c.dst;
+            rp.stencilAttachment.slice = layer;
+            rp.stencilAttachment.loadAction = stencil ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!e) return NO;
+        [e setRenderPipelineState:pso];
+        [e setDepthStencilState:dss];
+        if (d) [e setFragmentTexture:d atIndex:0];
+        if (s) [e setFragmentTexture:s atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    return YES;
+}
+
 @implementation NMV2RenderCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -42933,6 +43033,8 @@ regularIndexed:
             for (uint32_t j = 0u; j < activeCount; ++j) {
                 if (copies[j].src == c.src && copies[j].dst == c.dst) {
                     copies[j].aspectMask |= c.aspectMask;
+                    copies[j].depthFilter |= c.depthFilter; // each comes from its own aspect
+                    copies[j].stencilFilter |= c.stencilFilter;
                     dup = YES;
                     break;
                 }
@@ -42950,6 +43052,16 @@ regularIndexed:
                 const NSUInteger maxSlices = (srcSlices < dstSlices) ? srcSlices : dstSlices;
                 const NSUInteger layerCount =
                     (c.layers < maxSlices) ? (NSUInteger)c.layers : (maxSlices ? maxSlices : 1u);
+                if (nm_v2_tex_hw_sample_count(c.src) > 1u) {
+                    if (blit) {
+                        [blit endEncoding];
+                        blit = nil;
+                    }
+                    if (!nm_v2_resolve_depth_stencil(_cmdBuf, c, layerCount)) {
+                        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"MSAA depth/stencil resolve failed"];
+                    }
+                    continue;
+                }
                 const BOOL singlePlaneD32S8 =
                     (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
                      c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
@@ -53562,8 +53674,8 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
 // Render passes refuse depth/stencil resolveTexture.
-- (BOOL)supportsMSAADepthResolve { return NO; }
-- (BOOL)supportsMSAADepthResolveFilter { return NO; }
+- (BOOL)supportsMSAADepthResolve { return YES; }
+- (BOOL)supportsMSAADepthResolveFilter { return YES; }
 - (BOOL)supportsMSAAStencilResolve { return NO; }
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
 - (BOOL)supportsGPUStatistics { return NO; }
