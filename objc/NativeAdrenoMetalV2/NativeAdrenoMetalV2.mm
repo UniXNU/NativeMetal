@@ -47535,6 +47535,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         addr = (uint64_t)(uintptr_t)cb;
                     }
                     if (addr != 0ULL && (addr & 4095ULL) == 0ULL && ca >= compBytes64) {
+                        // What the CPU has written so far moves along; the drawables of a layer have a seed of 0.
+                        if (IOSurfaceGetSeed(iosurface) != 0u &&
+                            IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                            if (IOSurfaceLock(compSurf, 0, nullptr) == kIOReturnSuccess) {
+                                nm_v2_xr10_upload_plane((uint8_t *)addr, compBpr, desc.width, desc.height,
+                                                        (const uint8_t *)IOSurfaceGetBaseAddress(iosurface),
+                                                        IOSurfaceGetBytesPerRow(iosurface), desc.width, desc.height,
+                                                        (uint16_t)desc.pixelFormat, 0u);
+                                IOSurfaceUnlock(compSurf, 0, nullptr);
+                            }
+                            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+                        }
                         const uint64_t pinBytes = ((uint64_t)ca + pageMask) & ~pageMask;
                         int32_t crc = NM_V2_OK;
                         compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
