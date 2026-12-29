@@ -1233,11 +1233,17 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
 }
 
 NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared) {
-    static const bool sDisableFastClearSync = []() {
+    // Default fast clear sync off on A740: skipping CCU_RESOLVE_CLEAN / CACHE_CLEAN /
+    // CACHE_INVALIDATE7 while clearing NM_DIRTY_BLIT_CACHE caused Chrome 159 top-bar/text snow on
+    // hardware (opt back in explicitly via NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=0); keep A750 unchanged.
+    static const int sFastClearSyncOv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return -1;
+        return (e[0] != '0') ? 1 : 0;
     }();
-    if (sDisableFastClearSync || fast_sync_disabled()) {
+    const bool disable_fast_clear_sync =
+        (sFastClearSyncOv >= 0) ? (sFastClearSyncOv != 0) : !is_a750();
+    if (disable_fast_clear_sync || fast_sync_disabled()) {
         if (ds_cleared) {
             const auto ev_z = CP_EVENT_WRITE7_0(
                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);

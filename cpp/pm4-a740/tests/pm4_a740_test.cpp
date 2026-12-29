@@ -14100,10 +14100,16 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         lim.emit_ib1_preamble = false;
         lim.chip_id = NM_ADRENO740_CHIP_ID;
 
-        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI, 0 UCHE clean/inv.
+        const char *fcs_env = std::getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
+        const bool fast_clear_disabled = !fcs_env || fcs_env[0] != '0';
+
+        // 1a. A740 SYSMEM A2D color clears use the full barrier unless fast clear sync is opted in.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                         nm::pm4::IbWriter::NM_DIRTY_BLIT_CACHE);
             assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch b{};
             assert(w.finish(b) == NM_EMIT_OK);
@@ -14111,7 +14117,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
             assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
             assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
-            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == (fast_clear_disabled ? 1u : 0u));
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == (fast_clear_disabled ? 1u : 0u));
             assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
         }
 
@@ -14786,9 +14793,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
         }
 
-        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier still emits
-        //     CACHE_INVALIDATE7 (barrier_uche_invalidated_ remains false after sysmem_clear_sync)
-        //     and keeps 0 CACHE_FLUSH7 (Turnip-compliant per Mesa tu_cmd_buffer.cc:5641-5698).
+        // 1q. The COLOR_OUTPUT -> FRAGMENT barrier only needs to invalidate UCHE and wait
+        //     if the preceding SYSMEM clear skipped those operations.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -14802,10 +14808,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             nm::pm4::SegmentedBatch b{};
             assert(w.finish(b) == NM_EMIT_OK);
             auto tail = slice_words(b.words, start_w);
-            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == (fast_clear_disabled ? 0u : 1u));
             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
             assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
-            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == (fast_clear_disabled ? 0u : 1u));
         }
 
         // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
