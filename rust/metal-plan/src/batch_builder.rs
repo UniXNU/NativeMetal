@@ -1022,6 +1022,7 @@ impl CommandPlan {
 
         // Preserve exact cross-CB memory visibility semantics when both plans contain GPU work.
         if !self.ops.is_empty() && !other.ops.is_empty() {
+            self.set_compute_concurrent(false);
             self.ops.push(PlannedOp::ExplicitBarrier {
                 flush_cache: true,
                 invalidate_cache: true,
@@ -1303,7 +1304,7 @@ impl CommandPlan {
         }
     }
 
-    /// Enter or exit a `MTLDispatchTypeConcurrent` compute command encoder scope.
+    /// Enter a concurrent compute encoder or end a compute encoder of either type.
     /// Inside a concurrent scope, dispatches still synchronize against accesses from *prior*
     /// encoders/passes, while intra-encoder dependencies rely on explicit Metal barriers
     /// (`memoryBarrierWithScope:` / `memoryBarrierWithResources:`).
@@ -4603,6 +4604,9 @@ impl CommandPlan {
         // Indirectly referenced resources can outlive one dispatch. Keep writable
         // image/heap declarations conservatively until the end of the batch.
         let mut declared_cs_writes = 0;
+        // The bind owns hazards and relocations. Only carry its image bits to dispatches,
+        // independently per table (e.g. Tier-2 binds in slots 2/3 leave slot 0 intact).
+        let mut bindless_cs_writes = [0u16; 8];
         let cs_write_flags = |tok, mask| {
             if mask & ACCESS_WRITE == 0 {
                 return 0;
@@ -4847,6 +4851,7 @@ impl CommandPlan {
                     desc,
                     array_len,
                 } => {
+                    bindless_cs_writes.fill(0);
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
                     cur_pass_vis_buf_size = 0;
@@ -6484,6 +6489,7 @@ impl CommandPlan {
                     }
                 }
                 PlannedOp::EndPass { pass_id } => {
+                    bindless_cs_writes.fill(0);
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::EndPass as u16,
                         flags: command_flags::SAFE_SPLIT_POINT,
@@ -7255,8 +7261,19 @@ impl CommandPlan {
                         ACCESS_READ,
                     );
                     ref_indices.clear();
+                    let slot_writes = &mut bindless_cs_writes[slot as usize];
+                    *slot_writes = 0;
                     for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                        // bl_ref_writes also marks SSBOs. Even a heap buffer can have
+                        // texture barrier hints, so classify the view, not its backing.
+                        if matches!(tok.kind, k if k == ResourceKind::Texture2D as u16
+                            || k == ResourceKind::TextureView as u16
+                            || k == ResourceKind::ExternalIoSurface as u16
+                            || k == ResourceKind::ExternalDmaBuf as u16)
+                        {
+                            *slot_writes |= cs_write_flags(tok, access);
+                        }
                         ref_indices.push((idx, access));
                         emit_compute_barrier_or_defer(
                             hazards,
@@ -7839,6 +7856,7 @@ impl CommandPlan {
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
+                        bindless_cs_writes[0] = 0; // Inline pool replaces descriptor slot 0.
                         let idx = ensure_res(pool, &mut resources, res_index_by_id)?;
                         bindless_va = resources[idx as usize].gpu_addr.va;
                         bindless_ridx = Some(idx);
@@ -7855,7 +7873,8 @@ impl CommandPlan {
                         );
                     }
                     bound_indices.clear();
-                    let mut write_flags = declared_cs_writes;
+                    let mut write_flags = bindless_cs_writes.iter()
+                        .fold(declared_cs_writes, |a, b| a | b);
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         write_flags |= cs_write_flags(tok, mask);
@@ -8037,6 +8056,7 @@ impl CommandPlan {
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
+                        bindless_cs_writes[0] = 0; // Inline pool replaces descriptor slot 0.
                         let idx = ensure_res(pool, &mut resources, res_index_by_id)?;
                         bindless_va = resources[idx as usize].gpu_addr.va;
                         bindless_ridx = Some(idx);
@@ -8053,7 +8073,8 @@ impl CommandPlan {
                         );
                     }
                     bound_indices.clear();
-                    let mut write_flags = declared_cs_writes;
+                    let mut write_flags = bindless_cs_writes.iter()
+                        .fold(declared_cs_writes, |a, b| a | b);
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         write_flags |= cs_write_flags(tok, mask);
@@ -9469,6 +9490,7 @@ impl CommandPlan {
                     );
                 }
                 PlannedOp::SetComputeConcurrent { concurrent } => {
+                    bindless_cs_writes.fill(0);
                     if !concurrent && in_concurrent_compute {
                         flush_concurrent_compute(hazards, pending_concurrent_compute);
                     }
@@ -13076,6 +13098,67 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn compute_bindless_writes_follow_descriptor_lifetime() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let pool = reg_buf(&mut reg, 10, 4096);
+        let args = reg_buf(&mut reg, 11, 4096);
+        let tex = reg_rt(&mut reg, 12);
+        let dispatch = |p: &mut CommandPlan| p.dispatch_compute([1; 3], [1; 3], None, vec![], vec![]);
+        let bind = |p: &mut CommandPlan, slot| {
+            p.set_compute_bindless_at(slot, pool, 64, 64, vec![(tex, ACCESS_WRITE)]).unwrap();
+        };
+        for flags in [0, batch_flags::SKIP_RELOC_TABLES] {
+            let new_plan = || CommandPlan::new(1, BackendKind::XnuAdreno, 0, flags);
+            let mut p = new_plan();
+            bind(&mut p, 0);
+            p.set_compute_bindless(2, pool).unwrap();
+            p.set_compute_bindless(3, pool).unwrap();
+            dispatch(&mut p);
+            p.dispatch_compute_indirect(args, 0, [1; 3], 0xfc, None, vec![], vec![]).unwrap();
+            dispatch(&mut p);
+
+            // Replacing one table preserves other slots. Empty and buffer-only tables clear it.
+            bind(&mut p, 7);
+            p.set_compute_bindless(0, pool).unwrap();
+            dispatch(&mut p);
+            p.set_compute_bindless_with_refs(7, pool, vec![(args, ACCESS_WRITE)]).unwrap();
+            dispatch(&mut p);
+            bind(&mut p, 0);
+            p.set_compute_bindless(0, pool).unwrap();
+            dispatch(&mut p);
+            bind(&mut p, 0);
+            p.dispatch_compute([1; 3], [1; 3], Some(pool), vec![], vec![]);
+            dispatch(&mut p);
+
+            bind(&mut p, 0);
+            p.set_compute_concurrent(false);
+            dispatch(&mut p);
+            p.set_compute_concurrent(true);
+            bind(&mut p, 0);
+            dispatch(&mut p);
+            p.set_compute_concurrent(false);
+            dispatch(&mut p);
+            bind(&mut p, 0);
+            p.begin_render_pass(false).unwrap();
+            p.end_render_pass().unwrap();
+            dispatch(&mut p);
+            bind(&mut p, 0);
+            let mut next = new_plan();
+            dispatch(&mut next);
+            p.append_from(&mut next).unwrap();
+
+            let prepared = p.prepare_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            let image = command_flags::CS_WRITES_IMAGE;
+            let writes: Vec<_> = prepared.commands().iter()
+                .filter(|c| c.opcode == CommandOpcode::DispatchCompute as u16 ||
+                            c.opcode == CommandOpcode::DispatchComputeIndirect as u16)
+                .map(|c| c.flags & (image | command_flags::CS_WRITES_UBWC))
+                .collect();
+            assert_eq!(writes, [image, image, image, image, 0, 0, 0, 0, 0, image, 0, 0, 0]);
+        }
     }
 
     #[test]
