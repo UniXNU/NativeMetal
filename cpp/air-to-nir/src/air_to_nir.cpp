@@ -3140,7 +3140,11 @@ private:
         uint32_t tex_dim = p.tex_dim;
         bool is_array = p.tex_array;
         if (p.kind == PtrKind::GlobalAddr || p.is_promoted_tp_argbuf) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
-        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_dim);
+        return nir_ieq_imm(&b_, nir_channel(&b_, tex_base_size(p, tex_dim_to_glsl(tex_dim), is_array), 0), 0);
+    }
+
+    // The size of the texture's first level (and its layers), as integers.
+    nir_def *tex_base_size(const PointerRef &p, enum glsl_sampler_dim dim, bool is_array) {
         nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
         tex->op = nir_texop_txs;
         tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
@@ -3155,7 +3159,29 @@ private:
         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
         nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
         nir_builder_instr_insert(&b_, &tex->instr);
-        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
+        return &tex->def;
+    }
+
+    // Apple GPUs round a gather's coordinate to the nearest 1/256 of a texel before they take the four texels: on an M1 Pro the
+    // footprint of a coordinate at a texel's centre changes 1/512 of a texel below it. Shaders rely on that (NRFV4 gathers 5x5 windows
+    // at the centre of the pixel), while an interpolated coordinate can lie an ulp below the centre, which would take the texels one
+    // row or column before. So half of that step is added.
+    nir_def *round_gather_coord(nir_def *coord, const PointerRef &tex, const PointerRef &smp, enum glsl_sampler_dim dim, bool is_array,
+                                uint32_t spatial) {
+        bool pixels = false;
+        if (smp.kind == PtrKind::InlineSampler) {
+            for (const auto &si : meta_.inline_samplers) pixels = pixels || (si.desc_slot == smp.desc_slot && si.unnormalized_coords);
+        }
+        nir_def *size = pixels ? nullptr : tex_base_size(tex, dim, is_array);
+        nir_def *lanes[4];
+        for (uint32_t i = 0; i < coord->num_components && i < 4u; ++i) {
+            lanes[i] = nir_channel(&b_, coord, i);
+            if (i >= spatial) continue;
+            nir_def *step = nir_imm_float(&b_, 1.0f / 512.0f);
+            if (size) step = nir_fdiv(&b_, step, nir_u2f32(&b_, nir_umax_imm(&b_, nir_channel(&b_, size, i), 1)));
+            lanes[i] = nir_fadd(&b_, lanes[i], step);
+        }
+        return nir_vec(&b_, lanes, coord->num_components);
     }
 
     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
@@ -7585,6 +7611,9 @@ private:
                 }
                 lanes[spatial_c] = arr;
                 coord = nir_vec(&b_, lanes, ccomps);
+            }
+            if (is_gather && dim != GLSL_SAMPLER_DIM_CUBE) {
+                coord = round_gather_coord(coord, stex_ptr, smp_ptr, dim, is_array, spatial_c);
             }
             nir_def *cmp_val = nullptr;
             if (is_compare && ai < args.size() && args[ai].ssa && is_fp_type(args[ai].type_id)) {
