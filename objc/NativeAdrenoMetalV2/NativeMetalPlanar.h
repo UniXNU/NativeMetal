@@ -117,6 +117,16 @@ struct Expand {
 };
 static_assert(sizeof(Expand) == 64);
 
+// YCbCr matrix of an IOSurface for the still frames of the camera: BT.601 with the black level at 132 / 1024 of Y. A
+// texture keeps the matrix the surface had when it was made. The rows are those of NRFV4 (24A446, 0x2be9c1820), which it
+// uses when it converts itself; an Apple M1 Pro (macOS 27.2) returns the same RGB to within 0.0003 for this matrix.
+constexpr uint8_t kBlackLevelMatrix = 250u;
+constexpr float kBlackLevelRows[3][4] = {
+    {0x1.26561ap+0f, 0.0f, 0x1.6776dep+0f, -0x1.b3b350p-1f},
+    {0x1.26561ap+0f, -0x1.60f110p-2f, -0x1.6e33cep-1f, 0x1.876f26p-2f},
+    {0x1.26561ap+0f, 0x1.c65480p+0f, 0.0f, -0x1.095458p+0f},
+};
+
 // One plane of such a surface: 588 R10Unorm_PACKED for luma, 589 RG10Unorm_PACKED for chroma. The GPU works on R16Unorm or
 // RG16Unorm, so neighbours in one word are separate texels. Kernels fill that texture before a command buffer that uses the
 // plane and write the plane at its end. A row is a sequence of 10-bit samples; three of them fill a word.

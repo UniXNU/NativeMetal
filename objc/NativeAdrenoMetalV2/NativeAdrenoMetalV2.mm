@@ -12678,6 +12678,7 @@ enum : uint32_t { kNMV2ChromaLeft = 1u, kNMV2ChromaTop = 2u, kNMV2ChromaBottom =
     id _ycbcrRgbEntry; // NMV2YcbcrRgbEntry* shared with NMV2DeviceState::_ycbcrRgbCache
     NMV2PackedPlane *_packedPlane; // for 588 and 589 on an IOSurface; _res is a view of its _texels
     uint32_t _chromaSiting; // kNMV2Chroma* of the surface, for formats with nm_v2_planar::isKernelRead
+    BOOL _blackLevelMatrix; // The surface had nm_v2_planar::kBlackLevelMatrix when the texture was made
     // Immutable flag set at creation for IOSurface-backed textures & views so hot encoder
     // texture-binding paths skip _recordLinearAnchorUse: (and its _purgeLock) with zero overhead.
     BOOL _hasIosurfaceBacking;
@@ -19780,6 +19781,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_ycbcrSourceTex = _ycbcrSourceTex;
     view->_ycbcrRgbEntry = _ycbcrRgbEntry;
     view->_chromaSiting = _chromaSiting;
+    view->_blackLevelMatrix = _blackLevelMatrix;
     view->_packedPlane = _packedPlane;
 
     uint8_t childSwiz[4]{};
@@ -19880,6 +19882,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_ycbcrSourceTex = _ycbcrSourceTex;
     view->_ycbcrRgbEntry = _ycbcrRgbEntry;
     view->_chromaSiting = _chromaSiting;
+    view->_blackLevelMatrix = _blackLevelMatrix;
     view->_packedPlane = _packedPlane;
     view->_hasIosurfaceBacking = _hasIosurfaceBacking;
     memcpy(view->_swizzle, _swizzle, sizeof(view->_swizzle));
@@ -44742,7 +44745,27 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 // requests Apple single-plane YCbCr formats (500..505), convert on GPU via a
 // 1-pass compute shader (seed-cached: 0 GPU work on static frames, <0.3 ms on
 // live 4K video updates, exact BT.601 / BT.709 / BT.2020 + Video/Full range).
+// The colour attachments of a surface as IOSurface keeps them: byte 0x3a is the YCbCr matrix and byte 0x3d the chroma
+// location of the top field (1 Left, 2 Center, 3 TopLeft, 4 Top, 5 BottomLeft, 6 Bottom; 0 without the attachment).
+// Measured on macOS 27.2; NRFV4 of iOS 27.0.1 writes the same bytes (0x139190).
+static bool nm_v2_surface_colour(IOSurfaceRef surf, uint8_t &matrix, uint8_t &location) {
+    using Get = int (*)(IOSurfaceRef, void *, size_t *);
+    static const Get get = reinterpret_cast<Get>(dlsym(RTLD_DEFAULT, "IOSurfaceGetBulkAttachments"));
+    uint8_t bytes[0x84] = {};
+    size_t size = sizeof(bytes);
+    if (!surf || !get || get(surf, bytes, &size) != 0 || size < 0x40u) return false;
+    matrix = bytes[0x3a];
+    location = bytes[0x3d];
+    return true;
+}
+
 static uint32_t nm_v2_chroma_siting(IOSurfaceRef surf) {
+    uint8_t matrix = 0u, location = 0u;
+    if (nm_v2_surface_colour(surf, matrix, location) && location != 0u) {
+        static const uint8_t kFlags[] = {0u, kNMV2ChromaLeft, 0u, kNMV2ChromaLeft | kNMV2ChromaTop, kNMV2ChromaTop,
+                                         kNMV2ChromaLeft | kNMV2ChromaBottom, kNMV2ChromaBottom};
+        return location < sizeof(kFlags) ? kFlags[location] : 0u;
+    }
     CFTypeRef value = surf ? IOSurfaceCopyValue(surf, CFSTR("IOSurfaceChromaLocationTopField")) : nullptr;
     if (!value) return 0u;
     static const struct { CFStringRef name; uint32_t flags; } kLocations[] = {
@@ -44968,6 +44991,7 @@ static BOOL nm_v2_encode_packed_unpack(id<MTLCommandBuffer> cb, NMV2Texture *tex
             (void)nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, IOSurfaceGetPixelFormat(tex->_iosurface),
                                                        sized ? w : 0u, sized ? h : 0u, &rows);
             memcpy(expand.matrix, rows.rowR, sizeof(expand.matrix));
+            if (tex->_blackLevelMatrix) memcpy(expand.matrix, nm_v2_planar::kBlackLevelRows, sizeof(expand.matrix));
         }
         const uint32_t siting = tex->_chromaSiting;
         if (transfer.subsample[0] == 2u && (siting & kNMV2ChromaLeft)) expand.chromaOffset[0] = 0.25f;
@@ -46614,6 +46638,9 @@ static id<MTLTexture> nm_v2_new_packed_planar_texture(id<MTLDevice> device, MTLT
     tex->_ycbcrSourceTex = planes[0];
     tex->_ycbcrRgbEntry = entry;
     tex->_chromaSiting = nm_v2_chroma_siting(iosurface);
+    // NRFV4 sets this matrix only while it makes the texture (0x139190 to 0x1391f4).
+    uint8_t matrix = 0u, location = 0u;
+    tex->_blackLevelMatrix = nm_v2_surface_colour(iosurface, matrix, location) && matrix == nm_v2_planar::kBlackLevelMatrix;
     tex->_desc = [desc copy];
     tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
