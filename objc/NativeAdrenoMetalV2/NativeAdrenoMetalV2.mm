@@ -49792,6 +49792,18 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                 // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                     const char *finalFs = cachePath.fileSystemRepresentation;
+                    auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+                        size_t off = 0;
+                        while (off < n) {
+                            ssize_t r = write(wfd, p + off, n - off);
+                            if (r < 0) {
+                                if (errno == EINTR) continue;
+                                return false;
+                            }
+                            off += (size_t)r;
+                        }
+                        return true;
+                    };
                     if (metalNaming) {
                         NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
                         const char *tmpFs = tmpPath.fileSystemRepresentation;
@@ -49807,18 +49819,6 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                             uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
                             memcpy(hdr, "NMML", 4);
                             memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
-                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
-                                size_t off = 0;
-                                while (off < n) {
-                                    ssize_t r = write(wfd, p + off, n - off);
-                                    if (r < 0) {
-                                        if (errno == EINTR) continue;
-                                        return false;
-                                    }
-                                    off += (size_t)r;
-                                }
-                                return true;
-                            };
                             const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
                                             writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
                             const bool closed = (close(fd) == 0);
@@ -49833,11 +49833,14 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     } else {
                         NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
                                              cachePath, (int)getpid(), arc4random()];
-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
-                            if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
-                                unlink(tmpFile.fileSystemRepresentation);
-                            }
-                        } else if (nm_v2_log_cache_enabled()) {
+                        // Not writeToFile: it fails in the sandbox of WebKit's GPU process with the file already written.
+                        const char *tmpFs = tmpFile.fileSystemRepresentation;
+                        const int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+                        const bool ok = fd >= 0 && writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
+                        if (fd >= 0) close(fd);
+                        if (fd >= 0 && (!ok || rename(tmpFs, finalFs) != 0)) {
+                            unlink(tmpFs);
+                        } else if (fd < 0 && nm_v2_log_cache_enabled()) {
                             fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s\n",
                                     (int)getpid(), finalFs ?: "");
                         }

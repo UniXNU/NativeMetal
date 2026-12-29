@@ -977,9 +977,10 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
+    // Sandboxes such as the one of WebKit's GPU process deny the sync; a torn entry fails its hash anyway.
+    if (wrote) (void)fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!wrote || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
