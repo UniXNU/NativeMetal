@@ -1528,8 +1528,18 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+    // Mesa tu_choose_gmem_layout (tu_clear_blit.cc:6204-6245): the colour CCU carveout is only
+    // needed when a store or resolve goes through CP_BLIT; other passes tile over all of GMEM.
+    const bool a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+    static const bool sFullLayout = nm_pm4_a740_feature_enabled("gmem-full") != 0;
+    bool avoid_ccu = !sFullLayout || (samples > 1u && resolve_mask != 0u);
+    for (uint32_t i = 0; i < rp->color_count && !avoid_ccu; ++i) {
+        avoid_ccu = rp->colors[i].pixel_format != NM_FMT_NONE &&
+                    color_store_uses_cp_blit(rp->colors[i], samples, rp->render_width, rp->render_height);
+    }
     const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+        avoid_ccu ? (a750 ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES)
+                  : (a750 ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A740_GMEM_TOTAL_BYTES);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1597,9 +1607,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         const uint32_t bh_cap =
             (std::min(max_h, max_pixels / bw) / tile_align_h) * tile_align_h;
         if (bh_cap < tile_align_h) continue;
-        const uint32_t bh = bh_cap;
         const uint32_t tx = (rp->render_width + bw - 1u) / bw;
-        const uint32_t ty = (rp->render_height + bh - 1u) / bh;
+        const uint32_t ty = (rp->render_height + bh_cap - 1u) / bh_cap;
+        // Drop the height so the rows split the surface evenly at the same tile count
+        // (Mesa tu_util.cc:315-319).
+        const uint32_t bh = align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
         const uint32_t n_tiles = tx * ty;
         const uint32_t aspect = (bw > bh) ? (bw - bh) : (bh - bw);
         bool better = (n_tiles < best_tiles);
@@ -1621,18 +1633,6 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
             best_tx = tx;
         }
     }
-    if (prefer_wide_linear && best_w != 0u && best_h != 0u) {
-        // Balance vertical strip heights evenly across ty rows (e.g. 2120/5 -> 448
-        // instead of 512, matching Android SurfaceFlinger's exact 1536x448 layout).
-        const uint32_t ty = (rp->render_height + best_h - 1u) / best_h;
-        const uint32_t balanced_h =
-            align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
-        if (balanced_h >= tile_align_h && balanced_h < best_h &&
-            ((rp->render_height + balanced_h - 1u) / balanced_h) == ty) {
-            best_h = balanced_h;
-        }
-    }
-
     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
@@ -2557,13 +2557,13 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
+    // Mesa tu_cmd_buffer.cc:3882-3943 (all a7xx): snapshot VSC_CHANNEL_VISIBILITY(0..31)
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
-    if (writer.is_a750()) {
+    {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
-            : NM_A750_VSC_STATE_OFFSET;
+            : (writer.is_a750() ? NM_A750_VSC_STATE_OFFSET : NM_A740_VSC_STATE_OFFSET);
         const uint64_t vsc_state_va = vsc_bo_va + state_off;
         const uint32_t reg2mem[3] = {
             CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
@@ -3196,9 +3196,15 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
-        if (writer.is_a750() && !writer.has_dirty_uche() && !sNoSubpassFenceTile) {
-            // Adreno 750 (subpass_fence_cleans_resolve=true): SUBPASS_FENCE implicitly cleans
-            // resolve/blit writes and invalidates only the GMEM UCHE aperture with slice-local wait.
+        static const bool sA740SubpassFenceTile = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
+        if (!writer.has_dirty_uche() && !sNoSubpassFenceTile && (writer.is_a750() || sA740SubpassFenceTile)) {
+            // SUBPASS_FENCE invalidates only the GMEM UCHE aperture with a slice-local wait. On
+            // Adreno 750 (subpass_fence_cleans_resolve) it also cleans resolve/blit writes; Adreno 740
+            // needs CCU_RESOLVE_CLEAN first (Mesa tu_cmd_buffer.cc:478-489).
+            if (emitted_resolve && !writer.is_a750()) {
+                st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+            }
             st = emit_event_write7(writer, SUBPASS_FENCE);
             if (st != NM_EMIT_OK) return st;
         } else {

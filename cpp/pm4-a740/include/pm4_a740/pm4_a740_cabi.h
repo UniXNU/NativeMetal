@@ -213,6 +213,15 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
 
 /* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
  * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
@@ -252,6 +261,11 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
 /* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+/* Hardware paths of Adreno 740. Those that Turnip enables by default are on here as well:
+ * generic-clear, subpass-fence, vsc, vsc-empty-skip, sds, vsc-indirect, vsc-fb, gmem-full (this one on
+ * Adreno 750 too). short-present has no Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
+ * "all" or a '+'-separated list; NM_A740_DISABLE wins. */
+int nm_pm4_a740_feature_enabled(const char *feature);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of

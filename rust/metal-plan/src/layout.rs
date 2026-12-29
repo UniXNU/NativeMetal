@@ -1332,10 +1332,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
 
     let mut bw = tile_align_w;
     while bw <= max_w {
-        let bh = (max_h.min(max_pixels / bw) / tile_align_h) * tile_align_h;
-        if bh >= tile_align_h {
-            let tx = (render_w + bw - 1) / bw;
-            let ty = (render_h + bh - 1) / bh;
+        let bh_cap = (max_h.min(max_pixels / bw) / tile_align_h) * tile_align_h;
+        if bh_cap >= tile_align_h {
+            let tx = render_w.div_ceil(bw);
+            let ty = render_h.div_ceil(bh_cap);
+            // Rows split the surface evenly at the same tile count (Mesa tu_util.cc:315-319).
+            let bh = align_up_u32(render_h.div_ceil(ty), tile_align_h);
             let n_tiles = tx.saturating_mul(ty);
             let aspect = bw.abs_diff(bh);
             if n_tiles < best_tiles || (n_tiles == best_tiles && aspect < best_aspect) {

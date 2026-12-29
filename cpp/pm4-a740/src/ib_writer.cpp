@@ -2172,20 +2172,32 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (is_a750() && !has_dirty_uche() && !sSplitAllBarriersFb) {
+    static const bool sA740SubpassFence = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
+    if (!has_dirty_uche() && !sSplitAllBarriersFb && (is_a750() || (sA740SubpassFence && !sNoSubpassFence))) {
         if (!sNoSubpassFence) {
-            // Upstream Mesa Turnip (b3068ad7f0, a7xx_gen3 has_subpass_fence=true,
-            // subpass_fence_cleans_resolve=true): on Adreno 750 in GMEM mode, a single
-            // CP_EVENT_WRITE7(SUBPASS_FENCE) (0x35) performs:
+            // Mesa has_subpass_fence (freedreno_devices.py a7xx_gen2 and a7xx_gen3,
+            // tu_cmd_buffer.cc:478-526): in GMEM mode a single CP_EVENT_WRITE7(SUBPASS_FENCE) (0x35)
+            // performs:
             //   1. GMEM-only UCHE invalidation (keeps all 1 MiB UCHE L2 textures/UBOs HOT across tiles!),
             //   2. Slice-local RB->FS wait (eliminates 54x/85x full-GPU CP_WAIT_FOR_IDLE stalls!),
-            //   3. Implicit CCU_RESOLVE_CLEAN for any untouched cleared/loaded GMEM pixels.
+            //   3. On gen3 (subpass_fence_cleans_resolve) an implicit CCU_RESOLVE_CLEAN for untouched
+            //      cleared/loaded GMEM pixels; gen2 needs the explicit event first.
             // Do NOT mark full UCHE/CCHE invalidated or global WFI done so non-FB barriers stay exact.
             struct ScopedBarrierEmit {
                 bool &flag;
                 explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
                 ~ScopedBarrierEmit() { flag = false; }
             } scoped_guard(in_barrier_emit_);
+            if (!is_a750()) {
+                const auto ev_rc = CP_EVENT_WRITE7_0(
+                    .event = CCU_RESOLVE_CLEAN,
+                    .write_src = EV_WRITE_USER_32B,
+                    .write_dst = EV_DST_RAM,
+                );
+                const uint32_t w_rc = static_cast<uint32_t>(ev_rc.value);
+                NmEmitStatus rc_st = emit_pkt7(CP_EVENT_WRITE7, &w_rc, 1);
+                if (rc_st != NM_EMIT_OK) return rc_st;
+            }
             const auto ev_sf = CP_EVENT_WRITE7_0(
                 .event = SUBPASS_FENCE,
                 .write_src = EV_WRITE_USER_32B,
@@ -2426,7 +2438,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
         SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
         SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
-        A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
+        // Mesa c534b8df8331: bit 21 is required on A740; leaving it clear causes random GPU hangs.
+        A6XX_SP_DBG_ECO_CNTL(.dword = a750 ? 0x10000000u : 0x10200000u),
         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
         PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
         PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),

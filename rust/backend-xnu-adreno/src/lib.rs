@@ -333,6 +333,18 @@ impl IovaAllocator {
             }
         }
 
+        // The CP firmware loses the carry into the high 32 bits when it restores an IB1 after a
+        // preemption, so nothing that can hold an IB1 may span two 4 GiB ranges (Mesa 118ec7f45b13,
+        // cc656a6ce1ec). Larger BOs never hold command streams.
+        const FOUR_GIB: u64 = 1 << 32;
+        const MAX_COMMAND_BO: u64 = 16 << 20;
+        let spans_4g = |va: u64| {
+            aligned_size <= MAX_COMMAND_BO
+                && va
+                    .checked_add(aligned_size - 1)
+                    .is_some_and(|last| (va ^ last) >= FOUR_GIB)
+        };
+
         let mut chosen: Option<(u64, u64, u64)> = None;
         for &a in &align_candidates[..n_candidates] {
             if top_down {
@@ -341,8 +353,11 @@ impl IovaAllocator {
                     if end < aligned_size {
                         continue;
                     }
-                    let raw_start = end - aligned_size;
-                    let aligned_start = raw_start & !(a - 1);
+                    let mut aligned_start = (end - aligned_size) & !(a - 1);
+                    if spans_4g(aligned_start) {
+                        let boundary = (aligned_start + aligned_size - 1) & !(FOUR_GIB - 1);
+                        aligned_start = (boundary - aligned_size) & !(a - 1);
+                    }
                     if aligned_start >= start {
                         chosen = Some((start, len, aligned_start));
                         break;
@@ -352,9 +367,13 @@ impl IovaAllocator {
             if chosen.is_none() {
                 for (&start, &len) in &self.free_ranges {
                     let end = start.saturating_add(len);
-                    let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
+                    let Some(mut aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1))
+                    else {
                         continue;
                     };
+                    if spans_4g(aligned_start) {
+                        aligned_start = (aligned_start + aligned_size - 1) & !(FOUR_GIB - 1);
+                    }
                     let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
                         continue;
                     };

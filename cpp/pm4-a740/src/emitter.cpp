@@ -99,16 +99,15 @@ bool pre_vsc_fb_guard_disabled() {
 }
 
 bool hw_vsc_disabled(uint32_t chip_id) {
-    // Explicit override: NATIVE_METAL_DISABLE_HW_VSC=0 enables HW-VSC on any chip;
-    // any other non-empty value disables it. Default: enabled on Adreno 750,
-    // disabled on Adreno 740.
-    static const int override_state = []() {
+    // NATIVE_METAL_DISABLE_HW_VSC=<non-zero> disables HW-VSC. Mesa bins every multi-tile GMEM pass on
+    // all generations (tu_cmd_buffer.cc:1449 use_hw_binning), and Adreno 740 has the same 32 VSC pipes
+    // as Adreno 750 (freedreno_devices.py num_vsc_pipes); NM_A740_DISABLE=vsc turns it off there.
+    static const bool disabled = []() {
         const char *env = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
-        if (!env || env[0] == '\0') return -1;
-        return (env[0] == '0') ? 0 : 1;
+        return env && env[0] != '\0' && env[0] != '0';
     }();
-    if (override_state >= 0) return override_state != 0;
-    return chip_id != NM_ADRENO750_CHIP_ID;
+    static const bool a740_enabled = nm_pm4_a740_feature_enabled("vsc") != 0;
+    return disabled || (chip_id != NM_ADRENO750_CHIP_ID && !a740_enabled);
 }
 
 std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
@@ -174,7 +173,7 @@ bool a740_vsc_promote_enabled() {
         if (env && env[0] != '\0') return env[0] != '0';
         // On Adreno 740, promote VSC-eligible non-linear tiled/UBWC passes with >= 12 draws
         // to on-chip GMEM so multi-layer overdraw/blended passes avoid SYSMEM DDR RMW thrashing
-        // (+92% pixel fillrate, zero effect on linear surfaces or small UI passes).
+        // Linear surfaces and small UI passes keep SYSMEM.
         return true;
     }();
     return enabled;
@@ -943,6 +942,46 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
     }
 }
 
+// Mesa tu_autotune bandwidth model (tu_autotune.cc:1070-1094, tu_pass.cc:944-968) without sample
+// history: SYSMEM pays for clears, GMEM pays 1.1x for loads and stores. Passes with fewer than five
+// draws stay in SYSMEM (tu_autotune.cc:1880).
+bool turnip_bandwidth_prefers_gmem(const NmRenderPassBeginPayload &rp, uint32_t draw_count) {
+    if (draw_count < 5u) return false;
+    const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
+    uint64_t sysmem_bpp = 0u;
+    uint64_t gmem_bpp = 0u;
+    const auto account = [&](uint32_t cpp, bool load, bool clear, bool store) {
+        const uint64_t att_cpp = static_cast<uint64_t>(cpp) * samples;
+        if (load) gmem_bpp += att_cpp;
+        if (store) gmem_bpp += att_cpp;
+        if (clear) sysmem_bpp += att_cpp;
+    };
+    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
+        const auto &att = rp.colors[i];
+        if (att.pixel_format == NM_FMT_NONE) continue;
+        account(pixel_format_bpp(att.pixel_format), att.load_action == NM_LOAD_ACTION_LOAD,
+                att.load_action == NM_LOAD_ACTION_CLEAR, att.store_action == NM_STORE_ACTION_STORE);
+    }
+    if (rp.has_depth_stencil) {
+        const auto &ds = rp.depth_stencil;
+        bool load = ds.load_action == NM_LOAD_ACTION_LOAD;
+        bool clear = ds.load_action == NM_LOAD_ACTION_CLEAR;
+        bool store = ds.store_action == NM_STORE_ACTION_STORE;
+        if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
+            const uint32_t sl = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
+            const uint32_t ss = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u;
+            load = load || sl == NM_LOAD_ACTION_LOAD;
+            clear = clear || sl == NM_LOAD_ACTION_CLEAR;
+            store = store || ss == NM_STORE_ACTION_STORE;
+        }
+        // Mesa counts D32_SFLOAT_S8_UINT with the depth plane's cpp (tu_pass.cc attachment_set_ops).
+        const uint32_t ds_cpp =
+            (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ? 4u : pixel_format_bpp(ds.pixel_format);
+        account(ds_cpp, load, clear, store);
+    }
+    return sysmem_bpp * 10u > gmem_bpp * 11u;
+}
+
 enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
@@ -1474,8 +1513,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         const char *env = std::getenv("NATIVE_METAL_DISABLE_SHORT_PRESENT");
         return env && env[0] && env[0] != '0';
     }();
+    static const bool a740_short_present = nm_pm4_a740_feature_enabled("short-present") != 0;
     const bool present_only = !force_full_present && limits.emit_ib1_preamble &&
-        limits.chip_id == NM_ADRENO750_CHIP_ID && hdr.command_count == 1 &&
+        (limits.chip_id == NM_ADRENO750_CHIP_ID || a740_short_present) &&
+        hdr.command_count == 1 &&
         commands[0].opcode == NM_CMD_PRESENT_SCANOUT;
     IbWriter writer(limits, std::move(out), present_only);
     if (direct_ring && direct_ring->ring_cpu_ptr &&
@@ -2975,7 +3016,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         pstate.lrz.zmode_dirty = true;
                     }
                     if (pstate.lrz.active) {
-                        bool blend_or_partial = false;
+                        // Framebuffer fetch reads earlier draws like blending does (Mesa cc3586074d5c,
+                        // tu_lrz.cc:1528-1537).
+                        bool blend_or_partial = reads_fb;
                         bool any_color_written = false;
                         if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
                             const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
@@ -4629,6 +4672,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     const char *e = getenv("NATIVE_METAL_DISABLE_SINGLE_TILE_GMEM_OPT");
                                     return e && e[0] != '\0' && e[0] != '0';
                                 }();
+                                static const bool sA740IndirectVsc =
+                                    nm_pm4_a740_feature_enabled("vsc-indirect") != 0;
                                 static const bool sDisableA750IndirectVsc = []() {
                                     const char *e = getenv("NATIVE_METAL_DISABLE_A750_INDIRECT_VSC");
                                     return e && e[0] != '\0' && e[0] != '0';
@@ -4636,7 +4681,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 const bool indirect_ok_for_gmem =
                                     !has_indirect_draw ||
                                     (!sDisableSingleTileGmemOpt && plan.total_tiles == 1u) ||
-                                    (is_a750_chip && !sDisableA750IndirectVsc && !hw_vsc_disabled(limits.chip_id) &&
+                                    (!sDisableA750IndirectVsc && (is_a750_chip || sA740IndirectVsc) &&
+                                     !hw_vsc_disabled(limits.chip_id) &&
                                      limits.vsc_bo_va != 0ULL &&
                                      limits.vsc_bo_bytes >= vsc_min_bo_bytes);
                                 // v174 A750 Smart GMEM+HW-VSC Policy (mirrors Android Qualcomm Vulkan / Turnip):
@@ -4680,8 +4726,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 // shadows (>64 draws) to SYS+LRZ executes VS once directly into the 3 MiB
                                 // Depth CCU with HW LRZ, while low-draw large shadows (e.g. 4096^2 8-14 draw
                                 // terrain shadow, rbCcu=79% in SYSMEM) stay in on-chip 3 MiB GMEM+VSC!
-                                const bool a750_depth_only_shadow_sysmem =
-                                    is_a750_chip && sShadowSysmem &&
+                                // Both chips have the same GMEM and CCU sizes (Mesa freedreno_devices.py
+                                // a7xx_base, num_ccu = 6), so the rule is shared.
+                                const bool depth_only_shadow_sysmem =
+                                    sShadowSysmem &&
                                     (rp.color_count == 0u) && rp.has_depth_stencil &&
                                     ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
                                     (rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) &&
@@ -4728,7 +4776,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                      (early_draw_count <= 8u));
                                 const bool a750_gmem_clear_ubwc =
                                     is_a750_chip && !sDisableA750VscGmem &&
-                                    !a750_depth_only_shadow_sysmem &&
+                                    !depth_only_shadow_sysmem &&
                                     has_tiled_or_ubwc && any_clear && !any_load &&
                                     indirect_ok_for_gmem && early_draw_count <= 4096u &&
                                     (rp.has_depth_stencil || rp.color_count >= 2u || has_hdr_float_color ||
@@ -4766,10 +4814,25 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 // v327: Keep 1-MRT LINEAR present passes in GMEM+VSC (v326 confirmed SYSMEM
                                 // regressed 3000x2120 uncompressed LINEAR present by +0.65-0.79 ms/f due to
                                 // 25.4 MiB working set overflowing the 3 MiB Color CCU + 8 MiB LLCC).
+                                // Adreno 740 multi-tile passes with HW binning follow the Turnip bandwidth
+                                // model; passes that only become cheaper in GMEM through overdraw use the
+                                // VSC promotion draw threshold.
+                                const bool a740_vsc_gmem =
+                                    !is_a750_chip && !hw_vsc_disabled(limits.chip_id) &&
+                                    limits.vsc_bo_va != 0ULL &&
+                                    limits.vsc_bo_bytes >= vsc_min_bo_bytes &&
+                                    plan.total_tiles >= 3u && indirect_ok_for_gmem &&
+                                    early_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
+                                    !any_color_uses_cp_blit_store &&
+                                    (turnip_bandwidth_prefers_gmem(rp, early_draw_count) ||
+                                     (a740_vsc_promote_enabled() && has_tiled_or_ubwc &&
+                                      !has_stored_linear_color && !any_load &&
+                                      early_draw_count >= a740_vsc_promote_min_draws()));
                                 const bool keep_a750_vsc_transient =
-                                    !a750_depth_only_shadow_sysmem &&
+                                    !depth_only_shadow_sysmem &&
                                     (a750_gmem_clear_ubwc ||
                                      a740_gmem_clear_ubwc ||
+                                     a740_vsc_gmem ||
                                      (!hw_vsc_disabled(limits.chip_id) &&
                                       vsc_gmem_tiled_1x_enabled() &&
                                       limits.vsc_bo_va != 0ULL &&
@@ -4840,7 +4903,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 if (((is_a750_chip &&
                                       (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||
                                      (a740_prefer_sysmem_1x &&
-                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&
+                                      (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d))) &&
                                     !keep_a750_vsc_transient) {
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 } else if (!keep_a750_vsc_transient &&
@@ -4960,9 +5023,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const bool next_is_begin_pass =
                             (end_ci + 1u < hdr.command_count) &&
                             (commands[end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
+                        static const bool sA740Sds = nm_pm4_a740_feature_enabled("sds") != 0;
+                        const bool sds_chip_ok = limits.chip_id == NM_ADRENO750_CHIP_ID || sA740Sds;
                         const bool try_direct_sds =
+                            sds_chip_ok &&
                             !sDisablePerDrawSds && !sDisableDirectSdsPass1 &&
-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
                             limits.enable_gmem_ib2 &&
                             !hw_vsc_disabled(limits.chip_id) &&
                             limits.vsc_bo_va != 0ULL &&
@@ -5909,9 +5974,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
 
                         // Plan Hardware VSC Tile Visibility Binning early so both regular 3D passes
-                        // and Adreno 750 deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
+                        // and deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
                         // can stay in on-chip 3 MiB GMEM with HW VSC + HW LRZ instead of spilling
                         // multi-MRT 4K/1440p G-buffers to SYSMEM LPDDR5X!
+                        static const bool sA740FbVsc = nm_pm4_a740_feature_enabled("vsc-fb") != 0;
+                        static const bool sA740IndirectVsc =
+                            nm_pm4_a740_feature_enabled("vsc-indirect") != 0;
+                        const bool vsc_chip_is_a750 = limits.chip_id == NM_ADRENO750_CHIP_ID;
                         static const bool sDisableA750FbVsc = []() {
                             const char *e = getenv("NATIVE_METAL_DISABLE_A750_FB_VSC");
                             return e && e[0] != '\0' && e[0] != '0';
@@ -5926,19 +5995,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= vsc_min_bo_bytes;
                         // CP_DRAW_INDIRECT_MULTI already emits VIS_CULL(USE_VISIBILITY) matching Turnip,
-                        // so A750 multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
+                        // so multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
                         // use HW VSC binning + tile culling cleanly instead of replaying every draw per tile.
                         const bool vsc_indirect_ok =
                             !pass_has_indirect_draw ||
-                            (limits.chip_id == NM_ADRENO750_CHIP_ID && !sDisableA750IndirectVsc);
+                            (!sDisableA750IndirectVsc && (vsc_chip_is_a750 || sA740IndirectVsc));
                         const bool vsc_tile_draw_fit =
                             vsc_indirect_ok &&
                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
                         const bool vsc_fb_allowed =
-                            !is_fb_fetch_pass ||
-                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
+                            !is_fb_fetch_pass || (!sDisableA750FbVsc && (vsc_chip_is_a750 || sA740FbVsc));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
                             !body_batch.words.empty() && vsc_fb_allowed &&
                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
@@ -6031,18 +6099,17 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     pending_fb_probe_sig = sig;
                                 }
                             }
-                            // Keep A750 multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
+                            // Keep multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
                             // (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU to DRAM across
                             // the full surface, turning 35-79 draw passes into 35-73ms!).
-                            const bool a750_vsc_fb_keep_gmem =
+                            const bool vsc_fb_keep_gmem =
                                 !sDisableA750FbVsc &&
-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
                                 vsc_pipes_ok &&
                                 !has_general_midpass_barrier &&
                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
                             const bool a750_large_loaded_fb_demote =
                                 !a750_linear_heavy_fb_keep_gmem &&
-                                !a750_vsc_fb_keep_gmem &&
+                                !vsc_fb_keep_gmem &&
                                 (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
                                 !rp.has_depth_stencil &&
@@ -6050,7 +6117,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 (gmem_active_tiles >= 2u || fb_rp_pixels >= 500000ULL);
                             if (!pre_vsc_fb_guard_disabled() &&
                                 !a750_linear_heavy_fb_keep_gmem &&
-                                !a750_vsc_fb_keep_gmem &&
+                                !vsc_fb_keep_gmem &&
                                 (fb_persistent_1x_ok ||
                                  a750_large_loaded_fb_demote ||
                                  (gmem_active_tiles > 4u &&
@@ -6351,10 +6418,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
                             (pass_draw_count >= 32u);
                         const bool a740_vsc_promote_ok =
-                            a740_vsc_promote_enabled() &&
                             vsc_eligible_base &&
-                            !post_any_linear_color &&
-                            (pass_draw_count >= a740_vsc_promote_min_draws());
+                            ((a740_vsc_promote_enabled() &&
+                              !post_any_linear_color &&
+                              (pass_draw_count >= a740_vsc_promote_min_draws())) ||
+                             turnip_bandwidth_prefers_gmem(rp, pass_draw_count));
                         const bool a740_linear_mrt_ls_demote =
                             limits.chip_id == NM_ADRENO740_CHIP_ID &&
                             a740_demote_linear_mrt_ls_enabled() &&
@@ -6483,7 +6551,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
                                6ULL * static_cast<uint64_t>(gmem_active_tiles));
 
-                        // Adreno 750 Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes:
+                        // Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes (group ids 0..31, the
+                        // max_draw_states limit of Adreno 740):
                         // Outlines per-draw VFD/constants/bindless/UBO/depth-stencil/FS-prefetch into
                         // SDS groups (1..27) so CP skips executing state loads for VSC-culled draws
                         // across every tile instead of re-executing HLSQ/VFD loads for invisible geometry.
@@ -6542,8 +6611,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                         static_cast<unsigned long long>(sds_total_dw), limits.max_dwords_per_ib);
                                 }
                             }
-                        } else if (!sDisablePerDrawSds &&
-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
+                        } else if (sds_chip_ok && !sDisablePerDrawSds &&
                             use_hw_vsc &&
                             gmem_budget.use_ib2 &&
                             gmem_active_tiles >= 4u &&
@@ -7243,14 +7311,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             }
                             const NmA740GmemClipRect *tile_clip =
                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
-                            // Adreno 750 VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1511, tu_clear_blit.cc:5874):
+                            // VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1590 tu6_emit_cond_for_load_stores, all a7xx):
                             // When a HW-VSC GMEM pass has NO CLEAR attachments and NO MSAA resolve targets,
                             // an empty tile (zero visible draws) needs neither LOAD nor DRAW nor STORE —
                             // leaving DRAM contents bit-identical while skipping 100% of empty-tile bandwidth.
+                            static const bool sA740VscEmptySkip =
+                                nm_pm4_a740_feature_enabled("vsc-empty-skip") != 0;
                             static const bool sDisableVscEmptyTileSkip = []() {
                                 const char *e = getenv("NATIVE_METAL_DISABLE_VSC_EMPTY_TILE_SKIP");
                                 return e && e[0] != '\0' && e[0] != '0';
                             }();
+                            const bool empty_tile_skip_ok =
+                                !sDisableVscEmptyTileSkip && (writer.is_a750() || sA740VscEmptySkip);
                             static const bool sDisableVscPartialSkip = []() {
                                 const char *en = getenv("NATIVE_METAL_ENABLE_VSC_PARTIAL_SKIP");
                                 if (en && en[0] != '\0' && en[0] != '0') return false;
@@ -7314,9 +7386,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 }
                             }
                             const bool can_skip_empty_vsc_tiles =
-                                !sDisableVscEmptyTileSkip &&
+                                empty_tile_skip_ok &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
                                 vsc_plan.used_pipes > 0u &&
                                 !pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -7334,10 +7405,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 }
                             }
                             const bool can_partial_skip_empty_vsc_tiles =
-                                !sDisableVscEmptyTileSkip &&
+                                empty_tile_skip_ok &&
                                 !sDisableVscPartialSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
                                 vsc_plan.used_pipes > 0u &&
                                 pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -11821,6 +11891,19 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
+    return nm_pm4_a740_compile_pso_draw_state_for_chip(
+        NM_ADRENO740_CHIP_ID, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
     if (!pl || !out_words || !out_word_count) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -11830,6 +11913,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
 #endif
         nm::pm4::IbLimits lim{};
         lim.max_segments = 1;
+        lim.chip_id = chip_id;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
         nm::pm4::IbWriter w(lim);
@@ -11940,6 +12024,25 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state) {
 
 void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state) {
     nm::pm4::g_a740_3d_sysmem_1x_override.store(state, std::memory_order_relaxed);
+}
+
+static bool feature_listed(const char *env, const char *feature) {
+    const char *list = std::getenv(env);
+    if (!list) return false;
+    if (std::strcmp(list, "all") == 0) return true;
+    const size_t want = std::strlen(feature);
+    for (const char *p = list; *p != '\0';) {
+        const size_t len = std::strcspn(p, "+");
+        if (len == want && std::strncmp(p, feature, len) == 0) return true;
+        p += len;
+        if (*p == '+') ++p;
+    }
+    return false;
+}
+
+int nm_pm4_a740_feature_enabled(const char *feature) {
+    if (feature_listed("NM_A740_DISABLE", feature)) return 0;
+    return std::strcmp(feature, "short-present") != 0 || feature_listed("NM_A740_ENABLE", feature);
 }
 
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {

@@ -27,7 +27,7 @@
 namespace nm::pso_cache {
 
 constexpr uint32_t kMagic = 0x50534D4Eu; // "NMSP" LE
-constexpr uint32_t kFormatVersion = 1u;
+constexpr uint32_t kFormatVersion = 2u;
 constexpr uint32_t kMaxSdsWords = 512u;
 constexpr size_t kMaxFileBytes = 256u * 1024u;
 constexpr uint16_t kRelocUnused = 0xFFFFu;

@@ -284,7 +284,8 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -634,6 +635,8 @@ struct DeviceInner {
     vsc_last_used: Option<std::time::Instant>,
     /// Active commits that captured `vsc_bo` VA in Phase 1 before Phase 3 fence push.
     vsc_commit_pins: u32,
+    /// Adreno 740 VSC BO size after visibility-stream overflows (0 = configured size).
+    vsc_grown_bytes: u64,
     pending_vsc_bo_frees: Vec<NmResourceToken>,
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
@@ -838,6 +841,24 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
         .map(|v| (v.min(MAX_MB) / 8) * 8)
         .unwrap_or(DEFAULT_MB);
     mb * MIB
+}
+
+/// Whether the GPU recorded a visibility-stream overflow in an Adreno 740 VSC BO
+/// (`emit_gmem_binning_pass_end` in gmem_a740.cpp writes the pitch at state + 0x100 / + 0x104).
+#[allow(dead_code)]
+fn a740_vsc_stream_overflowed(ptr: *const u8, len: usize, vsc_bytes: u32) -> bool {
+    const PIPES: usize = 32;
+    const PRIM_PITCH: usize = 131_072;
+    const DRAW_PITCH: usize = 65_536;
+    let scale = (vsc_bytes as usize / (8 * 1024 * 1024)).clamp(1, 8);
+    let state = PIPES * (PRIM_PITCH + DRAW_PITCH) * scale + 0x1000;
+    if ptr.is_null() || len < state + 0x108 {
+        return false;
+    }
+    unsafe {
+        core::ptr::read_volatile(ptr.add(state + 0x100).cast::<u32>()) != 0
+            || core::ptr::read_volatile(ptr.add(state + 0x104).cast::<u32>()) != 0
+    }
 }
 
 impl Drop for DeviceInner {
@@ -2039,6 +2060,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             vsc_bo: None,
             vsc_last_used: None,
             vsc_commit_pins: 0,
+            vsc_grown_bytes: 0,
             pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
@@ -5400,7 +5422,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    d.chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -11955,26 +11978,42 @@ fn batch_commit_impl(
                         lrz_reset = true;
                     }
                 }
-                static VSC_OVERRIDE: std::sync::OnceLock<i8> = std::sync::OnceLock::new();
-                let vsc_override = *VSC_OVERRIDE.get_or_init(|| {
-                    match std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref() {
-                        Ok(v) if !v.is_empty() && v != "0" => 1,
-                        Ok("0") => 0,
-                        _ => -1,
-                    }
+                static VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
+                    std::env::var("NATIVE_METAL_DISABLE_HW_VSC")
+                        .is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let vsc_disabled = if vsc_override >= 0 {
-                    vsc_override != 0
-                } else {
-                    !is_a750
-                };
-                if !vsc_disabled {
+                // The emitter bins only when it receives a VSC BO.
+                static A740_VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_chip_ok = is_a750
+                    || !*A740_VSC_DISABLED.get_or_init(|| {
+                        std::env::var("NM_A740_DISABLE")
+                            .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "vsc"))
+                    });
+                if !vsc_disabled && vsc_chip_ok {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
                     );
-                    let need_vsc_alloc = match g.vsc_bo {
+                    // Mesa tu6_lazy_init_vsc (tu_cmd_buffer.cc:264-275): after an overflow the next
+                    // command buffer uses streams twice as large.
+                    const A740_VSC_MAX_BYTES: u32 = 64 * 1024 * 1024;
+                    let vsc_grow_to = match g.vsc_bo {
+                        Some((saved_gen, tok, _, sz))
+                            if !is_a750 && saved_gen == as_gen && sz < A740_VSC_MAX_BYTES =>
+                        {
+                            g.backend
+                                .bo_cpu_ptr(tok)
+                                .filter(|(p, len)| a740_vsc_stream_overflowed(*p, *len, sz))
+                                .map(|_| u64::from(sz) * 2)
+                        }
+                        _ => None,
+                    };
+                    if let Some(bytes) = vsc_grow_to {
+                        g.vsc_grown_bytes = bytes;
+                    }
+                    let need_vsc_alloc = vsc_grow_to.is_some() || match g.vsc_bo {
                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
                             if has_rp {
                                 g.vsc_last_used = Some(std::time::Instant::now());
@@ -12004,11 +12043,12 @@ fn batch_commit_impl(
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
                                 std::sync::OnceLock::new();
-                            *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
+                            let cfg = *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
                                 parse_vsc_bo_bytes(
                                     std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref(),
                                 )
-                            })
+                            });
+                            cfg.max(g.vsc_grown_bytes)
                         };
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
