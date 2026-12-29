@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // MTLPixelFormat 540..545 (private RGB8/RGB10_420/422/444_2P): colour attachments over a two-plane surface without a
 // colour matrix. The fragment's R is Cr, G is Y and B is Cb. Measured on an Apple M1 Pro (macOS 27.2):
@@ -33,11 +38,73 @@ constexpr bool packedSurfaceMatches(uint64_t format, uint32_t fourcc) {
         ((fourcc >> 16) == 0x7034u /* 'p4' */ || (fourcc >> 16) == 0x7066u /* 'pf' */);
 }
 
-// Formats that have a pipeline but no texture. Clients create a pipeline for every format they know up front and
-// give up when one fails (VideoStabilizationV2 -[affineGPUMetal _createRenderPipelinesForShaders:]).
-constexpr uint64_t pipelineFormat(uint64_t format) {
-    return format == 588u /* R10Unorm_PACKED */ ? 25u /* R16Float */
-        : format == 589u /* RG10Unorm_PACKED */ ? 65u /* RG16Float */ : format;
+// One plane of such a surface: 588 R10Unorm_PACKED for luma, 589 RG10Unorm_PACKED for chroma. The GPU works on R16Unorm or
+// RG16Unorm, so neighbours in one word are separate texels, and the rows are converted when a command buffer starts and
+// ends its use of the surface. A row is a sequence of 10-bit samples; three of them fill a word.
+constexpr bool isPackedPlane(uint64_t format) { return format == 588u || format == 589u; }
+constexpr uint32_t packedPlaneSamples(uint64_t format) { return format == 589u ? 2u : 1u; } // per pixel
+constexpr uint32_t packedPlaneBlockBytes(uint64_t format) { return 4u * packedPlaneSamples(format); } // three pixels
+constexpr uint64_t packedRowBytes(uint64_t format, uint64_t width) {
+    return (width + 2u) / 3u * packedPlaneBlockBytes(format);
+}
+constexpr bool packedPlaneSurface(uint64_t format, uint32_t fourcc, size_t planes, size_t plane) {
+    return planes == 2 && plane == packedPlaneSamples(format) - 1u &&
+        ((fourcc >> 16) == 0x7034u /* 'p4' */ || (fourcc >> 16) == 0x7066u /* 'pf' */);
+}
+
+// value / 65535 equals sample / 1023 to within half a 16-bit step.
+constexpr uint16_t expand10(uint32_t v) { return static_cast<uint16_t>(v << 6 | v >> 4); }
+constexpr uint32_t reduce10(uint32_t v) { return (v * 1023u + 32767u) / 65535u; }
+
+inline void unpackRow(uint16_t *dst, const uint8_t *src, size_t samples) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const uint32x4_t mask = vdupq_n_u32(0x3ffu);
+    for (; i + 24 <= samples; i += 24, src += 32) {
+        const uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(src)), b = vreinterpretq_u32_u8(vld1q_u8(src + 16));
+        uint16x8x3_t v;
+        v.val[0] = vcombine_u16(vmovn_u32(vandq_u32(a, mask)), vmovn_u32(vandq_u32(b, mask)));
+        v.val[1] = vcombine_u16(vmovn_u32(vandq_u32(vshrq_n_u32(a, 10), mask)), vmovn_u32(vandq_u32(vshrq_n_u32(b, 10), mask)));
+        v.val[2] = vcombine_u16(vmovn_u32(vandq_u32(vshrq_n_u32(a, 20), mask)), vmovn_u32(vandq_u32(vshrq_n_u32(b, 20), mask)));
+        for (auto &c : v.val) c = vorrq_u16(vshlq_n_u16(c, 6), vshrq_n_u16(c, 4));
+        vst3q_u16(dst + i, v);
+    }
+#endif
+    for (; i < samples; src += 4) {
+        uint32_t word;
+        memcpy(&word, src, 4);
+        for (int shift = 0; shift < 30 && i < samples; shift += 10) dst[i++] = expand10((word >> shift) & 0x3ffu);
+    }
+}
+
+// Samples past the end of the row, in its last word, keep their value.
+inline void packRow(uint8_t *dst, const uint16_t *src, size_t samples) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const uint16x4_t scale = vdup_n_u16(1023u);
+    const uint32x4_t half = vdupq_n_u32(32768u);
+    // (t + (t >> 16)) >> 16 with t = v * 1023 + 32768 is the rounded quotient by 65535 for every 16-bit v.
+    const auto reduce = [&](uint16x4_t v) {
+        const uint32x4_t t = vmlal_u16(half, v, scale);
+        return vshrq_n_u32(vsraq_n_u32(t, t, 16), 16);
+    };
+    for (; i + 24 <= samples; i += 24, dst += 32) {
+        const uint16x8x3_t v = vld3q_u16(src + i);
+        const auto words = [&](uint16x4_t a, uint16x4_t b, uint16x4_t c) {
+            return vorrq_u32(vorrq_u32(reduce(a), vshlq_n_u32(reduce(b), 10)), vshlq_n_u32(reduce(c), 20));
+        };
+        vst1q_u8(dst, vreinterpretq_u8_u32(words(vget_low_u16(v.val[0]), vget_low_u16(v.val[1]), vget_low_u16(v.val[2]))));
+        vst1q_u8(dst + 16, vreinterpretq_u8_u32(words(vget_high_u16(v.val[0]), vget_high_u16(v.val[1]), vget_high_u16(v.val[2]))));
+    }
+#endif
+    for (; i < samples; dst += 4) {
+        uint32_t word = 0;
+        if (samples - i < 3) memcpy(&word, dst, 4);
+        for (int shift = 0; shift < 30 && i < samples; shift += 10) {
+            word = (word & ~(0x3ffu << shift)) | reduce10(src[i++]) << shift;
+        }
+        memcpy(dst, &word, 4);
+    }
 }
 
 enum Kernel : uint32_t {

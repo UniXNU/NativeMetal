@@ -1338,6 +1338,8 @@ static inline uint16_t nm_v2_inline_map_mtl_pixel_format(uint64_t mtl_fmt) {
         case 540: case 541: case 542: return 70;  /* two-plane attachments: the precision used on tile */
         case 543: case 544: case 545: return 115;
         case 546: case 547: case 548: return 115;
+        case 576: case 588: return 20;  /* R10Unorm_X6, R10Unorm_PACKED: R16Unorm texels */
+        case 578: case 589: return 60;  /* RG10Unorm_X12, RG10Unorm_PACKED: RG16Unorm texels */
         default: return 0;
     }
 }

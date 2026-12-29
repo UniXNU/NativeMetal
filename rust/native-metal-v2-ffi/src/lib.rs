@@ -14663,6 +14663,10 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         // precision Apple GPUs use on tile; NativeMetalPlanar writes the planes when the pass ends.
         540..=542 => PixelFormat::Rgba8Unorm as u16,
         543..=548 => PixelFormat::Rgba16Float as u16,
+        // R10Unorm_X6 and RG10Unorm_X12 keep the sample in the high bits of a 16-bit unit. The packed planes 588 and 589 hold three samples
+        // in a word; NativeMetalPlanar converts their rows, and the texture itself has 16-bit texels.
+        576 | 588 => PixelFormat::R16Unorm as u16,
+        578 | 589 => PixelFormat::Rg16Unorm as u16,
         130 => PixelFormat::Bc1Rgba as u16,             // MTLPixelFormatBC1_RGBA
         131 => PixelFormat::Bc1RgbaSrgb as u16,         // MTLPixelFormatBC1_RGBA_sRGB
         132 => PixelFormat::Bc2Rgba as u16,             // MTLPixelFormatBC2_RGBA

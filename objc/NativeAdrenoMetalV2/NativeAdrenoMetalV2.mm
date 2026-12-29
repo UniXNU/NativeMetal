@@ -4359,6 +4359,13 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
                                     const uint8_t *srcXr10, size_t srcBpr, size_t physW, size_t physH,
                                     uint16_t xr10Fmt, uint8_t rotMode) {
     if (!dstFp16 || !srcXr10 || logW == 0 || logH == 0) return;
+    if (nm_v2_planar::isPackedPlane(xr10Fmt)) {
+        for (size_t y = 0; y < logH; ++y) {
+            nm_v2_planar::unpackRow((uint16_t *)(dstFp16 + y * dstBpr), srcXr10 + y * srcBpr,
+                                    logW * nm_v2_planar::packedPlaneSamples(xr10Fmt));
+        }
+        return;
+    }
     const size_t dstRowBytes = logW * 8u;
     if (rotMode == 0u) {
         for (size_t y = 0; y < logH; ++y) {
@@ -4403,6 +4410,13 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
                                        const uint8_t *srcFp16, size_t srcBpr, size_t logW, size_t logH,
                                        uint16_t xr10Fmt, uint8_t rotMode) {
     if (!dstXr10 || !srcFp16 || logW == 0 || logH == 0) return;
+    if (nm_v2_planar::isPackedPlane(xr10Fmt)) {
+        for (size_t y = 0; y < logH; ++y) {
+            nm_v2_planar::packRow(dstXr10 + y * dstBpr, (const uint16_t *)(srcFp16 + y * srcBpr),
+                                  logW * nm_v2_planar::packedPlaneSamples(xr10Fmt));
+        }
+        return;
+    }
     if (rotMode == 0u) {
         for (size_t y = 0; y < logH; ++y) {
             nm_v2_xr10_pack_row(dstXr10 + y * dstBpr, (const uint16_t *)(srcFp16 + y * srcBpr), logW, xr10Fmt);
@@ -4454,7 +4468,8 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
     uint32_t _shadowHeight;       // Logical shadow height (rows)
     uint32_t _rotBpp;             // Bytes per pixel for rotated/XR10 IOSurface sync
     uint8_t _rotMode;             // 0=none, 1=90deg, 2=180deg, 3=270deg
-    uint16_t _xr10MtlFormat;      // 0=none, 552..555=XR10 logical format (shadow BO stores RGBA16Float)
+    uint16_t _xr10MtlFormat;      // 0=none, 552..555=XR10 logical format (shadow BO stores RGBA16Float),
+                                  // 588/589=packed 10-bit plane (shadow BO stores R16Unorm/RG16Unorm)
     uint32_t _shadowBpr;          // (origBpr or shadowWidth*bpp + 63) & ~63
     uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
     uint64_t _shadowAllocBytes;   // page-rounded BO allocation size
@@ -9954,16 +9969,20 @@ nmv2_ios_root_unlocked:
     uint64_t shadowBpr64 = 0ULL;
     size_t effShadowH = planeHeight;
     if (xr10MtlFormat != 0u) {
-        const uint32_t xrBpp = nm_v2_xr10_bytes_per_pixel(xr10MtlFormat);
+        const BOOL packedPlane = nm_v2_planar::isPackedPlane(xr10MtlFormat);
+        const uint64_t physRowBytes = packedPlane
+            ? nm_v2_planar::packedRowBytes(xr10MtlFormat, physWidth)
+            : (uint64_t)physWidth * (uint64_t)nm_v2_xr10_bytes_per_pixel(xr10MtlFormat);
+        const uint64_t shadowBpp = packedPlane ? 2ULL * nm_v2_planar::packedPlaneSamples(xr10MtlFormat) : 8ULL;
         if (physWidth == 0u || shadowWidth == 0u || shadowHeight == 0u ||
-            (uint64_t)physWidth * (uint64_t)xrBpp > (uint64_t)origBpr ||
+            physRowBytes > (uint64_t)origBpr ||
             (uint64_t)shadowWidth > (UINT32_MAX - 63u) / 8ULL) {
             if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
             _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
             return nil;
         }
-        // Shadow GPU BO always stores linear 64B-pitched RGBA16Float (8 B/px).
-        shadowBpr64 = ((uint64_t)shadowWidth * 8ULL + 63ULL) & ~63ULL;
+        // Shadow GPU BO stores linear 64B-pitched RGBA16Float (8 B/px), or 16 bits per sample of a packed plane.
+        shadowBpr64 = ((uint64_t)shadowWidth * shadowBpp + 63ULL) & ~63ULL;
         effShadowH = (size_t)shadowHeight;
     } else if (rotMode != 0u) {
         if (rotBpp == 0u || physWidth == 0u || shadowWidth == 0u || shadowHeight == 0u ||
@@ -10973,7 +10992,9 @@ nmv2_ios_root_unlocked:
             }
             BOOL needsUpload = NO;
             [_shadowCond lock];
-            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
+            // Kernel services write camera surfaces without advancing the seed, so a packed plane is read every time.
+            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias ||
+                nm_v2_planar::isPackedPlane(r->_xr10MtlFormat);
             [_shadowCond unlock];
             BOOL copyOk = YES;
             if (needsUpload) {
@@ -13729,6 +13750,12 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
                                                       uint32_t *outBh,
                                                       uint32_t *outBpp) {
     uint32_t bw = 1u, bh = 1u, bpp = 0u;
+    if (nm_v2_planar::isPackedPlane((uint64_t)mtlFmt)) {
+        if (outBw) *outBw = 3u;
+        if (outBh) *outBh = 1u;
+        if (outBpp) *outBpp = nm_v2_planar::packedPlaneBlockBytes((uint64_t)mtlFmt);
+        return YES;
+    }
     switch (mtlFmt) {
         // BC1..BC7 (4x4 blocks)
         case MTLPixelFormatBC1_RGBA:
@@ -16863,7 +16890,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     // True zero-copy aliased texture view over `self` when 64B-aligned, or transparent 64B-pitched
     // shadow backing when `bytesPerRow` or `gpu_va + offset` fails Adreno 740 64B alignment.
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
-    if (!dev || !desc || desc.width == 0 || desc.height == 0) {
+    if (!dev || !desc || desc.width == 0 || desc.height == 0 ||
+        nm_v2_planar::isPackedPlane((uint64_t)desc.pixelFormat)) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (invalid_args dev=%d desc=%d w=%lu h=%lu)",
                         dev != nullptr, desc != nil,
                         (unsigned long)(desc ? desc.width : 0), (unsigned long)(desc ? desc.height : 0));
@@ -18419,6 +18447,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
 }
 
+// A packed 10-bit texture without a surface, as the 16-bit texture it is stored in.
+- (id<MTLTexture>)_packedPlaneStorageView {
+    return [self newTextureViewWithPixelFormat:_nmPixelFormat == NM_FMT_RG16_UNORM ? MTLPixelFormatRG16Unorm
+                                                                                   : MTLPixelFormatR16Unorm];
+}
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level
                 slice:(NSUInteger)slice
@@ -18426,6 +18459,21 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
+        return;
+    }
+    if (!_iosurfaceShadowRoot && _desc && nm_v2_planar::isPackedPlane((uint64_t)_desc.pixelFormat)) {
+        const uint64_t format = (uint64_t)_desc.pixelFormat;
+        const size_t samples = region.size.width * nm_v2_planar::packedPlaneSamples(format);
+        const size_t rowBytes = (size_t)nm_v2_planar::packedRowBytes(format, region.size.width);
+        const size_t srcBpr = bytesPerRow ? bytesPerRow : rowBytes;
+        id<MTLTexture> storage = [self _packedPlaneStorageView];
+        if (!storage || !pixelBytes || srcBpr < rowBytes || region.size.depth != 1) return;
+        std::vector<uint16_t> texels(samples * region.size.height);
+        for (size_t y = 0; y < region.size.height; ++y) {
+            nm_v2_planar::unpackRow(texels.data() + y * samples, (const uint8_t *)pixelBytes + y * srcBpr, samples);
+        }
+        [storage replaceRegion:region mipmapLevel:level slice:slice withBytes:texels.data()
+                   bytesPerRow:samples * 2u bytesPerImage:0];
         return;
     }
     // Snapshot layout/backing under gNmV2WsUbwcPromoteLock -> _purgeLock and pin activeCbRefs +
@@ -18602,12 +18650,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    const uint32_t bw = nm_v2_block_width(fmt);
+    const BOOL packedPlane = _iosurfaceShadowRoot && nm_v2_planar::isPackedPlane(_iosurfaceShadowRoot->_xr10MtlFormat);
+    const uint32_t bw = packedPlane ? 3u : nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const uint32_t physBpp = nm_v2_block_size_bytes(fmt);
     if (physBpp == 0) return;
     const BOOL isXr10Tex = _xr10FP16 && _desc && nm_v2_is_xr10_mtl_format(_desc.pixelFormat);
-    const uint32_t bpp = isXr10Tex ? nm_v2_xr10_bytes_per_pixel((uint16_t)_desc.pixelFormat) : physBpp;
+    const uint32_t bpp = packedPlane ? nm_v2_planar::packedPlaneBlockBytes(_iosurfaceShadowRoot->_xr10MtlFormat)
+        : isXr10Tex ? nm_v2_xr10_bytes_per_pixel((uint16_t)_desc.pixelFormat) : physBpp;
     if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
         return;
     }
@@ -18796,6 +18846,21 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_desc && _desc.sampleCount > 1) {
         return;
     }
+    if (!_iosurfaceShadowRoot && _desc && nm_v2_planar::isPackedPlane((uint64_t)_desc.pixelFormat)) {
+        const uint64_t format = (uint64_t)_desc.pixelFormat;
+        const size_t samples = region.size.width * nm_v2_planar::packedPlaneSamples(format);
+        const size_t rowBytes = (size_t)nm_v2_planar::packedRowBytes(format, region.size.width);
+        const size_t dstBpr = bytesPerRow ? bytesPerRow : rowBytes;
+        id<MTLTexture> storage = [self _packedPlaneStorageView];
+        if (!storage || !pixelBytes || dstBpr < rowBytes || region.size.depth != 1) return;
+        std::vector<uint16_t> texels(samples * region.size.height);
+        [storage getBytes:texels.data() bytesPerRow:samples * 2u bytesPerImage:0 fromRegion:region
+              mipmapLevel:level slice:slice];
+        for (size_t y = 0; y < region.size.height; ++y) {
+            nm_v2_planar::packRow((uint8_t *)pixelBytes + y * dstBpr, texels.data() + y * samples, samples);
+        }
+        return;
+    }
     // Snapshot layout/backing under gNmV2WsUbwcPromoteLock -> _purgeLock and pin activeCbRefs
     // across linear IOSurface CPU reads so promotion never swaps/destroys backing mid-read.
     NMV2LinearCpuAccessGuard cpuGuard(self, NO);
@@ -18924,12 +18989,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    const uint32_t bw = nm_v2_block_width(fmt);
+    const BOOL packedPlane = _iosurfaceShadowRoot && nm_v2_planar::isPackedPlane(_iosurfaceShadowRoot->_xr10MtlFormat);
+    const uint32_t bw = packedPlane ? 3u : nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const uint32_t physBpp = nm_v2_block_size_bytes(fmt);
     if (physBpp == 0) return;
     const BOOL isXr10Tex = _xr10FP16 && _desc && nm_v2_is_xr10_mtl_format(_desc.pixelFormat);
-    const uint32_t bpp = isXr10Tex ? nm_v2_xr10_bytes_per_pixel((uint16_t)_desc.pixelFormat) : physBpp;
+    const uint32_t bpp = packedPlane ? nm_v2_planar::packedPlaneBlockBytes(_iosurfaceShadowRoot->_xr10MtlFormat)
+        : isXr10Tex ? nm_v2_xr10_bytes_per_pixel((uint16_t)_desc.pixelFormat) : physBpp;
     if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
         return;
     }
@@ -36064,10 +36131,21 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    const uint32_t bw = nm_v2_block_width(fmt);
+    // Rows of a packed 10-bit plane are blocks of three pixels in a buffer and in the surface.
+    const uint64_t planeFormat = d->_iosurfaceShadowRoot ? d->_iosurfaceShadowRoot->_xr10MtlFormat
+                                                       : (uint64_t)d->_desc.pixelFormat;
+    const BOOL packedPlane = nm_v2_planar::isPackedPlane(planeFormat);
+    if (packedPlane && !d->_iosurfaceShadowRoot) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"buffer copy of a packed 10-bit texture without an IOSurface");
+        }
+        return;
+    }
+    const uint32_t bw = packedPlane ? 3u : nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const BOOL isShadowXr10Dst = (d->_iosurfaceShadowRoot && d->_iosurfaceShadowRoot->_xr10MtlFormat != 0u);
-    const uint32_t bpp = isShadowXr10Dst
+    const uint32_t bpp = packedPlane ? nm_v2_planar::packedPlaneBlockBytes(planeFormat)
+        : isShadowXr10Dst
         ? nm_v2_xr10_bytes_per_pixel(d->_iosurfaceShadowRoot->_xr10MtlFormat)
         : nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
@@ -36437,7 +36515,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 void *db = IOSurfaceGetBaseAddress(dSurf);
                 const size_t da = IOSurfaceGetAllocSize(dSurf);
                 const size_t lastDstY = (size_t)(destinationOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+                const uint64_t xOff = (uint64_t)(destinationOrigin.x / bw) * (uint64_t)bpp;
                 const size_t lastRowLim = (lastDstY + 1u < dSr->_planeHeight) ? dSr->_origBpr : dSr->_lastRowCopyBytes;
                 if (db && dSr->_physRange.relOffset <= (uint64_t)da &&
                     dSr->_physRange.byteExtent <= (uint64_t)da - dSr->_physRange.relOffset &&
@@ -36866,10 +36944,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    const uint32_t bw = nm_v2_block_width(fmt);
+    // Rows of a packed 10-bit plane are blocks of three pixels in a buffer and in the surface.
+    const uint64_t planeFormat = s->_iosurfaceShadowRoot ? s->_iosurfaceShadowRoot->_xr10MtlFormat
+                                                       : (uint64_t)s->_desc.pixelFormat;
+    const BOOL packedPlane = nm_v2_planar::isPackedPlane(planeFormat);
+    if (packedPlane && !s->_iosurfaceShadowRoot) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"buffer copy of a packed 10-bit texture without an IOSurface");
+        }
+        return;
+    }
+    const uint32_t bw = packedPlane ? 3u : nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const BOOL isShadowXr10Src = (s->_iosurfaceShadowRoot && s->_iosurfaceShadowRoot->_xr10MtlFormat != 0u);
-    const uint32_t bpp = isShadowXr10Src
+    const uint32_t bpp = packedPlane ? nm_v2_planar::packedPlaneBlockBytes(planeFormat)
+        : isShadowXr10Src
         ? nm_v2_xr10_bytes_per_pixel(s->_iosurfaceShadowRoot->_xr10MtlFormat)
         : nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
@@ -37285,7 +37374,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 void *sb = IOSurfaceGetBaseAddress(sSurf);
                 const size_t sa = IOSurfaceGetAllocSize(sSurf);
                 const size_t lastSrcY = (size_t)(sourceOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+                const uint64_t xOff = (uint64_t)(sourceOrigin.x / bw) * (uint64_t)bpp;
                 const size_t lastRowLim = (lastSrcY + 1u < sSr->_planeHeight) ? sSr->_origBpr : sSr->_lastRowCopyBytes;
                 if (sb && sSr->_physRange.relOffset <= (uint64_t)sa &&
                     sSr->_physRange.byteExtent <= (uint64_t)sa - sSr->_physRange.relOffset &&
@@ -46958,7 +47047,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_xr10::scanout(NM_V2_XR10_PANEL_LAYOUT, surfFourCC, planeCount, plane,
                             desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
     const BOOL xr10Shadow = (!bindBiPlanarYCbCr && !xr10Panel && nm_v2_is_xr10_mtl_format(desc.pixelFormat));
-    const uint16_t xr10MtlFmt = xr10Shadow ? (uint16_t)rawMtlFmt : 0u;
+    const BOOL packedPlane = nm_v2_planar::isPackedPlane(rawMtlFmt);
+    if (packedPlane && (!nm_v2_planar::packedPlaneSurface(rawMtlFmt, surfFourCC, planeCount, plane) ||
+                        nm_v2_desc_rotation(desc) != 0u)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "packed_plane_unsupported", desc, 0, (int32_t)surfFourCC);
+        return nil;
+    }
+    // The shadow of a packed plane covers the whole plane, so textures of different sizes over it share one.
+    const BOOL codecShadow = xr10Shadow || packedPlane;
+    const uint16_t xr10MtlFmt = codecShadow ? (uint16_t)rawMtlFmt : 0u;
     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
         nm_v2_map_mtl_pixel_format((xr10Panel || xr10Shadow) ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
     const uint32_t surfId = IOSurfaceGetID(iosurface);
@@ -47012,7 +47109,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
         : (xr10Shadow ? nm_v2_xr10_bytes_per_pixel(xr10MtlFmt) : nm_v2_bytes_per_pixel(fmt));
     const BOOL rotBppSupported = (p0Bpp == 1u || p0Bpp == 2u || p0Bpp == 4u || p0Bpp == 8u || p0Bpp == 16u);
-    const uint8_t p0RotMode = (!bindBiPlanarYCbCr && rotBppSupported)
+    const uint8_t p0RotMode = (!bindBiPlanarYCbCr && !packedPlane && rotBppSupported)
         ? nm_v2_resolve_iosurface_rot_mode(rawDescRot, (size_t)desc.width, (size_t)desc.height,
                                            planeWidth, planeHeight)
         : 0u;
@@ -47033,12 +47130,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const BOOL p0GpuRotEligible =
         (p0RotMode != 0u) &&
         !bindBiPlanarYCbCr &&
-        !xr10Shadow &&
+        !codecShadow &&
         !sDisableGpuRotPresent &&
         p0PhysAligned &&
         (p0Bpp == 4u || p0Bpp == 8u) &&
         ((desc.usage & MTLTextureUsageRenderTarget) != 0);
-    BOOL p0NeedsShadow = xr10Shadow || (p0RotMode != 0u) || !p0PhysAligned;
+    BOOL p0NeedsShadow = codecShadow || (p0RotMode != 0u) || !p0PhysAligned;
     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
@@ -47061,8 +47158,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     {
         const NSUInteger valW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
         const NSUInteger valH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
-        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, valW, valH,
-                                                 p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
+        const NSUInteger packedW = packedPlane ? (NSUInteger)nm_v2_planar::packedRowBytes(rawMtlFmt, planeWidth) : 0u;
+        if ((packedPlane && desc.width > planeWidth) ||
+            !nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, packedPlane ? packedW : valW,
+                                                 packedPlane ? (NSUInteger)planeHeight : valH,
+                                                 packedPlane ? 1u : p0Bpp, p0NeedsShadow, &p0LastRowBytes) ||
+            (packedPlane && desc.height > planeHeight)) {
             if (p0NeedsShadow || p1NeedsShadow) {
                 st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
                 st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
@@ -48150,9 +48251,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                            planeHeight:planeHeight
                                       lastRowCopyBytes:p0LastRowBytes
                                                rotMode:p0RotMode
-                                                rotBpp:((p0RotMode || xr10Shadow) ? p0Bpp : 0u)
-                                             physWidth:((p0RotMode || xr10Shadow) ? planeWidth : 0u)
-                                           shadowWidth:((p0RotMode || xr10Shadow) ? (uint32_t)desc.width : 0u)
+                                                rotBpp:((p0RotMode || codecShadow) ? p0Bpp : 0u)
+                                             physWidth:((p0RotMode || codecShadow) ? planeWidth : 0u)
+                                           shadowWidth:(packedPlane ? (uint32_t)planeWidth
+                                                        : (p0RotMode || xr10Shadow) ? (uint32_t)desc.width : 0u)
                                           shadowHeight:((p0RotMode || xr10Shadow) ? (uint32_t)desc.height : (uint32_t)planeHeight)
                                          xr10MtlFormat:xr10MtlFmt
                                                  outRc:&srRc];
@@ -48347,6 +48449,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                      slice:(NSUInteger)slice {
     if (slice == 0) {
         return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane];
+    }
+    if (desc && nm_v2_planar::isPackedPlane((uint64_t)desc.pixelFormat)) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:slice:", "packed_plane_slice_unsupported", desc, 0, 0);
+        return nil;
     }
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
@@ -51972,7 +52078,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // Match the physical RGBA16Float storage used for all emulated XR10
         // render targets (552..555) when configuring GMEM and blending.
         const MTLPixelFormat physical = nm_v2_is_xr10_mtl_format(ca.pixelFormat)
-            ? MTLPixelFormatRGBA16Float : (MTLPixelFormat)nm_v2_planar::pipelineFormat((uint64_t)ca.pixelFormat);
+            ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (mapped == NM_FMT_NONE) {
             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
