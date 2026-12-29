@@ -1049,6 +1049,17 @@ static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
     }
 }
 
+// MTLSamplerMinMagFilter and AIR sampler states: 0 nearest, 1 linear, 2 bicubic (Catmull-Rom).
+static inline uint32_t nm_v2_map_filter(uint32_t filter) {
+    return filter == 2u ? NM_A740_FILTER_CUBIC : filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+}
+
+// The bit only affects two-plane formats, which a sampler cannot know about; Mesa sets it the same way
+// (gallium/drivers/freedreno/a6xx/fd6_texture.cc:270-275).
+static inline uint32_t nm_v2_chroma_linear(const NmA740SamplerDescParams &sp) {
+    return sp.min_filter != NM_A740_FILTER_NEAREST && sp.mag_filter != NM_A740_FILTER_NEAREST;
+}
+
 static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
     if (nm_v2_is_uint_format(fmt)) {
         if (v <= 0.0) return 0u;
@@ -21768,8 +21779,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
             noteReflectedSlot(is.desc_slot);
             NmA740SamplerDescParams sp{};
-            sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-            sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+            sp.min_filter = nm_v2_map_filter(is.min_filter);
+            sp.mag_filter = nm_v2_map_filter(is.mag_filter);
+            sp.chroma_linear = nm_v2_chroma_linear(sp);
             sp.mip_filter = is.mip_filter;
             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
@@ -49375,14 +49387,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_min_clamp = 0.0f;
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
-        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
-            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
-        }
-        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.min_filter = nm_v2_map_filter((uint32_t)descriptor.minFilter);
+        sp.mag_filter = nm_v2_map_filter((uint32_t)descriptor.magFilter);
+        sp.chroma_linear = nm_v2_chroma_linear(sp);
         switch (descriptor.mipFilter) {
             case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
             case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;

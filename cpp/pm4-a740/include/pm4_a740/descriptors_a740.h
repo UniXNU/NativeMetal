@@ -59,6 +59,7 @@ enum NmA740TexType {
 enum NmA740TexFilter {
     NM_A740_FILTER_NEAREST = 0,
     NM_A740_FILTER_LINEAR  = 1,
+    NM_A740_FILTER_CUBIC   = 2, /* Catmull-Rom with the TPL1_BICUBIC_WEIGHTS_TABLE of the 3D init */
 };
 
 enum NmA740MipFilter {
