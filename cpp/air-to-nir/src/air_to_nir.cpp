@@ -3135,6 +3135,29 @@ private:
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
 
+    // The width of the texture a slot holds, compared with 0. `name` is the intrinsic, for textures whose type the pointer does not carry.
+    nir_def *tex_slot_is_empty(const std::string &name, const PointerRef &p) {
+        uint32_t tex_dim = p.tex_dim;
+        bool is_array = p.tex_array;
+        if (p.kind == PtrKind::GlobalAddr || p.is_promoted_tp_argbuf) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
+        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_dim);
+        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
+        tex->op = nir_texop_txs;
+        tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
+        tex->is_array = is_array;
+        tex->dest_type = nir_type_uint32;
+        unsigned si = 0;
+        if (opts_.bindless) {
+            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
+        } else {
+            tex->texture_index = p.metal_index;
+        }
+        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+        nir_builder_instr_insert(&b_, &tex->instr);
+        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
+    }
+
     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
     // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
     // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
@@ -8124,12 +8147,20 @@ private:
         if (starts_with(name, "air.is_null_texture_")) {
             // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
             // PHIs (T0, T1, null) properly report true when null!
+            // A texture argument the encoder left unbound is null too, which only its descriptor tells: an empty
+            // slot has width 0 (Turnip's null image descriptor is all zeroes, tu_descriptor_set.cc write_image_descriptor).
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
-                if (tp.null_tex_cond) return tp.null_tex_cond;
+                nir_def *known = tp.null_tex_cond;
+                nir_def *slot = nullptr;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
-                    return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                    slot = nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                } else if (!tp.is_null_tex && (tp.kind == PtrKind::Texture || tp.kind == PtrKind::GlobalAddr)) {
+                    slot = tex_slot_is_empty(name, tp);
+                } else if (!known) {
+                    known = nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                if (!known || !slot) return known ? known : slot;
+                return nir_ior(&b_, known, slot);
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
