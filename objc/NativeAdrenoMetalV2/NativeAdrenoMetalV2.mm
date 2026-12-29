@@ -156,6 +156,8 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #define NM_V2_INLINE_FORMAT_HELPERS 1
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NativeMetalPlanar.h"
+#include "planar/NativeMetalPlanarAir.h"
 #include "NativeMetalPsoCache.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
@@ -1053,6 +1055,17 @@ static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
         default:
             return NO;
     }
+}
+
+// MTLSamplerMinMagFilter and AIR sampler states: 0 nearest, 1 linear, 2 bicubic (Catmull-Rom).
+static inline uint32_t nm_v2_map_filter(uint32_t filter) {
+    return filter == 2u ? NM_A740_FILTER_CUBIC : filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+}
+
+// The bit only affects two-plane formats, which a sampler cannot know about; Mesa sets it the same way
+// (gallium/drivers/freedreno/a6xx/fd6_texture.cc:270-275).
+static inline uint32_t nm_v2_chroma_linear(const NmA740SamplerDescParams &sp) {
+    return sp.min_filter != NM_A740_FILTER_NEAREST && sp.mag_filter != NM_A740_FILTER_NEAREST;
 }
 
 static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
@@ -4739,6 +4752,8 @@ struct NMV2YCbCrCscPipeline {
     std::mutex _ycbcrCscPipeMu;           // guards _ycbcrCscPipelines[12] (never held across nm_air_compile_ycbcr_csc_cs)
     std::mutex _ycbcrCscDispatchMu;       // serializes per-texture lazy GPU YCbCr CSC seed check + batch commit
     NMV2YCbCrCscPipeline _ycbcrCscPipelines[12];
+    std::mutex _planarPipeMu; // guards _planarPipes
+    id<MTLComputePipelineState> _planarPipes[3];
 #endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -11475,6 +11490,7 @@ nmv2_ios_root_unlocked:
         p.shaderSlab = nil;
         p.immWords = nil;
     }
+    for (auto &pipe : _planarPipes) pipe = nil;
     _airCompiler.reset();
 #endif
     _ubwcPromoQueue = nil;
@@ -12399,6 +12415,9 @@ static void nm_v2_register_spi_protocols(void);
     NMV2PhysRange _physRange;        // #510: physical IOSurface/noCopy range of plane 0
     NMV2PhysRange _plane1PhysRange;  // #510: physical IOSurface range of plane 1 (bi-planar YCbCr)
     NmV2ResourceInfo _plane1Res; // Non-zero for bi-planar YCbCr (420v/420f/P010) plane 1 view
+    // RGB8/RGB10_420_2P: integer views of the two planes that a render pass writes when it ends. Sampling uses
+    // _res and _plane1Res through the hardware two-plane format.
+    NMV2Texture *_planarPlanes[2];
     MTLTextureDescriptor *_desc;
     NMV2Buffer *_parentBuffer; // Non-nil when aliasing a parent NMV2Buffer (#179.4)
     NMV2Texture *_parentTexture; // Non-nil for texture views (Layer 6B)
@@ -13261,9 +13280,9 @@ struct NMV2FastSpecEntry {
     NSArray<NMV2Function *> *_linkedFunctions;
     NmV2ResourceInfo _shaderRes;
     NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
-    NMV2TransientBO *_pvtmemBO;
     uint32_t _pvtmemSizePerItem;
     uint32_t _pvtmemTotalSize;
+    uint64_t _pvtmemBoBytes;           // device scratch BO size, allocated by -_flushComputePipeline
     BOOL _pvtmemPerWave;
     BOOL _hasAirCompiled;
     uint32_t _constlenVec4s;
@@ -14707,6 +14726,16 @@ struct NMV2DrawTail {
     uint32_t draw_prim_restart_index;
 };
 
+// A two-plane attachment: the pass renders to `rgb`, then the planes of `target` are written.
+struct NMV2PlanarStore {
+    __unsafe_unretained NMV2Texture *target; // retained in _cmdBuf->_retainedObjects
+    __unsafe_unretained NMV2Texture *rgb;    // retained in _cmdBuf->_retainedObjects
+    __unsafe_unretained NMV2Texture *before; // chroma plane at the start of a pass that loads, else nil
+    uint8_t slot;
+    BOOL isResolve;
+    BOOL active;
+};
+
 struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
     __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
@@ -14732,6 +14761,8 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Texture *_stencilAttachment;
     NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
     uint32_t _singleSampleResolveCount;
+    NMV2PlanarStore _planarStores[16];
+    uint32_t _planarStoreCount;
     NMV2RenderSlotTable *_slots;
     BOOL _ownsSlots;
     uint32_t _viewportCount;
@@ -19072,6 +19103,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
         return nil;
+    }
+    if (_planarPlanes[0]) {
+        // Metal accepts only the same format here, and the surface has one level and one slice.
+        if (pixelFormat != _desc.pixelFormat || levelRange.location != 0 || sliceRange.location != 0) {
+            nm_v2_oslog_err("newTextureView:%lu -> nil (two-plane parent %lu)", (unsigned long)pixelFormat,
+                            (unsigned long)_desc.pixelFormat);
+            return nil;
+        }
+        MTLTextureDescriptor *viewDesc = [_desc copy];
+        viewDesc.swizzle = swizzle;
+        return [_device newTextureWithDescriptor:viewDesc iosurface:_iosurface plane:_iosurfacePlane];
     }
     NmV2ResourceInfo parentRes{};
     NMV2PhysRange parentPhys{};
@@ -23534,8 +23576,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
             noteReflectedSlot(is.desc_slot);
             NmA740SamplerDescParams sp{};
-            sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-            sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+            sp.min_filter = nm_v2_map_filter(is.min_filter);
+            sp.mag_filter = nm_v2_map_filter(is.mag_filter);
+            sp.chroma_linear = nm_v2_chroma_linear(sp);
             sp.mip_filter = is.mip_filter;
             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
@@ -27867,6 +27910,118 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         IOSurfaceIncrementUseCount(surface);
     }
     return lease;
+}
+
+// Integer views of both planes of an RGB8/RGB10_420_2P IOSurface texture, through the ordinary per-plane import so
+// that hazards, shadow copies and IOSurface seeds are tracked as for any plane texture.
+static BOOL nm_v2_attach_planar_planes(id<MTLDevice> device, NMV2Texture *tex) {
+    const BOOL tenBit = tex->_desc.pixelFormat != (MTLPixelFormat)540;
+    const NSUInteger w = tex->_desc.width, h = tex->_desc.height;
+    if ((w & 1u) != 0u || (h & 1u) != 0u) {
+        nm_v2_oslog_err("two-plane texture -> nil (odd size %lux%lu)", (unsigned long)w, (unsigned long)h);
+        return NO;
+    }
+    for (NSUInteger plane = 0; plane < 2u; ++plane) {
+        const MTLPixelFormat format = plane
+            ? (tenBit ? MTLPixelFormatRG16Uint : MTLPixelFormatRG8Uint)
+            : (tenBit ? MTLPixelFormatR16Uint : MTLPixelFormatR8Uint);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                       width:w >> plane
+                                                                                      height:h >> plane
+                                                                                   mipmapped:NO];
+        desc.usage = nm_v2_is_strict_ro_texture_usage(tex->_desc.usage)
+            ? MTLTextureUsageShaderRead : (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        desc.storageMode = tex->_desc.storageMode;
+        id<MTLTexture> view = [device newTextureWithDescriptor:desc iosurface:tex->_iosurface plane:plane];
+        if (![view isKindOfClass:[NMV2Texture class]]) return NO;
+        tex->_planarPlanes[plane] = (NMV2Texture *)view;
+    }
+    return YES;
+}
+
+static id<MTLComputePipelineState> nm_v2_planar_pipeline(id<MTLDevice> device, nm_v2_planar::Kernel kernel) {
+#if NM_V2_HAS_AIR_COMPILER
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return nil;
+    std::lock_guard<std::mutex> guard(st->_planarPipeMu);
+    if (!st->_planarPipes[kernel]) {
+        NSData *air = [[NSData alloc] initWithBase64EncodedString:@(kNmPlanarAirBase64) options:0];
+        dispatch_data_t data = dispatch_data_create(air.bytes, air.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+        id<MTLFunction> function = [library newFunctionWithName:@(nm_v2_planar::kernelName(kernel))];
+        st->_planarPipes[kernel] = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+        if (!st->_planarPipes[kernel]) {
+            nm_v2_oslog_err("two-plane attachment kernel %s unavailable: %s", nm_v2_planar::kernelName(kernel),
+                            error.localizedDescription.UTF8String ?: "no function");
+        }
+    }
+    return st->_planarPipes[kernel];
+#else
+    (void)device; (void)kernel;
+    return nil;
+#endif
+}
+
+static BOOL nm_v2_encode_planar_transfer(NMV2CommandBuffer *cb, nm_v2_planar::Kernel kernel,
+                                         const NMV2PlanarStore &ps, uint32_t width, uint32_t height) {
+    const uint32_t w = std::min(width, (uint32_t)ps.target->_desc.width);
+    const uint32_t h = std::min(height, (uint32_t)ps.target->_desc.height);
+    id<MTLComputePipelineState> pipeline = nm_v2_planar_pipeline(ps.target->_device, kernel);
+    id<MTLComputeCommandEncoder> encoder = (pipeline && w && h) ? [cb computeCommandEncoder] : nil;
+    if (!encoder) return NO;
+    const nm_v2_planar::Transfer transfer = nm_v2_planar::transfer((uint64_t)ps.target->_desc.pixelFormat, w, h);
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:(id<MTLTexture>)ps.rgb atIndex:0];
+    [encoder setTexture:(id<MTLTexture>)ps.target->_planarPlanes[0] atIndex:1];
+    [encoder setTexture:(id<MTLTexture>)ps.target->_planarPlanes[1] atIndex:2];
+    if (ps.before) [encoder setTexture:(id<MTLTexture>)ps.before atIndex:3];
+    [encoder setBytes:&transfer length:sizeof(transfer) atIndex:0];
+    const uint32_t gridW = kernel == nm_v2_planar::Load ? w : transfer.chromaMax[0] + 1u;
+    const uint32_t gridH = kernel == nm_v2_planar::Load ? h : transfer.chromaMax[1] + 1u;
+    [encoder dispatchThreadgroups:MTLSizeMake((gridW + 7u) / 8u, (gridH + 7u) / 8u, 1)
+            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+    return YES;
+}
+
+// Gives a two-plane attachment the texture its pass renders to, filled from the planes when the pass loads.
+static BOOL nm_v2_begin_planar_attachment(NMV2CommandBuffer *cb, NMV2Texture *target, BOOL load, NMV2PlanarStore *out) {
+    const uint64_t format = (uint64_t)target->_desc.pixelFormat;
+    const NSUInteger w = target->_desc.width, h = target->_desc.height;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:format == 540u ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float
+                                     width:w
+                                    height:h
+                                 mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (load ? MTLTextureUsageShaderWrite : 0u);
+    NMV2Texture *rgb = (NMV2Texture *)[target->_device newTextureWithDescriptor:desc];
+    NMV2Texture *before = nil;
+    if (rgb && load) {
+        desc.pixelFormat = target->_planarPlanes[1]->_desc.pixelFormat;
+        desc.width = w / 2u;
+        desc.height = h / 2u;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        before = (NMV2Texture *)[target->_device newTextureWithDescriptor:desc];
+    }
+    if (!rgb || (load && !before) || target->_planarPlanes[1]->_gpuReadOnly) {
+        NMV2_LOCK(cb) {
+            cb->_error = nm_make_error(NM_V2_ERR_BACKEND, @"two-plane colour attachment is not writable or out of memory");
+        }
+        return NO;
+    }
+    nm_v2_cb_retain_fast(cb, target);
+    nm_v2_cb_retain_fast(cb, rgb);
+    if (before) nm_v2_cb_retain_fast(cb, before);
+    *out = NMV2PlanarStore{target, rgb, before, 0u, NO, NO};
+    if (load && !nm_v2_encode_planar_transfer(cb, nm_v2_planar::Load, *out, (uint32_t)w, (uint32_t)h)) {
+        NMV2_LOCK(cb) {
+            cb->_error = nm_make_error(NM_V2_ERR_BACKEND, @"loading a two-plane colour attachment failed");
+        }
+        return NO;
+    }
+    return YES;
 }
 
 @implementation NMV2CommandBuffer
@@ -33014,6 +33169,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
     uint32_t ssResolveCount = 0u;
+    NMV2PlanarStore planarStores[16]{};
+    uint32_t planarStoreCount = 0u;
     BOOL depthDirectSwapped = NO;
 
     const NSUInteger rtW = desc.renderTargetWidth;
@@ -33080,6 +33237,15 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             return nil;
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
+        if (tex->_planarPlanes[0]) {
+            NMV2PlanarStore &ps = planarStores[planarStoreCount];
+            if (!nm_v2_begin_planar_attachment(self, tex, att.loadAction == MTLLoadActionLoad, &ps)) {
+                return nil;
+            }
+            ps.slot = (uint8_t)i;
+            planarStoreCount += 1u;
+            tex = ps.rgb;
+        }
         nm_v2_tex_ensure_pod(tex);
         BOOL inParallelReplay = NO;
         NMV2_LOCK(self) { inParallelReplay = (_activeParallelEncCount > 0u); }
@@ -33298,6 +33464,17 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     }
                 }
             }
+            if (rtex && rtex->_planarPlanes[0]) {
+                NMV2PlanarStore &ps = planarStores[planarStoreCount];
+                if (!nm_v2_begin_planar_attachment(self, rtex, NO, &ps)) {
+                    return nil;
+                }
+                ps.slot = (uint8_t)i;
+                ps.isResolve = YES;
+                ps.active = strictResolveCheck;
+                planarStoreCount += 1u;
+                rtex = ps.rgb;
+            }
             if (rtex) {
                 const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
                 if (rtex->_res.token_id == 0 || rSamples != 1u) {
@@ -33368,6 +33545,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 }
             }
         }
+        for (uint32_t pi = 0u; pi < planarStoreCount; ++pi) {
+            if (planarStores[pi].slot == (uint8_t)i && !planarStores[pi].isResolve) {
+                planarStores[pi].active = (cStore == NM_STORE_ACTION_STORE ||
+                                           cStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            }
+        }
         if (!explicitWidth) {
             const uint32_t w = tex->_descPodValid ? tex->_cachedWidth : (uint32_t)tex->_desc.width;
             derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
@@ -33386,8 +33569,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         dst.load_action = nm_v2_map_load_action(cLoadAction);
         dst.store_action = cStore;
         if (cLoadAction == MTLLoadActionClear) {
-            const MTLClearColor cc = att.clearColor;
+            MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
+            if (((NMV2Texture *)texObj)->_planarPlanes[0]) {
+                // Apple GPUs take the clear colour of these formats through half precision.
+                cc = MTLClearColorMake((__fp16)cc.red, (__fp16)cc.green, (__fp16)cc.blue, (__fp16)cc.alpha);
+            }
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
@@ -34198,6 +34385,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_singleSampleResolveCount = ssResolveCount;
     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
+    }
+    enc->_planarStoreCount = planarStoreCount;
+    for (uint32_t pi = 0u; pi < planarStoreCount; ++pi) {
+        enc->_planarStores[pi] = planarStores[pi];
     }
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
@@ -37456,9 +37647,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
-    if (pso->_pvtmemBO) {
-        nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
-    }
     _computePipelineDirty = YES;
     _hasLastDpWords = NO;
     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
@@ -37563,7 +37751,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return NO;
     }
-    const NmV2ResourceInfo pvtRes = _pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res : NmV2ResourceInfo{};
+    // PVT_MEM backs dispatches, so it is allocated by the first one that needs it. Processes that only
+    // build pipelines (cameracaptured preloads several thousand) are not charged up to 192 MiB for it.
+    NmV2ResourceInfo pvtRes{};
+    if (_pipeline->_pvtmemBoBytes != 0ULL) {
+        NMV2DeviceState *pvtSt = nm_v2_cb_device_state(_cmdBuf);
+        NMV2TransientBO *pvtBO =
+            [pvtSt _ensurePvtMemBOForTotalBytes:_pipeline->_pvtmemBoBytes
+                                        perItem:_pipeline->_pvtmemSizePerItem
+                                        perWave:_pipeline->_pvtmemPerWave];
+        if (!pvtBO) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
+                }
+            }
+            return NO;
+        }
+        nm_v2_cb_retain_fast(_cmdBuf, pvtBO);
+        pvtRes = pvtBO->_res;
+    }
     const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
         _cmdBuf->_batch,
         _pipeline->_shaderRes.token_id,
@@ -38355,9 +38563,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
-        if (activePipe->_pvtmemBO) {
-            nm_v2_cb_retain_fast(_cmdBuf, activePipe->_pvtmemBO);
-        }
         _computePipelineDirty = YES;
         _hasLastDpWords = NO;
         if (activePipe != origPipe) {
@@ -39161,7 +39366,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         _pipeline->_fullRegs, _pipeline->_halfRegs,
                         _pipeline->_sharedSizeBytes,
                         _pipeline->_pvtmemSizePerItem, _pipeline->_pvtmemTotalSize,
-                        (unsigned long long)(_pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res.gpu_va : 0ULL),
+                        (unsigned long long)_pipeline->_pvtmemBoBytes,
                         _pipeline->_wgidConstid, _pipeline->_wgsizeConstid, _pipeline->_wgoffsetConstid,
                         (unsigned)((_pipeline->_reflectFlags >> 8) & 1u),
                         _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
@@ -39610,6 +39815,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const BOOL wantsResolve =
         (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
          mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    for (uint32_t pi = 0u; pi < _planarStoreCount; ++pi) {
+        if (_planarStores[pi].slot == (uint8_t)colorAttachmentIndex) {
+            _planarStores[pi].active = _planarStores[pi].isResolve
+                ? wantsResolve
+                : (mapped == NM_STORE_ACTION_STORE || mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        }
+    }
     BOOL handledSingleSample = NO;
     for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
         if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
@@ -43008,6 +43220,15 @@ regularIndexed:
             }
         }
     }
+    const uint32_t planarCount = _planarStoreCount;
+    _planarStoreCount = 0u;
+    for (uint32_t i = 0u; i < planarCount && _cmdBuf && _cmdBuf->_batch; ++i) {
+        const NMV2PlanarStore &ps = _planarStores[i];
+        if (ps.active && !nm_v2_encode_planar_transfer(_cmdBuf, ps.before ? nm_v2_planar::StoreLoaded : nm_v2_planar::Store,
+                                                       ps, _renderWidth, _renderHeight)) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"writing the planes of a two-plane attachment failed"];
+        }
+    }
 }
 
 - (void)_resetSubEncoderState {
@@ -46398,14 +46619,21 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
     }
     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
+    const BOOL planarRgb = nm_v2_planar::isPlanarRgb(rawMtlFmt);
+    if (planarRgb && (ycbcrFmt == NM_FMT_NONE ||
+                      rawMtlFmt != (ycbcrFmt == NM_FMT_YCBCR_P010 ? 543u /* RGB10_420_2P */ : 540u /* RGB8_420_2P */))) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "planar_rgb_surface_unsupported", desc, ycbcrFmt,
+                          (int32_t)surfFourCC);
+        return nil;
+    }
     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v'/'420f' IOSurfaces).
     // Formats 500..505 are wrapped by v546 nm_v2_wrap_ycbcr_rgb_texture() on both macOS and iOS
     // for exact BT.601/BT.709/BT.2020 GPU YCbCr->RGB conversion.
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
-    if (bindBiPlanarYCbCr) {
+        (planarRgb || rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+    if (bindBiPlanarYCbCr && !planarRgb) {
         // Pure-GPU Mesa Turnip-standard 2-plane YCbCr -> BGRA8Unorm CSC (zero CPU pixel conversion):
         // keep supportsYCBCRFormats/supportsExtendedYUVFormats == NO and reject writable usages so
         // AVFoundation/WebKit inline video continues preferring zero-copy DPU9 / R8+RG8 planes,
@@ -47189,7 +47417,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             // Preserve macOS 500..505 cached RGBA16F/RGBA8 wrapper (nm_v2_wrap_ycbcr_rgb_texture)
             // which drains WindowServer's _rtSubmitExecutor before CSC and caches by surfId;
             // keep upstream Turnip CSC for MTLPixelFormatInvalid (iOS 27 camera/CoreVideo).
-            if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+            if (bindBiPlanarYCbCr && !planarRgb && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
                 const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
                 const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -47289,7 +47517,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
                 return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
             }
-            return tex;
+            return (!planarRgb || nm_v2_attach_planar_planes((id<MTLDevice>)self, tex)) ? tex : nil;
         }
     }
 
@@ -47827,7 +48055,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
 
 #if NM_V2_HAS_AIR_COMPILER
-    if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+    if (bindBiPlanarYCbCr && !planarRgb && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
         const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
         const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
         const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -47924,7 +48152,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
         return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
     }
-    return tex;
+    return (!planarRgb || nm_v2_attach_planar_planes((id<MTLDevice>)self, tex)) ? tex : nil;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
@@ -50991,18 +51219,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
 
-    // C2-P0.6: Ensure device-level A740 PVT_MEM scratch BO BEFORE publishing compute PSO.
-    NMV2TransientBO *pvtBO = nil;
+    // C2-P0.6: Validate the A740 PVT_MEM layout BEFORE publishing compute PSO.
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
+    uint64_t pvtTotalBo = 0ULL;
     if (fn->_pvtmemSizeBytes > 0u) {
-        uint64_t pvtTotalBo = 0ULL;
         if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
-            return nil;
-        }
-        pvtBO = [st _ensurePvtMemBOForTotalBytes:pvtTotalBo perItem:pvtPerItem perWave:fn->_pvtmemPerWave];
-        if (!pvtBO) {
-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
             return nil;
         }
     }
@@ -51036,7 +51258,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctions = [resolvedLinked copy];
     pso->_shaderRes = shaderInfo;
     pso->_shaderSlab = shaderSlab;
-    pso->_pvtmemBO = pvtBO;
+    pso->_pvtmemBoBytes = pvtTotalBo;
     pso->_pvtmemSizePerItem = pvtPerItem;
     pso->_pvtmemTotalSize = pvtPerSp;
     pso->_pvtmemPerWave = fn->_pvtmemPerWave;
@@ -51564,7 +51786,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // Match the physical RGBA16Float storage used for all emulated XR10
         // render targets (552..555) when configuring GMEM and blending.
         const MTLPixelFormat physical = nm_v2_is_xr10_mtl_format(ca.pixelFormat)
-            ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
+            ? MTLPixelFormatRGBA16Float : (MTLPixelFormat)nm_v2_planar::pipelineFormat((uint64_t)ca.pixelFormat);
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (mapped == NM_FMT_NONE) {
             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
@@ -53275,14 +53497,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_min_clamp = 0.0f;
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
-        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
-            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
-        }
-        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.min_filter = nm_v2_map_filter((uint32_t)descriptor.minFilter);
+        sp.mag_filter = nm_v2_map_filter((uint32_t)descriptor.magFilter);
+        sp.chroma_linear = nm_v2_chroma_linear(sp);
         switch (descriptor.mipFilter) {
             case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
             case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
