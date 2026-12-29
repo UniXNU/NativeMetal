@@ -154,7 +154,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -2703,6 +2703,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         nm_air_shader_free(out_shader);
         out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
         return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+
+    if (entry) {
+        maybe_log_fc_harvest(req, arc, entry->func_name);
     }
 
     return NM_AIR_OK;

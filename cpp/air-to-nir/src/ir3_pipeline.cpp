@@ -3666,6 +3666,7 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                     nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head(bl), node);
                     if (n->type != nir_cf_node_block) return false;
                     nir_block *b = nir_cf_node_as_block(n);
+                    if (exec_list_is_empty(&b->instr_list)) return false;
                     nir_instr *first = nir_block_first_instr(b);
                     nir_instr *last = nir_block_last_instr(b);
                     return first && first == last && first->type == nir_instr_type_jump &&
@@ -4160,7 +4161,10 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
 
             nir_lower_phis_to_regs_block(header_blk, true);
-            nir_instr *last_j = nir_block_last_instr(nir_loop_last_block(loop));
+            nir_block *lp_last_blk = nir_loop_last_block(loop);
+            nir_instr *last_j = exec_list_is_empty(&lp_last_blk->instr_list)
+                ? nullptr
+                : nir_block_last_instr(lp_last_blk);
             if (last_j && last_j->type == nir_instr_type_jump) {
                 nir_instr_remove(last_j);
             }
