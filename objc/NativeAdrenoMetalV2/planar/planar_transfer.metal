@@ -126,6 +126,50 @@ kernel void nm_packed_unpack(texture2d<uint, access::read> luma [[texture(0)]],
     }
 }
 
+// One plane of a packed surface on its own (R10Unorm_PACKED, RG10Unorm_PACKED). `texels` has 16 bits for each sample.
+struct PackedPlane {
+    uint2 size;
+    uint samples; // for each pixel
+    uint pad;
+};
+
+// One thread for three pixels of a row.
+kernel void nm_plane_unpack(texture2d<uint, access::read> plane [[texture(0)]],
+                            texture2d<float, access::write> texels [[texture(1)]],
+                            constant PackedPlane &p [[buffer(0)]],
+                            uint2 at [[thread_position_in_grid]]) {
+    if (at.x * 3 >= p.size.x || at.y >= p.size.y) return;
+    const uint first = plane.read(uint2(at.x * p.samples, at.y)).r;
+    const uint second = p.samples == 2 ? plane.read(uint2(at.x * 2 + 1, at.y)).r : 0;
+    const uint s[6] = {first & 0x3ff, (first >> 10) & 0x3ff, (first >> 20) & 0x3ff,
+                       second & 0x3ff, (second >> 10) & 0x3ff, (second >> 20) & 0x3ff};
+    for (uint i = 0; i < 3; ++i) {
+        const uint x = at.x * 3 + i;
+        if (x >= p.size.x) return;
+        const float4 v = p.samples == 2 ? float4(float(s[i * 2]), float(s[i * 2 + 1]), 0.0f, 0.0f) : float4(float(s[i]));
+        texels.write(v / 1023.0f, uint2(x, at.y));
+    }
+}
+
+// One thread for a word. Samples past the end of the row keep their value.
+kernel void nm_plane_pack(texture2d<uint, access::read_write> plane [[texture(0)]],
+                          texture2d<float, access::read> texels [[texture(1)]],
+                          constant PackedPlane &p [[buffer(0)]],
+                          uint2 at [[thread_position_in_grid]]) {
+    const uint count = p.size.x * p.samples;
+    if (at.x * 3 >= count || at.y >= p.size.y) return;
+    uint word = at.x * 3 + 3 > count ? plane.read(at).r : 0;
+    for (uint i = 0; i < 3; ++i) {
+        const uint sample = at.x * 3 + i;
+        if (sample >= count) break;
+        const uint x = p.samples == 2 ? sample / 2 : sample;
+        const float2 v = texels.read(uint2(x, at.y)).rg;
+        const uint q = uint(floor(saturate(p.samples == 2 && (sample & 1) != 0 ? v.g : v.r) * 1023.0f + 0.5f));
+        word = (word & ~(0x3ffu << (10 * i))) | q << (10 * i);
+    }
+    plane.write(uint4(word), at);
+}
+
 struct PlanarExpand {
     float4 matrix[3];    // each row takes (Y, Cb, Cr, 1)
     float2 chromaOffset; // of the chroma samples from the centres of their blocks, in chroma samples, negated

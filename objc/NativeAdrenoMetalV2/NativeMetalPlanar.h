@@ -118,8 +118,8 @@ struct Expand {
 static_assert(sizeof(Expand) == 64);
 
 // One plane of such a surface: 588 R10Unorm_PACKED for luma, 589 RG10Unorm_PACKED for chroma. The GPU works on R16Unorm or
-// RG16Unorm, so neighbours in one word are separate texels, and the rows are converted when a command buffer starts and
-// ends its use of the surface. A row is a sequence of 10-bit samples; three of them fill a word.
+// RG16Unorm, so neighbours in one word are separate texels. Kernels fill that texture before a command buffer that uses the
+// plane and write the plane at its end. A row is a sequence of 10-bit samples; three of them fill a word.
 constexpr bool isPackedPlane(uint64_t format) { return format == 588u || format == 589u; }
 constexpr uint32_t packedPlaneSamples(uint64_t format) { return format == 589u ? 2u : 1u; } // per pixel
 constexpr uint32_t packedPlaneBlockBytes(uint64_t format) { return 4u * packedPlaneSamples(format); } // three pixels
@@ -187,13 +187,14 @@ inline void packRow(uint8_t *dst, const uint16_t *src, size_t samples) {
 }
 
 enum Kernel : uint32_t {
-    Store, StoreLoaded, Load, PackedStore, PackedStoreLoaded, PackedLoad, PackedUnpack, PlanarExpand, KernelCount
+    Store, StoreLoaded, Load, PackedStore, PackedStoreLoaded, PackedLoad, PackedUnpack, PlanarExpand, PlaneUnpack, PlanePack, KernelCount
 };
 
 constexpr const char *kernelName(Kernel kernel) {
     constexpr const char *names[KernelCount] = {
         "nm_planar_store", "nm_planar_store_loaded", "nm_planar_load",
         "nm_packed_store", "nm_packed_store_loaded", "nm_packed_load", "nm_packed_unpack", "nm_planar_expand",
+        "nm_plane_unpack", "nm_plane_pack",
     };
     return names[kernel];
 }
