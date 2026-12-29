@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "a740_tuning.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
@@ -183,18 +184,6 @@ bool a740_vsc_promote_enabled() {
         return true;
     }();
     return enabled;
-}
-
-uint32_t a740_vsc_promote_min_draws() {
-    static const uint32_t md = []() -> uint32_t {
-        const char *env = std::getenv("NATIVE_METAL_A740_VSC_PROMOTE_MIN_DRAWS");
-        if (!env || env[0] == '\0') return 12u;
-        const unsigned long v = std::strtoul(env, nullptr, 10);
-        if (v < 1ul) return 1u;
-        if (v > 256ul) return 256u;
-        return static_cast<uint32_t>(v);
-    }();
-    return md;
 }
 
 bool a740_demote_linear_mrt_ls_enabled() {

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/a740_tuning.hpp"
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/descriptors_a740.h"
@@ -16196,6 +16197,10 @@ static void capture_sync_rd(const char *kind, const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !std::strcmp(argv[1], "--gmem-min-draws")) {
+        assert(nm::pm4::a740_vsc_promote_min_draws() == std::strtoul(argv[2], nullptr, 10));
+        return 0;
+    }
     if (argc == 4 && !std::strcmp(argv[1], "--sync-rd")) {
         capture_sync_rd(argv[2], argv[3]);
         return 0;

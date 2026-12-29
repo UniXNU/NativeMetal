@@ -132,6 +132,12 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             check=True,
         )
 
+        for value, legacy_min, expected in [("", "", 12), ("8", "20", 8), ("16", "", 16),
+                                             ("0", "", 12), ("257", "", 12), ("4x", "20", 20)]:
+            subprocess.run([str(bin_path), "--gmem-min-draws", str(expected)], check=True,
+                           env=dict(os.environ, NATIVE_METAL_A740_GMEM_MIN_DRAWS=value,
+                                    NATIVE_METAL_A740_VSC_PROMOTE_MIN_DRAWS=legacy_min))
+
         if GOLDEN_CFFDUMP is None or not GOLDEN_CFFDUMP.is_file():
             if os.environ.get("NM_REQUIRE_CFFDUMP") == "1":
                 raise SystemExit(
