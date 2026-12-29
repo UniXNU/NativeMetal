@@ -25591,7 +25591,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
         fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
-        fn->_functionConstantSource = src->_hasFunctionConstantMetadata ? nil : src;
+        fn->_functionConstantSource = src->_functionConstantSource;
         fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
         fn->_stitchArguments = src->_stitchArguments;
         fn->_stitchReturnType = src->_stitchReturnType;
