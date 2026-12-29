@@ -126,16 +126,42 @@ kernel void nm_packed_unpack(texture2d<uint, access::read> luma [[texture(0)]],
     }
 }
 
-// Every layout at full resolution. Each row of `matrix` takes (Y, Cb, Cr, 1).
-kernel void nm_packed_expand(texture2d<uint, access::read> luma [[texture(0)]],
+struct PlanarExpand {
+    float4 matrix[3];    // each row takes (Y, Cb, Cr, 1)
+    float2 chromaOffset; // of the chroma samples from the centres of their blocks, in chroma samples, negated
+    uint samples;        // nm_v2_planar::Samples
+    uint decode;         // nm_v2_planar::Decode
+};
+
+static float2 expand_chroma(texture2d<uint, access::read> plane, constant PlanarTransfer &p, uint samples, int2 at) {
+    const uint2 c = uint2(clamp(at, int2(0), int2(p.chromaMax)));
+    return samples == 2 ? packed_chroma(plane, c) : float2(plane.read(c).rg >> p.shift);
+}
+
+// Any two-plane layout at full resolution, one texel for each pixel.
+kernel void nm_planar_expand(texture2d<uint, access::read> luma [[texture(0)]],
                              texture2d<uint, access::read> chroma [[texture(1)]],
                              texture2d<float, access::write> rgb [[texture(2)]],
                              constant PlanarTransfer &p [[buffer(0)]],
-                             constant float4 *matrix [[buffer(1)]],
+                             constant PlanarExpand &e [[buffer(1)]],
                              uint2 at [[thread_position_in_grid]]) {
     if (any(at >= p.size)) return;
-    const float4 v = float4(float3(float(packed_sample(luma, at.x, at.y)), packed_chroma_at(chroma, p, at)) / p.scale, 1.0f);
-    rgb.write(float4(saturate(float3(dot(matrix[0], v), dot(matrix[1], v), dot(matrix[2], v))), 1.0f), at);
+    const float y = e.samples == 2 ? float(packed_sample(luma, at.x, at.y)) : float(luma.read(at).r >> p.shift);
+    const float2 pos = (float2(at) + 0.5f) / float2(p.subsample) - 0.5f + e.chromaOffset;
+    const float2 base = floor(pos);
+    const float2 f = pos - base;
+    const int2 lo = int2(base);
+    const float2 c = mix(mix(expand_chroma(chroma, p, e.samples, lo), expand_chroma(chroma, p, e.samples, lo + int2(1, 0)), f.x),
+                         mix(expand_chroma(chroma, p, e.samples, lo + int2(0, 1)), expand_chroma(chroma, p, e.samples, lo + 1), f.x),
+                         f.y);
+    const float4 v = float4(float3(y, c) / p.scale, 1.0f);
+    float3 color = float3(dot(e.matrix[0], v), dot(e.matrix[1], v), dot(e.matrix[2], v));
+    color = e.decode == 2 ? clamp(color, -0.75f, 1.25f) : saturate(color);
+    if (e.decode != 0) {
+        const float3 a = fabs(color);
+        color = sign(color) * select(pow((a + 0.055f) / 1.055f, 2.4f), a / 12.92f, a <= 0.04045f);
+    }
+    rgb.write(float4(color, 1.0f), at);
 }
 
 // One thread stores six pixels of each row in its block: two luma words, and two or four chroma words.
