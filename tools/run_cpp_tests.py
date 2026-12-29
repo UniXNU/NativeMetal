@@ -224,6 +224,24 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             next_write = decoded.index("opcode: CP_MEM_WRITE ", inv)
             decoded.index("opcode: CP_WAIT_FOR_IDLE ", inv, next_write)
 
+        def decode_sync(kind: str, **overrides: str) -> str:
+            rd = td_path / f"{kind}.rd"
+            subprocess.run([str(bin_path), "--sync-rd", kind, str(rd)], check=True,
+                           env=dict(os.environ, **overrides))
+            return subprocess.check_output([str(GOLDEN_CFFDUMP), "--no-color", str(rd)],
+                                           stderr=subprocess.STDOUT, text=True)
+
+        compute = decode_sync("compute")
+        assert "event " + writeback in compute and "opcode: CP_WAIT_FOR_ME " not in compute
+        indirect = decode_sync("indirect")
+        assert indirect.count("opcode: CP_WAIT_FOR_ME ") == 1
+        assert indirect.index("opcode: CP_WAIT_FOR_IDLE ") < indirect.index("opcode: CP_WAIT_FOR_ME ")
+        for kind in ("clear", "clear-uche"):
+            clear = decode_sync(kind)
+            assert clear.count("event CCU_CLEAN_DEPTH") == 1
+            assert clear.index("event CCU_CLEAN_DEPTH") < clear.index("event CCU_INVALIDATE_DEPTH")
+        print("PASS: cffdump shader and indirect waits, single depth clean before invalidate")
+
         check_writeback(out_full, writeback)
         if not legacy:
             fallback = td_path / "legacy_flush.rd"

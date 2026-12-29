@@ -1265,7 +1265,11 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     const bool disable_fast_clear_sync =
         (sFastClearSyncOv >= 0) ? (sFastClearSyncOv != 0) : !is_a750();
     if (disable_fast_clear_sync || fast_sync_disabled()) {
-        if (ds_cleared) {
+        // With generic stages the full barrier cleans every dirty CCU domain
+        // before any invalidate. Only a color clean can intervene here.
+        const bool cleans_depth = !barrier_ccu_flushed_ &&
+            (fast_sync_disabled() || (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+        if (ds_cleared && !cleans_depth) {
             const auto ev_z = CP_EVENT_WRITE7_0(
                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
             const uint32_t wz = static_cast<uint32_t>(ev_z.value);

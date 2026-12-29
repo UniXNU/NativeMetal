@@ -16170,7 +16170,36 @@ static bool expect_a740_texture_shortcut(bool image_write) {
     return disable && *disable == '0';
 }
 
+// Capture only the requested barrier, without a prologue or submit-end packets.
+static void capture_sync_rd(const char *kind, const char *path) {
+    using W = nm::pm4::IbWriter;
+    W w;
+    w.reset_scratch(NM_ADRENO740_CHIP_ID);
+    assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+    w.clear_dirty_domains();
+    if (!std::strcmp(kind, "clear") || !std::strcmp(kind, "clear-uche")) {
+        w.mark_a2d_clear_dirty(true, true);
+        if (!std::strcmp(kind, "clear-uche")) w.mark_dirty(W::NM_DIRTY_UCHE_WRITE);
+        assert(w.emit_a740_sysmem_clear_sync(true, true) == NM_EMIT_OK);
+    } else {
+        w.mark_dirty(W::NM_DIRTY_UCHE_WRITE);
+        const bool indirect = !std::strcmp(kind, "indirect");
+        const uint32_t dst = indirect ? NM_STAGE_TOP_OF_PIPE : NM_STAGE_COMPUTE;
+        assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                      dst, indirect ? 64u : 0u) == NM_EMIT_OK);
+    }
+    auto words = w.scratch_words();
+    NmIbSegmentDesc seg{};
+    seg.word_count = static_cast<uint32_t>(words.size());
+    NmPm4SegmentedResult result{words.data(), seg.word_count, &seg, 1};
+    assert(nm_pm4_a740_write_rd(&result, 0x105000000ULL, path) == NM_EMIT_OK);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !std::strcmp(argv[1], "--sync-rd")) {
+        capture_sync_rd(argv[2], argv[3]);
+        return 0;
+    }
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
