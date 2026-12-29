@@ -32083,6 +32083,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
     }
     if ([self status] < MTLCommandBufferStatusCommitted) {
+        nm_v2_commit_packed_planes(self);
         if (_queue) {
             [_queue _commitBuffer:self preferInline:YES];
         } else {
@@ -32120,6 +32121,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
     }
     if ([self status] < MTLCommandBufferStatusCommitted) {
+        nm_v2_commit_packed_planes(self);
         if (_queue) {
             [_queue _commitBuffer:self preferInline:YES];
         } else {
@@ -44650,9 +44652,11 @@ static BOOL nm_v2_encode_plane_kernel(id<MTLCommandBuffer> cb, NMV2PackedPlane *
 // written at its end, so that its completion covers them.
 static void nm_v2_commit_packed_planes(NMV2CommandBuffer *cb) {
     std::vector<NMV2PackedPlaneUse> uses;
+    NSArray<NMV2PendingEventOp *> *waits = nil;
     BOOL enqueued = NO;
     NMV2_LOCK(cb) {
         if (cb->_packedPlanes.empty()) return;
+        waits = [cb->_pendingEventWaits copy];
         if (cb->_status < MTLCommandBufferStatusCommitted && !cb->_error) uses.swap(cb->_packedPlanes);
         cb->_packedPlanes.clear();
     }
@@ -44672,6 +44676,8 @@ static void nm_v2_commit_packed_planes(NMV2CommandBuffer *cb) {
                 queue = (NMV2CommandQueue *)[nm_v2_state(cb->_device) _internalUploadQueueForDevice:cb->_device];
             }
             fill = (NMV2CommandBuffer *)[queue commandBuffer];
+            // What `cb` waits for before its first command may be the writer of the planes.
+            for (NMV2PendingEventOp *op in waits) [fill encodeWaitForEvent:(id<MTLEvent>)op->_event value:op->_value];
         }
         ok = ok && fill && nm_v2_encode_plane_kernel((id<MTLCommandBuffer>)fill, u.plane, nm_v2_planar::PlaneUnpack);
     }
