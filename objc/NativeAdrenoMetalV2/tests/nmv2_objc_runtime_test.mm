@@ -8384,7 +8384,6 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
 extern "C" void nm_v2_test_age_idle_iosurface_roots_ns(id devObj, uint64_t deltaNs);
 extern "C" void nm_v2_test_sweep_expired_iosurface_roots(id devObj);
 extern "C" BOOL nm_v2_test_purge_idle_iosurface_roots_mempressure(id devObj);
-extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
 extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj);
 
 static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath(id<MTLDevice> dev) {

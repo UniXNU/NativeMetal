@@ -54862,14 +54862,6 @@ extern "C" BOOL nm_v2_test_purge_idle_iosurface_roots_mempressure(id devObj) {
     if (!st) return NO;
     return [st _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO preserveLivePublishers:YES];
 }
-extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj) {
-    NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)devObj);
-    if (!st || !st->_ioSurfaceRootCond) return 0u;
-    [st->_ioSurfaceRootCond lock];
-    const uint32_t cnt = (uint32_t)st->_idleIoSurfaceLru.count;
-    [st->_ioSurfaceRootCond unlock];
-    return cnt;
-}
 extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj) {
     NMV2Texture *t = (NMV2Texture *)texObj;
     return t ? t->_hasIosurfaceBacking : NO;
