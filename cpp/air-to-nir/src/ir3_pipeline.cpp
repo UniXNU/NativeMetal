@@ -11156,6 +11156,12 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
 } // namespace
 #endif
 
+static std::atomic<uint32_t> g_retry_instruction_limit{UINT32_MAX};
+
+void set_retry_instruction_limit(uint32_t instructions) {
+    g_retry_instruction_limit.store(instructions, std::memory_order_relaxed);
+}
+
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
@@ -11725,6 +11731,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
+    }
+
+    // Every retry below compiles the shader again to compare the result. A caller that needs the shader now takes the
+    // first one when it is large; the retries of the shaders that the camera uses take 4 of 5 seconds of compile time.
+    if (v->info.sizedwords / 2u > g_retry_instruction_limit.load(std::memory_order_relaxed)) {
+        for (nir_shader **retry : {&spill_retry_nir, &w128_retry_nir, &pre_global_ir3_nir, &pre_hoist_nir, &pre_licm_nir,
+                                   &pre_f2f32_phi_nir, &pre_lsr_unroll_nir}) {
+            if (*retry) ralloc_free(*retry);
+            *retry = nullptr;
+        }
     }
 
     struct ir3_shader_options final_sh_opts = sh_opts;

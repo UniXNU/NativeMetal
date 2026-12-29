@@ -195,6 +195,9 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
     return num_defs > (limit / num_blocks);
 }
 
+// Shaders with more instructions than this keep the first result instead of compiling variants of it to pick the best.
+void set_retry_instruction_limit(uint32_t instructions);
+
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
 // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,

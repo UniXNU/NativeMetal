@@ -8103,6 +8103,12 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         if (!_airCompiler) {
             const uint32_t airChipId = _devInfo.chip_id ? _devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
             NmAirCompiler *raw = nullptr;
+#if TARGET_OS_IOS
+            // The capture graph gives its nodes 10 seconds to start (-[BWGraph _timedOutWaitingForOperationToComplete...]
+            // aborts the daemon), and they compile their pipelines in that time when no cache has them.
+            const char *process = getprogname();
+            if (process && strcmp(process, "cameracaptured") == 0) nm_air_set_retry_instruction_limit(1000u);
+#endif
             if (nm_air_compiler_create(airChipId, &raw) == NM_AIR_OK && raw) {
                 _airCompiler = std::shared_ptr<NmAirCompiler>(raw, nm_air_compiler_destroy);
             }

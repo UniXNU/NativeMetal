@@ -481,6 +481,9 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+/* Process-wide. The compiler compiles variants of each shader and keeps the best one; above this number of instructions
+ * it keeps the first. The default has no limit. The limit is not part of cache keys: both results are correct. */
+void        nm_air_set_retry_instruction_limit(uint32_t instructions);
 /* Identifies the compiler sources without the environment switches that nm_air_compiler_revision adds.
  * Builds define NM_AIR_BUILD_ID as a digest of the air-to-nir sources, the Mesa commit and its patches, so
  * that every cache key changes with any of them. */

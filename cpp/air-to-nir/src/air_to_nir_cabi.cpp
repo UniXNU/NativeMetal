@@ -441,6 +441,10 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     std::free(compiler);
 }
 
+void nm_air_set_retry_instruction_limit(uint32_t instructions) {
+    nm::air::set_retry_instruction_limit(instructions);
+}
+
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     if (!compiler) return 0;
 #ifdef NM_AIR_HAS_MESA
