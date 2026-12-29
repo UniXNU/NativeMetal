@@ -680,6 +680,13 @@ fn decode_use_resource_stages(uacc: u32) -> (u32, u32) {
     (acc, stages)
 }
 
+// Consecutive IDs and IDs spaced by 256 both visit every slot in an
+// aligned block. Collisions still compare the full token and use hoist_seen.
+#[inline]
+fn hoist_first_slot(id: u64) -> usize {
+    ((id ^ (id >> 8)) & 255) as usize
+}
+
 #[inline]
 fn compute_barrier_res_hints(registry: RegistryView<'_>, tok: NmResourceToken) -> u64 {
     registry.barrier_hints(tok)
@@ -5181,7 +5188,7 @@ impl CommandPlan {
                                     entry.2 |= w_stg;
                                     return;
                                 }
-                                let slot = &mut hoist_first[(tok.id & 255) as usize];
+                                let slot = &mut hoist_first[hoist_first_slot(tok.id)];
                                 let next = hoist_targets.len();
                                 let idx = if *slot == u16::MAX && next < u16::MAX as usize {
                                     *slot = next as u16;
@@ -12370,6 +12377,18 @@ mod plan_arena_tests {
     };
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+
+    #[test]
+    fn hoist_slots_distribute_dense_and_page_spaced_ids() {
+        for stride in [1, 256] {
+            let mut used = [false; 256];
+            for i in 0..256 {
+                let slot = hoist_first_slot(0x10000 + i * stride);
+                assert!(!used[slot]);
+                used[slot] = true;
+            }
+        }
+    }
 
     /// Counts heap allocations made by the current thread (tests run on their own threads).
     struct CountingAlloc;
