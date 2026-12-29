@@ -4695,6 +4695,7 @@ struct NMV2YCbCrCscPipeline {
     uint64_t _diagIoSurfaceRejOverlap;
     uint64_t _diagIoSurfaceRejBudget;
     std::unordered_map<uint32_t, NMV2RwSeenIdentity> _rwSeenIoSurfaces;
+    std::mutex _iosurfaceWritableMu; // one change of a read-only IOSurface import at a time
     uint64_t _diagSubmitCount;
     std::atomic<uint64_t> _cpuDirtyEpoch;
     // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
@@ -4919,6 +4920,7 @@ struct NMV2YCbCrCscPipeline {
                                      outAliasConflict:(BOOL *)outAliasConflict;
 - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root;
 - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root forceSyncDestroy:(BOOL)forceSync;
+- (void)_noteIoSurfaceWrittenByGpu:(NMV2IoSurfaceRoot *)root;
 - (BOOL)_evictIdleUbwcCompanionsForAnchorId:(uint32_t)anchorSurfId;
 - (void)_markIoSurfaceRootUbwcUnpaired:(NMV2IoSurfaceRoot *)root;
 - (BOOL)_lookupCachedIoSurfaceUbwcHintForId:(uint32_t)surfId
@@ -9174,6 +9176,21 @@ nmv2_ios_root_unlocked:
 
 - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
     [self _releaseIoSurfaceRoot:root forceSyncDestroy:NO];
+}
+
+// Later imports of this surface are writable, and the read-only root is destroyed with its last reference instead of
+// staying in the idle cache.
+- (void)_noteIoSurfaceWrittenByGpu:(NMV2IoSurfaceRoot *)root {
+    if (!root || root->_iosurfaceId == 0u) return;
+    uint64_t vmObjectId = root->_vmObjectId, vmObjectOffset = 0ULL;
+    if (vmObjectId == 0ULL) {
+        (void)nm_v2_query_vm_object_identity(root->_pageAlignedBase, root->_totalPinBytes, &vmObjectId, &vmObjectOffset);
+    }
+    [_ioSurfaceRootCond lock];
+    if (_rwSeenIoSurfaces.size() >= 4096u) _rwSeenIoSurfaces.clear();
+    _rwSeenIoSurfaces[root->_iosurfaceId] =
+        NMV2RwSeenIdentity{root->_pageAlignedBase, root->_totalPinBytes, vmObjectId};
+    [_ioSurfaceRootCond unlock];
 }
 
 - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root forceSyncDestroy:(BOOL)forceSync {
@@ -27945,6 +27962,65 @@ static inline void nm_v2_swap_tex_to_ubwc_backing(NMV2Texture *tex,
     if (st && oldSlot != 0u) [st _retirePromotedTier2TexSlot:oldSlot];
 }
 
+// Maps an IOSurface texture that a shader writes writable. The import is read-only for a texture whose usage is only
+// ShaderRead, but usage does not restrict access to the memory of an IOSurface: HDRProcessing (iOS 24A446,
+// setupOutputTexturesWithBuffer:) writes its 'l10r' output through a texture with the default usage. The kernel does not
+// map the same pages read-only and writable at once, so the read-only import is released first and restored on failure.
+static BOOL nm_v2_make_iosurface_texture_writable(NMV2Texture *tex) {
+    if (!tex->_gpuReadOnly) return YES;
+    NMV2DeviceState *st = nm_v2_state(tex->_device);
+    if (!st || tex->_isImmutableGpuRo || !tex->_iosurface || tex->_parentTexture || tex->_ycbcrRgbEntry ||
+        tex->_planarPlanes[0] || tex->_plane1Res.token_id != 0u || tex->_layout != NM_LAYOUT_LINEAR) {
+        return NO;
+    }
+    std::lock_guard<std::mutex> guard(st->_iosurfaceWritableMu);
+    NMV2IoSurfaceRoot *root = nil;
+    NmV2ResourceInfo view{};
+    NMV2_LOCK_RAW(tex->_purgeLock) {
+        if (!tex->_gpuReadOnly) return YES;
+        if (!tex->_iosurfaceRoot || tex->_childViewPinCount != 0u) return NO;
+        root = tex->_iosurfaceRoot;
+        view = tex->_res;
+        tex->_iosurfaceRoot = nil;
+        tex->_res = {};
+        tex->_backingGen += 1ULL;
+        tex->_cachedA740DescState.store(0u, std::memory_order_release);
+    }
+    [st _noteIoSurfaceWrittenByGpu:root];
+    nm_v2_resource_destroy(st->_dev, view.token_id, view.token_generation, view.token_kind, view.token_flags);
+    [st _releaseIoSurfaceRoot:root];
+
+    MTLTextureDescriptor *desc = [tex->_desc copy];
+    NMV2Texture *backing = nil;
+    for (const MTLTextureUsage usage : {tex->_desc.usage | MTLTextureUsageShaderWrite, tex->_desc.usage}) {
+        desc.usage = usage;
+        id<MTLTexture> made = [tex->_device newTextureWithDescriptor:desc iosurface:tex->_iosurface
+                                                               plane:tex->_iosurfacePlane];
+        if ([made isKindOfClass:[NMV2Texture class]] && ((NMV2Texture *)made)->_layout == NM_LAYOUT_LINEAR) {
+            backing = (NMV2Texture *)made;
+            break;
+        }
+    }
+    if (!backing) return NO;
+    uint32_t oldSlot = 0u;
+    NMV2_LOCK_RAW(tex->_purgeLock) {
+        std::swap(tex->_res, backing->_res);
+        std::swap(tex->_iosurfaceRoot, backing->_iosurfaceRoot);
+        std::swap(tex->_iosurfaceShadowRoot, backing->_iosurfaceShadowRoot);
+        std::swap(tex->_ownsShadowRootRef, backing->_ownsShadowRootRef);
+        tex->_physRange = backing->_physRange;
+        tex->_bytesPerRow = backing->_bytesPerRow;
+        tex->_bytesPerImage = backing->_bytesPerImage;
+        tex->_bufferOffset = backing->_bufferOffset;
+        tex->_gpuReadOnly = backing->_gpuReadOnly;
+        tex->_backingGen += 1ULL;
+        tex->_cachedA740DescState.store(0u, std::memory_order_release);
+        oldSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+    }
+    if (oldSlot != 0u) [st _retirePromotedTier2TexSlot:oldSlot];
+    return !tex->_gpuReadOnly;
+}
+
 static inline int32_t nm_v2_merge_submit_and_wait_rc(int32_t commitRc, int32_t waitRc) {
     if (waitRc == NM_V2_ERR_TIMEOUT) return NM_V2_ERR_TIMEOUT;
     if (waitRc == NM_V2_ERR_FAULT) return NM_V2_ERR_FAULT;
@@ -38791,6 +38867,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (!tex) return YES;
             NMV2CsTexSnap &sn = _scratchCsTexSnaps[t];
             sn = {};
+            if (tex->_gpuReadOnly && _pipeline->_hasBindingReflection &&
+                (((t < 64u) ? _pipeline->_rwTexSlotMaskLo : _pipeline->_rwTexSlotMaskHi) & (1ULL << (t & 63u))) != 0ULL) {
+                (void)nm_v2_make_iosurface_texture_writable(tex);
+            }
             if (![tex _packA740Descriptor:sn.desc
                                    outRes:&sn.res
                              outPlane1Res:&sn.plane1
@@ -38818,6 +38898,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 texWritable = NO;
             }
             if ((tex->_gpuReadOnly || tex->_isImmutableGpuRo) && texWritable) {
+                nm_v2_oslog_err("cs write to read-only texture slot=%u mtlFmt=%lu %lux%lu usage=0x%lx iosurface=%d",
+                                t, (unsigned long)tex->_desc.pixelFormat, (unsigned long)tex->_desc.width,
+                                (unsigned long)tex->_desc.height, (unsigned long)tex->_desc.usage,
+                                tex->_iosurface != nullptr);
                 NMV2_LOCK(_cmdBuf) {
                     _cmdBuf->_error = nm_make_error(
                         NM_V2_ERR_INVALID_ARG,
@@ -41634,6 +41718,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 if (!tex) return YES;
                 const uint32_t tdSlot = texDescSlots ? (uint32_t)texDescSlots[t] : (uint32_t)(NM_A740_SLOT_TEXTURE_BASE + t);
                 uint32_t *dstDesc = slotPtr(tdSlot);
+                if (tex->_gpuReadOnly && hasRefl &&
+                    (((t < 64u) ? rwTexLo : rwTexHi) & (1ULL << (t & 63u))) != 0ULL) {
+                    (void)nm_v2_make_iosurface_texture_writable(tex);
+                }
                 // Always take a coherent snapshot of descriptor, resource tokens, and physical
                 // range under _purgeLock (never read shared _cachedA740Descriptor unlocked).
                 NmV2ResourceInfo snapRes{};
