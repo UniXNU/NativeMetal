@@ -30,6 +30,7 @@
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
+#include "native_metal/command_batch.h"
 extern "C" void nm_v2_test_reset_dpu_ubwc_mode_cache(void);
 extern "C" void nm_v2_test_set_params_flags(NmV2Device *dev, uint32_t add_flags, uint32_t clear_flags);
 extern "C" void nm_v2_test_set_force_submit_status(NmV2Device *dev, int32_t has_status, int32_t status);
@@ -4983,6 +4984,51 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 
+#if !defined(NM_V2_NO_AIR_COMPILER)
+static void test_vfd_scaled_vertex_inputs(id<MTLDevice> dev) {
+    // One buffer and identical UShort2 formats, with a sparse float/uint
+    // signature. Fetch mode must follow the shader's Metal location.
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    @"struct V { float2 p [[attribute(5)]]; uint2 q [[attribute(2)]]; };\n"
+                    @"vertex float4 vs(V v [[stage_in]]) { return float4(v.p, float2(v.q)); }\n"
+                    @"fragment float4 fs() { return 1.0; }\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    assert(lib && !err);
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+    v.attributes[2].format = MTLVertexFormatUShort2;
+    v.attributes[5].format = MTLVertexFormatUShort2;
+    v.attributes[5].offset = 4;
+    v.layouts[0].stride = 8;
+    d.vertexDescriptor = v;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    assert(p && !err);
+    uint32_t count = 0;
+    NmV2VertexAttrDesc attrs[2]{};
+    get_ivar_bytes(p, "_vertexAttrCount", &count, sizeof(count));
+    assert(count == 2);
+    get_ivar_bytes(p, "_vertexAttrs", attrs, sizeof(attrs));
+    assert(attrs[0].offset == 0 && attrs[1].offset == 4);
+    assert(attrs[0].vertex_format == NM_VTX_FMT_USHORT2 && attrs[1].vertex_format == NM_VTX_FMT_USHORT2);
+    assert(!(attrs[0].dst_regid & NM_VTX_DST_FLOAT_INPUT));
+    assert(attrs[1].dst_regid & NM_VTX_DST_FLOAT_INPUT);
+    uint32_t binCount = 0;
+    get_ivar_bytes(p, "_binningVfdAttrCount", &binCount, sizeof(binCount));
+    if (binCount) {
+        assert(binCount == 2);
+        uint16_t bin[2]{};
+        get_ivar_bytes(p, "_binningVfdDstRegid", bin, sizeof(bin));
+        assert(!(bin[0] & NM_VTX_DST_FLOAT_INPUT));
+        assert(bin[1] & NM_VTX_DST_FLOAT_INPUT);
+    }
+    printf("PASS: mixed UShort2 float and uint inputs keep their types across sparse locations\n");
+}
+#endif
+
 static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
     @autoreleasepool {
         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
@@ -8649,6 +8695,7 @@ int main() {
         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
+        NMV2_RUN_TEST(test_vfd_scaled_vertex_inputs, dev);
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
         NMV2_RUN_TEST(test_stitched_long_function_name_and_coreimage_hdr_dag, dev);
         NMV2_RUN_TEST(test_airr_stitchable_reflection_and_portrait_cikernels, dev);

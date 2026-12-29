@@ -846,6 +846,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.output_count; ++i) {
@@ -861,6 +862,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.func_constant_count; ++i) {
@@ -1095,7 +1097,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
@@ -1108,7 +1110,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }

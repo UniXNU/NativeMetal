@@ -5950,8 +5950,8 @@ static bool test_sha256_two_part_parity() {
     return true;
 }
 
-static bool test_fc_cache_and_v12_cache_key_guards() {
-    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 13u ||
+static bool test_fc_cache_and_v14_cache_key_guards() {
+    if (NM_AIR_CABI_VERSION != 7u || NM_AIR_CACHE_FORMAT_VERSION != 14u ||
         NM_AIR_MAX_UBO_DIV_SPECS != 8u) {
         std::fprintf(stderr, "[FAIL] unexpected ABI/cache versions: cabi=%u cache=%u max_ubo=%u\n",
                      NM_AIR_CABI_VERSION, NM_AIR_CACHE_FORMAT_VERSION, NM_AIR_MAX_UBO_DIV_SPECS);
@@ -6040,8 +6040,8 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
         return false;
     }
 
-    // 3. Cache v12 store/load roundtrip of idiv_ubo_* and new reflection flags (exercises two-part SHA-256).
-    char tmpl[] = "/tmp/nm_air_v12_cache_XXXXXX";
+    // 3. Cache v14 store/load roundtrip of idiv_ubo_* and new reflection flags (exercises two-part SHA-256).
+    char tmpl[] = "/tmp/nm_air_v14_cache_XXXXXX";
     char *dir = ::mkdtemp(tmpl);
     if (!dir) {
         std::fprintf(stderr, "[FAIL] mkdtemp failed\n");
@@ -6073,7 +6073,7 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
         (void)std::system(cmd.c_str());
     }
     if (st_store != NM_AIR_CACHE_STORED || st_load != NM_AIR_CACHE_HIT) {
-        std::fprintf(stderr, "[FAIL] v12 cache roundtrip failed: store=%d load=%d\n", st_store, st_load);
+        std::fprintf(stderr, "[FAIL] v14 cache roundtrip failed: store=%d load=%d\n", st_store, st_load);
         return false;
     }
     const bool roundtrip_ok =
@@ -6085,11 +6085,11 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
         loaded.reflection.idiv_ubo_slots[1] == 3u && loaded.reflection.idiv_ubo_offsets[1] == 64u;
     nm_air_shader_free(&loaded);
     if (!roundtrip_ok) {
-        std::fprintf(stderr, "[FAIL] v12 cache roundtrip field mismatch\n");
+        std::fprintf(stderr, "[FAIL] v14 cache roundtrip field mismatch\n");
         return false;
     }
 
-    std::printf("[PASS] test_fc_cache_and_v12_cache_key_guards (fc_cache, v12 idiv_ubo roundtrip, dup-spec reject)\n");
+    std::printf("[PASS] test_fc_cache_and_v14_cache_key_guards (fc_cache, v14 idiv_ubo roundtrip, dup-spec reject)\n");
     return true;
 }
 
@@ -8616,7 +8616,7 @@ int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
     if (!test_sha256_two_part_parity()) ++failures;
-    if (!test_fc_cache_and_v12_cache_key_guards()) ++failures;
+    if (!test_fc_cache_and_v14_cache_key_guards()) ++failures;
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
     std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
@@ -8957,7 +8957,7 @@ int main() {
     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
     if (!test_pr71_v34_undef_phi_cycles(ir3)) ++failures;
     if (!test_sha256_two_part_parity()) ++failures;
-    if (!test_fc_cache_and_v12_cache_key_guards()) ++failures;
+    if (!test_fc_cache_and_v14_cache_key_guards()) ++failures;
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
     if (!test_v24_opencl_constant_ptr_not_truncated(ir3)) ++failures;
     if (!test_v25_global_addr_buffer_mask(ir3)) ++failures;
