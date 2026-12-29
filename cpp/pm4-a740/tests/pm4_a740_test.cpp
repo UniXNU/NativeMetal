@@ -2573,6 +2573,13 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    // Test the production heuristic above and explicitly request both GMEM and
+    // SYSMEM for this capture. A740 normally demotes this 1x tiled pass.
+    nm_pm4_a740_result_free(&res);
+    res = {};
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
         assert(nm_pm4_a740_write_rd(&res, 0x0000000115000000ULL, rd_ubwc_path) == NM_EMIT_OK);
     }
