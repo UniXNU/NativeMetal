@@ -13559,6 +13559,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint32_t _binningVsDpDwords;
     uint32_t _binningVfdAttrCount;
     uint16_t _binningVfdDstRegid[16];
+    NSString *_fragmentName;
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;
     NmV2RenderPipelineDesc _descTemplate;
@@ -14843,6 +14844,7 @@ struct NMV2CsTexSnap {
     BOOL valid;
 };
 
+@class NMV2TextureTrace;
 @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
@@ -14893,6 +14895,7 @@ struct NMV2CsTexSnap {
     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
+    NMV2TextureTrace *_textureTrace;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -37971,6 +37974,127 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
+// With NM_TRACE_TEXTURES=1, or while /private/var/ngpu/trace-textures exists when the process starts, cameracaptured logs
+// the textures that each pass reads and writes: minimum, mean and maximum of the 16x16 texels at the centre, taken after
+// the pass. Each function is logged for its first 32 passes.
+static BOOL nm_v2_trace_textures(void) {
+    static const BOOL sEnabled = []() -> BOOL {
+        const char *process = getprogname();
+        if (!process || strcmp(process, "cameracaptured") != 0) return NO;
+        const char *e = getenv("NM_TRACE_TEXTURES");
+        return (e && e[0] == '1') || access("/private/var/ngpu/trace-textures", F_OK) == 0;
+    }();
+    return sEnabled;
+}
+static uint32_t nm_v2_trace_channels(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Float:
+        case MTLPixelFormatR32Float: return 1u;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Float: return 2u;
+        case MTLPixelFormatInvalid: return 0u;
+        default: return 4u;
+    }
+}
+// 0 unorm8, 1 unorm16, 2 half, 3 float
+static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: return 0u;
+        case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm: return 1u;
+        case MTLPixelFormatR32Float: return 3u;
+        default: return 2u;
+    }
+}
+@interface NMV2TextureTrace : NSObject {
+@public
+    std::vector<std::tuple<NSString *, uint32_t, NMV2Texture *, BOOL>> _uses; // function, slot, texture, written
+}
+@end
+@implementation NMV2TextureTrace
+- (void)addTexture:(NMV2Texture *)texture slot:(uint32_t)slot function:(NSString *)function written:(BOOL)written {
+    if (!texture || !texture->_desc || _uses.size() >= 256u) return;
+    for (const auto &u : _uses) {
+        if (std::get<1>(u) == slot && std::get<2>(u) == texture && [std::get<0>(u) isEqualToString:function]) return;
+    }
+    _uses.emplace_back(function ?: @"?", slot, texture, written);
+}
+- (void)sampleInto:(NMV2CommandBuffer *)commandBuffer {
+    static std::mutex sLock;
+    static std::unordered_map<std::string, uint32_t> sPasses;
+    std::unordered_map<std::string, BOOL> logged;
+    {
+        std::lock_guard<std::mutex> lock(sLock);
+        for (const auto &u : _uses) {
+            const std::string name = std::get<0>(u).UTF8String;
+            if (logged.find(name) == logged.end()) logged[name] = sPasses[name]++ < 32u;
+        }
+    }
+    struct Sample { std::string text; MTLPixelFormat format; NSUInteger width, height, offset; };
+    auto samples = std::make_shared<std::vector<Sample>>();
+    id<MTLBuffer> buffer = nil;
+    id<MTLBlitCommandEncoder> blit = nil;
+    for (const auto &u : _uses) {
+        NMV2Texture *texture = std::get<2>(u);
+        MTLTextureDescriptor *d = texture->_desc;
+        if (!logged[std::get<0>(u).UTF8String]) continue;
+        char text[256];
+        snprintf(text, sizeof(text), "%s %s %u fmt=%lu type=%lu %lux%lux%lu", std::get<0>(u).UTF8String,
+                 std::get<3>(u) ? "out" : "in", std::get<1>(u), (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
+                 (unsigned long)d.width, (unsigned long)d.height,
+                 (unsigned long)(d.textureType == MTLTextureType3D ? d.depth : d.arrayLength));
+        const NSUInteger w = MIN(d.width, 16u), h = MIN(d.height, 16u);
+        switch (d.pixelFormat) {
+            case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm:
+            case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm:
+            case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
+            case MTLPixelFormatR32Float: break;
+            default:
+                samples->push_back({text, MTLPixelFormatInvalid, 0, 0, 0});
+                continue;
+        }
+        if (d.sampleCount > 1 || d.storageMode == MTLStorageModeMemoryless) continue;
+        if (!buffer) buffer = [commandBuffer->_device newBufferWithLength:_uses.size() * 4096u options:MTLResourceStorageModeShared];
+        if (!blit) blit = [commandBuffer blitCommandEncoder];
+        if (!buffer || !blit) return;
+        const NSUInteger offset = samples->size() * 4096u;
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake((d.width - w) / 2, (d.height - h) / 2,
+                                            d.textureType == MTLTextureType3D ? d.depth / 2 : 0)
+                   sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:offset
+       destinationBytesPerRow:256 destinationBytesPerImage:4096];
+        samples->push_back({text, d.pixelFormat, w, h, offset});
+    }
+    [blit endEncoding];
+    if (samples->empty()) return;
+    static std::atomic<uint32_t> sPass{0};
+    const uint32_t pass = sPass.fetch_add(1u);
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        const uint8_t *bytes = (const uint8_t *)buffer.contents;
+        for (const Sample &s : *samples) {
+            char values[192] = "";
+            const uint32_t channels = nm_v2_trace_channels(s.format), kind = nm_v2_trace_kind(s.format);
+            for (uint32_t c = 0; c < channels && bytes; ++c) {
+                double lo = INFINITY, hi = -INFINITY, sum = 0;
+                uint32_t bad = 0;
+                for (NSUInteger y = 0; y < s.height; ++y) for (NSUInteger x = 0; x < s.width; ++x) {
+                    const uint8_t *row = bytes + s.offset + y * 256u;
+                    const NSUInteger i = x * channels + c;
+                    const double v = kind == 0u ? row[i] / 255.0 : kind == 1u ? ((const uint16_t *)row)[i] / 65535.0
+                                   : kind == 2u ? (double)((const __fp16 *)row)[i] : (double)((const float *)row)[i];
+                    if (!std::isfinite(v)) { ++bad; continue; }
+                    lo = std::min(lo, v); hi = std::max(hi, v); sum += v;
+                }
+                const NSUInteger good = s.width * s.height - bad;
+                const size_t used = strlen(values);
+                snprintf(values + used, sizeof(values) - used, " [%.4g %.4g %.4g nan=%u]", good ? lo : 0.0,
+                         good ? sum / (double)good : 0.0, good ? hi : 0.0, bad);
+            }
+            os_log(nm_v2_os_log(), "nmv2-trace %u %{public}s%{public}s%{public}s", pass, s.text.c_str(), values,
+                   completed.error ? " failed" : "");
+        }
+    }];
+}
+@end
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -38081,6 +38205,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)endEncoding {
     if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
+    }
+    if (_textureTrace) {
+        [_textureTrace sampleInto:_cmdBuf];
+        _textureTrace = nil;
     }
     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
         _boundTransientBuffers[i] = nil;
@@ -40053,6 +40181,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             std::string(fnName), tgs, _pipeline->_fullRegs, _pipeline->_halfRegs,
             _pipeline->_maxWaves, _pipeline->_pvtmemSizePerItem, instrCnt, (uint8_t)_pipeline->_threadsizeMode
         });
+    }
+    if (nm_v2_trace_textures() && _pipeline) {
+        if (!_textureTrace) _textureTrace = [[NMV2TextureTrace alloc] init];
+        for (uint32_t t = 0; t < 64u && t < kNMV2MaxTextureSlots; ++t) {
+            if (((_csTexMaskLo & _pipeline->_usedTexSlotMaskLo) >> t) & 1u) {
+                [_textureTrace addTexture:_boundTextures[t] slot:t
+                                 function:_pipeline->_function ? _pipeline->_function->_name : nil
+                                  written:(_pipeline->_rwTexSlotMaskLo >> t) & 1u];
+            }
+        }
     }
     _cmdBuf->_diagDispatchCount += 1u;
     if (_pipeline) {
@@ -43485,6 +43623,18 @@ regularIndexed:
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }
+    NMV2TextureTrace *textureTrace = nil;
+    if (nm_v2_trace_textures() && _pipeline && _slots) {
+        textureTrace = [[NMV2TextureTrace alloc] init];
+        for (uint32_t t = 0; t < 64u && t < kNMV2MaxTextureSlots; ++t) {
+            if (((_fsTexMaskLo & _pipeline->_fsUsedTexSlotMaskLo) >> t) & 1u) {
+                [textureTrace addTexture:_slots->fragmentTextures[t] slot:t function:_pipeline->_fragmentName written:NO];
+            }
+        }
+        for (uint32_t c = 0; c < 8u; ++c) {
+            [textureTrace addTexture:_colorAttachments[c] slot:c function:_pipeline->_fragmentName written:YES];
+        }
+    }
     if (_slots) {
         if (_ownsSlots) {
             delete _slots;
@@ -43714,6 +43864,7 @@ regularIndexed:
             [self _recordError:NM_V2_ERR_BACKEND message:@"writing the planes of a two-plane attachment failed"];
         }
     }
+    [textureTrace sampleInto:_cmdBuf];
 }
 
 - (void)_resetSubEncoderState {
@@ -53675,6 +53826,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_vertexAttrs[i] = parsedAttrs[i];
     }
     pso->_label = [descriptor.label copy];
+    pso->_fragmentName = [descriptor.fragmentFunction.name copy];
 
     // nm04a Pillar 2: Pre-compile immutable A740/A750 PSO state into a deduplicated
     // `CP_SET_DRAW_STATE` group 0 segment (kill switch: NM_DISABLE_SDS=1).
