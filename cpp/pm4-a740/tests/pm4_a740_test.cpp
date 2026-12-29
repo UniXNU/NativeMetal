@@ -8722,10 +8722,15 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         // An inter-draw framebuffer barrier cannot order overlapping primitives
         // within a draw. Keep the fast path for one full-screen triangle.
         auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
-                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true, bool sysmem = false) {
             auto variant = cmds;
             auto resources = ress;
             auto payload = pl;
+            if (sysmem) {
+                auto direct = rp;
+                direct.render_mode = NM_RENDER_MODE_SYSMEM;
+                memcpy(payload.data() + variant[0].payload_offset, &direct, sizeof(direct));
+            }
             if (!fetch) {
                 auto ordinary = pso;
                 ordinary.fs_flags = 0;
@@ -8774,6 +8779,18 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
         assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
+        // A linear SYSMEM target has no UBWC metadata to trigger implicit ordering.
+        auto direct_order = [&](uint32_t chip, uint32_t count, uint32_t instances,
+                                uint32_t op = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+            return fetch_order(chip, NM_PRIM_TRIANGLE_LIST, count, instances, op, fetch, true);
+        };
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 1) == 0u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 2) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
+        assert(direct_order(NM_ADRENO750_CHIP_ID, 6, 1) == 0u);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
