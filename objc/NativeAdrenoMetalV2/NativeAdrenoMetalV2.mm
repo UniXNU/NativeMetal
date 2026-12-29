@@ -25704,6 +25704,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_hasAirCompiled = YES;
         fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
     }
+    NMV2_LOCK(src) {
+        fn->_binningVariant = src->_binningVariant;
+        fn->_binningVariantAttempted = src->_binningVariantAttempted;
+    }
 #endif
     return fn;
 }
