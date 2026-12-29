@@ -1,12 +1,13 @@
-// CMCapture gives its intermediate buffers Apple's compressed pixel formats ('|xv0', '-8f0' and others) on
-// chips from A15 on. Only Apple GPUs read and write those, and CoreVideo has no description for them on this
-// device, so the pools of the video stabilizer and of the photo pipeline fail with -6680. CMCapture asks one
-// function whether the chip supports them; for older chips it answers no and every buffer stays uncompressed.
-// The GPU driver knows the answer for this GPU, so it sets that one flag in cameracaptured.
+// CMCapture gives its intermediate buffers Apple's compressed pixel formats ('|xv0', '-8f0' and others). Only
+// Apple GPUs read and write those, and CoreVideo has no description for them on this device, so the pools of the
+// video stabilizer and of the photo pipeline fail with -6680. CMCapture asks two functions whether the chip
+// supports them: one for the lossy level (chips from A15 on) and one for universal compression (from A14 on).
+// For older chips both answer no and every buffer stays uncompressed. The GPU driver knows the answer for this
+// GPU, so it sets the two flags in the processes that run the capture pipelines.
 //
-// The flag has no symbol. -previewMaxLossyCompressionLevel calls the function, which is a dispatch_once
-// followed by a load of the flag; the address comes from these instructions and nothing is written unless
-// every one of them matches (iOS 27.0.1 24A446: 0x1b045bf64 and 0x1b0457840).
+// The flags have no symbols. Two methods call the functions, each of which is a dispatch_once followed by a load
+// of its flag; the addresses come from these instructions and nothing is written unless every one of them matches
+// (iOS 27.0.1 24A446: 0x1b045bf64 calls 0x1b0457840, 0x1b04cd5a8 calls 0x1b047f648).
 #pragma once
 
 #include <cstdint>
@@ -24,10 +25,10 @@ inline const uint32_t *branchTarget(const uint32_t *pc) {
     return pc + (static_cast<int32_t>(*pc << 6) >> 6);
 }
 
-inline uint8_t *flagAddress(const uint32_t *code) {
-    // pacibsp, then the second bl of the method
-    if (code[0] != 0xd503237fu || !branchTarget(code + 4)) return nullptr;
-    const uint32_t *fn = branchTarget(code + 8);
+// The flag that the function called at code[call] returns.
+inline uint8_t *flagAddress(const uint32_t *code, unsigned call) {
+    if (code[0] != 0xd503237fu) return nullptr; // pacibsp
+    const uint32_t *fn = branchTarget(code + call);
     if (!fn) return nullptr;
     const bool match = (fn[0] & 0x9f00001fu) == 0x90000008u    // adrp x8, <once>
                     && (fn[1] & 0xffc003ffu) == 0xf9400108u    // ldr x8, [x8, #once]
@@ -42,28 +43,37 @@ inline uint8_t *flagAddress(const uint32_t *code) {
     return reinterpret_cast<uint8_t *>(page + ((fn[5] >> 10) & 0xfffu));
 }
 
-// Returns 1 when the flag was cleared or already clear, 0 outside of cameracaptured, a negative step number otherwise.
+inline const uint32_t *codeOf(Method method) {
+    return reinterpret_cast<const uint32_t *>(
+        ptrauth_strip(reinterpret_cast<void *>(method_getImplementation(method)), ptrauth_key_function_pointer));
+}
+
+// Returns 1 when the flags are clear, 0 in other processes, a negative step number otherwise.
 inline int disable() {
-    if (strcmp(getprogname(), "cameracaptured") != 0) return 0;
+    if (strcmp(getprogname(), "cameracaptured") != 0 && strcmp(getprogname(), "deferredmediad") != 0) return 0;
     unsigned count = 0;
     const char **names = objc_copyClassNamesForImage("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", &count);
     if (!names) return -1;
     const SEL level = sel_registerName("previewMaxLossyCompressionLevel");
     const SEL movie = sel_registerName("movieFileMaxLossyCompressionLevelForPixelFormat:");
-    Method method = nullptr;
-    for (unsigned i = 0; i < count && !method; ++i) {
+    const SEL direction = sel_registerName("allowedBufferCompressionDirectionForExecutionTarget:");
+    Method levelMethod = nullptr, directionMethod = nullptr;
+    for (unsigned i = 0; i < count && !(levelMethod && directionMethod); ++i) {
         Class cls = objc_getClass(names[i]);
-        if (cls && class_getInstanceMethod(cls, movie)) method = class_getInstanceMethod(cls, level);
+        if (!cls) continue;
+        if (!levelMethod && class_getInstanceMethod(cls, movie)) levelMethod = class_getInstanceMethod(cls, level);
+        if (!directionMethod) directionMethod = class_getInstanceMethod(cls, direction) ?: class_getClassMethod(cls, direction);
     }
     free(names);
-    if (!method) return -2;
-    IMP imp = method_getImplementation(method);
-    uint8_t *flag = flagAddress(reinterpret_cast<const uint32_t *>(ptrauth_strip(reinterpret_cast<void *>(imp), ptrauth_key_function_pointer)));
-    if (!flag) return -3;
-    // The method reads only the chip flags, not its receiver. This runs the dispatch_once first.
-    (void)reinterpret_cast<int (*)(id, SEL)>(imp)(nil, level);
-    if (*flag > 1u) return -4;
-    *flag = 0u;
+    if (!levelMethod || !directionMethod) return -2;
+    uint8_t *lossy = flagAddress(codeOf(levelMethod), 8);
+    uint8_t *universal = flagAddress(codeOf(directionMethod), 11);
+    if (!lossy || !universal) return -3;
+    // This method reads only the chip flags, not its receiver. It runs the dispatch_once that sets both.
+    (void)reinterpret_cast<int (*)(id, SEL)>(method_getImplementation(levelMethod))(nil, level);
+    if (*lossy > 1u || *universal > 1u) return -4;
+    *lossy = 0u;
+    *universal = 0u;
     return 1;
 }
 
