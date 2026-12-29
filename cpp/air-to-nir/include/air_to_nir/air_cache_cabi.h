@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Atomic on-disk binary pipeline cache for Zero-m2v Apple AIR -> A740 IR3 compiler.
- * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + fsync + rename. */
+ * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + close + rename. */
 #ifndef NATIVE_METAL_AIR_CACHE_CABI_H
 #define NATIVE_METAL_AIR_CACHE_CABI_H
 
@@ -74,13 +74,13 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
 
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
  * (or flat `<cache_dir>/functions<u64>.data` when cache_dir contains `/com.apple.metal/` or
- * `/com.apple.metalfe/`) via atomic temp file + fsync + POSIX rename. */
+ * `/com.apple.metalfe/`) via atomic temp file + close + POSIX rename. */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
 
 /* Atomically persist with explicit layout control: metal_sandbox_naming != 0 writes flat
- * `<cache_dir>/functions<u64>.data` via `.data.tmp` + fsync + rename (zero subdirs / chmod);
+ * `<cache_dir>/functions<u64>.data` via `.data.tmp` + close + rename (zero subdirs / chmod);
  * metal_sandbox_naming == 0 writes sharded `<cache_dir>/<h01>/<h23>/<hex>.nmir3`. */
 NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
                                        const NmAirCacheKey *key,

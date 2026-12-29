@@ -909,7 +909,28 @@ static std::atomic<uint32_t> sPsoCacheQueries{0};
 static std::atomic<uint32_t> sPsoCacheHits{0};
 static std::atomic<uint32_t> sPsoCacheMisses{0};
 static std::atomic<uint32_t> sPsoCacheStores{0};
-#ifdef NM_V2_HOST_TEST
+#ifndef NM_V2_HOST_TEST
+static std::atomic<uint32_t> sPendingDiskCacheWrites{0};
+static constexpr uint32_t kMaxPendingDiskCacheWrites = 64u;
+// Reserve before cloning so concurrent compiler threads share the same bound.
+static bool nm_v2_reserve_disk_cache_write(void) {
+    uint32_t n = sPendingDiskCacheWrites.load(std::memory_order_relaxed);
+    while (n < kMaxPendingDiskCacheWrites) {
+        if (sPendingDiskCacheWrites.compare_exchange_weak(n, n + 1u, std::memory_order_relaxed)) return true;
+    }
+    return false;
+}
+static dispatch_queue_t nm_v2_disk_cache_write_queue(void) {
+    static dispatch_queue_t sQueue = nil;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        sQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.disk-cache-write", attr);
+    });
+    return sQueue;
+}
+#else
 static std::mutex sHostTestPsoCacheMu;
 static std::string sHostTestPsoCacheDir;
 static bool sHostTestPsoCacheOverrideActive = false;
@@ -23039,7 +23060,26 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
                         // Persist cold-compiled shaders into writable cacheDir using the exact
                         // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
+#ifdef NM_V2_HOST_TEST
                         (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
+#else
+                        if (nm_v2_reserve_disk_cache_write()) {
+                            NmAirCompiledShader bgCompiled{};
+                            if (nm_air_shader_clone(&compiled, &bgCompiled) == NM_AIR_OK) {
+                                std::string bgDir(cacheDir);
+                                const NmAirCacheKey bgKey = cacheKey;
+                                const int bgMetalNaming = cacheMetalNaming ? 1 : 0;
+                                dispatch_async(nm_v2_disk_cache_write_queue(), ^{
+                                    (void)nm_air_cache_store_ex(bgDir.c_str(), &bgKey, bgMetalNaming, &bgCompiled);
+                                    NmAirCompiledShader toFree = bgCompiled;
+                                    nm_air_shader_free(&toFree);
+                                    sPendingDiskCacheWrites.fetch_sub(1u, std::memory_order_relaxed);
+                                });
+                            } else {
+                                sPendingDiskCacheWrites.fetch_sub(1u, std::memory_order_relaxed);
+                            }
+                        }
+#endif
                     }
                     if (inFlight) {
                         bool hasWaiters = false;
@@ -53201,11 +53241,29 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
             }
             if (canStore) {
+#ifdef NM_V2_HOST_TEST
                 const nm::pso_cache::Status sst = nm::pso_cache::store(
                     psoCacheDir, psoCacheMetalNaming != NO, psoDiskKey, psoCompilerRev, storeRec);
                 if (sst == nm::pso_cache::Status::Stored) {
                     sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
                 }
+#else
+                if (nm_v2_reserve_disk_cache_write()) {
+                    std::string bgDir(psoCacheDir);
+                    std::string bgRev(psoCompilerRev);
+                    const nm::pso_cache::Key bgKey = psoDiskKey;
+                    const bool bgMetalNaming = (psoCacheMetalNaming != NO);
+                    auto bgRec = std::make_shared<nm::pso_cache::Record>(storeRec);
+                    dispatch_async(nm_v2_disk_cache_write_queue(), ^{
+                        const nm::pso_cache::Status sst = nm::pso_cache::store(
+                            bgDir.c_str(), bgMetalNaming, bgKey, bgRev.c_str(), *bgRec);
+                        if (sst == nm::pso_cache::Status::Stored) {
+                            sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        sPendingDiskCacheWrites.fetch_sub(1u, std::memory_order_relaxed);
+                    });
+                }
+#endif
             }
         }
         const uint32_t q = sPsoCacheQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
