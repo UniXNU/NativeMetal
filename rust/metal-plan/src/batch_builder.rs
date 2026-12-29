@@ -9474,7 +9474,7 @@ impl CommandPlan {
                     let stg = if (access_mask & USE_RESOURCE_STAGE_COMPUTE) != 0 {
                         stage_mask::COMPUTE
                     } else if disable_useresource_sp_stages() {
-                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS
+                        stage_mask::ALL_COMMANDS
                     } else {
                         stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT
                     };

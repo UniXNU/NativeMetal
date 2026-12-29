@@ -570,6 +570,7 @@ public:
         uint32_t *dst = alloc_words(1u + count);
         dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
         if (count > 0u) std::memcpy(dst + 1u, payload, static_cast<size_t>(count) * sizeof(uint32_t));
+        if (opcode == CP_WAIT_FOR_ME) pending_me_wait_ = false;
         last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
         return NM_EMIT_OK;
     }
@@ -833,6 +834,7 @@ private:
     bool barrier_depth_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool pending_me_wait_ = false;
     bool last_pkt_was_wfi_ = false;
     bool barrier_bv_wait_for_br_done_ = false;
     bool ccu_color_multi_mrt_or_layered_ = false;
