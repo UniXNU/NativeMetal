@@ -61,8 +61,8 @@ inline int disable() {
     for (unsigned i = 0; i < count && !(levelMethod && directionMethod); ++i) {
         Class cls = objc_getClass(names[i]);
         if (!cls) continue;
-        if (!levelMethod && class_getInstanceMethod(cls, movie)) levelMethod = class_getInstanceMethod(cls, level);
-        if (!directionMethod) directionMethod = class_getInstanceMethod(cls, direction) ?: class_getClassMethod(cls, direction);
+        if (!levelMethod && class_getClassMethod(cls, movie)) levelMethod = class_getClassMethod(cls, level);
+        if (!directionMethod) directionMethod = class_getClassMethod(cls, direction) ?: class_getInstanceMethod(cls, direction);
     }
     free(names);
     if (!levelMethod || !directionMethod) return -2;
