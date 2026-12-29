@@ -14207,6 +14207,19 @@ enum : uint32_t {
 @implementation NMV2PendingPresent
 @end
 
+// Where a command buffer is on its way to the kernel. A thread in -commitAndWaitUntilSubmitted reports it when the wait is long.
+enum NMV2SubmitPhase : uint8_t {
+    kNMV2SubmitNotStarted = 0,
+    kNMV2SubmitEventWaits,
+    kNMV2SubmitSegments,
+    kNMV2SubmitReservation,
+    kNMV2SubmitShadowUpload,
+    kNMV2SubmitDeferredCopies,
+    kNMV2SubmitKernel,
+    kNMV2SubmitCaptureFence,
+    kNMV2SubmitHandlers,
+};
+
 enum : uint32_t {
     kNMV2SegGpuBatch = 0,
     kNMV2SegWaitEvent = 1,
@@ -14499,6 +14512,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     const void *_resolvedCallbackQueuePtr;
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
+    std::atomic<uint8_t> _submitPhase; // NMV2SubmitPhase, for -_logSlowSubmit
     uint32_t _waitCondWaiters;
     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
     BOOL _completionStatePublished;
@@ -27747,6 +27761,7 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     cb->_lastDirectAccIdx[3] = SIZE_MAX;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
+    cb->_submitPhase.store(kNMV2SubmitNotStarted, std::memory_order_relaxed);
     cb->_directWaitState.store(0u, std::memory_order_relaxed);
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
@@ -30141,6 +30156,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Phase 3 Layer 7: Wait on leading cross-queue / CPU-signaled MTLEvent / MTLSharedEvent conditions
     // BEFORE submitting to the single-ring A740 hardware queue -> 100% deadlock-free across queues!
     // Never holds any shadow reservation across event waits (#510 P0 #4).
+    _submitPhase.store(kNMV2SubmitEventWaits, std::memory_order_relaxed);
     if (!hasExistingError && waits.count > 0) {
         nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
         for (NMV2PendingEventOp *w in waits) {
@@ -30167,6 +30183,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 
     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
     // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+    _submitPhase.store(kNMV2SubmitSegments, std::memory_order_relaxed);
     if (!hasExistingError && segs.count > 0) {
         if (!st || !st->_dev) {
             hasExistingError = YES;
@@ -30427,6 +30444,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    _submitPhase.store(kNMV2SubmitReservation, std::memory_order_relaxed);
     if (!hasExistingError && st && st->_dev && _batch &&
         (tailExplicitShadowSyncs.count > 0 || !tailDirectAccesses.empty())) {
         BOOL faulted = NO;
@@ -30443,6 +30461,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         } else {
             tailReservationsHeld = (mergedTailShadowSyncs.count > 0);
             if (tailReservationsHeld) {
+                _submitPhase.store(kNMV2SubmitShadowUpload, std::memory_order_relaxed);
                 NSError *prepErr = nil;
                 if (![st _prepareShadowEntriesForSubmit:mergedTailShadowSyncs
                                       selfDirectLeaseId:tailDirectLeaseId
@@ -30461,6 +30480,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    _submitPhase.store(kNMV2SubmitDeferredCopies, std::memory_order_relaxed);
     if (!hasExistingError && st && st->_dev && _batch && tailDeferredUboCopies.count > 0) {
         NSError *uboErr = nil;
         if (![self _executeDeferredUboCopies:tailDeferredUboCopies
@@ -30551,6 +30571,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
+        _submitPhase.store(kNMV2SubmitKernel, std::memory_order_relaxed);
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
@@ -30667,6 +30688,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    _submitPhase.store(kNMV2SubmitCaptureFence, std::memory_order_relaxed);
     if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent &&
                          commitRc == NM_V2_OK && st && st->_dev, 0)) {
         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
@@ -30681,6 +30703,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    _submitPhase.store(kNMV2SubmitHandlers, std::memory_order_relaxed);
     // Fix one immutable callback queue per CB for both scheduled and completed phases so
     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
@@ -31742,6 +31765,32 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     (void)deadline;
     [self commit];
 }
+// The first reports of a submit that kept its caller waiting: why it left the caller's thread, and where it is.
+- (void)_logSlowSubmit:(uint64_t)elapsedMs {
+    static std::atomic<uint32_t> sReports{0};
+    if (sReports.fetch_add(1u, std::memory_order_relaxed) >= 24u) return;
+    BOOL executing = NO, headUncommitted = NO, isCurrent = NO;
+    unsigned ready = 0u, enqueued = 0u, currentPhase = 0u;
+    if (_queue) {
+        [_queue->_queueCond lock];
+        executing = _queue->_submitExecuting;
+        ready = (unsigned)_queue->_readyToSubmit.count;
+        enqueued = (unsigned)_queue->_enqueuedOrder.count;
+        headUncommitted = enqueued > 0u && !_queue->_enqueuedOrder[0]->_committedFlag;
+        NMV2CommandBuffer *current = _queue->_currentExecutingCB;
+        isCurrent = current == self;
+        if (current) currentPhase = current->_submitPhase.load(std::memory_order_relaxed);
+        [_queue->_queueCond unlock];
+    }
+    NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
+    nm_v2_oslog_err("slow submit %llu ms queue=%s phase=%u done=%d | shadow=%d waits=%d segs=%d draws=%u disp=%u | "
+                    "executing=%d current=%d curPhase=%u ready=%u enq=%u headOpen=%d shadowRoots=%u",
+                    (unsigned long long)elapsedMs, ((id<MTLCommandQueue>)_queue).label.UTF8String ?: "",
+                    (unsigned)_submitPhase.load(std::memory_order_relaxed), _submitDoneAtomic.load() ? 1 : 0,
+                    _hasShadowAtCommit, _waitFlagAtCommit, _hasSegmentsAtCommit, _diagDrawCount, _diagDispatchCount, executing,
+                    isCurrent, currentPhase, ready, enqueued, headUncommitted,
+                    st ? st->_liveShadowRootCount.load(std::memory_order_relaxed) : 0u);
+}
 - (BOOL)commitAndWaitUntilSubmitted {
     [self _waitForActiveEncodersBeforeCommit];
     static const BOOL sWsSyncCaw = []() -> BOOL {
@@ -31800,13 +31849,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // immediately on inline submit without locking `_waitCond` or sleeping in `__psynch_cvwait`.
     if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
         [self _ensureSubmittedIfOnSubmitQueue];
+        const uint64_t waitStartNs = nm_v2_uptime_ns();
+        BOOL slow = NO;
         [_waitCond lock];
         while (!_submitDone) {
             _waitCondWaiters += 1u;
-            [_waitCond wait];
+            if (slow) {
+                [_waitCond wait];
+            } else {
+                slow = ![_waitCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]] && !_submitDone;
+            }
             _waitCondWaiters -= 1u;
+            if (slow && !_submitDone) {
+                [_waitCond unlock];
+                [self _logSlowSubmit:(nm_v2_uptime_ns() - waitStartNs) / 1000000ULL];
+                [_waitCond lock];
+            }
         }
         [_waitCond unlock];
+        if (slow) [self _logSlowSubmit:(nm_v2_uptime_ns() - waitStartNs) / 1000000ULL];
     }
     return ([self status] != MTLCommandBufferStatusError);
 }
