@@ -132,6 +132,13 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             check=True,
         )
 
+        if os.environ.get("NATIVE_METAL_A740_CS_TEX_UCHE_STRICT_IMG") == "1":
+            subprocess.run(
+                ["cargo", "test", "-p", "native-metal-v2-ffi", "bindless_compute_image_barriers", "--", "--nocapture"],
+                cwd=repo_root, check=True, env=dict(os.environ, NM_PM4_BINDLESS_TEST=str(bin_path)),
+            )
+            print("PASS: pm4_a740_test strict bindless image barriers and UCHE-only controls")
+
         for value, legacy_min, expected in [("", "", 12), ("8", "20", 8), ("16", "", 16),
                                              ("0", "", 12), ("257", "", 12), ("4x", "20", 20)]:
             subprocess.run([str(bin_path), "--gmem-min-draws", str(expected)], check=True,

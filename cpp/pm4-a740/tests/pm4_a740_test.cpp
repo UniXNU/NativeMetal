@@ -16196,7 +16196,65 @@ static void capture_sync_rd(const char *kind, const char *path) {
     assert(nm_pm4_a740_write_rd(&result, 0x105000000ULL, path) == NM_EMIT_OK);
 }
 
+// Consume a real compute bundle from the FFI regression. Strict mode distinguishes
+// NM_DIRTY_IMAGE_WRITE from an otherwise identical UCHE-only dispatch.
+static void test_bindless_batch() {
+    assert(expect_a740_texture_shortcut(false) && !expect_a740_texture_shortcut(true));
+    std::vector<uint8_t> batch(65536);
+    batch.resize(std::fread(batch.data(), 1, batch.size(), stdin));
+    NmCommandBatchHeader hdr{};
+    assert(batch.size() >= sizeof(hdr));
+    std::memcpy(&hdr, batch.data(), sizeof(hdr));
+    NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+    for (bool control : {false, true}) {
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), hdr.address_space_generation,
+                                                  &cfg, &out) == NM_EMIT_OK);
+        unsigned dispatches = 0, clean = 0, invalidate = 0, shortcut = 0;
+        // Count only packets between the producer and consumer, excluding submit-end.
+        for (size_t i = 0; i < out.word_count;) {
+            const uint32_t h = out.words[i++];
+            const bool pkt7 = (h >> 28) == 7;
+            assert(pkt7 || (h >> 28) == 4);
+            const uint32_t count = h & (pkt7 ? 0x7fffu : 0x7fu);
+            assert(i + count <= out.word_count);
+            const uint32_t op = (h >> 16) & 0x7fu;
+            if (pkt7 && (op == CP_EXEC_CS || op == CP_EXEC_CS_INDIRECT)) {
+                ++dispatches;
+            } else if (pkt7 && dispatches == 1) {
+                if (op == CP_CCHE_INVALIDATE && !invalidate) ++shortcut;
+                if (op == CP_EVENT_WRITE7 && count) {
+                    const auto event = out.words[i] & 0xffu;
+                    if (event == CACHE_CLEAN) ++clean;
+                    if (event == CACHE_INVALIDATE7) {
+                        assert(clean == 1);
+                        ++invalidate;
+                    }
+                }
+            }
+            i += count;
+        }
+        nm_pm4_a740_result_free(&out);
+        assert(dispatches == 2);
+        if (control) {
+            assert(!clean && !invalidate && shortcut);
+        } else {
+            assert(clean == 1 && invalidate == 1 && !shortcut);
+            auto *cmds = reinterpret_cast<NmCommandRecord *>(batch.data() + hdr.commands_offset);
+            for (uint32_t i = 0; i < hdr.command_count; ++i) {
+                if (cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE || cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE_INDIRECT) {
+                    cmds[i].flags &= ~(NM_CMD_FLAG_CS_WRITES_IMAGE | NM_CMD_FLAG_CS_WRITES_UBWC);
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--bindless-batch")) {
+        test_bindless_batch();
+        return 0;
+    }
     if (argc == 3 && !std::strcmp(argv[1], "--gmem-min-draws")) {
         assert(nm::pm4::a740_vsc_promote_min_draws() == std::strtoul(argv[2], nullptr, 10));
         return 0;

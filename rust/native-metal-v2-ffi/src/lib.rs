@@ -14749,6 +14749,9 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 }
 
 #[cfg(test)]
+mod bindless_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
