@@ -44896,6 +44896,8 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
         return nil;
     }
+    // Espresso passes the path of its default.metallib as a URL without a scheme; Metal loads it as a file.
+    if (!url.scheme && url.path.length > 0) return [self newLibraryWithFile:url.path error:error];
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
     if (!data && url.isFileURL && url.path.length > 0) {
         data = nm_v2_mmap_read_file(url.path.UTF8String);
