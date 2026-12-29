@@ -37977,9 +37977,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 // While /private/var/ngpu/trace-textures exists, cameracaptured logs the textures that each pass reads and writes: minimum,
 // mean and maximum of the 15x16 texels at the centre, taken after the pass. Each function is logged for its first 32 passes
 // after the file was created or touched.
+static thread_local bool tNMV2Tracing = false;   // the trace's own passes are not traced
 static uint64_t nm_v2_trace_request(void) {   // 0 when off, otherwise the modification time of the file
     static const bool sCamera = getprogname() && strcmp(getprogname(), "cameracaptured") == 0;
-    if (!sCamera) return 0u;
+    if (!sCamera || tNMV2Tracing) return 0u;
     static std::atomic<uint64_t> sRequest{0}, sNextCheckNs{0};
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t next = sNextCheckNs.load(std::memory_order_relaxed);
@@ -38031,9 +38032,50 @@ static double nm_v2_trace_value(const uint8_t *row, NSUInteger x, uint32_t chann
 @interface NMV2TextureTrace : NSObject {
 @public
     std::vector<std::tuple<NSString *, uint32_t, NMV2Texture *, BOOL>> _uses; // function, slot, texture, written
+    std::vector<std::tuple<NSString *, uint32_t, std::vector<uint8_t>>> _constants; // function, slot, bytes
 }
 @end
+// `texture` read by nm_packed_store, whose output has three 10-bit samples in each word. Returns the words of green.
+static id<MTLTexture> nm_v2_trace_read(NMV2CommandBuffer *cb, NMV2Texture *texture) {
+    id<MTLDevice> device = cb->_device;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                 width:4 height:16 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> luma = [device newTextureWithDescriptor:d], chroma = [device newTextureWithDescriptor:d];
+    id<MTLComputePipelineState> pso = nm_v2_planar_pipeline(device, nm_v2_planar::PackedStore);
+    id<MTLComputeCommandEncoder> enc = pso && luma && chroma ? [cb computeCommandEncoder] : nil;
+    if (!enc) return nil;
+    const nm_v2_planar::Transfer transfer = nm_v2_planar::transfer(546u, 12u, 16u);
+    [enc setComputePipelineState:pso];
+    [enc setTexture:(id<MTLTexture>)texture atIndex:0];
+    [enc setTexture:luma atIndex:1];
+    [enc setTexture:chroma atIndex:2];
+    [enc setBytes:&transfer length:sizeof(transfer) atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc endEncoding];
+    return luma;
+}
+static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture *texture) {
+    uint32_t words[16] = {};
+    const BOOL packed = [texture _packA740Descriptor:words];
+    char text[200] = "";
+    for (uint32_t i = 0; i < 11u; ++i) snprintf(text + i * 9u, sizeof(text) - i * 9u, " %08x", words[i]);
+    os_log(nm_v2_os_log(), "nmv2-trace %u descriptor %{public}s ok=%d layout=%u stride=%lu va=0x%llx bytes=%llu%{public}s", pass,
+           name, packed, (unsigned)texture->_layout, (unsigned long)texture->_bytesPerRow,
+           (unsigned long long)texture->_res.gpu_va, (unsigned long long)texture->_res.size_bytes, text);
+}
 @implementation NMV2TextureTrace
+- (void)addConstants:(const void *)bytes length:(uint64_t)length slot:(uint32_t)slot function:(NSString *)function {
+    if (!bytes || length == 0u || _constants.size() >= 8u) return;
+    const uint8_t *b = (const uint8_t *)bytes;
+    _constants.emplace_back(function ?: @"?", slot, std::vector<uint8_t>(b, b + std::min<uint64_t>(length, 1536u)));
+}
+// Constants are recorded for the passes that read a format which a kernel expands.
+- (BOOL)readsExpandedTexture {
+    for (const auto &u : _uses) if (std::get<2>(u)->_ycbcrRgbEntry) return YES;
+    return NO;
+}
 - (void)addTexture:(NMV2Texture *)texture slot:(uint32_t)slot function:(NSString *)function written:(BOOL)written {
     if (!texture || !texture->_desc || _uses.size() >= 256u) return;
     for (const auto &u : _uses) {
@@ -38093,6 +38135,41 @@ static double nm_v2_trace_value(const uint8_t *row, NSUInteger x, uint32_t chann
     if (samples->empty()) return;
     static std::atomic<uint32_t> sPass{0};
     const uint32_t pass = sPass.fetch_add(1u);
+    for (const auto &c : _constants) {
+        const std::vector<uint8_t> &bytes = std::get<2>(c);
+        if (!logged[std::get<0>(c).UTF8String]) continue;
+        for (size_t at = 0; at < bytes.size(); at += 96u) {
+            char text[256] = "";
+            for (size_t i = at; i + 4u <= bytes.size() && i < at + 96u; i += 4u) {
+                uint32_t word = 0u;
+                memcpy(&word, bytes.data() + i, 4u);
+                snprintf(text + (i - at) / 4u * 9u, 10u, " %08x", word);
+            }
+            os_log(nm_v2_os_log(), "nmv2-trace %u constants %{public}s %u +%zu%{public}s", pass,
+                   std::get<0>(c).UTF8String, std::get<1>(c), at, text);
+        }
+    }
+    for (const auto &u : _uses) {
+        NMV2Texture *texture = std::get<2>(u);
+        if (!texture->_ycbcrRgbEntry || !logged[std::get<0>(u).UTF8String]) continue;
+        // The same texels through the descriptor that the pass used and through the one of the storage.
+        NMV2Texture *storage = texture->_parentTexture;
+        nm_v2_trace_descriptor(pass, "bound", texture);
+        if (storage) nm_v2_trace_descriptor(pass, "storage", storage);
+        tNMV2Tracing = true;
+        id<MTLTexture> bound = nm_v2_trace_read(commandBuffer, texture);
+        id<MTLTexture> direct = storage ? nm_v2_trace_read(commandBuffer, storage) : nil;
+        tNMV2Tracing = false;
+        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            uint32_t a[4] = {}, b[4] = {};
+            [bound getBytes:a bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
+            [direct getBytes:b bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
+            os_log(nm_v2_os_log(), "nmv2-trace %u read bound %u %u %u storage %u %u %u of 1023%{public}s", pass, a[0] & 0x3ffu,
+                   (a[0] >> 10u) & 0x3ffu, (a[0] >> 20u) & 0x3ffu, b[0] & 0x3ffu, (b[0] >> 10u) & 0x3ffu,
+                   (b[0] >> 20u) & 0x3ffu, completed.error ? " failed" : "");
+        }];
+        break;
+    }
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         const uint8_t *bytes = (const uint8_t *)buffer.contents;
         for (const Sample &s : *samples) {
@@ -40214,6 +40291,17 @@ static double nm_v2_trace_value(const uint8_t *row, NSUInteger x, uint32_t chann
                                  function:_pipeline->_function ? _pipeline->_function->_name : nil
                                   written:(_pipeline->_rwTexSlotMaskLo >> t) & 1u];
             }
+        }
+        for (uint32_t slot = 0; slot < 31u && [_textureTrace readsExpandedTexture]; ++slot) {
+            if (((_csBufMask & _pipeline->_usedBufSlotMask) >> slot & 1u) == 0u) continue;
+            const NmV2ResourceInfo *res = _boundBuffers[slot] ? &_boundBuffers[slot]->_res
+                                        : _boundTransientBuffers[slot] ? &_boundTransientBuffers[slot]->_res : nullptr;
+            if (!res || !res->cpu_ptr || _boundOffsets[slot] >= res->size_bytes) continue;
+            [_textureTrace addConstants:(const uint8_t *)res->cpu_ptr + _boundOffsets[slot]
+                                 length:std::min<uint64_t>(_boundSizes[slot] ? _boundSizes[slot] : UINT64_MAX,
+                                                           res->size_bytes - _boundOffsets[slot])
+                                   slot:slot
+                               function:_pipeline->_function ? _pipeline->_function->_name : nil];
         }
     }
     _cmdBuf->_diagDispatchCount += 1u;
@@ -43657,6 +43745,18 @@ regularIndexed:
         }
         for (uint32_t c = 0; c < 8u; ++c) {
             [textureTrace addTexture:_colorAttachments[c] slot:c function:_pipeline->_fragmentName written:YES];
+        }
+        for (uint32_t slot = 0; slot < 31u && [textureTrace readsExpandedTexture]; ++slot) {
+            const NmV2ResourceInfo *res = _slots->fragmentBuffers[slot] ? &_slots->fragmentBuffers[slot]->_res
+                : _slots->fragmentTransientBuffers[slot] ? &_slots->fragmentTransientBuffers[slot]->_res : nullptr;
+            if (((_fsBufMask >> slot) & 1u) == 0u || !res || !res->cpu_ptr ||
+                _slots->fragmentOffsets[slot] >= res->size_bytes) continue;
+            const uint64_t size = _slots->fragmentSizes[slot];
+            [textureTrace addConstants:(const uint8_t *)res->cpu_ptr + _slots->fragmentOffsets[slot]
+                                length:std::min<uint64_t>(size ? size : UINT64_MAX,
+                                                          res->size_bytes - _slots->fragmentOffsets[slot])
+                                  slot:slot
+                              function:_pipeline->_fragmentName];
         }
     }
     if (_slots) {
