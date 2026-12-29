@@ -2244,6 +2244,35 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         return stack_n + static_cast<uint32_t>(heap_added.size());
     };
 
+    // An inter-draw fetch barrier cannot order two primitives from one draw.
+    // Skip the extra ordering for draws known to generate at most one primitive,
+    // including the common single-instance full-screen triangle.
+    auto may_overlap = [](const NmCommandRecord &draw) {
+        uint32_t prim, count, instances;
+        if (draw.opcode == NM_CMD_DRAW_PRIMITIVES) {
+            prim = static_cast<uint32_t>(draw.inline_args[0]);
+            count = static_cast<uint32_t>(draw.inline_args[1] >> 32);
+            instances = static_cast<uint32_t>(draw.inline_args[2]);
+        } else if (draw.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+            prim = static_cast<uint32_t>(draw.inline_args[1]);
+            count = static_cast<uint32_t>(draw.inline_args[2]);
+            instances = static_cast<uint32_t>(draw.inline_args[2] >> 32);
+        } else {
+            return true; // indirect counts are GPU data
+        }
+        if (!instances || !count) return false;
+        if (instances > 1u) return true;
+        switch (prim) {
+            case NM_PRIM_POINT_LIST: return count > 1u;
+            case NM_PRIM_LINE_LIST: return count >= 4u;
+            case NM_PRIM_LINE_STRIP: return count > 2u;
+            case NM_PRIM_TRIANGLE_LIST: return count >= 6u;
+            case NM_PRIM_TRIANGLE_STRIP:
+            case NM_PRIM_TRIANGLE_FAN: return count > 3u;
+            default: return true;
+        }
+    };
+
     // Scan one validated pass once, including the budget needed on a
     // GMEM -> SYSMEM demotion, tile_reset_mask, multitile GMEM safety,
     // scissor clip union, empty-pass elision check, and first FS VAs.
@@ -2254,7 +2283,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint32_t tile_reset_mask;
         uint32_t sc_ux0, sc_uy0, sc_ux1, sc_uy1;
         uint64_t first_fs_va, first_fb_fs_va;
-        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
+        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, fb_overlap;
         bool unsafe_multitile_gmem;
         bool empty_pass_has_other_cmd;
         bool sc_clip_ok;
@@ -2448,6 +2477,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     seen_first_draw = true;
                     f.empty_pass_has_other_cmd = true;
                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+                    if (pipe_fb && !f.fb_overlap && may_overlap(c)) f.fb_overlap = true;
                     ++f.draws;
                     if (f.sc_clip_ok) {
                         if (!sc_valid) {
@@ -6837,12 +6867,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 st = writer.emit_a750_bv_wait_for_br(false);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // Mesa Turnip tu_pipeline.cc:3823-3835: FLUSH_PER_OVERLAP_AND_OVERWRITE is
-                            // only needed in GMEM for explicit raster-order feedback (raster_order_group),
-                            // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
-                            // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
-                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            // On A740 a framebuffer read can depend on an earlier primitive
+                            // in this draw even without a declared raster-order group.
+                            // Leave ordinary geometry and single-primitive fetch passes alone.
+                            const bool gmem_fb_order = raster_order_feedback ||
+                                (writer.chip_id() == NM_ADRENO740_CHIP_ID && merged.fb_overlap);
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;

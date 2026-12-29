@@ -8719,6 +8719,61 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
+        // An inter-draw framebuffer barrier cannot order overlapping primitives
+        // within a draw. Keep the fast path for one full-screen triangle.
+        auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
+                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+            auto variant = cmds;
+            auto resources = ress;
+            auto payload = pl;
+            if (!fetch) {
+                auto ordinary = pso;
+                ordinary.fs_flags = 0;
+                // Only the *second* pipeline reads the attachment. It draws one triangle.
+                memcpy(payload.data() + variant[1].payload_offset, &ordinary, sizeof(ordinary));
+            }
+            auto &draw = variant.at(3);
+            assert(draw.opcode == NM_CMD_DRAW_PRIMITIVES);
+            if (opcode == NM_CMD_DRAW_PRIMITIVES) {
+                draw.inline_args[0] = prim;
+                draw.inline_args[1] = static_cast<uint64_t>(count) << 32;
+                draw.inline_args[2] = instances;
+            } else {
+                resources.push_back(make_res(13, NM_RES_BUFFER, 0x0000000180000000ULL, 4096, as_gen));
+                draw.opcode = opcode;
+                draw.resource_start = 3u;
+                draw.resource_count = 1u;
+                draw.inline_args[0] = resources[3].gpu_addr.va;
+                if (opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                    draw.inline_args[1] = prim | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
+                    draw.inline_args[2] = count | (static_cast<uint64_t>(instances) << 32);
+                    draw.inline_args[4] = 4096ULL;
+                } else {
+                    assert(opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT);
+                    draw.inline_args[1] = prim | (1ULL << 32);
+                    draw.inline_args[2] = 16ULL;
+                }
+            }
+            auto stream = build_batch(as_gen, variant, resources, rels, {}, payload);
+            auto gpu = lim;
+            gpu.chip_id = chip;
+            nm::pm4::SegmentedBatch result{};
+            assert(nm::pm4::emit_command_batch(stream.data(), stream.size(), as_gen, gpu, result) == NM_EMIT_OK);
+            uint32_t sc = 0;
+            assert(last_reg_value(result.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
+            return (sc >> 3u) & 3u;
+        };
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 2) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_LINE_LIST, 2, 1) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_POINT_LIST, 2, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
+        assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
