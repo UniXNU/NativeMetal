@@ -37974,34 +37974,58 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
-// With NM_TRACE_TEXTURES=1, or while /private/var/ngpu/trace-textures exists when the process starts, cameracaptured logs
-// the textures that each pass reads and writes: minimum, mean and maximum of the 16x16 texels at the centre, taken after
-// the pass. Each function is logged for its first 32 passes.
-static BOOL nm_v2_trace_textures(void) {
-    static const BOOL sEnabled = []() -> BOOL {
-        const char *process = getprogname();
-        if (!process || strcmp(process, "cameracaptured") != 0) return NO;
-        const char *e = getenv("NM_TRACE_TEXTURES");
-        return (e && e[0] == '1') || access("/private/var/ngpu/trace-textures", F_OK) == 0;
-    }();
-    return sEnabled;
+// While /private/var/ngpu/trace-textures exists, cameracaptured logs the textures that each pass reads and writes: minimum,
+// mean and maximum of the 15x16 texels at the centre, taken after the pass. Each function is logged for its first 32 passes
+// after the file was created or touched.
+static uint64_t nm_v2_trace_request(void) {   // 0 when off, otherwise the modification time of the file
+    static const bool sCamera = getprogname() && strcmp(getprogname(), "cameracaptured") == 0;
+    if (!sCamera) return 0u;
+    static std::atomic<uint64_t> sRequest{0}, sNextCheckNs{0};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t next = sNextCheckNs.load(std::memory_order_relaxed);
+    if (now >= next && sNextCheckNs.compare_exchange_strong(next, now + 200000000ull)) {
+        struct stat st{};
+        if (stat("/private/var/ngpu/trace-textures", &st) == 0) {
+            sRequest.store((uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec + 1u);
+        } else {
+            sRequest.store(0u);
+            if (errno != ENOENT) sNextCheckNs.store(UINT64_MAX);   // the sandbox refuses the path
+        }
+    }
+    return sRequest.load(std::memory_order_relaxed);
 }
-static uint32_t nm_v2_trace_channels(MTLPixelFormat format) {
+// Channels and storage of the formats that the trace can print.
+static uint32_t nm_v2_trace_format(MTLPixelFormat format, uint32_t *storage) {
+    enum { Unorm8, Unorm16, Half, Float, Packed10, Rgb10a2 };
+    if (nm_v2_planar::isPackedPlane((uint64_t)format)) {
+        *storage = Packed10;
+        return nm_v2_planar::packedPlaneSamples((uint64_t)format);
+    }
     switch (format) {
-        case MTLPixelFormatR8Unorm: case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Float:
-        case MTLPixelFormatR32Float: return 1u;
-        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Float: return 2u;
-        case MTLPixelFormatInvalid: return 0u;
-        default: return 4u;
+        case MTLPixelFormatR8Unorm: *storage = Unorm8; return 1u;
+        case MTLPixelFormatRG8Unorm: *storage = Unorm8; return 2u;
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: *storage = Unorm8; return 4u;
+        case MTLPixelFormatR16Unorm: *storage = Unorm16; return 1u;
+        case MTLPixelFormatRG16Unorm: *storage = Unorm16; return 2u;
+        case MTLPixelFormatRGBA16Unorm: *storage = Unorm16; return 4u;
+        case MTLPixelFormatR16Float: *storage = Half; return 1u;
+        case MTLPixelFormatRG16Float: *storage = Half; return 2u;
+        case MTLPixelFormatRGBA16Float: *storage = Half; return 4u;
+        case MTLPixelFormatR32Float: *storage = Float; return 1u;
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: *storage = Rgb10a2; return 3u;
+        default: *storage = Unorm8; return 0u;
     }
 }
-// 0 unorm8, 1 unorm16, 2 half, 3 float
-static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
-    switch (format) {
-        case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: return 0u;
-        case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm: return 1u;
-        case MTLPixelFormatR32Float: return 3u;
-        default: return 2u;
+static double nm_v2_trace_value(const uint8_t *row, NSUInteger x, uint32_t channel, uint32_t channels, uint32_t storage) {
+    const NSUInteger i = x * channels + channel;
+    uint32_t word = 0u;
+    switch (storage) {
+        case 0u: return row[i] / 255.0;
+        case 1u: return ((const uint16_t *)row)[i] / 65535.0;
+        case 2u: return (double)((const __fp16 *)row)[i];
+        case 3u: return (double)((const float *)row)[i];
+        case 4u: memcpy(&word, row + i / 3u * 4u, 4u); return ((word >> (i % 3u * 10u)) & 0x3ffu) / 1023.0;
+        default: memcpy(&word, row + x * 4u, 4u); return ((word >> (channel * 10u)) & 0x3ffu) / 1023.0;
     }
 }
 @interface NMV2TextureTrace : NSObject {
@@ -38020,9 +38044,13 @@ static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
 - (void)sampleInto:(NMV2CommandBuffer *)commandBuffer {
     static std::mutex sLock;
     static std::unordered_map<std::string, uint32_t> sPasses;
+    static uint64_t sPassesRequest = 0u;
     std::unordered_map<std::string, BOOL> logged;
     {
         std::lock_guard<std::mutex> lock(sLock);
+        const uint64_t request = nm_v2_trace_request();
+        if (request != sPassesRequest) sPasses.clear();
+        sPassesRequest = request;
         for (const auto &u : _uses) {
             const std::string name = std::get<0>(u).UTF8String;
             if (logged.find(name) == logged.end()) logged[name] = sPasses[name]++ < 32u;
@@ -38041,15 +38069,13 @@ static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
                  std::get<3>(u) ? "out" : "in", std::get<1>(u), (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
                  (unsigned long)d.width, (unsigned long)d.height,
                  (unsigned long)(d.textureType == MTLTextureType3D ? d.depth : d.arrayLength));
-        const NSUInteger w = MIN(d.width, 16u), h = MIN(d.height, 16u);
-        switch (d.pixelFormat) {
-            case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm:
-            case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm:
-            case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
-            case MTLPixelFormatR32Float: break;
-            default:
-                samples->push_back({text, MTLPixelFormatInvalid, 0, 0, 0});
-                continue;
+        const NSUInteger w = MIN(d.width, 15u), h = MIN(d.height, 16u);
+        uint32_t storage = 0u;
+        const BOOL unreadable = nm_v2_planar::isPackedPlane((uint64_t)d.pixelFormat) && !texture->_packedPlane &&
+                                !texture->_iosurfaceShadowRoot;
+        if (unreadable || nm_v2_trace_format(d.pixelFormat, &storage) == 0u) {
+            samples->push_back({text, MTLPixelFormatInvalid, 0, 0, 0});
+            continue;
         }
         if (d.sampleCount > 1 || d.storageMode == MTLStorageModeMemoryless) continue;
         if (!buffer) buffer = [commandBuffer->_device newBufferWithLength:_uses.size() * 4096u options:MTLResourceStorageModeShared];
@@ -38057,7 +38083,7 @@ static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
         if (!buffer || !blit) return;
         const NSUInteger offset = samples->size() * 4096u;
         [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
-                 sourceOrigin:MTLOriginMake((d.width - w) / 2, (d.height - h) / 2,
+                 sourceOrigin:MTLOriginMake((d.width - w) / 6 * 3, (d.height - h) / 2,
                                             d.textureType == MTLTextureType3D ? d.depth / 2 : 0)
                    sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:offset
        destinationBytesPerRow:256 destinationBytesPerImage:4096];
@@ -38071,15 +38097,13 @@ static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
         const uint8_t *bytes = (const uint8_t *)buffer.contents;
         for (const Sample &s : *samples) {
             char values[192] = "";
-            const uint32_t channels = nm_v2_trace_channels(s.format), kind = nm_v2_trace_kind(s.format);
+            uint32_t storage = 0u;
+            const uint32_t channels = nm_v2_trace_format(s.format, &storage);
             for (uint32_t c = 0; c < channels && bytes; ++c) {
                 double lo = INFINITY, hi = -INFINITY, sum = 0;
                 uint32_t bad = 0;
                 for (NSUInteger y = 0; y < s.height; ++y) for (NSUInteger x = 0; x < s.width; ++x) {
-                    const uint8_t *row = bytes + s.offset + y * 256u;
-                    const NSUInteger i = x * channels + c;
-                    const double v = kind == 0u ? row[i] / 255.0 : kind == 1u ? ((const uint16_t *)row)[i] / 65535.0
-                                   : kind == 2u ? (double)((const __fp16 *)row)[i] : (double)((const float *)row)[i];
+                    const double v = nm_v2_trace_value(bytes + s.offset + y * 256u, x, c, channels, storage);
                     if (!std::isfinite(v)) { ++bad; continue; }
                     lo = std::min(lo, v); hi = std::max(hi, v); sum += v;
                 }
@@ -40182,7 +40206,7 @@ static uint32_t nm_v2_trace_kind(MTLPixelFormat format) {
             _pipeline->_maxWaves, _pipeline->_pvtmemSizePerItem, instrCnt, (uint8_t)_pipeline->_threadsizeMode
         });
     }
-    if (nm_v2_trace_textures() && _pipeline) {
+    if (nm_v2_trace_request() != 0u && _pipeline) {
         if (!_textureTrace) _textureTrace = [[NMV2TextureTrace alloc] init];
         for (uint32_t t = 0; t < 64u && t < kNMV2MaxTextureSlots; ++t) {
             if (((_csTexMaskLo & _pipeline->_usedTexSlotMaskLo) >> t) & 1u) {
@@ -43624,7 +43648,7 @@ regularIndexed:
         (void)[self _flushPendingIndexedDraws];
     }
     NMV2TextureTrace *textureTrace = nil;
-    if (nm_v2_trace_textures() && _pipeline && _slots) {
+    if (nm_v2_trace_request() != 0u && _pipeline && _slots) {
         textureTrace = [[NMV2TextureTrace alloc] init];
         for (uint32_t t = 0; t < 64u && t < kNMV2MaxTextureSlots; ++t) {
             if (((_fsTexMaskLo & _pipeline->_fsUsedTexSlotMaskLo) >> t) & 1u) {
