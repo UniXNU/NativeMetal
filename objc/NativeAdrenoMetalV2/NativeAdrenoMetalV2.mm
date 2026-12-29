@@ -134,7 +134,6 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <condition_variable>
 #include <deque>
 #include <iterator>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -772,80 +771,7 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
 }
 
 #if NM_V2_HAS_AIR_CACHE
-// Reuse compiled shaders even in processes without a writable disk cache.
-struct NMV2AirMemCache {
-    static constexpr size_t kMaxEntries = 512u;
-    static constexpr size_t kMaxTotalBytes = 16u * 1024u * 1024u;
-    using Key = std::array<uint8_t, 32>;
-    struct KeyHash {
-        size_t operator()(const Key &k) const noexcept {
-            size_t h = 0;
-            memcpy(&h, k.data(), sizeof(h));
-            return h;
-        }
-    };
-    struct Entry {
-        Key key;
-        NmAirCompiledShader shader{};
-        size_t bytes = 0;
-    };
-    std::mutex mu;
-    std::list<Entry> lru;
-    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
-    size_t totalBytes = 0;
-
-    bool lookup(const NmAirCacheKey &ck, NmAirCompiledShader *outShader) {
-        if (!outShader) return false;
-        Key k{};
-        memcpy(k.data(), ck.bytes, sizeof(k));
-        std::lock_guard<std::mutex> g(mu);
-        auto it = map.find(k);
-        if (it == map.end()) return false;
-        lru.splice(lru.begin(), lru, it->second);
-        return nm_air_shader_clone(&it->second->shader, outShader) == NM_AIR_OK;
-    }
-
-    void store(const NmAirCacheKey &ck, const NmAirCompiledShader *src) {
-        if (!src || !src->ir3_bytes || src->ir3_byte_count == 0u ||
-            src->ir3_byte_count > (2u * 1024u * 1024u)) {
-            return;
-        }
-        // Charge the full cloned payload, including variable-sized reflection tables.
-        if (src->nir_utf8 || src->disasm_utf8 || src->error_detail_utf8) return;
-        const auto &r = src->reflection;
-        const size_t bytes = sizeof(Entry) + src->ir3_byte_count +
-            r.binding_count * sizeof(*r.bindings) + r.input_count * sizeof(*r.inputs) +
-            r.output_count * sizeof(*r.outputs) + r.func_constant_count * sizeof(*r.func_constants) +
-            r.ubo_range_count * sizeof(*r.ubo_ranges) + r.inline_sampler_count * sizeof(*r.inline_samplers) +
-            r.imm_word_count * sizeof(*r.imm_words);
-        if (bytes > kMaxTotalBytes) return;
-        NmAirCompiledShader copy{};
-        if (nm_air_shader_clone(src, &copy) != NM_AIR_OK) return;
-        Key k{};
-        memcpy(k.data(), ck.bytes, sizeof(k));
-        std::lock_guard<std::mutex> g(mu);
-        auto it = map.find(k);
-        if (it != map.end()) {
-            totalBytes -= it->second->bytes;
-            nm_air_shader_free(&it->second->shader);
-            it->second->shader = copy;
-            it->second->bytes = bytes;
-            totalBytes += bytes;
-            lru.splice(lru.begin(), lru, it->second);
-        } else {
-            lru.push_front(Entry{k, copy, bytes});
-            map.emplace(k, lru.begin());
-            totalBytes += bytes;
-        }
-        while (lru.size() > kMaxEntries || totalBytes > kMaxTotalBytes) {
-            auto back = std::prev(lru.end());
-            totalBytes -= back->bytes;
-            nm_air_shader_free(&back->shader);
-            map.erase(back->key);
-            lru.pop_back();
-        }
-    }
-};
+#include "NativeMetalAirMemCache.hpp"
 
 static NMV2AirMemCache &nm_v2_air_mem_cache(void) {
     static NMV2AirMemCache *sCache = new NMV2AirMemCache();
@@ -13202,6 +13128,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     // Non-nil when `_airCompiled` is borrowed from this (immutable, cached) function, which owns and
     // frees it; see nm_v2_clone_compiled_function().
     NMV2Function *_airCompiledOwner;
+    // A memory-cache hit borrows immutable arrays directly from this retained entry.
+    std::shared_ptr<const NmAirCompiledShader> _airCacheOwner;
     // Cached position-only VSC binning VS variant (compiled once per unique VS with NM_AIR_FLAG_BINNING_PASS).
     NMV2Function *_binningVariant;
     BOOL _binningVariantAttempted;
@@ -23021,6 +22949,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         req.stitched_function_count = (uint32_t)bundle.stitchedGraphs.size();
 
         NmAirCompiledShader compiled{};
+        std::shared_ptr<const NmAirCompiledShader> cacheOwner;
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
         BOOL cacheMetalNaming = NO;
@@ -23041,17 +22970,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirCacheKey cacheKey{};
         bool haveKey = false;
         bool cacheHit = false;
-        bool memCacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
         if (!captureDebug) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
         }
-        if (haveKey && nm_v2_air_mem_cache().lookup(cacheKey, &compiled)) {
+        if (haveKey) cacheOwner = nm_v2_air_mem_cache().lookup(cacheKey);
+        if (cacheOwner) {
+            compiled = *cacheOwner;
             ast = NM_AIR_OK;
             cacheHit = true;
-            memCacheHit = true;
             sAirCacheMemHits.fetch_add(1u, std::memory_order_relaxed);
         }
         if (!cacheHit && haveKey && cacheDir) {
@@ -23095,7 +23024,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 }
             }
         }
-        if (cacheHit && !memCacheHit && haveKey && ast == NM_AIR_OK) {
+        if (cacheHit && !cacheOwner && haveKey && ast == NM_AIR_OK) {
             nm_v2_air_mem_cache().store(cacheKey, &compiled);
         }
         if (!cacheHit) {
@@ -23245,7 +23174,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
             // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
             // attaches MTLLinkedFunctions. Retain FCs & defer cleanly without failing or spamming logs!
-            nm_air_shader_free(&compiled);
+            if (!cacheOwner) nm_air_shader_free(&compiled);
             if (effectiveCV) {
                 fn->_constantValuesSnapshot = effectiveCV;
             }
@@ -23285,16 +23214,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
-            nm_air_shader_free(&compiled);
+            if (!cacheOwner) nm_air_shader_free(&compiled);
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
             return NO;
         }
 
         if (fn->_hasAirCompiled) {
-            if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
+            if (!fn->_airCompiledOwner && !fn->_airCacheOwner) nm_air_shader_free(&fn->_airCompiled);
             fn->_airCompiledOwner = nil;
             fn->_hasAirCompiled = NO;
         }
+        fn->_airCacheOwner = std::move(cacheOwner);
         fn->_airCompiled = compiled;
         memcpy(fn->_fcHash, localFcHash, 32);
 #if NM_V2_HAS_AIR_CACHE
@@ -24594,7 +24524,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
 - (const void *)bitCodeHash { return _bitCodeHash; }
 - (void)dealloc {
 #if NM_V2_HAS_AIR_COMPILER
-    if (_hasAirCompiled && !_airCompiledOwner) {
+    if (_hasAirCompiled && !_airCompiledOwner && !_airCacheOwner) {
         nm_air_shader_free(&_airCompiled);
     }
     _airCompiledOwner = nil;
@@ -25711,7 +25641,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     if (src->_hasAirCompiled) {
         fn->_airCompiled = src->_airCompiled;
         fn->_hasAirCompiled = YES;
-        fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
+        fn->_airCacheOwner = src->_airCacheOwner;
+        if (!fn->_airCacheOwner) fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
     }
     NMV2_LOCK(src) {
         fn->_binningVariant = src->_binningVariant;

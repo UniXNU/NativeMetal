@@ -159,12 +159,18 @@ def main() -> int:
                 return str(obj)
 
             with concurrent.futures.ThreadPoolExecutor() as pool:
-                objs += list(pool.map(compile_air, AIR_SOURCES))
+                air_objs = list(pool.map(compile_air, AIR_SOURCES))
+                objs += air_objs
             mesa_libs = [os.path.join(args.mesa_build, lib) for lib in MESA_LIBS] + ["-lz"]
             for zdir in ("/opt/homebrew/lib", "/usr/local/lib"):
                 if os.path.isfile(os.path.join(zdir, "libzstd.dylib")) or os.path.isfile(os.path.join(zdir, "libzstd.a")):
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
+
+            cache_test = td_path / "air_mem_cache_test"
+            run(clang + [str(objc_dir / "tests/air_mem_cache_test.cpp"), *air_objs,
+                         *mesa_libs, "-o", str(cache_test)])
+            run([str(cache_test)])
 
         bin_path = td_path / "nmv2_objc_runtime_test"
         run(
