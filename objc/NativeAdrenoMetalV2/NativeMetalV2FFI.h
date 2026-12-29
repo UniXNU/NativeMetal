@@ -1337,6 +1337,7 @@ static inline uint16_t nm_v2_inline_map_mtl_pixel_format(uint64_t mtl_fmt) {
         case 325: return 125;
         case 540: case 541: case 542: return 70;  /* two-plane attachments: the precision used on tile */
         case 543: case 544: case 545: return 115;
+        case 546: case 547: case 548: return 115;
         default: return 0;
     }
 }

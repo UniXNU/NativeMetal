@@ -14659,10 +14659,10 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
         124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
         125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
-        // Two-plane attachments (RGB8/RGB10_420/422/444_2P) render to a full-resolution texture with the
+        // Two-plane attachments (RGB8/RGB10_420/422/444_2P and the packed RGB10 ones) render to a full-resolution texture with the
         // precision Apple GPUs use on tile; NativeMetalPlanar writes the planes when the pass ends.
         540..=542 => PixelFormat::Rgba8Unorm as u16,
-        543..=545 => PixelFormat::Rgba16Float as u16,
+        543..=548 => PixelFormat::Rgba16Float as u16,
         130 => PixelFormat::Bc1Rgba as u16,             // MTLPixelFormatBC1_RGBA
         131 => PixelFormat::Bc1RgbaSrgb as u16,         // MTLPixelFormatBC1_RGBA_sRGB
         132 => PixelFormat::Bc2Rgba as u16,             // MTLPixelFormatBC2_RGBA
