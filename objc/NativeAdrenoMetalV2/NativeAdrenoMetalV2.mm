@@ -37974,7 +37974,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
-// While /private/var/ngpu/trace-textures exists, cameracaptured logs the textures that each pass reads and writes: minimum,
+// While trace-textures exists in its cache directory, which its sandbox lets it read, cameracaptured logs the textures that each pass reads and writes: minimum,
 // mean and maximum of the 15x16 texels at the centre, taken after the pass. Each function is logged for its first 32 passes
 // after the file was created or touched.
 static thread_local bool tNMV2Tracing = false;   // the trace's own passes are not traced
@@ -37986,7 +37986,7 @@ static uint64_t nm_v2_trace_request(void) {   // 0 when off, otherwise the modif
     uint64_t next = sNextCheckNs.load(std::memory_order_relaxed);
     if (now >= next && sNextCheckNs.compare_exchange_strong(next, now + 200000000ull)) {
         struct stat st{};
-        if (stat("/private/var/ngpu/trace-textures", &st) == 0) {
+        if (stat("/private/var/mobile/Library/Caches/com.apple.cameracaptured/trace-textures", &st) == 0) {
             sRequest.store((uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec + 1u);
         } else {
             sRequest.store(0u);
