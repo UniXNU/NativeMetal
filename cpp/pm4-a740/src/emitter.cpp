@@ -101,7 +101,7 @@ bool pre_vsc_fb_guard_disabled() {
 bool hw_vsc_disabled(uint32_t chip_id) {
     // NATIVE_METAL_DISABLE_HW_VSC=<non-zero> disables HW-VSC. Mesa bins every multi-tile GMEM pass on
     // all generations (tu_cmd_buffer.cc:1449 use_hw_binning), and Adreno 740 has the same 32 VSC pipes
-    // as Adreno 750 (freedreno_devices.py num_vsc_pipes); there it is opt-in until it has run on a device.
+    // as Adreno 750 (freedreno_devices.py num_vsc_pipes); NM_A740_DISABLE=vsc turns it off there.
     static const bool disabled = []() {
         const char *env = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
         return env && env[0] != '\0' && env[0] != '0';
@@ -12026,18 +12026,23 @@ void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state) {
     nm::pm4::g_a740_3d_sysmem_1x_override.store(state, std::memory_order_relaxed);
 }
 
-int nm_pm4_a740_feature_enabled(const char *feature) {
-    const char *list = std::getenv("NM_A740_ENABLE");
-    if (!list || !feature || !feature[0]) return 0;
-    if (std::strcmp(list, "all") == 0) return 1;
+static bool feature_listed(const char *env, const char *feature) {
+    const char *list = std::getenv(env);
+    if (!list) return false;
+    if (std::strcmp(list, "all") == 0) return true;
     const size_t want = std::strlen(feature);
     for (const char *p = list; *p != '\0';) {
         const size_t len = std::strcspn(p, "+");
-        if (len == want && std::strncmp(p, feature, len) == 0) return 1;
+        if (len == want && std::strncmp(p, feature, len) == 0) return true;
         p += len;
         if (*p == '+') ++p;
     }
-    return 0;
+    return false;
+}
+
+int nm_pm4_a740_feature_enabled(const char *feature) {
+    if (feature_listed("NM_A740_DISABLE", feature)) return 0;
+    return std::strcmp(feature, "short-present") != 0 || feature_listed("NM_A740_ENABLE", feature);
 }
 
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {
