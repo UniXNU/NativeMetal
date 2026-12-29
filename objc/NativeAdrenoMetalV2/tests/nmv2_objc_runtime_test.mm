@@ -8552,6 +8552,78 @@ static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastp
     printf("PASS: live UBWC4 publisher survives 60s idle TTL + mempressure + reclaims on anchor release; _hasIosurfaceBacking fastpath verified\n");
 }
 
+static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLFunction> fn = make_reflected_function(dev, @"declared_buffer_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+    const uint32_t mask = 1;
+    set_ivar_bytes(fn, "_usedBufSlotMask", &mask, sizeof(mask));
+    set_ivar_bytes(fn, "_uboSlotMask", &mask, sizeof(mask));
+    NSError *error = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
+    assert(q && pso && !error);
+    id<MTLBuffer> a = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tables[2] = {
+        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
+        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
+    };
+    const uint32_t dims[3] = {1, 1, 1};
+    id<MTLBuffer> indirect = [dev newBufferWithBytes:dims length:sizeof(dims) options:MTLResourceStorageModeShared];
+    assert(a && b && tables[0] && tables[1] && indirect);
+    auto check = [&](MTLDispatchType type, MTLResourceUsage usage, bool explicitBarrier, bool indirectDispatch) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:type];
+        assert(e);
+        [e setComputePipelineState:pso];
+        if (usage) {
+            [e useResource:a usage:usage];
+            [e useResource:b usage:usage];
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (i && explicitBarrier) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [e setBuffer:tables[i % 2] offset:0 atIndex:0];
+            if (indirectDispatch)
+                [e dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
+                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            else
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+        std::vector<uint8_t> bytes(262144);
+        size_t len = 0;
+        uint64_t gen = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(nm_v2_test_device_ffi(dev), bytes.data(), bytes.size(),
+                                                      &len, &gen) == NM_V2_OK);
+        assert(len >= sizeof(NmCommandBatchHeader));
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
+        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
+        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
+        unsigned dispatches = 0, barriers = 0;
+        const bool needBarrier = explicitBarrier ||
+            (type == MTLDispatchTypeSerial && (usage & MTLResourceUsageWrite));
+        for (uint32_t i = 0; i < hdr->command_count; ++i) {
+            if (cmds[i].opcode == NM_CMD_BARRIER && cmds[i].inline_args[2] == 4u) ++barriers;
+            if (cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE || cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE_INDIRECT) {
+                assert(barriers == (needBarrier ? dispatches : 0u));
+                ++dispatches;
+            }
+        }
+        assert(dispatches == 3 && barriers == (needBarrier ? 2u : 0u));
+    };
+    for (bool indirectDispatch : {false, true}) {
+        const MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
+        check(MTLDispatchTypeSerial, rw, false, indirectDispatch);
+        check(MTLDispatchTypeSerial, rw, true, indirectDispatch);
+        check(MTLDispatchTypeSerial, MTLResourceUsageRead, false, indirectDispatch);
+        check(MTLDispatchTypeSerial, (MTLResourceUsage)0, false, indirectDispatch);
+        check(MTLDispatchTypeConcurrent, rw, false, indirectDispatch);
+        check(MTLDispatchTypeConcurrent, rw, true, indirectDispatch);
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8580,6 +8652,7 @@ int main() {
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
+        NMV2_RUN_TEST(test_serial_declared_buffer_dependencies, dev);
         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
