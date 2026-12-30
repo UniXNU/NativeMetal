@@ -4270,6 +4270,40 @@ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
     return writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
 }
 
+namespace {
+struct LrzLayout {
+    enum a6xx_depth_format format;
+    uint32_t pitch, layer_size, double_size;
+};
+
+// Whether an LRZ buffer of `bytes` serves this pass, and how it is laid out (fdl6_lrz_layout_init<A7XX>, fdl6_lrz_get_fc_size<A7XX>, one
+// sample, one layer).
+bool lrz_layout(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse, LrzLayout &out) {
+    const auto &ds = rp.depth_stencil;
+    if (!rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u || ds.pixel_format == NM_FMT_STENCIL8) return false;
+    if (ds.load_action != (is_reuse ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR)) return false;
+    out.format = map_depth_format(ds.pixel_format);
+    if (out.format == DEPTH6_NONE || rp.render_width == 0u || rp.render_height == 0u) return false;
+    const uint32_t blk_w = (rp.render_width + 7u) / 8u;
+    const uint32_t blk_h = (rp.render_height + 7u) / 8u;
+    const uint32_t fc_bytes = (((blk_w + 15u) / 16u) * ((blk_h + 3u) / 4u) + 7u) / 8u;
+    if (fc_bytes > 1024u) return false;
+    out.pitch = (blk_w + 31u) & ~31u;
+    const uint32_t height = (blk_h + 31u) & ~31u;
+    if (((height - 1u) >> 14u) != 0u) return false;
+    const uint64_t layer = static_cast<uint64_t>(out.pitch) * height * 2ULL;
+    if (layer * 2ULL + 0x1800ULL > bytes) return false;   // two buffers and sizeof(fd_lrzfc_layout<A7XX>)
+    out.layer_size = static_cast<uint32_t>(layer);
+    out.double_size = out.layer_size * 2u;
+    return true;
+}
+} // namespace
+
+bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_bytes, bool is_reuse) {
+    LrzLayout layout{};
+    return lrz_layout(rp, lrz_bytes, is_reuse, layout);
+}
+
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,
@@ -4278,51 +4312,16 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t saved_clear_depth_bits,
                                    bool defer_lrz_clear_event) {
     lrz_out = NmSysmemLrzState{};
-    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
-        return NM_EMIT_OK;
-    }
-    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
+    LrzLayout layout{};
+    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL ||
+        !lrz_layout(rp, lrz_scratch_bytes, is_reuse, layout)) {
         return NM_EMIT_OK;
     }
     const auto &ds = rp.depth_stencil;
-    if (ds.pixel_format == NM_FMT_STENCIL8) {
-        return NM_EMIT_OK;
-    }
-    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
-        return NM_EMIT_OK;
-    }
-    if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
-        return NM_EMIT_OK;
-    }
-    const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
-    if (dfmt == DEPTH6_NONE) {
-        return NM_EMIT_OK;
-    }
-    const uint32_t w = rp.render_width;
-    const uint32_t h = rp.render_height;
-    if (w == 0u || h == 0u) {
-        return NM_EMIT_OK;
-    }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
-    const uint32_t blk_w = (w + 7u) / 8u;
-    const uint32_t blk_h = (h + 7u) / 8u;
-    const uint32_t nbx = (blk_w + 15u) / 16u;
-    const uint32_t nby = (blk_h + 3u) / 4u;
-    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
-        return NM_EMIT_OK;
-    }
-    const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
-    const uint32_t lrz_height = (blk_h + 31u) & ~31u;
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
-    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
-    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
-        return NM_EMIT_OK;
-    }
+    const enum a6xx_depth_format dfmt = layout.format;
+    const uint32_t lrz_pitch = layout.pitch;
+    const uint64_t lrz_layer_size = layout.layer_size;
+    const uint64_t lrz_dbl_size = layout.double_size;
 
     const uint64_t lrz_va = lrz_scratch_va;
     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;

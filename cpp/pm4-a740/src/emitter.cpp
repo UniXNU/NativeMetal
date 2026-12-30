@@ -5014,7 +5014,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             limits.lrz_tracker->slot_bytes >= 0x2000u &&
                             rp.has_depth_stencil &&
                             rp.depth_stencil.va != 0ULL &&
-                            rp.depth_stencil.pixel_format != NM_FMT_STENCIL8) {
+                            lrz_supported(rp, limits.lrz_tracker->slot_bytes,
+                                          rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD)) {
                             const auto &ds = rp.depth_stencil;
                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
                                 gmem_lrz_eligible = true;

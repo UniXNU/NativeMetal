@@ -1083,6 +1083,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool is_reuse = false,
                                    uint32_t saved_clear_depth_bits = 0u,
                                    bool defer_lrz_clear_event = false);
+// Whether emit_sysmem_lrz_begin sets LRZ up for this pass with a buffer of lrz_bytes. The draws may enable LRZ only then: without a setup
+// the hardware tests against the buffer of an earlier pass.
+bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_bytes, bool is_reuse);
 NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer);
 NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
                                              const NmDepthStencilPayload &ds, bool ds_valid);
