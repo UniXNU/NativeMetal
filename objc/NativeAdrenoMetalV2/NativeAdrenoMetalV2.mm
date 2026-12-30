@@ -45522,6 +45522,26 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+#if TARGET_OS_IPHONE
+// QuartzCore allocates the drawables of a CAMetalLayer with framebufferOnly with the real-time cache mode, the others write-combined.
+// Render targets an application makes itself (MKMapSnapshotter, video) are read by the CPU or other hardware from their own memory.
+static BOOL nm_v2_is_framebuffer_only_drawable(IOSurfaceRef surface) {
+    CFTypeRef made = IOSurfaceCopyValue(surface, CFSTR("CreationProperties"));
+    if (!made) return NO;
+    BOOL yes = NO;
+    if (CFGetTypeID(made) == CFDictionaryGetTypeID()) {
+        const CFDictionaryRef d = (CFDictionaryRef)made;
+        const CFTypeRef name = CFDictionaryGetValue(d, kIOSurfaceName), mode = CFDictionaryGetValue(d, kIOSurfaceCacheMode);
+        int32_t cache = 0;
+        yes = name && CFGetTypeID(name) == CFStringGetTypeID() && CFEqual(name, CFSTR("QuartzCore")) &&
+              mode && CFGetTypeID(mode) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)mode, kCFNumberSInt32Type, &cache) &&
+              cache == (7 << kIOMapCacheShift);   // kIOMapRealTimeCache
+    }
+    CFRelease(made);
+    return yes;
+}
+#endif
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -48352,12 +48372,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                        surfFourCC == 0x42475241u /* 'BGRA' */);
-            // A drawable an application may only render to (CAMetalLayer.framebufferOnly) has one reader, the render server, which gets
-            // the companion from the kernel (nm_v2_map_ubwc_companion).
+            // A drawable of a CAMetalLayer with framebufferOnly has one reader, the render server, which gets the companion from the
+            // kernel (nm_v2_map_ubwc_companion).
 #if TARGET_OS_IPHONE
             static const BOOL sAppDrawables = nm_pm4_a740_feature_enabled("app-drawable-ubwc") != 0;
             const BOOL appDrawable = sAppDrawables && !isWs && !wantRo && desc.usage == MTLTextureUsageRenderTarget &&
-                nm_v2_device_supports_companion_map(st->_dev) != 0;
+                nm_v2_device_supports_companion_map(st->_dev) != 0 && nm_v2_is_framebuffer_only_drawable(iosurface);
 #else
             const BOOL appDrawable = NO;
 #endif
