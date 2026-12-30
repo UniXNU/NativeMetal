@@ -68,8 +68,17 @@ typedef struct NmPm4EmitConfig {
     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
-    uint32_t reserved_vsc;
+    uint32_t bin_preamble_dwords;    /* of nm_pm4_a740_build_bin_preamble, for BR */
+    uint64_t bin_preamble_va;        /* GPU buffer that holds its words for as long as the device lives (0: none) */
+    uint32_t bin_preamble_bv_dwords; /* for BV */
+    uint32_t reserved_bin_preamble;
 } NmPm4EmitConfig;
+
+/* The registers the CP restores when it returns to a GMEM pass after a preemption between bins (tu_emit_bin_preamble): the part for BR at
+ * the start of `words`, the part for BV NM_PM4_BIN_PREAMBLE_BV_OFFSET bytes after it. `words` holds NM_PM4_BIN_PREAMBLE_BYTES. */
+#define NM_PM4_BIN_PREAMBLE_BV_OFFSET 2048u
+#define NM_PM4_BIN_PREAMBLE_BYTES 4096u
+int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32_t *out_dwords, uint32_t *out_bv_dwords);
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
  * (preserves `sizeof(NmPm4EmitConfig) == 48` backwards compatibility). */

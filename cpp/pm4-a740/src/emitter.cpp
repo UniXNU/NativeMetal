@@ -5011,8 +5011,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             (rp.reserved <= 1u) &&
                             gmem_lrz_tile_ok &&
                             limits.lrz_tracker &&
-                            limits.lrz_tracker->slot_bytes >= 0x2000u &&
-                            rp.has_depth_stencil &&
                             rp.depth_stencil.va != 0ULL &&
                             lrz_supported(rp, limits.lrz_tracker->slot_bytes,
                                           rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD)) {
@@ -11610,6 +11608,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             limits.lrz_tracker = config->lrz_tracker;
             limits.vsc_bo_va = config->vsc_bo_va;
             limits.vsc_bo_bytes = config->vsc_bo_bytes;
+            limits.bin_preamble_va = config->bin_preamble_va;
+            limits.bin_preamble_dwords = config->bin_preamble_dwords;
+            limits.bin_preamble_bv_dwords = config->bin_preamble_bv_dwords;
         }
         if (oq_config) {
             limits.oq_scratch_va = oq_config->scratch_va;
@@ -11796,6 +11797,9 @@ NmEmitStatus nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
             limits.lrz_tracker = config->lrz_tracker;
             limits.vsc_bo_va = config->vsc_bo_va;
             limits.vsc_bo_bytes = config->vsc_bo_bytes;
+            limits.bin_preamble_va = config->bin_preamble_va;
+            limits.bin_preamble_dwords = config->bin_preamble_dwords;
+            limits.bin_preamble_bv_dwords = config->bin_preamble_bv_dwords;
         }
         if (oq_config) {
             limits.oq_scratch_va = oq_config->scratch_va;
@@ -12068,6 +12072,27 @@ static bool feature_listed(const char *env, const char *feature) {
         if (*p == '+') ++p;
     }
     return false;
+}
+
+int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32_t *out_dwords, uint32_t *out_bv_dwords) {
+    if (!words || !out_dwords || !out_bv_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    uint32_t *counts[2] = {out_dwords, out_bv_dwords};
+    for (int bv = 0; bv < 2; ++bv) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip_id;
+        limits.emit_ib1_preamble = false;
+        nm::pm4::IbWriter writer(limits);
+        NmEmitStatus st = writer.ensure_budget(NM_PM4_BIN_PREAMBLE_BV_OFFSET / 4u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        if (st == NM_EMIT_OK) st = writer.emit_bin_preamble(bv != 0);
+        nm::pm4::SegmentedBatch out;
+        if (st == NM_EMIT_OK) st = writer.finish(out);
+        if (st != NM_EMIT_OK) return st;
+        const size_t n = out.words.size();
+        if (n == 0 || n * 4u > NM_PM4_BIN_PREAMBLE_BV_OFFSET) return NM_EMIT_ERR_INVALID_ARGUMENT;
+        std::memcpy(words + bv * (NM_PM4_BIN_PREAMBLE_BV_OFFSET / 4u), out.words.data(), n * 4u);
+        *counts[bv] = static_cast<uint32_t>(n);
+    }
+    return NM_EMIT_OK;
 }
 
 int nm_pm4_a740_feature_enabled(const char *feature) {

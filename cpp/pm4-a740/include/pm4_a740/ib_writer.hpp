@@ -54,6 +54,9 @@ struct IbLimits {
     NmPm4LrzTracker *lrz_tracker = nullptr;
     uint64_t vsc_bo_va = 0ULL;
     uint32_t vsc_bo_bytes = 0u;
+    uint64_t bin_preamble_va = 0ULL;       // GPU copy of nm_pm4_a740_build_bin_preamble's words, 0 without one
+    uint32_t bin_preamble_dwords = 0u;
+    uint32_t bin_preamble_bv_dwords = 0u;
     uint64_t oq_scratch_va = 0ULL;
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
@@ -468,6 +471,7 @@ public:
                 case CP_LOAD_STATE6_FRAG:
                 case CP_SET_BIN_DATA5_OFFSET:
                 case CP_SET_PSEUDO_REG:
+                case CP_SET_AMBLE:
                 case CP_WAIT_REG_MEM:
                 case CP_MEM_TO_SCRATCH_MEM:
                 case CP_BV_BR_COUNT_OPS:
@@ -684,6 +688,9 @@ public:
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
     NmEmitStatus ensure_a740_3d_static_init();
+    NmEmitStatus emit_static_regs();
+    NmEmitStatus emit_bin_preamble(bool bv);
+    NmEmitStatus emit_bin_amble();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
@@ -728,7 +735,7 @@ private:
         return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
-    static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
+    static constexpr uint32_t kIb1PreambleDwordsA740 = 350;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 420;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
@@ -1076,6 +1083,9 @@ struct NmSysmemLrzState {
     bool keep_for_next_pass = false;
 };
 
+// Whether emit_sysmem_lrz_begin sets LRZ up for this pass with a buffer of lrz_bytes. The draws may enable LRZ only then: without a setup
+// the hardware tests against the buffer of an earlier pass.
+bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_bytes, bool is_reuse);
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,
@@ -1083,9 +1093,6 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool is_reuse = false,
                                    uint32_t saved_clear_depth_bits = 0u,
                                    bool defer_lrz_clear_event = false);
-// Whether emit_sysmem_lrz_begin sets LRZ up for this pass with a buffer of lrz_bytes. The draws may enable LRZ only then: without a setup
-// the hardware tests against the buffer of an earlier pass.
-bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_bytes, bool is_reuse);
 NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer);
 NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
                                              const NmDepthStencilPayload &ds, bool ds_valid);

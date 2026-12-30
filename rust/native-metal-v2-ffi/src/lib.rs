@@ -153,7 +153,10 @@ struct NmPm4EmitConfig {
     lrz_tracker: *mut NmPm4LrzTracker,
     vsc_bo_va: u64,
     vsc_bo_bytes: u32,
-    reserved_vsc: u32,
+    bin_preamble_dwords: u32,
+    bin_preamble_va: u64,
+    bin_preamble_bv_dwords: u32,
+    reserved_bin_preamble: u32,
 }
 
 #[repr(C)]
@@ -304,6 +307,12 @@ unsafe extern "C" {
         out_word_count: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
+    fn nm_pm4_a740_build_bin_preamble(
+        chip_id: u32,
+        words: *mut u32,
+        out_dwords: *mut u32,
+        out_bv_dwords: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
         max_entries: u32,
@@ -638,6 +647,9 @@ struct DeviceInner {
     /// Adreno 740 VSC BO size after visibility-stream overflows (0 = configured size).
     vsc_grown_bytes: u64,
     pending_vsc_bo_frees: Vec<NmResourceToken>,
+    /// Registers the CP restores between bins after a preemption:
+    /// `(as_generation, token, gpu_va, BR dwords, BV dwords)`, kept for the life of the device.
+    bin_preamble_bo: Option<(u64, NmResourceToken, u64, u32, u32)>,
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
@@ -870,6 +882,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         for tok in core::mem::take(&mut self.pending_vsc_bo_frees) {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _, _)) = self.bin_preamble_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _, _)) = self.profile_ts_bo.take() {
@@ -2062,6 +2077,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             vsc_commit_pins: 0,
             vsc_grown_bytes: 0,
             pending_vsc_bo_frees: Vec::new(),
+            bin_preamble_bo: None,
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
             pending_lrz_invalidations: Vec::new(),
@@ -11661,6 +11677,8 @@ fn batch_commit_impl(
         } else {
             None
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let mut bin_preamble = (0u64, 0u32, 0u32);
         let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
@@ -11976,6 +11994,62 @@ fn batch_commit_impl(
                             g.lrz_last_used = None;
                         }
                         lrz_reset = true;
+                    }
+                }
+                // Every render pass may use GMEM, and the kernel may preempt it between bins.
+                static AMBLE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let amble_disabled = *AMBLE_DISABLED.get_or_init(|| {
+                    std::env::var("NM_A740_DISABLE")
+                        .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "bin-amble"))
+                });
+                if !amble_disabled && d.chip_id != native_metal_schema::ADRENO750_CHIP_ID {
+                    if let Some((saved_gen, old, _, _, _)) = g.bin_preamble_bo {
+                        if saved_gen != as_gen {
+                            g.queue_vsc_bo_free(old);
+                            g.bin_preamble_bo = None;
+                        }
+                    }
+                    if g.bin_preamble_bo.is_none() {
+                        const BYTES: usize = 4096;
+                        let req = ResourceAllocRequest {
+                            kind: ResourceKind::Buffer as u16,
+                            size_bytes: BYTES as u64,
+                            align_bytes: 4096,
+                            layout: ImageLayout::Linear as u16,
+                            pixel_format: 0,
+                            width: BYTES as u32,
+                            height: 1,
+                            stride_bytes: BYTES as u32,
+                            visibility: NmVisibilityContract {
+                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                cpu_access_mask: 3,
+                                gpu_access_mask: 3,
+                                capability_flags: 0,
+                            },
+                            external_handle: None,
+                        };
+                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                            let (mut br, mut bv) = (0u32, 0u32);
+                            let mut words = [0u32; BYTES / 4];
+                            let built = unsafe {
+                                nm_pm4_a740_build_bin_preamble(d.chip_id, words.as_mut_ptr(), &mut br, &mut bv)
+                            } == 0;
+                            match g.backend.bo_cpu_ptr(desc.token) {
+                                Some((ptr, len)) if built && !ptr.is_null() && len >= BYTES => {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr, BYTES);
+                                    }
+                                    let _ = g.backend.make_gpu_visible(desc.token);
+                                    g.bin_preamble_bo = Some((as_gen, desc.token, desc.gpu_addr.va, br, bv));
+                                }
+                                _ => {
+                                    let _ = g.backend.free_bo(desc.token);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, _, va, br, bv)) = g.bin_preamble_bo {
+                        bin_preamble = (va, br, bv);
                     }
                 }
                 static VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12691,7 +12765,10 @@ fn batch_commit_impl(
                 lrz_tracker: lrz_tracker_ptr,
                 vsc_bo_va,
                 vsc_bo_bytes,
-                reserved_vsc: 0,
+                bin_preamble_dwords: bin_preamble.1,
+                bin_preamble_va: bin_preamble.0,
+                bin_preamble_bv_dwords: bin_preamble.2,
+                reserved_bin_preamble: 0,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),

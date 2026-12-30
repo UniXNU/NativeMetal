@@ -651,7 +651,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (435 dw), splits before chunk 2!
+        NmPm4EmitConfig split_cfg{457, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (447 dw), splits before chunk 2!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -675,7 +675,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, big_ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, big_ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits fresh A2D chunk (428 dw), splits across 3 chunks!
+        NmPm4EmitConfig split_cfg{457, 64, 64, 16}; // Fits fresh A2D chunk (440 dw), splits across 3 chunks!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -5530,7 +5530,7 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
             ++i;
         }
     }
-    assert(thread_ctrl_count == 2u);
+    assert(thread_ctrl_count == 4u);   // BOTH, BR, and BV and BR again for the bin preambles
     assert(saw_pc_mode_cntl);
     assert(saw_vfd_cntl_0);
     assert(saw_rb_depth_info);
@@ -11391,7 +11391,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             std::vector<NmCommandRecord> cmds = {bind};
             for (int k = 0; k < 10; ++k) cmds.push_back(disp);
             auto split_batch = build_batch(as_gen, cmds, ress, {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
-            NmPm4EmitConfig tight{512, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4EmitConfig tight{524, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
             NmPm4SegmentedResult res{};
             assert(nm_pm4_a740_emit_batch(split_batch.data(), split_batch.size(), as_gen, &tight, &res) == NM_EMIT_OK);
             assert(res.segment_count >= 2u);
