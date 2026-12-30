@@ -2455,6 +2455,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
 
     // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
     // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
+    // The texture state load of a framebuffer-fetch draw (SB6_FS_TEX) in an earlier pass stays queued until FS_STATE is written. It has to be
+    // cleared before the FS is switched off: left queued, it corrupts the varyings of the tiles that follow.
+    if (!writer.is_a750()) {
+        st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .fs_state = true));
+        if (st != NM_EMIT_OK) return st;
+    }
     st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
