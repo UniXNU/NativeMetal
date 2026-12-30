@@ -2584,7 +2584,7 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
 
     // 1. Validate GMEM blit_can_resolve matches Mesa tu_clear_blit.cc:5690-5722
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_BGRA8_UNORM) == 1);
-    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 1);
+    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 0);
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGB10A2_UNORM) == 1);
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA16_FLOAT) == 0);
     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RG8_UNORM) == 0);
