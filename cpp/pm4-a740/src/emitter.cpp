@@ -3696,6 +3696,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     rs = ensure_oq_open_for_draw(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                 }
+                // Apple GPUs restart strips only: in a list the index is an ordinary vertex.
+                if (!pr_has_custom && (prim_type <= NM_PRIM_LINE_LIST || prim_type == NM_PRIM_TRIANGLE_LIST)) {
+                    pr_enable = false;
+                }
                 const bool is_u32 = (idx_type == NM_INDEX_TYPE_UINT32);
                 const uint32_t eff_pr_idx = pr_enable
                     ? (pr_has_custom
@@ -3831,6 +3835,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 // once in IB1 before VSC-BIN/tile 0 instead of stalling PFP on ME inside every tile!
                 const bool need_wfm = !record_only && !pstate.indirect_wfm_done;
                 pstate.indirect_wfm_done = true;
+                // Apple GPUs restart strips only: in a list the index is an ordinary vertex.
+                if (!pr_has_custom && (prim_type <= NM_PRIM_LINE_LIST || prim_type == NM_PRIM_TRIANGLE_LIST)) {
+                    pr_enable = false;
+                }
                 const bool is_u32 = (idx_type == NM_INDEX_TYPE_UINT32);
                 const uint32_t eff_pr_idx = pr_enable
                     ? (pr_has_custom
