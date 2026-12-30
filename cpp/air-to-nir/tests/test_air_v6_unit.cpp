@@ -211,6 +211,102 @@ AirArgMeta make_sys_arg(uint32_t idx, AirArgKind kind) {
 
 #ifdef NM_AIR_HAS_MESA
 
+static bool test_selected_and_local_atomics(struct ir3_compiler *ir3) {
+    bool ok = true;
+    // Compute shader with AtomicRmw on Select(cond, DeviceBuffer, null) and LocalAlloca.
+    for (bool cas : {false, true}) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_u32_dev = mb.t_ptr(ti32, 1);
+        const uint32_t tp_u32_priv = mb.t_ptr(ti32, 0);
+        const uint32_t main_t = mb.t_fn(tv, {tp_u32_dev, ti32});
+        const uint32_t fidx = mb.add_func("cs_selected_and_local_atomic", main_t, false);
+
+        const uint32_t c0_32 = mb.add_const_int(ti32, 0);
+        const uint32_t c1_32 = mb.add_const_int(ti32, 1);
+        const uint32_t c_null_dev = mb.add_const_null(tp_u32_dev);
+
+        const uint32_t pair = mb.t_struct({ti32, ti1});
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        // cond = (tid == 0)
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 32; /* ICMP_EQ */ cmp.type_id = ti1;
+        cmp.operands = {args[1], c0_32};
+        const uint32_t cond = mb.emit(fidx, 0, cmp);
+
+        // sel_ptr = select i1 cond, ptr %buf0, ptr null
+        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tp_u32_dev;
+        sel.operands = {cond, args[0], c_null_dev};
+        const uint32_t sel_ptr = mb.emit(fidx, 0, sel);
+
+        auto atomic = [&](uint32_t ptr) {
+            AirInst op{};
+            op.kind = cas ? InstKind::CmpXchg : InstKind::AtomicRmw;
+            op.type_id = cas ? pair : ti32;
+            if (cas) op.operands = {ptr, c0_32, c1_32};
+            else {
+                op.opcode = 1; // add
+                op.operands = {ptr, c1_32};
+            }
+            const uint32_t result = mb.emit(fidx, 0, op);
+            if (!cas) return result;
+            AirInst extract{};
+            extract.kind = InstKind::ExtractValue;
+            extract.type_id = ti32;
+            extract.operands = {result};
+            extract.indices = {0};
+            return mb.emit(fidx, 0, extract);
+        };
+        const uint32_t old_dev = atomic(sel_ptr);
+
+        // Keep both the old value and the private update live.
+        AirInst alloca_i{}; alloca_i.kind = InstKind::Alloca; alloca_i.type_id = tp_u32_priv;
+        alloca_i.aux_type_id = ti32; alloca_i.alignment = 4;
+        const uint32_t loc_ptr = mb.emit(fidx, 0, alloca_i);
+        AirInst st_loc{}; st_loc.kind = InstKind::Store; st_loc.type_id = tv;
+        st_loc.operands = {loc_ptr, old_dev}; st_loc.alignment = 4;
+        mb.emit(fidx, 0, st_loc, false);
+        const uint32_t old_loc = atomic(loc_ptr);
+        AirInst load{}; load.kind = InstKind::Load; load.type_id = ti32;
+        load.operands = {loc_ptr}; load.alignment = 4;
+        const uint32_t updated = mb.emit(fidx, 0, load);
+        AirInst sum{}; sum.kind = InstKind::BinOp; sum.type_id = ti32;
+        sum.opcode = 0; sum.operands = {old_loc, updated};
+        const uint32_t output = mb.emit(fidx, 0, sum);
+        AirInst st_out{}; st_out.kind = InstKind::Store; st_out.type_id = tv;
+        st_out.operands = {args[0], output}; st_out.alignment = 4;
+        mb.emit(fidx, 0, st_out, false);
+
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "cs_selected_and_local_atomic";
+        ep.inputs = {make_buf_arg(0, 0, 1, 0, 3), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions copts{};
+        copts.bindless = true;
+        copts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, copts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            res.nir_text.find(cas ? "atomic_op=cmpxchg" : "atomic_op=iadd") == std::string::npos ||
+            res.nir_text.find("if ") >= res.nir_text.find("ssbo_atomic") ||
+            res.nir_text.find("store_ssbo") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] cs_selected_and_local_atomic: cas=%d st=%d err=%s\n%s\n",
+                         cas, res.status, res.error_detail.c_str(), res.nir_text.c_str());
+            ok = false;
+        }
+    }
+
+    if (ok) std::printf("[PASS] test_selected_and_local_atomics\n");
+    return ok;
+}
+
 // 1. B1-P0.2: Second threadgroup (addrspace 3) buffer atomic MUST fold non-zero shared_base into offset!
 bool test_b1_p0_2_shared_atomic_base(struct ir3_compiler *ir3) {
     ModBuilder mb;
@@ -8639,6 +8735,7 @@ int main() {
 
     int failures = 0;
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
+    if (!test_selected_and_local_atomics(ir3)) ++failures;
     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
     if (!test_b1_p0_5_multi_exit_helper_ptr(ir3)) ++failures;
