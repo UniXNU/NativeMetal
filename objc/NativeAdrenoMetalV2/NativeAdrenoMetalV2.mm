@@ -19313,7 +19313,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             const uint64_t sliceStride = _layerSizeBytes ? (uint64_t)_layerSizeBytes : ((uint64_t)d32L.layer_size + (uint64_t)s8L.layer_size);
             if (isD32PlaneView) {
                 viewOffset = (uint64_t)sliceRange.location * sliceStride;
-                viewBytes = (uint64_t)d32L.layer_size;
+                viewBytes = (uint64_t)(sliceRange.length - 1) * sliceStride + (uint64_t)d32L.layer_size;
                 hwStride = d32L.pixel_pitch;
             } else {
                 viewOffset = (uint64_t)sliceRange.location * sliceStride + (uint64_t)d32L.layer_size;
@@ -35006,7 +35006,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
          sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
          nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
 
-    if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
+    if (isMsaaOrDsCopy && !d->_gpuReadOnly && !s->_hasMipLayout && !d->_hasMipLayout &&   // a layer holds every level
         sourceLevel == 0 && destinationLevel == 0 &&
         sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
         destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
@@ -35051,7 +35051,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const BOOL dstDirectOk =
         !d->_parentTexture ||
         (d->_layout == NM_LAYOUT_UBWC_4 && d->_ubwcFlagVa != 0ULL && d->_ubwcPixelVa != 0ULL);
-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
+    if (isFullLevel0Slice0 && !(isMsaaOrDsCopy && (s->_hasMipLayout || d->_hasMipLayout)) &&
+        !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
         if (isMsaaOrDsCopy) {
             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
@@ -35385,7 +35386,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                         (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth);
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"sub-rect/mip/slice copyFromTexture on tiled/UBWC/MSAA texture is unsupported");
+                                            [NSString stringWithFormat:@"copyFromTexture unsupported: format %u layout %u type %lu level %lu/%lu slice %lu -> format %u layout %u type %lu level %lu/%lu slice %lu, %lux%lux%lu",
+                                             sFmtFast, s->_layout, (unsigned long)s->_desc.textureType, (unsigned long)sourceLevel, (unsigned long)s->_desc.mipmapLevelCount, (unsigned long)sourceSlice,
+                                             dFmtFast, d->_layout, (unsigned long)d->_desc.textureType, (unsigned long)destinationLevel, (unsigned long)d->_desc.mipmapLevelCount, (unsigned long)destinationSlice,
+                                             (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth]);
         }
         return;
     }
@@ -35808,13 +35812,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
         if ((wantDepth || wantStencil) &&
             (d->_layout == NM_LAYOUT_TILED_6_3 || d->_layout == NM_LAYOUT_UBWC_4) &&
-            destinationLevel == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1) {
+            destinationOrigin.z == 0 && sourceSize.depth == 1) {
             const MTLPixelFormat viewMtlFmt = wantDepth
                 ? MTLPixelFormatDepth32Float
                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
             id<MTLTexture> planeView = [d newTextureViewWithPixelFormat:viewMtlFmt
                                                             textureType:MTLTextureType2D
-                                                                 levels:NSMakeRange(0, 1)
+                                                                 levels:NSMakeRange(destinationLevel, 1)
                                                                  slices:NSMakeRange(destinationSlice, 1)];
             if (planeView) {
                 [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
@@ -36610,13 +36614,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
         if ((wantDepth || wantStencil) &&
             (s->_layout == NM_LAYOUT_TILED_6_3 || s->_layout == NM_LAYOUT_UBWC_4) &&
-            sourceLevel == 0 && sourceOrigin.z == 0 && sourceSize.depth == 1) {
+            sourceOrigin.z == 0 && sourceSize.depth == 1) {
             const MTLPixelFormat viewMtlFmt = wantDepth
                 ? MTLPixelFormatDepth32Float
                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
             id<MTLTexture> planeView = [s newTextureViewWithPixelFormat:viewMtlFmt
                                                             textureType:MTLTextureType2D
-                                                                 levels:NSMakeRange(0, 1)
+                                                                 levels:NSMakeRange(sourceLevel, 1)
                                                                  slices:NSMakeRange(sourceSlice, 1)];
             if (planeView) {
                 [self copyFromTexture:planeView sourceSlice:0 sourceLevel:0
