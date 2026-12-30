@@ -5788,6 +5788,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
+    // A constant table arrives as one store per word. ir3_nir_lower_variant lifts what is left of it into the shader's constant data, but
+    // nir_opt_copy_prop_vars compares every pair of those stores before that: a table of 2 KiB and more is lifted here.
+    nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 2048 * 4);
     nir_opt_find_array_copies(nir);
     nir_opt_copy_prop_vars(nir);
     nir_opt_dead_write_vars(nir);
