@@ -8941,6 +8941,96 @@ static bool test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(st
     std::printf("[PASS] test_atomic_rmw_write_access_and_shared_align_and_null_tex_select\n");
     return true;
 }
+
+static bool test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tv2f = mb.t_vec(tf32, 2);
+    const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+
+    const uint32_t yield_idx = mb.add_func("llvm.agx3.yield", mb.t_fn(tv, {}), true);
+    const uint32_t mulhi_u_idx = mb.add_func("air.mul_hi.u.i32", mb.t_fn(ti32, {ti32, ti32}), true);
+    const uint32_t mulhi_s_idx = mb.add_func("air.mul_hi.s.i32", mb.t_fn(ti32, {ti32, ti32}), true);
+    const uint32_t asinh_idx = mb.add_func("air.fast_asinh.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t acosh_idx = mb.add_func("air.fast_acosh.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t atanh_idx = mb.add_func("air.fast_atanh.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t copysign_idx = mb.add_func("air.copysign.f32", mb.t_fn(tf32, {tf32, tf32}), true);
+    const uint32_t fdim_idx = mb.add_func("air.fdim.f32", mb.t_fn(tf32, {tf32, tf32}), true);
+    const uint32_t fract_idx = mb.add_func("air.fract.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t tanpi_idx = mb.add_func("air.tanpi.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t qrot_d_idx = mb.add_func("air.quad_shuffle_rotate_down.f32", mb.t_fn(tf32, {tf32, ti32}), true);
+    const uint32_t qrot_u_idx = mb.add_func("air.quad_shuffle_rotate_up.f32", mb.t_fn(tf32, {tf32, ti32}), true);
+
+    const uint32_t main_t = mb.t_fn(tv, {tp_f32, tp_i32, ti32});
+    const uint32_t fidx = mb.add_func("msl_intrinsics_generic_cs", main_t, false);
+
+    const uint32_t c1_32 = mb.add_const_int(ti32, 1);
+    const uint32_t c7_32 = mb.add_const_int(ti32, 7);
+    // LLVM 23+ vector-splat ConstFloat (vector type directly on ConstFloat constant)
+    const uint32_t c_splat_v2f = mb.add_const_float(tv2f, 2.0f);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    AirInst c_yield{}; c_yield.kind = InstKind::Call; c_yield.type_id = tv;
+    c_yield.callee_val_id = mb.mod.functions[yield_idx].value_id;
+    mb.emit(fidx, 0, c_yield, false);
+
+    AirInst ld_f{}; ld_f.kind = InstKind::Load; ld_f.type_id = tf32; ld_f.operands = {args[0]}; ld_f.alignment = 4;
+    const uint32_t x = mb.emit(fidx, 0, ld_f);
+
+    AirInst ext_splat{}; ext_splat.kind = InstKind::ExtractElement; ext_splat.type_id = tf32;
+    ext_splat.operands = {c_splat_v2f, c1_32};
+    const uint32_t y = mb.emit(fidx, 0, ext_splat);
+
+    auto emit_call = [&](uint32_t fn_i, uint32_t ret_t, std::vector<uint32_t> ops) {
+        AirInst ci{}; ci.kind = InstKind::Call; ci.type_id = ret_t;
+        ci.callee_val_id = mb.mod.functions[fn_i].value_id;
+        ci.operands = std::move(ops);
+        return mb.emit(fidx, 0, ci);
+    };
+    const uint32_t v0 = emit_call(asinh_idx, tf32, {x});
+    const uint32_t v1 = emit_call(acosh_idx, tf32, {y});
+    const uint32_t v2 = emit_call(atanh_idx, tf32, {v0});
+    const uint32_t v3 = emit_call(copysign_idx, tf32, {v1, v2});
+    const uint32_t v4 = emit_call(fdim_idx, tf32, {v3, x});
+    const uint32_t v5 = emit_call(fract_idx, tf32, {v4});
+    const uint32_t v6 = emit_call(tanpi_idx, tf32, {v5});
+    const uint32_t v7 = emit_call(qrot_d_idx, tf32, {v6, c1_32});
+    const uint32_t v8 = emit_call(qrot_u_idx, tf32, {v7, c1_32});
+    AirInst st_f{}; st_f.kind = InstKind::Store; st_f.type_id = tv; st_f.operands = {args[0], v8}; st_f.alignment = 4;
+    mb.emit(fidx, 0, st_f, false);
+
+    const uint32_t hu = emit_call(mulhi_u_idx, ti32, {args[2], c7_32});
+    const uint32_t hs = emit_call(mulhi_s_idx, ti32, {hu, c7_32});
+    AirInst st_i{}; st_i.kind = InstKind::Store; st_i.type_id = tv; st_i.operands = {args[1], hs}; st_i.alignment = 4;
+    mb.emit(fidx, 0, st_i, false);
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "msl_intrinsics_generic_cs";
+    ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_buf_arg(1, 1, 1, 0, 4),
+                 make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+    LoweringOptions opts{};
+    opts.bindless = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+        !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)) {
+        std::fprintf(stderr, "[FAIL] test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat: st=%d flags=0x%x err=%s\n",
+                     res.status, res.reflection.flags, res.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -9306,6 +9396,7 @@ int main() {
     if (!test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(ir3)) ++failures;
     if (!test_bitcode_alignment_shift_cap()) ++failures;
     if (!test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(ir3)) ++failures;
+    if (!test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
