@@ -438,6 +438,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_safe);
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
+        apply_gfx_const_partition(ctx->ir3_nosalu);
+        apply_gfx_const_partition(ctx->ir3_nosalu_safe);
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -724,8 +726,9 @@ const char *nm_air_compiler_revision(void) {
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();
     // air_cache hashes this string and checks it again in the checksummed payload.
+    // Suffix -gc384 invalidates any v15 Fragment entries compiled via ir3_nosalu with max_const_frag=512.
     static const std::string sRev = base_revision + kBackend + "-nosalu" +
-                                    nosalu_override(true) + nosalu_override(false);
+                                    nosalu_override(true) + nosalu_override(false) + "-gc384";
     return sRev.c_str();
 }
 
