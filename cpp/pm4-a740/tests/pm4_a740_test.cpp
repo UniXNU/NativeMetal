@@ -8719,6 +8719,61 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
+        // An inter-draw framebuffer barrier cannot order overlapping primitives
+        // within a draw. Keep the fast path for one full-screen triangle.
+        auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
+                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+            auto variant = cmds;
+            auto resources = ress;
+            auto payload = pl;
+            if (!fetch) {
+                auto ordinary = pso;
+                ordinary.fs_flags = 0;
+                // Only the *second* pipeline reads the attachment. It draws one triangle.
+                memcpy(payload.data() + variant[1].payload_offset, &ordinary, sizeof(ordinary));
+            }
+            auto &draw = variant.at(3);
+            assert(draw.opcode == NM_CMD_DRAW_PRIMITIVES);
+            if (opcode == NM_CMD_DRAW_PRIMITIVES) {
+                draw.inline_args[0] = prim;
+                draw.inline_args[1] = static_cast<uint64_t>(count) << 32;
+                draw.inline_args[2] = instances;
+            } else {
+                resources.push_back(make_res(13, NM_RES_BUFFER, 0x0000000180000000ULL, 4096, as_gen));
+                draw.opcode = opcode;
+                draw.resource_start = 3u;
+                draw.resource_count = 1u;
+                draw.inline_args[0] = resources[3].gpu_addr.va;
+                if (opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                    draw.inline_args[1] = prim | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
+                    draw.inline_args[2] = count | (static_cast<uint64_t>(instances) << 32);
+                    draw.inline_args[4] = 4096ULL;
+                } else {
+                    assert(opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT);
+                    draw.inline_args[1] = prim | (1ULL << 32);
+                    draw.inline_args[2] = 16ULL;
+                }
+            }
+            auto stream = build_batch(as_gen, variant, resources, rels, {}, payload);
+            auto gpu = lim;
+            gpu.chip_id = chip;
+            nm::pm4::SegmentedBatch result{};
+            assert(nm::pm4::emit_command_batch(stream.data(), stream.size(), as_gen, gpu, result) == NM_EMIT_OK);
+            uint32_t sc = 0;
+            assert(last_reg_value(result.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
+            return (sc >> 3u) & 3u;
+        };
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 2) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_LINE_LIST, 2, 1) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_POINT_LIST, 2, 1) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 0u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
+        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
+        assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
@@ -14045,10 +14100,16 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         lim.emit_ib1_preamble = false;
         lim.chip_id = NM_ADRENO740_CHIP_ID;
 
-        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI, 0 UCHE clean/inv.
+        const char *fcs_env = std::getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
+        const bool fast_clear_disabled = !fcs_env || fcs_env[0] != '0';
+
+        // 1a. A740 SYSMEM A2D color clears use the full barrier unless fast clear sync is opted in.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                         nm::pm4::IbWriter::NM_DIRTY_BLIT_CACHE);
             assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch b{};
             assert(w.finish(b) == NM_EMIT_OK);
@@ -14056,7 +14117,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
             assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
             assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
-            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) == (fast_clear_disabled ? 1u : 0u));
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == (fast_clear_disabled ? 1u : 0u));
             assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
         }
 
@@ -14731,9 +14793,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
         }
 
-        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier still emits
-        //     CACHE_INVALIDATE7 (barrier_uche_invalidated_ remains false after sysmem_clear_sync)
-        //     and keeps 0 CACHE_FLUSH7 (Turnip-compliant per Mesa tu_cmd_buffer.cc:5641-5698).
+        // 1q. The COLOR_OUTPUT -> FRAGMENT barrier only needs to invalidate UCHE and wait
+        //     if the preceding SYSMEM clear skipped those operations.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -14747,10 +14808,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             nm::pm4::SegmentedBatch b{};
             assert(w.finish(b) == NM_EMIT_OK);
             auto tail = slice_words(b.words, start_w);
-            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == (fast_clear_disabled ? 0u : 1u));
             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
             assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
-            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == (fast_clear_disabled ? 0u : 1u));
         }
 
         // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
@@ -17299,7 +17360,7 @@ int main(int argc, char **argv) {
             assert(br_hits == 2u && sc_hits == 3u);
         }
 
-        // 3. FastSync shader-to-shader (FRAGMENT -> COMPUTE) UCHE coherency without L2 wipe when CCU clean!
+        // 3. A740 shader-to-shader texture barriers invalidate UCHE unless Fast Path A is opted in.
         {
             const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
             nm::pm4::IbLimits lim{};
@@ -17315,7 +17376,10 @@ int main(int argc, char **argv) {
                                           NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out;
             assert(w.finish(out) == NM_EMIT_OK);
-            if (!fast_sync_disabled && !shader_uche_disabled) {
+            const char *cs_tex_env = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+            const bool a740_cs_tex_disabled =
+                (cs_tex_env && cs_tex_env[0] != '\0') ? (cs_tex_env[0] != '0') : true;
+            if (!fast_sync_disabled && !shader_uche_disabled && !a740_cs_tex_disabled) {
                 assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
                 assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 1u);
                 assert(count_ev7_br(out.words, CACHE_FLUSH7) == 1u);
@@ -17391,8 +17455,12 @@ int main(int argc, char **argv) {
         };
         const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
 
+        const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+        const bool a740_cs_tex_disabled_bs =
+            (cs_tex_env_bs && cs_tex_env_bs[0] != '\0') ? (cs_tex_env_bs[0] != '0') : true;
         // 1. A740 UBWC4 COMPUTE -> COMPUTE (res_hints = 1u | 2u) after pure SP UCHE/image write:
-        //    takes Fast Path A (WFI + CP_CCHE_INVALIDATE, 0 extra CACHE_FLUSH7 / CACHE_INVALIDATE7).
+        //    defaults to full CACHE_CLEAN/INVALIDATE7 on A740 (CS texture Fast Path A opt-in via
+        //    NATIVE_METAL_DISABLE_CS_TEX_UCHE=0).
         {
             nm::pm4::IbLimits lim{};
             lim.emit_ib1_preamble = false;
@@ -17409,7 +17477,7 @@ int main(int argc, char **argv) {
                                           NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out;
             assert(w.finish(out) == NM_EMIT_OK);
-            if (!fast_sync_disabled && !ubwc_uche_disabled) {
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !a740_cs_tex_disabled_bs) {
                 assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
                 assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 1u);
                 assert(count_ev7_bs(out.words, CACHE_FLUSH7) == 1u);
@@ -17418,11 +17486,31 @@ int main(int argc, char **argv) {
                 assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
             }
         }
+        // 1b. A740 COMPUTE -> FRAGMENT texture barrier (res_hints = 1u | 32u) after NM_DIRTY_IMAGE_WRITE
+        //     (WindowServer BlurStateCompute -> CASDFLayer regression): MUST invalidate TPL1/UCHE.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_FRAGMENT, 1u | 32u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && a740_cs_tex_disabled_bs) {
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+            }
+        }
 
         // 2. Safety invariant:
         //    2a. Untracked explicit barrier (bit 7 = 128u) with dirty CCU Color MUST clean CCU + invalidate UCHE
         //        AND clear NM_DIRTY_CCU_COLOR (no deadlock!).
-        //    2b. Hazard-tracked SP->SP barrier (bit 7 = 0) with unrelated dirty CCU Color takes Fast Path A
+        //    2b. With texture Fast Path A enabled, a tracked SP->SP barrier can skip unrelated dirty CCU Color
         //        while preserving NM_DIRTY_CCU_COLOR so a subsequent COLOR_OUTPUT -> FRAGMENT barrier cleans it!
         {
             const bool hazard_sp_disabled = env_off("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
@@ -17455,7 +17543,7 @@ int main(int argc, char **argv) {
             wh.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
             assert(wh.emit_a740_barrier_ex(true, true, true,
                                            NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
-            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled && !a740_cs_tex_disabled_bs) {
                 // Fast Path A taken AND NM_DIRTY_CCU_COLOR preserved for unrelated RT!
                 assert((wh.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) != 0u);
                 // Now unrelated RT is read by FRAGMENT (src=COLOR_OUTPUT) -> MUST clean CCU Color!
@@ -17465,7 +17553,7 @@ int main(int argc, char **argv) {
             }
             nm::pm4::SegmentedBatch outh;
             assert(wh.finish(outh) == NM_EMIT_OK);
-            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled && !a740_cs_tex_disabled_bs) {
                 assert(count_pkt7_bs(outh.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
                 assert(count_ev7_bs(outh.words, CACHE_INVALIDATE7) == 2u); // 1 init + 1 COLOR_OUTPUT->FRAGMENT
                 assert(count_ev7_bs(outh.words, CCU_CLEAN_COLOR) == 2u);   // 1 init + 1 COLOR_OUTPUT->FRAGMENT
@@ -17669,7 +17757,7 @@ int main(int argc, char **argv) {
 
         // 5. Stage-scoped Compute MTLFence (NM_CMD_SIGNAL_FENCE / NM_CMD_WAIT_FENCE with
         //    inline_args[0]==0, inline_args[1]==COMPUTE|(COMPUTE<<32), inline_args[2]==1|2|128):
-        //    hits Fast Path A (CP_CCHE_INVALIDATE, 0 CACHE_FLUSH7 / 0 CACHE_INVALIDATE7) on clean CCU!
+        //    emitter.cpp's direct-compute lookahead bypasses the cs_tex_uche decision in ib_writer.cpp.
         {
             const uint64_t as_gen = 995;
             std::vector<NmResourceDescriptor> ress = {
