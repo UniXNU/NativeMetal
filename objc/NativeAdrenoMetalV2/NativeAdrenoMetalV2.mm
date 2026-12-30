@@ -2275,6 +2275,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
+    std::atomic<uint8_t> _cpuCacheable;   // 0 not looked up yet, 1 write-combined or uncached, 2 cacheable by the CPU
     IOSurfaceRef _iosurface;
     uint64_t _pageAlignedBase;
     uint64_t _totalPinBytes;
@@ -15435,6 +15436,23 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
+#if TARGET_OS_IPHONE
+// The cache mode a surface was created with (0: the default, cacheable by the CPU) and whether QuartzCore made it.
+static int32_t nm_v2_iosurface_cache_mode(IOSurfaceRef surface, BOOL *quartz) {
+    int32_t cache = 0;
+    CFTypeRef made = IOSurfaceCopyValue(surface, CFSTR("CreationProperties"));
+    if (!made) return 0;
+    if (CFGetTypeID(made) == CFDictionaryGetTypeID()) {
+        const CFTypeRef name = CFDictionaryGetValue((CFDictionaryRef)made, kIOSurfaceName);
+        const CFTypeRef mode = CFDictionaryGetValue((CFDictionaryRef)made, kIOSurfaceCacheMode);
+        if (quartz) *quartz = name && CFGetTypeID(name) == CFStringGetTypeID() && CFEqual(name, CFSTR("QuartzCore"));
+        if (mode && CFGetTypeID(mode) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)mode, kCFNumberSInt32Type, &cache);
+    }
+    CFRelease(made);
+    return cache;
+}
+#endif
+
 // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
 // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
@@ -15462,7 +15480,22 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
     // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
     // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
+#if TARGET_OS_IPHONE
+    // backboardd counts a use of every surface it wraps, the client's of CARenderServerRenderDisplay included. The CPU reads the ones
+    // with a cacheable mapping; the framebuffers and drawables are write-combined or real-time.
+    if (isWs) {
+        __unsafe_unretained NMV2IoSurfaceRoot *root = base->_iosurfaceRoot;
+        uint8_t reader = root->_cpuCacheable.load(std::memory_order_relaxed);
+        if (reader == 0u) {
+            const int32_t mode = nm_v2_iosurface_cache_mode(base->_iosurface, nullptr);
+            reader = (mode == kIOMapDefaultCache || mode == kIOMapCopybackCache) ? 2u : 1u;
+            root->_cpuCacheable.store(reader, std::memory_order_relaxed);
+        }
+        if (reader != 2u) return NO;
+    }
+#else
     if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
+#endif
     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);
@@ -30994,9 +31027,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (commitRc != NM_V2_OK) {
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
-            nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu detail=%s",
+            nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu open=%u err=%ld detail=%s",
                             (unsigned long long)subNo, commitRc,
-                            _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
+                            _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count,
+                            _activeEncoderTotalAtomic.load(std::memory_order_relaxed), (long)_error.code, detail);
             nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu detail=%s",
                             (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
@@ -45526,19 +45560,8 @@ static inline Class nm_v2_device_superclass(void) {
 // QuartzCore allocates the drawables of a CAMetalLayer with framebufferOnly with the real-time cache mode, the others write-combined.
 // Render targets an application makes itself (MKMapSnapshotter, video) are read by the CPU or other hardware from their own memory.
 static BOOL nm_v2_is_framebuffer_only_drawable(IOSurfaceRef surface) {
-    CFTypeRef made = IOSurfaceCopyValue(surface, CFSTR("CreationProperties"));
-    if (!made) return NO;
-    BOOL yes = NO;
-    if (CFGetTypeID(made) == CFDictionaryGetTypeID()) {
-        const CFDictionaryRef d = (CFDictionaryRef)made;
-        const CFTypeRef name = CFDictionaryGetValue(d, kIOSurfaceName), mode = CFDictionaryGetValue(d, kIOSurfaceCacheMode);
-        int32_t cache = 0;
-        yes = name && CFGetTypeID(name) == CFStringGetTypeID() && CFEqual(name, CFSTR("QuartzCore")) &&
-              mode && CFGetTypeID(mode) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)mode, kCFNumberSInt32Type, &cache) &&
-              cache == (7 << kIOMapCacheShift);   // kIOMapRealTimeCache
-    }
-    CFRelease(made);
-    return yes;
+    BOOL quartz = NO;
+    return nm_v2_iosurface_cache_mode(surface, &quartz) == (7 << kIOMapCacheShift) && quartz;   // kIOMapRealTimeCache
 }
 #endif
 
