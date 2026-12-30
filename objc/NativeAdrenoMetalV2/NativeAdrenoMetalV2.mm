@@ -989,6 +989,7 @@ static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
                 memcpy(sCacheDir, utf8, len + 1u);
                 sCacheMetalNaming = metalNaming;
                 sCacheEnabled = YES;
+                setenv("NM_PROF_DIR", [picked stringByDeletingLastPathComponent].fileSystemRepresentation, 0);
                 // NM_AIR_HARVEST_FC_LOG=cache: the specializations go next to this process's own cache.
                 const char *harvest = getenv("NM_AIR_HARVEST_FC_LOG");
                 if (harvest && strcmp(harvest, "cache") == 0) {

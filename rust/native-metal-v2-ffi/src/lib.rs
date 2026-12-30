@@ -168,6 +168,13 @@ struct NmPm4OqConfig {
     scratch_token: NmResourceToken,
 }
 
+/// Where the pass profiler looks for its trigger file and writes its reports: NM_PROF_DIR, which the Objective-C layer points at the
+/// process's own cache directory because sandboxes hide /tmp.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn prof_dir() -> String {
+    std::env::var("NM_PROF_DIR").unwrap_or_else(|_| "/tmp".to_string())
+}
+
 #[inline]
 fn build_nm_pm4_oq_config(oq_scratch: Option<(NmResourceToken, u64, u32)>) -> Option<NmPm4OqConfig> {
     let (scratch_token, scratch_va, scratch_bytes) = oq_scratch?;
@@ -11528,12 +11535,16 @@ fn batch_commit_impl(
             });
             let mut pre_pid: Option<(&'static str, u64, bool, bool)> = None;
             let mut pre_global = false;
-            if prof_mode == 0u32 {
+            // The trigger files cost a stat() every tenth commit: only looked for with NM_PROF_TRIGGER=1.
+            static PROF_TRIGGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let trigger = *PROF_TRIGGER
+                .get_or_init(|| std::env::var("NM_PROF_TRIGGER").is_ok_and(|v| !v.is_empty() && v != "0"));
+            if prof_mode == 0u32 && trigger {
                 let approx_sub = d.submit_seq_atomic.load(Ordering::Relaxed);
                 if approx_sub % 10 == 0 {
                     static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                     let pid_trig = PID_TRIGGER_PATH
-                        .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+                        .get_or_init(|| format!("{}/nm_prof_trigger", prof_dir()));
                     if let Ok(meta) = std::fs::metadata(pid_trig) {
                         let mtime_key = meta
                             .modified()
@@ -14179,9 +14190,7 @@ fn batch_commit_impl(
                         let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
                         let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}_{}.txt", std::process::id(), prof_submit_id)), &report);
                         let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
-                        let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
-                        let _ = std::fs::write(&dump_path, &report);
-                        let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
+                        let _ = std::fs::write(format!("{}/nm_prof_dump_{}.txt", prof_dir(), prof_submit_id), &report);
                         if let Some(ref tp) = prof_trigger_path {
                             let _ = std::fs::remove_file(tp);
                         }
