@@ -1594,9 +1594,9 @@ pub struct NmV2Device {
 
 impl NmV2Device {
     /// Harvest the times of finished submissions, choose this one's render modes and lend it a region for its own times. Submissions
-    /// without a tiled pass (`tiled`) stay out.
+    /// without a tiled pass (`tiled`) stay out; one the profiler times (not `timed`) gets the modes only.
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-    fn rp_tune_prepare(&self, g: &mut DeviceInner, as_gen: u64, tiled: bool) -> Option<RpTuneArm> {
+    fn rp_tune_prepare(&self, g: &mut DeviceInner, as_gen: u64, tiled: bool, timed: bool) -> Option<RpTuneArm> {
         let enabled = *g.rp_tune.enabled.get_or_insert_with(|| unsafe { nm_pm4_a740_feature_enabled(c"autotune".as_ptr()) != 0 });
         if !enabled || !tiled {
             return None;
@@ -1658,7 +1658,7 @@ impl NmV2Device {
                         }
                     }
                 }
-                if arm.region == RP_TUNE_REGIONS && g.rp_tune.pending[region].is_none() {
+                if timed && arm.region == RP_TUNE_REGIONS && g.rp_tune.pending[region].is_none() {
                     arm.region = region;
                     arm.va = va + (region * RP_TUNE_SLOTS * 8) as u64;
                 }
@@ -12597,7 +12597,7 @@ fn batch_commit_impl(
                 }
             };
             #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-            let rp_tune_arm = d.rp_tune_prepare(&mut g, as_gen, vsc_va != 0 && prof_va == 0);
+            let rp_tune_arm = d.rp_tune_prepare(&mut g, as_gen, vsc_va != 0, prof_va == 0);
             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let rp_tune_arm: Option<RpTuneArm> = None;
             if lrz_va != 0 {
