@@ -9033,14 +9033,13 @@ static bool test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat(struct i
 }
 #endif
 
-    if (!test_bitcode_alignment_shift_cap()) ++failures;
-
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
     if (!test_sha256_two_part_parity()) ++failures;
     if (!test_fc_cache_and_v14_cache_key_guards()) ++failures;
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
+    if (!test_bitcode_alignment_shift_cap()) ++failures;
     std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #else
