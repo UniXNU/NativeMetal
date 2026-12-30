@@ -477,6 +477,16 @@ int main(int argc, char **argv) {
     std::map<int, uint32_t> status_hist;
     std::map<std::string, uint32_t> err_hist;
 
+    // Tiled passes draw every vertex shader a second time as its position-only variant (NM_AIR_FLAG_BINNING_PASS), which has its own entry.
+    uint32_t binning_pass = 0;
+    const auto compile_binning = [&](NmAirCompileRequest req) {
+        req.flags |= NM_AIR_FLAG_BINNING_PASS;
+        NmAirCompiledShader sh{};
+        int hit = 0;
+        if (nm_air_compile_cached(comp, cache_dir, &req, &sh, &hit) == NM_AIR_OK) ++binning_pass;
+        nm_air_shader_free(&sh);
+    };
+
     std::unordered_map<std::string, uint32_t> fn_stage_by_name;
     for (uint32_t i = 0; i < fcnt; ++i) {
         if (!fns[i].name || !fns[i].name[0]) { ++skipped_nobc; continue; }
@@ -537,6 +547,7 @@ int main(int argc, char **argv) {
             if (sh.reflection.flags & NM_AIR_REFL_USES_FP16) ++fp16_count;
             if (sh.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ++subgroup_count;
             if (sh.reflection.inline_sampler_count > 0) ++inline_smp_count;
+            if (cache_dir && fns[i].stage == NM_AIR_STAGE_VERTEX) compile_binning(req);
         } else {
             ++fail;
             std::string e = sh.error_detail_utf8 ? sh.error_detail_utf8 : "<empty>";
@@ -585,6 +596,7 @@ int main(int argc, char **argv) {
         status_hist[static_cast<int>(st)]++;
         if (st == NM_AIR_OK) {
             ++fc_manifest_pass;
+            if (cache_dir && sit->second == NM_AIR_STAGE_VERTEX) compile_binning(req);
             ++pass;
             if (hit) ++cache_hits;
             else if (cache_dir) ++cache_stores;
@@ -605,12 +617,12 @@ int main(int argc, char **argv) {
     std::printf("{\"fcnt\":%u,\"entries\":%u,\"skipped_vis\":%u,\"skipped_nobc\":%u,"
                 "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"missing_fc\":%u,\"fail\":%u,"
                 "\"fc_manifest_matched\":%u,\"fc_manifest_pass\":%u,\"fc_manifest_fail\":%u,"
-                "\"cache_hits\":%u,\"cache_stores\":%u,"
+                "\"cache_hits\":%u,\"cache_stores\":%u,\"binning\":%u,"
                 "\"ir3_bytes\":%llu,\"fp16\":%u,\"sg\":%u,\"ismp\":%u,\"statuses\":{",
                 fcnt, total_entries, skipped_visible, skipped_nobc,
                 pass, pass_fc0, pass_synthetic_fc, missing_fc, fail,
                 fc_manifest_matched, fc_manifest_pass, fc_manifest_fail,
-                cache_hits, cache_stores,
+                cache_hits, cache_stores, binning_pass,
                 static_cast<unsigned long long>(total_ir3_bytes),
                 fp16_count, subgroup_count, inline_smp_count);
     bool first = true;
