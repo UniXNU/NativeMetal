@@ -6908,7 +6908,9 @@ private:
         const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
                                       starts_with(name, "air.sample_depth_") ||
                                       starts_with(name, "air.sample_compare_") ||
-                                      starts_with(name, "air.gather_");
+                                      starts_with(name, "air.gather_") ||
+                                      starts_with(name, "air.calculate_clamped_lod_") ||
+                                      starts_with(name, "air.calculate_unclamped_lod_");
         if (uses_sampler_arg) {
             if (!dispatch_selected_arg(1u, handled_sel)) return false;
             if (handled_sel) return true;
@@ -7521,6 +7523,64 @@ private:
                     }
                 }
             }
+            return true;
+        }
+
+        // 3b. Calculate LOD: air.calculate_clamped_lod_* / air.calculate_unclamped_lod_* -> nir_texop_lod
+        //     NIR nir_texop_lod (Adreno OPC_GETLOD) returns vec2(clamped_lod, unclamped_lod) using
+        //     spatial coordinates only (no array slice coordinate even for array textures).
+        if (starts_with(name, "air.calculate_clamped_lod_") ||
+            starts_with(name, "air.calculate_unclamped_lod_")) {
+            if (args.size() < 3 || !args[1].is_ptr) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
+            }
+            const PointerRef &stex_ptr = tex_ptr;
+            const PointerRef &smp_ptr = args[1].ptr;
+            const bool is_unclamped = starts_with(name, "air.calculate_unclamped_lod_");
+            size_t ai = 2;
+            if (is_depth && ai < args.size() && args[ai].ssa &&
+                !is_fp_type(args[ai].type_id) && args[ai].ssa->num_components == 1) {
+                ++ai; // skip optional i32 depth mode flag
+            }
+            if (ai >= args.size() || !args[ai].ssa) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
+            }
+            if (entry_.stage != AirStage::Fragment || !dfp || dnc != 1 || (dbs != 16 && dbs != 32)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " requires a scalar fragment LOD");
+            }
+            nir_def *coord = args[ai].ssa;
+            const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
+            if (spatial_c == 0 || spatial_c > 3 || coord->num_components < spatial_c ||
+                (coord->bit_size != 16 && coord->bit_size != 32)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid LOD coordinates");
+            }
+            if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
+            std::vector<nir_tex_src> srcs;
+            if (opts_.bindless) {
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
+            }
+            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, spatial_c)));
+
+            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+            tex->op = nir_texop_lod;
+            tex->sampler_dim = dim;
+            tex->is_array = is_array;
+            tex->is_shadow = false;
+            tex->coord_components = static_cast<uint8_t>(spatial_c);
+            tex->dest_type = nir_type_float32;
+            if (!opts_.bindless) {
+                tex->texture_index = stex_ptr.metal_index;
+                tex->sampler_index = smp_ptr.metal_index;
+            }
+            for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+            nir_def_init(&tex->instr, &tex->def, tex_comps, 32);
+            nir_builder_instr_insert(&b_, &tex->instr);
+
+            nir_def *lod_res = nir_channel(&b_, &tex->def, is_unclamped ? 1u : 0u);
+            if (dbs == 16) lod_res = nir_f2f16(&b_, lod_res);
+            out.ssa = lod_res;
             return true;
         }
 
@@ -8180,7 +8240,8 @@ private:
             starts_with(name, "air.get_depth_texture_") ||
             starts_with(name, "air.get_array_size_texture_") || starts_with(name, "air.get_array_size_depth_") ||
             starts_with(name, "air.get_num_mip_levels_texture_") || starts_with(name, "air.get_num_mip_levels_depth_") ||
-            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_")) {
+            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_") ||
+            starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) {
             return lower_texture_call(name, inst, args, out);
         }
 
