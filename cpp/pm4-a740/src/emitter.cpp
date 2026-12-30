@@ -307,6 +307,86 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     return NM_EMIT_OK;
 }
 
+struct RpTuneState {
+    bool armed = false;
+    NmPm4RpTuneChoice choices[64]{};
+    uint32_t choice_count = 0u;
+    uint64_t ts_va = 0ULL;
+    uint32_t max_slots = 0u;
+    uint32_t next_slot = 0u;
+    NmPm4RpTuneEntry entries[16]{};
+    uint64_t bases[16]{};   // signatures before the count of equal passes
+    uint32_t entry_count = 0u;
+    int32_t pending = -1;   // the candidate whose pass is being emitted
+    int32_t open = -1;      // the timed pass between its two timestamps
+};
+thread_local RpTuneState t_rp_tune;
+
+// Identity of a render pass across frames (Mesa tu_autotune rp_key): size, attachments and their load and store, and how many passes of
+// this command buffer had the same identity before.
+uint64_t rp_tune_sig(const NmRenderPassBeginPayload &rp) {
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+        h ^= h >> 29;
+    };
+    mix((static_cast<uint64_t>(rp.render_width) << 32u) | rp.render_height);
+    mix(rp.color_count);
+    for (uint32_t k = 0u; k < rp.color_count && k < 8u; ++k) {
+        const auto &a = rp.colors[k];
+        mix(a.va);
+        mix((static_cast<uint64_t>(a.pixel_format) << 32u) | (static_cast<uint64_t>(a.load_action) << 8u) | a.store_action);
+    }
+    if (rp.has_depth_stencil) {
+        const auto &a = rp.depth_stencil;
+        mix(a.va);
+        mix((static_cast<uint64_t>(a.pixel_format) << 32u) | (static_cast<uint64_t>(a.load_action) << 8u) | a.store_action);
+    }
+    uint32_t same = 0u;
+    for (uint32_t i = 0u; i < t_rp_tune.entry_count; ++i) {
+        if (t_rp_tune.bases[i] == h) ++same;
+    }
+    if (t_rp_tune.entry_count < 16u) t_rp_tune.bases[t_rp_tune.entry_count] = h;
+    if (same != 0u) mix(same);
+    return h ? h : 1ULL;
+}
+
+NmEmitStatus emit_rp_tune_ts(IbWriter &writer, uint32_t &slot_out) {
+    slot_out = UINT32_MAX;
+    if (t_rp_tune.ts_va == 0ULL || t_rp_tune.next_slot >= t_rp_tune.max_slots) return NM_EMIT_OK;
+    const uint32_t slot = t_rp_tune.next_slot++;
+    const uint64_t dst_va = t_rp_tune.ts_va + static_cast<uint64_t>(slot) * 8ULL;
+    NmEmitStatus st = writer.ensure_budget(6u, 0u, 0u, 0u);
+    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto r2m0 = CP_REG_TO_MEM_0(.reg = REG_A6XX_CP_ALWAYS_ON_COUNTER, .cnt = 2, ._64b = true, );
+    const uint32_t pkt[3] = {static_cast<uint32_t>(r2m0.value), static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+                             static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu)};
+    st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+    if (st == NM_EMIT_OK) slot_out = slot;
+    return st;
+}
+
+// The pass of the pending candidate starts in this mode.
+NmEmitStatus rp_tune_begin(IbWriter &writer, uint32_t mode) {
+    const int32_t i = t_rp_tune.pending;
+    t_rp_tune.pending = -1;
+    if (i < 0 || prof_is_armed()) return NM_EMIT_OK;
+    auto &e = t_rp_tune.entries[i];
+    e.mode = mode;
+    if (t_rp_tune.next_slot + 2u > t_rp_tune.max_slots) return NM_EMIT_OK;
+    const NmEmitStatus st = emit_rp_tune_ts(writer, e.start_slot);
+    if (st == NM_EMIT_OK && e.start_slot != UINT32_MAX) t_rp_tune.open = i;
+    return st;
+}
+
+NmEmitStatus rp_tune_end(IbWriter &writer) {
+    const int32_t i = t_rp_tune.open;
+    t_rp_tune.open = -1;
+    return i < 0 ? NM_EMIT_OK : emit_rp_tune_ts(writer, t_rp_tune.entries[i].end_slot);
+}
+
 // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
 // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
 // see Mesa fd7_perfcntr.c), so per-pass instruction/texture/memory work can be compared with the
@@ -4503,6 +4583,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     const PassFacts facts = inspect_pass(ci, hdr.command_count, false, rp.render_width, rp.render_height);
                     const uint32_t gmem_end_ci = facts.end;
                     uint64_t pending_fb_probe_sig = 0ULL;
+                    bool tuned_gmem = false;
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -4594,7 +4675,28 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const bool a740_prefer_sysmem_1x =
                             (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
-                        if (!preferGmem1x &&
+                        // Passes that can run either way, with hardware binning, go by their measured times.
+                        t_rp_tune.pending = -1;
+                        if (t_rp_tune.armed && limits.chip_id == NM_ADRENO740_CHIP_ID && !preferGmem1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u && !raster_order_feedback &&
+                            !facts.fb_mask && !facts.fb_barriers && facts.draws >= 5u &&
+                            facts.draws <= vsc_max_draws_limit(limits.chip_id) && plan.total_tiles >= 2u &&
+                            !hw_vsc_disabled(limits.chip_id) && limits.vsc_bo_va != 0ULL &&
+                            limits.vsc_bo_bytes >= vsc_min_bo_bytes &&
+                            (!facts.indirect || nm_pm4_a740_feature_enabled("vsc-indirect") != 0) &&
+                            t_rp_tune.entry_count < 16u && can_fallback_to_sysmem(rp)) {
+                            const uint64_t sig = rp_tune_sig(rp);
+                            const uint32_t at = t_rp_tune.entry_count++;
+                            t_rp_tune.entries[at] = NmPm4RpTuneEntry{sig, 0u, UINT32_MAX, UINT32_MAX, 0u};
+                            t_rp_tune.pending = static_cast<int32_t>(at);
+                            for (uint32_t i = 0u; i < t_rp_tune.choice_count; ++i) {
+                                if (t_rp_tune.choices[i].sig != sig) continue;
+                                if (t_rp_tune.choices[i].mode == 0u) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                else tuned_gmem = true;
+                                break;
+                            }
+                        }
+                        if (!preferGmem1x && !tuned_gmem && rp.render_mode == NM_RENDER_MODE_GMEM &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
@@ -6453,7 +6555,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                               (pass_draw_count >= a740_vsc_promote_min_draws())) ||
                              turnip_bandwidth_prefers_gmem(rp, pass_draw_count));
                         const bool a740_linear_mrt_ls_demote =
-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
                             a740_demote_linear_mrt_ls_enabled() &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -6464,7 +6566,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const uint32_t post_color_tile_limit =
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
                         const bool a740_high_tile_color_demote =
-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
                             !post_a740_gmem_clear_ubwc &&
                             !a740_vsc_promote_ok &&
                             !preferGmem1x &&
@@ -6476,7 +6578,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             !post_has_transient_color &&
                             !post_has_memoryless_ds;
                         const bool base_high_tile_demote =
-                            !post_a740_gmem_clear_ubwc &&
+                            !tuned_gmem && !post_a740_gmem_clear_ubwc &&
                             (all_persistent_tiled63_1x ||
                              (!preferGmem1x && !vsc_eligible_base &&
                               (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -6919,6 +7021,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     if (st != NM_EMIT_OK) return st;
                                 }
                             }
+                            st = rp_tune_begin(writer, 1u);
+                            if (st != NM_EMIT_OK) return st;
                             uint32_t prof_gmem_start = UINT32_MAX;
                             if (prof_is_armed()) {
                                 st = emit_prof_ts(writer, prof_gmem_start);
@@ -7668,6 +7772,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             gmem_ccu_active = false;
                             (void)gmem_hoisted_signal_fence;
                             st = writer.end_pass(pass_id);
+                            if (st == NM_EMIT_OK) st = rp_tune_end(writer);
                             if (st != NM_EMIT_OK) return st;
                             if (prof_is_armed() && prof_gmem_start != UINT32_MAX && t_prof.entries.size() < 512u) {
                                 uint32_t prof_gmem_end = UINT32_MAX;
@@ -7821,6 +7926,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         st = writer.add_bo_ref(limits.oq_scratch_token);
                         if (st != NM_EMIT_OK) return st;
                     }
+                    st = rp_tune_begin(writer, 0u);
+                    if (st != NM_EMIT_OK) return st;
                     uint32_t prof_sys_start = UINT32_MAX;
                     if (prof_is_armed() && t_prof.entries.size() < 512u) {
                         st = emit_prof_ts(writer, prof_sys_start);
@@ -8195,6 +8302,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     active_sysmem_resolve_mask = 0u;
                 }
                 st = writer.end_pass(pass_id);
+                if (st == NM_EMIT_OK) st = rp_tune_end(writer);
                 if (st != NM_EMIT_OK) return st;
                 if (prof_is_armed() && t_prof.open_sysmem_idx >= 0 &&
                     static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
@@ -12218,5 +12326,27 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
     st.open_probe_idx = -1;
     st.probe_count = 0u;
     return valid_n;
+}
+
+void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots) {
+    auto &st = nm::pm4::t_rp_tune;
+    st.armed = true;
+    st.choice_count = choices ? std::min<uint32_t>(count, 64u) : 0u;
+    if (st.choice_count) std::memcpy(st.choices, choices, st.choice_count * sizeof(*choices));
+    st.ts_va = ts_va;
+    st.max_slots = ts_va ? max_slots : 0u;
+    st.next_slot = 0u;
+    st.entry_count = 0u;
+    st.pending = st.open = -1;
+}
+
+uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries) {
+    auto &st = nm::pm4::t_rp_tune;
+    const uint32_t n = out ? std::min(st.entry_count, max_entries) : 0u;
+    if (n) std::memcpy(out, st.entries, n * sizeof(*out));
+    st.armed = false;
+    st.entry_count = 0u;
+    st.pending = st.open = -1;
+    return n;
 }
 } // extern "C"

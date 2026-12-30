@@ -12,6 +12,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+mod autotune;
+use autotune::{RpTuneChoice, RpTuneEntry};
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 use backend_xnu_adreno::IbSubmitSegment;
 use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
@@ -340,6 +343,30 @@ unsafe extern "C" {
         max_probes: u32,
         out_saw_candidate: *mut u32,
     ) -> u32;
+    fn nm_pm4_a740_rp_tune_arm(choices: *const RpTuneChoice, count: u32, ts_va: u64, max_slots: u32);
+    fn nm_pm4_a740_rp_tune_take(out: *mut RpTuneEntry, max_entries: u32) -> u32;
+    fn nm_pm4_a740_feature_enabled(feature: *const core::ffi::c_char) -> i32;
+}
+
+/// Regions of the timestamp buffer of the render mode selection, one submission each.
+const RP_TUNE_REGIONS: usize = 8;
+const RP_TUNE_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct RpTuneState {
+    enabled: Option<bool>,
+    tune: autotune::RpAutotune,
+    bo: Option<(u64, NmResourceToken, u64, usize)>,
+    pending: [Option<(u64, Vec<RpTuneEntry>)>; RP_TUNE_REGIONS],
+    submits: u64,
+}
+
+/// What one submission gives the emitter: the known passes' modes and the region for its times.
+struct RpTuneArm {
+    choices: [RpTuneChoice; 64],
+    count: u32,
+    va: u64,
+    region: usize,
 }
 
 #[repr(C)]
@@ -364,6 +391,12 @@ struct LinearFbAdaptTracker {
     probe_bo: Option<(u64, NmResourceToken, u64, usize)>,
     pending: Option<(u64, Vec<NmPm4LinearFbProbeEntry>)>,
     slots: [LinearFbAdaptSlot; 16],
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn rp_tune_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
 }
 
 impl LinearFbAdaptTracker {
@@ -662,6 +695,7 @@ struct DeviceInner {
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
     linear_fb_adapt: LinearFbAdaptTracker,
+    rp_tune: RpTuneState,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -808,6 +842,18 @@ impl BatchPools {
 }
 
 impl DeviceInner {
+    /// Remember the passes a submission may run either way and, when timed, where its times go.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    fn rp_tune_submitted(&mut self, region: usize, fence: u64, entries: &[RpTuneEntry]) {
+        let now = rp_tune_now();
+        for e in entries {
+            self.rp_tune.tune.seen(e.sig, now);
+        }
+        if region < RP_TUNE_REGIONS && entries.iter().any(|e| e.end_slot != u32::MAX) {
+            self.rp_tune.pending[region] = Some((fence, entries.to_vec()));
+        }
+    }
+
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
         let chip_id = self.backend.device_info().chip_id;
         if let Ok(mut p) = self.pools.lock() {
@@ -895,6 +941,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _, _)) = self.profile_ts_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _)) = self.rp_tune.bo.take() {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
@@ -1544,6 +1593,85 @@ pub struct NmV2Device {
 }
 
 impl NmV2Device {
+    /// Harvest the times of finished submissions, choose this one's render modes and lend it a region for its own times. Submissions
+    /// without a tiled pass (`tiled`) stay out.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    fn rp_tune_prepare(&self, g: &mut DeviceInner, as_gen: u64, tiled: bool) -> Option<RpTuneArm> {
+        let enabled = *g.rp_tune.enabled.get_or_insert_with(|| unsafe { nm_pm4_a740_feature_enabled(c"autotune".as_ptr()) != 0 });
+        if !enabled || !tiled {
+            return None;
+        }
+        let now = rp_tune_now();
+        let mut arm = RpTuneArm { choices: [RpTuneChoice::default(); 64], count: 0, va: 0, region: RP_TUNE_REGIONS };
+        if !g.rp_tune.tune.active() {
+            return Some(arm);
+        }
+        const BYTES: usize = RP_TUNE_REGIONS * RP_TUNE_SLOTS * 8;
+        let mut bo = g.rp_tune.bo.filter(|b| b.0 == as_gen);
+        if bo.is_none() {
+            if let Some((_, old, _, _)) = g.rp_tune.bo.take() {
+                let _ = g.backend.free_bo(old);
+            }
+            g.rp_tune.pending = Default::default();
+            let req = ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            };
+            if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                match g.backend.bo_cpu_ptr(desc.token) {
+                    Some((ptr, len)) if !ptr.is_null() && len >= BYTES => {
+                        unsafe { core::ptr::write_bytes(ptr, 0, BYTES) };
+                        let _ = g.backend.make_gpu_visible(desc.token);
+                        bo = Some((as_gen, desc.token, desc.gpu_addr.va, ptr as usize));
+                    }
+                    _ => {
+                        let _ = g.backend.free_bo(desc.token);
+                    }
+                }
+            }
+            g.rp_tune.bo = bo;
+        }
+        if let Some((_, tok, va, cpu)) = bo {
+            let retired = self.retired_fence.load(Ordering::Acquire).max(g.last_completed_fence);
+            for region in 0..RP_TUNE_REGIONS {
+                if g.rp_tune.pending[region].as_ref().is_some_and(|(f, _)| retired >= *f) {
+                    let (_, entries) = g.rp_tune.pending[region].take().unwrap_or_default();
+                    let _ = g.backend.make_cpu_visible(tok);
+                    let ts = unsafe { core::slice::from_raw_parts((cpu as *const u64).add(region * RP_TUNE_SLOTS), RP_TUNE_SLOTS) };
+                    for e in entries {
+                        let (a, b) = (e.start_slot as usize, e.end_slot as usize);
+                        if a < RP_TUNE_SLOTS && b < RP_TUNE_SLOTS && ts[b] > ts[a] {
+                            g.rp_tune.tune.record(e.sig, e.mode, ts[b] - ts[a], now);
+                        }
+                    }
+                }
+                if arm.region == RP_TUNE_REGIONS && g.rp_tune.pending[region].is_none() {
+                    arm.region = region;
+                    arm.va = va + (region * RP_TUNE_SLOTS * 8) as u64;
+                }
+            }
+        }
+        arm.count = g.rp_tune.tune.choose(&mut arm.choices);
+        g.rp_tune.submits += 1;
+        if g.rp_tune.submits % 600 == 0 && std::env::var_os("NM_AUTOTUNE_LOG").is_some() {
+            eprintln!("[NM-AUTOTUNE]{}", g.rp_tune.tune.log());
+        }
+        Some(arm)
+    }
+
     fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
         // Pop under `self.pools` in O(1), then initialize/attach leases outside the lock so
         // `nm_v2_batch_create` on worker threads never contends with `checkin_plan`'s reset/free.
@@ -2087,6 +2215,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             bin_preamble_bo: None,
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
+            rp_tune: RpTuneState::default(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             pools,
@@ -12467,6 +12596,10 @@ fn batch_commit_impl(
                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                 }
             };
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+            let rp_tune_arm = d.rp_tune_prepare(&mut g, as_gen, vsc_va != 0 && prof_va == 0);
+            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+            let rp_tune_arm: Option<RpTuneArm> = None;
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
@@ -12481,8 +12614,9 @@ fn batch_commit_impl(
             };
             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let direct_ring_win: Option<()> = None;
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, (fb_adapt_cfg, rp_tune_arm), direct_ring_win)
         };
+        let (fb_adapt_cfg, rp_tune_arm) = fb_adapt_cfg;
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         struct DirectRingPinGuard<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -12901,6 +13035,9 @@ fn batch_commit_impl(
                 let arm_slots = 2048u32 | if prof_want_ctrs { 0x8000_0000u32 } else { 0u32 };
                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, arm_slots); }
             }
+            if let Some(t) = &rp_tune_arm {
+                unsafe { nm_pm4_a740_rp_tune_arm(t.choices.as_ptr(), t.count, t.va, RP_TUNE_SLOTS as u32) };
+            }
             let fb_adapt_armed = fb_adapt_cfg.1 > 0 || fb_adapt_cfg.3 > 0 || fb_adapt_cfg.4 != 0;
             if fb_adapt_armed {
                 unsafe {
@@ -12966,6 +13103,13 @@ fn batch_commit_impl(
             if let Some(leases) = saved_pinned_leases {
                 fb.leases = leases;
             }
+            let rp_tuned = if rp_tune_arm.is_some() {
+                let mut e = [RpTuneEntry::default(); 16];
+                let n = unsafe { nm_pm4_a740_rp_tune_take(e.as_mut_ptr(), 16) } as usize;
+                e[..n].to_vec()
+            } else {
+                Vec::new()
+            };
             if rc != 0 {
                 if fb_adapt_armed {
                     unsafe {
@@ -13006,9 +13150,9 @@ fn batch_commit_impl(
                     nm_pm4_a740_linear_fb_adapt_take(probes.as_mut_ptr(), 16, &mut saw_cand)
                 } as usize;
                 let v = if n > 0 { probes[..n].to_vec() } else { Vec::new() };
-                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v)
+                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v, rp_tuned)
             } else {
-                (direct_target.out_saw_fb_candidate != 0, Vec::new())
+                (direct_target.out_saw_fb_candidate != 0, Vec::new(), rp_tuned)
             };
             let direct_used = direct_target.out_direct_used != 0;
             let direct_out = if direct_used {
@@ -13993,6 +14137,9 @@ fn batch_commit_impl(
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
+            if let Some(t) = &rp_tune_arm {
+                g.rp_tune_submitted(t.region, fence.value, &fb_adapt_captured.2);
+            }
             if fb_adapt_captured.0 {
                 g.linear_fb_adapt.seen_candidate = true;
             }

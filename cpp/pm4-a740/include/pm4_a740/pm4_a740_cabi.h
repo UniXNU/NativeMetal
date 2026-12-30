@@ -316,6 +316,23 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
 
+/* Render mode by measured time (rust/native-metal-v2-ffi/src/autotune.rs). A pass that could run in GMEM or SYSMEM takes the mode given
+ * for its signature, or the emitter's own choice while it has none, and its GPU time goes to two slots of ts_va (always-on counter). */
+typedef struct NmPm4RpTuneChoice {
+    uint64_t sig;
+    uint32_t mode;        /* 0 SYSMEM, 1 GMEM */
+    uint32_t reserved;
+} NmPm4RpTuneChoice;
+typedef struct NmPm4RpTuneEntry {
+    uint64_t sig;
+    uint32_t mode;        /* the mode it ran in */
+    uint32_t start_slot;  /* UINT32_MAX: not timed */
+    uint32_t end_slot;
+    uint32_t reserved;
+} NmPm4RpTuneEntry;
+void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries);
+
 #ifdef __cplusplus
 }
 #endif
