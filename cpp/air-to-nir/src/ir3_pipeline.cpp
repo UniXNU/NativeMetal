@@ -31,6 +31,86 @@ __attribute__((weak)) bool ir3_nir_cap_icache_loop_unroll(nir_shader *nir) {
 #endif
 
 namespace nm::air {
+// Global memory with a 32-bit offset: load/store_global_ir3 of older Mesa became load/store_global_offset, with the same operands and a
+// constant offset read as unsigned.
+#ifdef nir_load_global_offset
+using LoadGlobalOffsetIndices = struct _nir_load_global_offset_indices;
+using StoreGlobalOffsetIndices = struct _nir_store_global_offset_indices;
+constexpr nir_intrinsic_op kStoreGlobalOffset = nir_intrinsic_store_global_offset;
+constexpr int64_t kMinGlobalOffset = 0;
+nir_def *build_load_global_offset(nir_builder *b, unsigned nc, unsigned bs, nir_def *base, nir_def *off, LoadGlobalOffsetIndices idx) {
+    idx.range = ~0u;
+    return _nir_build_load_global_offset(b, nc, bs, base, off, idx);
+}
+void build_store_global_offset(nir_builder *b, nir_def *value, nir_def *base, nir_def *off, StoreGlobalOffsetIndices idx) {
+    _nir_build_store_global_offset(b, value, base, off, idx);
+}
+bool nir_split_var_copies(nir_shader *) { return false; }   // nir_lower_var_copies does it
+
+// ir3 hoists a load out of control flow, into an early preamble or into the constants only when it cannot fault. As in Turnip that holds
+// for a descriptor at a constant index: its slot of the driver's table is always written, and the hardware checks the bounds.
+bool valid_descriptor(nir_def *d) {
+    nir_instr *i = nir_def_instr(d);
+    if (i->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_bindless_resource_ir3)
+        return nir_def_is_const(d);
+    return nir_src_is_const(nir_instr_as_intrinsic(i)->src[0]);
+}
+bool mark_speculatable(nir_builder *, nir_instr *instr, void *) {
+    if (instr->type == nir_instr_type_tex) {
+        nir_tex_instr *tex = nir_instr_as_tex(instr);
+        for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            const nir_tex_src_type t = tex->src[i].src_type;
+            if ((t == nir_tex_src_texture_handle || t == nir_tex_src_sampler_handle) && !valid_descriptor(tex->src[i].src.ssa)) return false;
+            if (t == nir_tex_src_texture_offset || t == nir_tex_src_sampler_offset) return false;
+        }
+        tex->can_speculate = true;
+        return true;
+    }
+    if (instr->type != nir_instr_type_intrinsic) return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+    switch (intr->intrinsic) {
+        case nir_intrinsic_bindless_resource_ir3:
+            if (!nir_src_is_const(intr->src[0])) return false;
+            break;
+        case nir_intrinsic_load_ubo:
+        case nir_intrinsic_load_ubo_vec4:
+        case nir_intrinsic_load_ssbo:
+        case nir_intrinsic_get_ssbo_size:
+        case nir_intrinsic_get_ubo_size:
+        case nir_intrinsic_bindless_image_load:
+        case nir_intrinsic_bindless_image_size:
+        case nir_intrinsic_bindless_image_samples:
+            if (!valid_descriptor(intr->src[0].ssa)) return false;
+            break;
+        default:
+            return false;
+    }
+    if (nir_intrinsic_has_access(intr))
+        nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(nir_intrinsic_access(intr) | ACCESS_CAN_SPECULATE));
+    return true;
+}
+struct ir3_shader *shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir, const struct ir3_shader_options *options) {
+    // 1 thread: no assumption about threadgroups whose size the dispatch gives.
+    compiler->max_variable_workgroup_size = 1;
+    nir_shader_instructions_pass(nir, mark_speculatable, nir_metadata_all, nullptr);
+    return ir3_shader_from_nir(compiler, nir, options);
+}
+#else
+using LoadGlobalOffsetIndices = struct _nir_load_global_ir3_indices;
+using StoreGlobalOffsetIndices = struct _nir_store_global_ir3_indices;
+constexpr nir_intrinsic_op kStoreGlobalOffset = nir_intrinsic_store_global_ir3;
+constexpr int64_t kMinGlobalOffset = -4096;
+nir_def *build_load_global_offset(nir_builder *b, unsigned nc, unsigned bs, nir_def *base, nir_def *off, LoadGlobalOffsetIndices idx) {
+    return _nir_build_load_global_ir3(b, nc, bs, base, off, idx);
+}
+void build_store_global_offset(nir_builder *b, nir_def *value, nir_def *base, nir_def *off, StoreGlobalOffsetIndices idx) {
+    _nir_build_store_global_ir3(b, value, base, off, idx);
+}
+struct ir3_shader *shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir, const struct ir3_shader_options *options) {
+    return ir3_shader_from_nir(compiler, nir, options);
+}
+#endif
+
 
 #ifdef NM_AIR_HAS_MESA
 namespace {
@@ -195,7 +275,7 @@ void mark_readonly_global_loads(nir_shader *nir) {
                         }
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case kStoreGlobalOffset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         has_global_write = true;
@@ -1549,7 +1629,7 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
                 int32_t eff_base_imm = 0;
 
                 if (!off32) {
-                    if (imm64 >= -4096LL && imm64 <= 0x7fffffffLL) {
+                    if (imm64 >= kMinGlobalOffset && imm64 <= 0x7fffffffLL) {
                         eff_off = nir_imm_int(&b, static_cast<int32_t>(imm64));
                         eff_base_imm = 0;
                     } else {
@@ -1576,7 +1656,7 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
                 }
 
                 if (is_load) {
-                    struct _nir_load_global_ir3_indices idx{};
+                    LoadGlobalOffsetIndices idx{};
                     idx.access = acc;
                     // Cap align_mul <= 8 so Mesa's ir3_nir_lower_const_global_loads never
                     // emits hardware ldg.k (which requires strict 16B base+offset alignment
@@ -1586,17 +1666,17 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
                     idx.align_offset = 0u;
                     idx.offset_shift = 0u;
                     idx.base = eff_base_imm;
-                    nir_def *rep = _nir_build_load_global_ir3(&b, nc, bs, eff_base, eff_off, idx);
+                    nir_def *rep = build_load_global_offset(&b, nc, bs, eff_base, eff_off, idx);
                     nir_def_rewrite_uses(&intr->def, rep);
                     nir_instr_remove(instr);
                 } else {
-                    struct _nir_store_global_ir3_indices idx{};
+                    StoreGlobalOffsetIndices idx{};
                     idx.access = acc;
                     idx.align_mul = orig_align;
                     idx.align_offset = 0u;
                     idx.offset_shift = 0u;
                     idx.base = eff_base_imm;
-                    _nir_build_store_global_ir3(&b, intr->src[0].ssa, eff_base, eff_off, idx);
+                    build_store_global_offset(&b, intr->src[0].ssa, eff_base, eff_off, idx);
                     nir_instr_remove(instr);
                 }
                 impl_progress = true;
@@ -2490,7 +2570,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                         }
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case kStoreGlobalOffset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         has_any_write = true;
@@ -4747,7 +4827,7 @@ void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &met
                         written_slots_by_set[va_set] |= (1ULL << va_slot);
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case kStoreGlobalOffset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         return;
@@ -4860,7 +4940,7 @@ void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta 
                         if (va_set == 0u && va_slot < 31u) disqualified_slots |= (1ULL << va_slot);
                         break;
                     }
-                    case nir_intrinsic_store_global_ir3:
+                    case kStoreGlobalOffset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
                         return;
@@ -6068,7 +6148,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                         switch (intr->intrinsic) {
                             case nir_intrinsic_store_ssbo:
                             case nir_intrinsic_store_global:
-                            case nir_intrinsic_store_global_ir3:
+                            case kStoreGlobalOffset:
                             case nir_intrinsic_store_shared:
                             case nir_intrinsic_image_store:
                             case nir_intrinsic_image_deref_store:
@@ -11701,7 +11781,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             : nullptr;
 
     // ir3_shader_from_nir takes ownership of `nir`!
-    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+    struct ir3_shader *shader = shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
@@ -11752,7 +11832,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             struct ir3_shader_options single_opts = sh_opts;
             single_opts.api_wavesize = IR3_SINGLE_ONLY;
             single_opts.real_wavesize = IR3_SINGLE_ONLY;
-            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
+            struct ir3_shader *s2 = shader_from_nir(compiler, spill_retry_nir, &single_opts);
             spill_retry_nir = nullptr;
             if (s2) {
                 struct ir3_shader_variant *v2 =
@@ -11795,7 +11875,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 eligible_occ_clone ? nir_shader_clone(nullptr, pre_global_ir3_nir) : nullptr;
             nir_shader *alt_single_clone =
                 eligible_single_on_spill ? nir_shader_clone(nullptr, pre_global_ir3_nir) : nullptr;
-            struct ir3_shader *s_alt = ir3_shader_from_nir(compiler, pre_global_ir3_nir, &sh_opts);
+            struct ir3_shader *s_alt = shader_from_nir(compiler, pre_global_ir3_nir, &sh_opts);
             pre_global_ir3_nir = nullptr;
             struct ir3_shader_variant *v_alt = nullptr;
             struct ir3_shader_options alt_opts = sh_opts;
@@ -11805,7 +11885,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
                     single_opts.real_wavesize = IR3_SINGLE_ONLY;
-                    struct ir3_shader *s_alt2 = ir3_shader_from_nir(compiler, alt_single_clone, &single_opts);
+                    struct ir3_shader *s_alt2 = shader_from_nir(compiler, alt_single_clone, &single_opts);
                     alt_single_clone = nullptr;
                     if (s_alt2) {
                         struct ir3_shader_variant *v_alt2 =
@@ -11872,7 +11952,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_nonuniform_bindless_accesses(mid_nir);
                 nir_shader *mid_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, mid_nir) : nullptr;
                 nir_shader *mid_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, mid_nir) : nullptr;
-                struct ir3_shader *s_mid = ir3_shader_from_nir(compiler, mid_nir, &sh_opts);
+                struct ir3_shader *s_mid = shader_from_nir(compiler, mid_nir, &sh_opts);
                 struct ir3_shader_variant *v_mid = s_mid
                     ? ir3_shader_get_variant(s_mid, &key, false, opts.capture_disasm, nullptr, nullptr)
                     : nullptr;
@@ -11939,7 +12019,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 eligible_occ_clone ? nir_shader_clone(nullptr, pre_hoist_nir) : nullptr;
             nir_shader *cons_single_clone =
                 eligible_single_on_spill ? nir_shader_clone(nullptr, pre_hoist_nir) : nullptr;
-            struct ir3_shader *s_cons = ir3_shader_from_nir(compiler, pre_hoist_nir, &sh_opts);
+            struct ir3_shader *s_cons = shader_from_nir(compiler, pre_hoist_nir, &sh_opts);
             pre_hoist_nir = nullptr;
             struct ir3_shader_variant *v_cons = nullptr;
             struct ir3_shader_options cons_opts = sh_opts;
@@ -11949,7 +12029,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
                     single_opts.real_wavesize = IR3_SINGLE_ONLY;
-                    struct ir3_shader *s_cons2 = ir3_shader_from_nir(compiler, cons_single_clone, &single_opts);
+                    struct ir3_shader *s_cons2 = shader_from_nir(compiler, cons_single_clone, &single_opts);
                     cons_single_clone = nullptr;
                     if (s_cons2) {
                         struct ir3_shader_variant *v_cons2 =
@@ -12028,7 +12108,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_nonuniform_bindless_accesses(fb_nir);
                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
-                struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
+                struct ir3_shader *s_fb = shader_from_nir(compiler, fb_nir, &sh_opts);
                 struct ir3_shader_variant *v_fb = s_fb
                     ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
                     : nullptr;
@@ -12111,7 +12191,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             mark_nonuniform_bindless_accesses(fb_nir);
             nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
             nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
-            struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
+            struct ir3_shader *s_fb = shader_from_nir(compiler, fb_nir, &sh_opts);
             struct ir3_shader_variant *v_fb = s_fb
                 ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
                 : nullptr;
@@ -12199,7 +12279,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err)) {
                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
-                struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
+                struct ir3_shader *s_fb = shader_from_nir(compiler, fb_nir, &sh_opts);
                 fb_nir = nullptr;
                 struct ir3_shader_variant *v_fb = s_fb
                     ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
@@ -12276,7 +12356,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 (v->info.sizedwords / 2u) >= static_cast<uint32_t>(s_w128_w4_min_insns);
             const int eff_min_waves = large_alu_fs ? std::min(s_w128_min_waves, 4) : s_w128_min_waves;
             if (cur_regs <= static_cast<unsigned>(s_w128_max_reg)) {
-                struct ir3_shader *s_dbl = ir3_shader_from_nir(compiler, w128_retry_nir, &dbl_opts);
+                struct ir3_shader *s_dbl = shader_from_nir(compiler, w128_retry_nir, &dbl_opts);
                 w128_retry_nir = nullptr;
                 if (s_dbl) {
                     struct ir3_shader_variant *v_dbl =
@@ -12322,7 +12402,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     struct ir3_shader_variant *v_t = nullptr;
                     {
                         TightSyGuard guard(caps[ci]);
-                        s_t = ir3_shader_from_nir(compiler, attempt_nir, &dbl_opts);
+                        s_t = shader_from_nir(compiler, attempt_nir, &dbl_opts);
                         if (s_t) {
                             v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
                         }
@@ -12413,7 +12493,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         struct ir3_shader_variant *v_fb = nullptr;
                         {
                             TightSyGuard guard(caps[ci]);
-                            s_fb = ir3_shader_from_nir(compiler, attempt_nir, &dbl_opts);
+                            s_fb = shader_from_nir(compiler, attempt_nir, &dbl_opts);
                             if (s_fb) {
                                 v_fb = ir3_shader_get_variant(s_fb, &key, false, opts.capture_disasm, nullptr, nullptr);
                             }
@@ -12530,7 +12610,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     struct ir3_shader_variant *v_t = nullptr;
                     {
                         TightSyGuard guard(caps[ci]);
-                        s_t = ir3_shader_from_nir(compiler, attempt_nir, &occ_opts);
+                        s_t = shader_from_nir(compiler, attempt_nir, &occ_opts);
                         if (s_t) {
                             v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
                         }
@@ -12585,7 +12665,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         struct ir3_shader_variant *v_fb = nullptr;
                         {
                             TightSyGuard guard(caps[ci]);
-                            s_fb = ir3_shader_from_nir(compiler, attempt_nir, &occ_opts);
+                            s_fb = shader_from_nir(compiler, attempt_nir, &occ_opts);
                             if (s_fb) {
                                 v_fb = ir3_shader_get_variant(s_fb, &key, false, opts.capture_disasm, nullptr, nullptr);
                             }
@@ -12649,7 +12729,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         single_opts.real_wavesize = IR3_SINGLE_ONLY;
         nir_shader *low_occ_nir = occ_tight_nir;
         occ_tight_nir = nullptr;
-        struct ir3_shader *s2 = ir3_shader_from_nir(compiler, low_occ_nir, &single_opts);
+        struct ir3_shader *s2 = shader_from_nir(compiler, low_occ_nir, &single_opts);
         if (s2) {
             struct ir3_shader_variant *v2 =
                 ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
@@ -12692,7 +12772,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (safe_delay_nir) {
         if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
             ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
-            struct ir3_shader *s_safe = ir3_shader_from_nir(safe_compiler, safe_delay_nir, &final_sh_opts);
+            struct ir3_shader *s_safe = shader_from_nir(safe_compiler, safe_delay_nir, &final_sh_opts);
             safe_delay_nir = nullptr;
             if (s_safe) {
                 struct ir3_shader_variant *v_safe =
@@ -13295,7 +13375,7 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
     struct ir3_shader_options sh_opts{};
     sh_opts.api_wavesize = IR3_SINGLE_ONLY;
     sh_opts.real_wavesize = IR3_SINGLE_ONLY;
-    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+    struct ir3_shader *shader = shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;

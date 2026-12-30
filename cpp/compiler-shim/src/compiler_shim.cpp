@@ -202,7 +202,9 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
     NIR_PASS(_, nir, nir_opt_find_array_copies);
     NIR_PASS(_, nir, nir_opt_copy_prop_vars);
     NIR_PASS(_, nir, nir_opt_dce);
+#ifndef nir_load_global_offset   // newer Mesa: nir_lower_var_copies does it
     NIR_PASS(_, nir, nir_split_var_copies);
+#endif
     NIR_PASS(_, nir, nir_lower_var_copies);
     NIR_PASS(_, nir, nir_lower_mediump_vars,
              static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp | nir_var_mem_shared));

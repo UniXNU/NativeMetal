@@ -36,9 +36,9 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
-// The recorded Mesa patches work around QCTDD11168486 (a draw loses its constants when ldc.k in an early
-// preamble reaches c256, Mesa c6032750c902) and keep alias.tex out of predicated blocks (Mesa 84f090168c2e).
-#ifdef FD_HAS_EP_LDC_K_SYNC_QUIRK
+// Mesa works around QCTDD11168486 (a draw loses its constants when ldc.k in an early preamble reaches c256, Mesa c6032750c902)
+// and keeps alias.tex out of predicated blocks (84f090168c2e): FD_QUIRK of newer versions, a recorded patch for older ones.
+#if defined(FD_HAS_EP_LDC_K_SYNC_QUIRK) || defined(FD_QUIRK)
 constexpr bool kA740ErrataFixed = true;
 #else
 constexpr bool kA740ErrataFixed = false;
