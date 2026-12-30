@@ -14042,36 +14042,95 @@ private:
         };
 
         std::unordered_map<uint32_t, SccpVal> sccp_vals;
-        std::unordered_map<uint32_t, uint32_t> sccp_global_ptr;
-        auto resolve_sccp_global = [&](auto &self, uint32_t vid, int depth) -> uint32_t {
-            if (depth > 8) return UINT32_MAX;
-            if (cur_mod_->lookup_global(vid)) return vid;
-            if (auto it = sccp_global_ptr.find(vid); it != sccp_global_ptr.end()) return it->second;
-            if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
-                if (c->kind == ValueKind::ConstExprCast && !c->elems.empty()) {
-                    return self(self, c->elems[0], depth + 1);
-                }
-                if (c->kind == ValueKind::ConstExprGep && !c->elems.empty()) {
-                    bool all_zero = true;
-                    for (size_t i = 1; i < c->elems.size(); ++i) {
-                        const AirConstant *ic = cur_mod_->lookup_constant(&fn, c->elems[i]);
-                        if (!ic || (ic->kind != ValueKind::ConstNull &&
-                                    !(ic->kind == ValueKind::ConstInt && ic->int_val == 0))) {
-                            all_zero = false;
-                            break;
-                        }
-                    }
-                    if (all_zero) return self(self, c->elems[0], depth + 1);
+        // Pointers take part as a global and a byte offset into it, so a load of constant memory folds however the pointer came about:
+        // the compositor reads its options from fields of `select(has_config, buffer, &generic_config)`.
+        struct SccpPtr {
+            SccpKind kind = SccpKind::Bottom;
+            uint32_t gvid = UINT32_MAX;
+            uint64_t offset = 0;
+        };
+        std::unordered_map<uint32_t, SccpPtr> sccp_ptrs;
+        // Byte offset of a GEP; `index` returns false for an index that is not constant.
+        auto sccp_gep_offset = [&](uint32_t tid, size_t count, auto &&index, uint64_t &out) -> bool {
+            uint64_t total = 0;
+            for (size_t k = 0; k < count; ++k) {
+                uint64_t iv = 0;
+                if (tid >= cur_mod_->types.size() || !index(k, iv) || iv > 0xFFFFFFu) return false;
+                const AirType &t = cur_mod_->types[tid];
+                if (k == 0) {
+                    const uint32_t size = cur_mod_->type_size_bytes(tid), align = std::max(1u, cur_mod_->type_align_bytes(tid));
+                    total += iv * ((size + align - 1u) & ~(align - 1u));
+                } else if (t.kind == TypeKind::Struct) {
+                    if (iv >= t.fields.size()) return false;
+                    total += cur_mod_->struct_field_offset(tid, static_cast<uint32_t>(iv));
+                    tid = t.fields[static_cast<size_t>(iv)];
+                } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
+                    const uint32_t size = cur_mod_->type_size_bytes(t.elem_type);
+                    const uint32_t align = t.kind == TypeKind::Array ? std::max(1u, cur_mod_->type_align_bytes(t.elem_type)) : 1u;
+                    total += iv * ((size + align - 1u) & ~(align - 1u));
+                    tid = t.elem_type;
+                } else {
+                    return false;
                 }
             }
-            return UINT32_MAX;
+            out = total;
+            return true;
+        };
+        auto sccp_pointee = [&](uint32_t explicit_tid, uint32_t base_vid) -> uint32_t {
+            if (explicit_tid != 0u) return explicit_tid;
+            const AirValueRef *base = cur_mod_->lookup_value(&fn, base_vid);
+            return base && base->type_id < cur_mod_->types.size() && cur_mod_->types[base->type_id].kind == TypeKind::Pointer
+                       ? cur_mod_->types[base->type_id].elem_type
+                       : UINT32_MAX;
+        };
+        auto get_sccp_ptr = [&](auto &self, uint32_t vid, int depth) -> SccpPtr {
+            if (depth > 8) return {};
+            if (cur_mod_->lookup_global(vid)) return {SccpKind::Const, vid, 0};
+            if (auto it = sccp_ptrs.find(vid); it != sccp_ptrs.end()) return it->second;
+            if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+                if (c->elems.empty()) return {};
+                if (c->kind == ValueKind::ConstExprCast) return self(self, c->elems[0], depth + 1);
+                if (c->kind == ValueKind::ConstExprGep) {
+                    SccpPtr p = self(self, c->elems[0], depth + 1);
+                    uint64_t off = 0;
+                    if (p.kind != SccpKind::Const ||
+                        !sccp_gep_offset(sccp_pointee(c->gep_src_type, c->elems[0]), c->elems.size() - 1u, [&](size_t k, uint64_t &iv) {
+                            const AirConstant *ic = cur_mod_->lookup_constant(&fn, c->elems[k + 1u]);
+                            if (!ic || (ic->kind != ValueKind::ConstNull && ic->kind != ValueKind::ConstInt)) return false;
+                            iv = ic->kind == ValueKind::ConstNull ? 0u : static_cast<uint64_t>(ic->int_val);
+                            return true;
+                        }, off)) return {};
+                    p.offset += off;
+                    return p;
+                }
+                return {};
+            }
+            return def_bb.count(vid) ? SccpPtr{SccpKind::Top, UINT32_MAX, 0} : SccpPtr{};
+        };
+        auto sccp_meet_ptr = [](const SccpPtr &a, const SccpPtr &b) -> SccpPtr {
+            if (a.kind == SccpKind::Top) return b;
+            if (b.kind == SccpKind::Top) return a;
+            return a.kind == SccpKind::Const && b.kind == SccpKind::Const && a.gvid == b.gvid && a.offset == b.offset ? a : SccpPtr{};
+        };
+        auto update_sccp_ptr = [&](uint32_t vid, const SccpPtr &nv) -> bool {
+            if (vid == 0u || nv.kind == SccpKind::Top) return false;
+            const auto [it, added] = sccp_ptrs.emplace(vid, nv);
+            if (added) return true;
+            const SccpPtr merged = sccp_meet_ptr(it->second, nv);
+            if (merged.kind == it->second.kind) return false;   // a constant only ever changes to unknown
+            it->second = merged;
+            return true;
+        };
+        auto sccp_global_of = [&](uint32_t vid) -> uint32_t {
+            const SccpPtr p = get_sccp_ptr(get_sccp_ptr, vid, 0);
+            return p.kind == SccpKind::Const ? p.gvid : UINT32_MAX;
         };
 
         // Track any non-FC globals potentially written inside `fn` (including through Cast/Gep/Select/Phi)
         // so const_global_shadow_ folds stay 100% sound.
         std::unordered_map<uint32_t, std::unordered_set<uint32_t>> pre_gptr;
         auto collect_pre_g = [&](uint32_t vid, std::unordered_set<uint32_t> &dst) {
-            const uint32_t g = resolve_sccp_global(resolve_sccp_global, vid, 0);
+            const uint32_t g = sccp_global_of(vid);
             if (g != UINT32_MAX) dst.insert(g);
             if (auto it = pre_gptr.find(vid); it != pre_gptr.end()) {
                 dst.insert(it->second.begin(), it->second.end());
@@ -14118,7 +14177,7 @@ private:
             }
         }
 
-        auto try_eval_sccp_global = [&](uint32_t gvid, uint32_t dst_tid, SccpVal &out_sv) -> bool {
+        auto try_eval_sccp_global = [&](uint32_t gvid, uint64_t offset, uint32_t dst_tid, SccpVal &out_sv) -> bool {
             const uint32_t bs = sccp_int_bits(dst_tid);
             if (bs == 0u) return false;
             const uint32_t nbytes = (bs == 1u) ? 1u : std::max<uint32_t>(1u, (bs + 7u) / 8u);
@@ -14133,8 +14192,8 @@ private:
                     const size_t valid = (fb.size > 0 && fb.size <= sizeof(fb.data))
                                              ? static_cast<size_t>(fb.size)
                                              : sizeof(fb.data);
-                    const size_t cp = std::min<size_t>(std::min<size_t>(nbytes, 8u), valid);
-                    if (cp > 0) std::memcpy(&raw, fb.data, cp);
+                    const size_t cp = offset < valid ? std::min<size_t>(std::min<size_t>(nbytes, 8u), valid - offset) : 0u;
+                    if (cp > 0) std::memcpy(&raw, reinterpret_cast<const uint8_t *>(&fb.data) + offset, cp);
                 }
                 const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
                 out_sv = SccpVal{SccpKind::Const, v, bs};
@@ -14146,11 +14205,12 @@ private:
             const std::pair<const AirModule *, uint32_t> gkey{cur_mod_, gvid};
             if (auto pit = const_global_ptrs_.find(gkey); pit != const_global_ptrs_.end() && pit->second.local_var) {
                 auto sit = const_global_shadow_.find(pit->second.local_var);
-                if (sit != const_global_shadow_.end() && static_cast<size_t>(nbytes) <= sit->second.size() * 4u) {
+                if (sit != const_global_shadow_.end() && offset + nbytes <= sit->second.size() * 4u) {
                     uint64_t raw = 0u;
                     for (uint32_t bi = 0; bi < nbytes && bi < 8u; ++bi) {
-                        const uint32_t w = sit->second[bi / 4u];
-                        const uint8_t b = static_cast<uint8_t>((w >> ((bi % 4u) * 8u)) & 0xFFu);
+                        const uint64_t at = offset + bi;
+                        const uint32_t w = sit->second[at / 4u];
+                        const uint8_t b = static_cast<uint8_t>((w >> ((at % 4u) * 8u)) & 0xFFu);
                         raw |= static_cast<uint64_t>(b) << (bi * 8u);
                     }
                     const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
@@ -14168,7 +14228,7 @@ private:
                         out_sv = SccpVal{SccpKind::Const, 0u, bs};
                         return true;
                     }
-                    if (ic->kind == ValueKind::ConstInt) {
+                    if (ic->kind == ValueKind::ConstInt && offset == 0u) {
                         const uint64_t raw = static_cast<uint64_t>(ic->int_val);
                         const uint64_t v = (bs == 1u) ? ((raw & 0xFFu) ? 1u : 0u) : (raw & mask);
                         out_sv = SccpVal{SccpKind::Const, v, bs};
@@ -14253,6 +14313,11 @@ private:
                         case InstKind::Phi: {
                             const uint32_t bs = sccp_int_bits(inst.type_id);
                             if (bs == 0u) {
+                                SccpPtr p{SccpKind::Top, UINT32_MAX, 0};
+                                for (const auto &inc : inst.phi) {
+                                    if (sccp_exec_edges.count({inc.bb_idx, bi})) p = sccp_meet_ptr(p, get_sccp_ptr(get_sccp_ptr, inc.val_id, 0));
+                                }
+                                changed |= update_sccp_ptr(inst.value_id, p);
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                                 break;
                             }
@@ -14272,37 +14337,57 @@ private:
                         case InstKind::Load: {
                             SccpVal lv{SccpKind::Bottom, 0, 32};
                             if (!inst.operands.empty()) {
-                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
-                                if (g != UINT32_MAX) {
-                                    (void)try_eval_sccp_global(g, inst.type_id, lv);
+                                const SccpPtr p = get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0);
+                                if (p.kind == SccpKind::Top) break;
+                                if (p.kind == SccpKind::Const && !inst.is_volatile) {
+                                    (void)try_eval_sccp_global(p.gvid, p.offset, inst.type_id, lv);
+                                }
+                                // A vector stands for the memory it was loaded from; ExtractElement reads the element there.
+                                if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
+                                    changed |= update_sccp_ptr(inst.value_id, inst.is_volatile ? SccpPtr{} : p);
                                 }
                             }
                             changed |= update_sccp_val(inst.value_id, lv);
                             break;
                         }
-                        case InstKind::Gep: {
-                            if (!inst.operands.empty() && inst.value_id != 0u) {
-                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
-                                if (g != UINT32_MAX) {
-                                    bool all_zero = true;
-                                    for (size_t i = 1; i < inst.operands.size(); ++i) {
-                                        const SccpVal iv = get_sccp_val(inst.operands[i]);
-                                        if (iv.kind != SccpKind::Const || iv.val != 0u) {
-                                            all_zero = false;
-                                            break;
-                                        }
-                                    }
-                                    if (all_zero && sccp_global_ptr.emplace(inst.value_id, g).second) changed = true;
+                        case InstKind::ExtractElement: {
+                            SccpVal ev{SccpKind::Bottom, 0, 32};
+                            const uint32_t bs = sccp_int_bits(inst.type_id);
+                            if (inst.operands.size() >= 2u && bs >= 8u) {
+                                const SccpPtr p = get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0);
+                                const SccpVal iv = get_sccp_val(inst.operands[1]);
+                                if (p.kind == SccpKind::Top || iv.kind == SccpKind::Top) break;
+                                if (p.kind == SccpKind::Const && iv.kind == SccpKind::Const && iv.val < 16u) {
+                                    (void)try_eval_sccp_global(p.gvid, p.offset + iv.val * ((bs + 7u) / 8u), inst.type_id, ev);
                                 }
+                            }
+                            changed |= update_sccp_val(inst.value_id, ev);
+                            break;
+                        }
+                        case InstKind::Gep: {
+                            if (!inst.operands.empty()) {
+                                SccpPtr p = get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0);
+                                bool wait = p.kind == SccpKind::Top;
+                                uint64_t off = 0;
+                                if (p.kind == SccpKind::Const) {
+                                    if (sccp_gep_offset(sccp_pointee(inst.aux_type_id, inst.operands[0]), inst.operands.size() - 1u,
+                                                        [&](size_t k, uint64_t &iv) {
+                                                            const SccpVal v = get_sccp_val(inst.operands[k + 1u]);
+                                                            wait |= v.kind == SccpKind::Top;
+                                                            iv = v.val;
+                                                            return v.kind == SccpKind::Const;
+                                                        }, off)) p.offset += off;
+                                    else p = {};
+                                }
+                                if (!wait) changed |= update_sccp_ptr(inst.value_id, p);
                             }
                             changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                             break;
                         }
                         case InstKind::Cast: {
-                            if ((inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu) &&
-                                !inst.operands.empty() && inst.value_id != 0u) {
-                                const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
-                                if (g != UINT32_MAX && sccp_global_ptr.emplace(inst.value_id, g).second) changed = true;
+                            if ((inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu) && !inst.operands.empty() &&
+                                inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Pointer) {
+                                changed |= update_sccp_ptr(inst.value_id, get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0));
                             }
                             const uint32_t dbs = sccp_int_bits(inst.type_id);
                             if (dbs == 0u || inst.operands.empty()) {
@@ -14433,6 +14518,15 @@ private:
                         case InstKind::Select: {
                             const uint32_t bs = sccp_int_bits(inst.type_id);
                             if (bs == 0u || inst.operands.size() < 3u) {
+                                if (inst.operands.size() >= 3u) {
+                                    const SccpVal pick = get_sccp_val(inst.operands[0]);
+                                    const SccpPtr a = get_sccp_ptr(get_sccp_ptr, inst.operands[1], 0), b = get_sccp_ptr(get_sccp_ptr, inst.operands[2], 0);
+                                    if (pick.kind != SccpKind::Top) {
+                                        changed |= update_sccp_ptr(inst.value_id, pick.kind == SccpKind::Bottom ? sccp_meet_ptr(a, b)
+                                                                                  : (pick.val & 1u)              ? a
+                                                                                                                 : b);
+                                    }
+                                }
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                                 break;
                             }
@@ -14456,7 +14550,7 @@ private:
                             const AirFunction *cf = cur_mod_->lookup_function(inst.callee_val_id);
                             if (cf && cf->name == "air.is_function_constant_defined") {
                                 if (!inst.operands.empty()) {
-                                    const uint32_t g = resolve_sccp_global(resolve_sccp_global, inst.operands[0], 0);
+                                    const uint32_t g = sccp_global_of(inst.operands[0]);
                                     if (g != UINT32_MAX) {
                                         auto fcit = cur_mod_->global_to_fc_index.find(g);
                                         const bool defined = (fcit != cur_mod_->global_to_fc_index.end()) &&
@@ -14485,6 +14579,7 @@ private:
                                 break;
                             }
                             if (inst.value_id != 0u) {
+                                changed |= update_sccp_ptr(inst.value_id, {});
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                             }
                             break;
@@ -14527,6 +14622,7 @@ private:
                         }
                         default:
                             if (inst.value_id != 0u) {
+                                changed |= update_sccp_ptr(inst.value_id, {});
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                             }
                             break;
@@ -14614,6 +14710,19 @@ private:
             bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
         }
 
+        // The value of an integer the propagation proved constant, as an immediate: calls then hand constants to the functions inlined
+        // in their place, whose own branches fold the same way.
+        auto sccp_immediate = [&](uint32_t vid, uint32_t tid, AirVal &out) -> bool {
+            const uint32_t bs = sccp_int_bits(tid);
+            if (!sccp_converged || vid == 0u || (bs != 1u && bs != 8u && bs != 16u && bs != 32u && bs != 64u)) return false;
+            const SccpVal v = get_sccp_val(vid);
+            if (v.kind != SccpKind::Const || v.bit_size != bs) return false;
+            out = AirVal{};
+            out.type_id = tid;
+            out.ssa = bs == 1u ? nir_imm_bool(&b_, (v.val & 1u) != 0) : nir_imm_intN_t(&b_, v.val, bs);
+            return true;
+        };
+
         // Unified block prefix emitter (loads PHIs/spills, lowers all non-terminator instructions,
         // spills cross-BB defs, and returns the block's terminator instruction if present).
         auto emit_block_prefix = [&](uint32_t bi,
@@ -14635,6 +14744,10 @@ private:
                 }
             }
             for (uint32_t vid : bb_needed_phis[bi]) {
+                if (AirVal av; sccp_immediate(vid, phi_slots[vid].type_id, av)) {
+                    bb_vals[vid] = std::move(av);
+                    continue;
+                }
                 if (dag_mode) {
                     auto pit = phi_const_state.find(vid);
                     if (pit != phi_const_state.end() && pit->second.has_val && !pit->second.dynamic) {
@@ -14685,7 +14798,14 @@ private:
                     out_term = &inst;
                     break;
                 }
-                if (!lower_non_term_inst(fn, inst, bb_vals)) return false;
+                const bool pure = inst.kind == InstKind::BinOp || inst.kind == InstKind::Cmp || inst.kind == InstKind::Cast ||
+                                  inst.kind == InstKind::Select || inst.kind == InstKind::ExtractElement ||
+                                  (inst.kind == InstKind::Load && !inst.is_volatile);
+                if (AirVal av; pure && sccp_immediate(inst.value_id, inst.type_id, av)) {
+                    bb_vals[inst.value_id] = std::move(av);
+                } else if (!lower_non_term_inst(fn, inst, bb_vals)) {
+                    return false;
+                }
                 if (inst.value_id != 0) {
                     if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
                         const AirVal &dv = bb_vals[inst.value_id];

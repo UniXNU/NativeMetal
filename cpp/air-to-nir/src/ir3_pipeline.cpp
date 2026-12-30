@@ -5863,6 +5863,10 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
                              bool *out_used_shfl_deriv = nullptr) {
+    // Function constants are immediates by now: the branches they rule out go before the passes over variables see them.
+    if (nir_opt_constant_folding(nir) && nir_opt_dead_cf(nir)) {
+        nir_opt_dce(nir);
+    }
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
