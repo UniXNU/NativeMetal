@@ -17678,8 +17678,8 @@ int main(int argc, char **argv) {
         const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
         const uint32_t r2m_args[3] = {0x980u, 0x1000u, 0u};
 
-        // 1. A740 pure-compute final segment: fast static-init (0 CCU_INV/CACHE_INV7, 1 WFI) +
-        //    fast submit-end (0 CACHE_FLUSH7, 0 CACHE_INVALIDATE7, 0 CCU_INVALIDATE_*).
+        // 1. A740 pure-compute final segment: fast static-init (1 CCU_INV, 0 CACHE_INV7, 1 WFI) +
+        //    fast submit-end (0 CACHE_FLUSH7, 0 CACHE_INVALIDATE7, no further CCU_INVALIDATE_*).
         {
             nm::pm4::IbLimits lim{};
             lim.emit_ib1_preamble = true;
@@ -17691,8 +17691,8 @@ int main(int argc, char **argv) {
             assert(w.finish(out) == NM_EMIT_OK);
             if (!fast_init_off && !fast_end_off) {
                 assert(count_ev7_bu(out.words, LRZ_CACHE_INVALIDATE) == 1u);
-                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
-                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 1u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 1u);
                 assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
                 assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
                 assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) == 1u);
@@ -17717,8 +17717,8 @@ int main(int argc, char **argv) {
             if (!fast_init_off && !fast_end_off) {
                 assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
                 assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
-                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
-                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 1u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 1u);
             }
         }
 

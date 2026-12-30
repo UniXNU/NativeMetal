@@ -2582,21 +2582,17 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     };
 
     // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
-    //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc:2468-2489, golden sub9.txt:9-31).
-    //    On A740 segment 0 (non-continuation), UniXNU NativeAdrenoRing prologue ALREADY ran
-    //    CACHE_FLUSH7 + CACHE_INVALIDATE7 + WFI and the preceding ring epilogue ALREADY ran
-    //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
-    //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
+    //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc tu_init_hw, golden sub9.txt:9-31).
+    //    The CCU is always invalidated here: this submission may start after a preemption between the bins of another ring's
+    //    GMEM pass, before that ring's epilogue, and then it changes the CCU layout with the other pass's lines still in the cache.
+    //    CACHE_FLUSH7 + CACHE_INVALIDATE7 + WFI already ran in the ring's prologue for segment 0 on A740 (NativeAdrenoRing).
     const bool fast_prologue =
         !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
         (batch_.segments.size() == 1u);
-    NmEmitStatus st = NM_EMIT_OK;
-    if (!fast_prologue) {
-        st = emit_ev7(CCU_INVALIDATE_COLOR);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_ev7(CCU_INVALIDATE_DEPTH);
-        if (st != NM_EMIT_OK) return st;
-    }
+    NmEmitStatus st = emit_ev7(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev7(CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
     st = emit_ev7(LRZ_CACHE_INVALIDATE);
     if (st != NM_EMIT_OK) return st;
     if (!fast_prologue) {
