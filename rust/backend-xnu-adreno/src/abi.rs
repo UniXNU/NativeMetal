@@ -47,6 +47,8 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    pub const MAP_COMPANION: u32 = 22;
+    pub const UNMAP_COMPANION: u32 = 23;
 }
 
 pub mod params_flags {
@@ -75,6 +77,8 @@ pub mod params_flags {
     /// `SET_METADATA` accepts explicit UBWC companion validity state tags (`"UBWP"` 36 B,
     /// `"UBWR"` 12 B, `"UBWI"` 12 B, `"UBWQ"` 28 B) on the anchor handle (bit 12; bits 10..11 stay `DPU_UBWC_MODE`).
     pub const UBWC_COMPANION_STATE: u32 = 4096;
+    /// Methods 22 and 23: the UBWC companion another process paired with a surface, mapped into the caller.
+    pub const MAP_COMPANION: u32 = 1 << 16;
 }
 
 pub mod manifest_flags {
@@ -308,6 +312,30 @@ pub struct NativeAdrenoAbiSurfaceGenQuery {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiSurfaceGenReply {
     pub surface_gen: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiMapCompanion {
+    /// Page aligned address of the surface in the caller.
+    pub surface: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiMapCompanionReply {
+    pub address: u64,
+    pub bytes: u64,
+    pub pixel_offset: u32,
+    pub pixel_pitch: u32,
+    pub flag_pitch: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiUnmapCompanion {
+    pub address: u64,
 }
 
 /// M4.9 R2-1: 64-byte seqlock cache-line record at offset 0 of the RO `STAT` shared status page.
@@ -575,6 +603,9 @@ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitAccess {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifest {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifestFlexHdr {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
+unsafe impl AbiWirePod for NativeAdrenoAbiMapCompanion {}
+unsafe impl AbiWirePod for NativeAdrenoAbiMapCompanionReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiUnmapCompanion {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
 unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}

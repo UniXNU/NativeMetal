@@ -27,6 +27,7 @@ use crate::abi::{
     status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
+    NativeAdrenoAbiMapCompanion, NativeAdrenoAbiMapCompanionReply, NativeAdrenoAbiUnmapCompanion,
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiMetadata, NativeAdrenoAbiParams,
     NativeAdrenoAbiPriority,
     NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
@@ -907,6 +908,37 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     /// Whether the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState` (bit 12).
+    pub fn companion_map_supported(&self) -> bool {
+        (self.params.flags & params_flags::MAP_COMPANION) != 0
+    }
+
+    /// Map the UBWC companion that the producer in another process paired with the surface at `surface`
+    /// (page aligned, in this process). Undone by `unmap_ubwc_companion` with the returned address.
+    pub fn map_ubwc_companion(
+        &mut self,
+        surface: u64,
+    ) -> Result<NativeAdrenoAbiMapCompanionReply, XnuAdrenoError> {
+        if !self.companion_map_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::MAP_COMPANION));
+        }
+        let mut reply = NativeAdrenoAbiMapCompanionReply::default();
+        self.transport.call_tunnel(
+            method::MAP_COMPANION,
+            as_bytes(&NativeAdrenoAbiMapCompanion { surface }),
+            as_bytes_mut(&mut reply),
+        )?;
+        Ok(reply)
+    }
+
+    pub fn unmap_ubwc_companion(&mut self, address: u64) -> Result<(), XnuAdrenoError> {
+        self.transport.call_tunnel(
+            method::UNMAP_COMPANION,
+            as_bytes(&NativeAdrenoAbiUnmapCompanion { address }),
+            &mut [],
+        )?;
+        Ok(())
+    }
+
     pub fn ubwc_companion_state_supported(&self) -> bool {
         (self.params.flags & params_flags::UBWC_COMPANION_STATE) != 0
     }

@@ -4883,6 +4883,71 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
     })
 }
 
+/// Whether the kernel hands a surface's UBWC companion to a consumer in another process.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_supports_companion_map(dev: *mut NmV2Device) -> i32 {
+    if dev.is_null() {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    let Ok(g) = d.inner.lock() else {
+        return 0;
+    };
+    i32::from(g.backend.companion_map_supported())
+}
+
+/// Map the UBWC companion paired with the surface at `surface` by its producer. `out_layout` receives the pixel offset, the
+/// pixel pitch and the flag pitch. `NM_V2_ERR_BACKEND` when the surface has none.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_map_ubwc_companion(
+    dev: *mut NmV2Device,
+    surface: u64,
+    out_address: *mut u64,
+    out_bytes: *mut u64,
+    out_layout: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || surface == 0 || out_address.is_null() || out_bytes.is_null() || out_layout.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.map_ubwc_companion(surface) {
+            Ok(r) => {
+                unsafe {
+                    *out_address = r.address;
+                    *out_bytes = r.bytes;
+                    *out_layout = r.pixel_offset;
+                    *out_layout.add(1) = r.pixel_pitch;
+                    *out_layout.add(2) = r.flag_pitch;
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_unmap_ubwc_companion(dev: *mut NmV2Device, address: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || address == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.unmap_ubwc_companion(address) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
 /// Returns 1 when the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState`
 /// (bit 12 in `params.flags`), else 0.
 #[unsafe(no_mangle)]

@@ -2304,6 +2304,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
     uint32_t _ubwcAnchorSurfaceId;   // v437: Cached IOSurfaceGetID(_ubwcAnchorSurface) for 0-trap UBWC hint lookup
     uint64_t _ubwcCompanionGen;      // 0 = legacy immediate "UBWC"; >0 = explicit UBWP/UBWR/UBWI generation
     NMV2UbwcCompanionState _ubwcCompanionState;
+    uint64_t _companionMapping;      // Address of another process's companion (nm_v2_map_ubwc_companion), 0 for this process's own
     BOOL _isXr10Companion;
     IOSurfaceRef _xr10AnchorSurface; // Original 'w30r'/'w40a' IOSurface paired with this WC RGBA16F companion root
     uint32_t _xr10AnchorSurfaceId;   // Cached IOSurfaceGetID(_xr10AnchorSurface) for 0-trap XR10 companion lookup
@@ -2381,6 +2382,10 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
                                       _res.token_kind, _res.token_flags, &destroyStatus);
         }
         _res.token_id = 0;
+    }
+    if (_companionMapping != 0ULL) {
+        if (NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr) (void)nm_v2_unmap_ubwc_companion(dev, _companionMapping);
+        _companionMapping = 0ULL;
     }
     if (_ubwcAnchorSurface) {
         CFRelease(_ubwcAnchorSurface);
@@ -48347,17 +48352,26 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                        surfFourCC == 0x42475241u /* 'BGRA' */);
+            // A drawable an application may only render to (CAMetalLayer.framebufferOnly) has one reader, the render server, which gets
+            // the companion from the kernel (nm_v2_map_ubwc_companion).
+#if TARGET_OS_IPHONE
+            static const BOOL sAppDrawables = nm_pm4_a740_feature_enabled("app-drawable-ubwc") != 0;
+            const BOOL appDrawable = sAppDrawables && !isWs && !wantRo && desc.usage == MTLTextureUsageRenderTarget &&
+                nm_v2_device_supports_companion_map(st->_dev) != 0;
+#else
+            const BOOL appDrawable = NO;
+#endif
             const BOOL producerEligible =
                 !wantRo && !nm_v2_is_replayd_proc() &&
 #if TARGET_OS_IPHONE
-                isWs &&
+                (isWs || appDrawable) &&
 #endif
                 (desc.usage == MTLTextureUsageUnknown ||
                  (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) &&
                 ubwcFourCCOk &&
-                (ubwcMode >= 2 || (ubwcMode == 1 && !isWs));
+                (appDrawable || ubwcMode >= 2 || (ubwcMode == 1 && !isWs));
             const BOOL fitsInPlace =
-                (pitchMatchesInPlace &&
+                (!appDrawable && pitchMatchesInPlace &&
                  totalPinBytes >= ubwcScanoutLayout.total_bo_bytes &&
                  (uint64_t)allocSize >= ubwcScanoutLayout.total_bo_bytes);
             dbgProdElig = producerEligible;
@@ -48385,7 +48399,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 ubwcHintCompId = 0u;
                 ubwcHintIsUbwc4 = NO;
             }
-            if (pairedCompId != 0u && (wantRo || ubwcMode > 0)) {
+            if (pairedCompId != 0u && (wantRo || appDrawable || ubwcMode > 0)) {
                 dbgPairedId = pairedCompId;
                 IOSurfaceRef compSurf = nullptr;
                 // Atomically pin matching ready local publisher root before dropping _ioSurfaceRootCond.
@@ -48473,6 +48487,43 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
                         strippedStaleUbwc = YES;
                     }
+#if TARGET_OS_IPHONE
+                    // Another process's companion: iOS finds no surface by its ID, the kernel maps the paired one.
+                    uint64_t mapped = 0ULL, mappedBytes = 0ULL;
+                    uint32_t mappedLayout[3] = {};
+                    if (!root && !compSurf && wantRo &&
+                        nm_v2_map_ubwc_companion(st->_dev, pageAlignedBase, &mapped, &mappedBytes, mappedLayout) == NM_V2_OK) {
+                        NMV2IoSurfaceRoot *candRoot = nil;
+                        if ((mapped & 4095ULL) == 0ULL && mappedBytes >= ubwcScanoutLayout.total_bo_bytes &&
+                            mappedLayout[0] == (uint32_t)ubwcScanoutLayout.pixel_offset && mappedLayout[1] == ubwcPitch &&
+                            mappedLayout[2] == ubwcScanoutLayout.flag_pitch) {
+                            candRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                iosurface:iosurface
+                                                          pageAlignedBase:mapped
+                                                            totalPinBytes:(mappedBytes + 4095ULL) & ~4095ULL
+                                                              iosurfaceId:pairedCompId
+                                                              pixelFormat:fmt
+                                                                    width:(uint32_t)desc.width
+                                                                   height:(uint32_t)desc.height
+                                                              strideBytes:ubwcPitch
+                                                          wantGpuReadOnly:YES
+                                                                wantUbwc4:YES
+                                                                    outRc:&rootRc
+                                                         outAliasConflict:nullptr];
+                        }
+                        if (candRoot && candRoot->_companionMapping == 0ULL) {
+                            candRoot->_companionMapping = mapped;
+                        } else {
+                            (void)nm_v2_unmap_ubwc_companion(st->_dev, mapped);
+                        }
+                        if (candRoot) {
+                            [st _attachUbwcAnchorSurface:iosurface toRoot:candRoot];
+                            root = candRoot;
+                            wantUbwc4 = YES;
+                            effP0PhysRange = nm_v2_make_phys_range(pairedCompId, 0ULL, mapped, 0ULL, ubwcScanoutLayout.total_bo_bytes);
+                        }
+                    }
+#endif
                 }
                 if (compSurf) CFRelease(compSurf);
             } else if (pairedCompId != 0u && !wantRo && !supportsCompanionState) {
@@ -48509,8 +48560,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             //   DPU directSlots[] confirmation ("DPUQ"), deferring Frame 1 via _wsUbwcCandidate
             //   so cached swapchain NMV2Textures hot-promote cleanly on Frame 2 while capture
             //   targets remain 100% linear and CPU-readable.
-            BOOL wsDpuConfirmed = nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u));
-            if (!nativeSize && !root && !wantUbwc4 && producerEligible &&
+            BOOL wsDpuConfirmed = appDrawable || (nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u)));
+            if (!nativeSize && !appDrawable && !root && !wantUbwc4 && producerEligible &&
                 (ubwcMode >= 2 || (ubwcMode == 1 && !isWs))) {
                 // Non-OPD2404 display panels (e.g. 3048x2032) and scaled drawables defer
                 // until a positive DPUQ kernel slot lookup confirms the surface is live
@@ -48585,6 +48636,26 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                          outRc:&rootRc
                                               outAliasConflict:nullptr];
                         dbgCompRootRc = rootRc;
+                        // The kernel finds the pair by the surface's first physical page: the surface stays pinned as long as the companion.
+                        NMV2IoSurfaceRoot *anchorRoot = nil;
+                        if (compRoot && appDrawable) {
+                            anchorRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                  iosurface:iosurface
+                                                            pageAlignedBase:pageAlignedBase
+                                                              totalPinBytes:totalPinBytes
+                                                                iosurfaceId:surfId
+                                                                pixelFormat:fmt
+                                                                      width:(uint32_t)desc.width
+                                                                     height:(uint32_t)desc.height
+                                                                strideBytes:(uint32_t)bpr
+                                                            wantGpuReadOnly:NO
+                                                                      outRc:&rootRc
+                                                           outAliasConflict:nullptr];
+                            if (!anchorRoot) {
+                                [st _releaseIoSurfaceRoot:compRoot];
+                                compRoot = nil;
+                            }
+                        }
                         if (compRoot) {
                             int32_t pairRc = nm_v2_link_scanout_address(
                                 st->_dev, pageAlignedBase,
@@ -48613,6 +48684,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                 nm_v2_set_root_ubwc_state(st, compRoot, 0ULL, NMV2UbwcCompanionStateReady);
                                 [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
                                 if (nm_v2_publish_ubwc_companion_id(iosurface, compId, 0ULL)) {
+                                    if (anchorRoot) {
+                                        [st->_ioSurfaceRootCond lock];
+                                        compRoot->_retainedAnchorRoot = anchorRoot;
+                                        [st->_ioSurfaceRootCond unlock];
+                                        anchorRoot = nil;
+                                    }
                                     root = compRoot;
                                     wantUbwc4 = YES;
                                     effP0PhysRange = nm_v2_make_phys_range(
@@ -48627,13 +48704,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                     [st _releaseIoSurfaceRoot:compRoot forceSyncDestroy:YES];
                                 }
                             } else {
-                                if (pairRc == NM_V2_ERR_NO_RESOURCES && !fitsInPlace) {
+                                if (pairRc == NM_V2_ERR_NO_RESOURCES && !fitsInPlace && !appDrawable) {
                                     wsUbwcDeferCandidate = YES;
                                 }
                                 [st _markIoSurfaceRootUbwcUnpaired:compRoot];
                                 [st _releaseIoSurfaceRoot:compRoot];
                             }
                         }
+                        if (anchorRoot) [st _releaseIoSurfaceRoot:anchorRoot];
                     }
                     if (compSurf) CFRelease(compSurf);
                 }

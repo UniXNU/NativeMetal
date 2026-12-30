@@ -106,6 +106,11 @@ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint6
 uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+/* The UBWC companion a producer in another process paired with a surface, for its consumer (kernel methods 22 and 23). out_layout:
+ * pixel offset, pixel pitch, flag pitch. */
+int32_t nm_v2_device_supports_companion_map(NmV2Device *dev);
+int32_t nm_v2_map_ubwc_companion(NmV2Device *dev, uint64_t surface, uint64_t *out_address, uint64_t *out_bytes, uint32_t *out_layout);
+int32_t nm_v2_unmap_ubwc_companion(NmV2Device *dev, uint64_t address);
 int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
