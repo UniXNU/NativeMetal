@@ -44846,6 +44846,21 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+// Mesh and tile pipelines need hardware the GPU does not have: fail with an error, the default of Metal.framework throws.
+#define NM_V2_NO_PIPELINE(kind, Desc) \
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWith##kind##Descriptor:(Desc *)descriptor options:(MTLPipelineOption)options \
+                                                               reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection \
+                                                                    error:(NSError **)error { \
+    if (reflection) *reflection = nil; \
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @#kind " render pipelines are unsupported"); \
+    return nil; \
+} \
+- (void)newRenderPipelineStateWith##kind##Descriptor:(Desc *)descriptor options:(MTLPipelineOption)options \
+                                   completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler { \
+    if (handler) handler(nil, nil, nm_make_error(NM_V2_ERR_UNSUPPORTED, @#kind " render pipelines are unsupported")); \
+}
+NM_V2_NO_PIPELINE(Mesh, MTLMeshRenderPipelineDescriptor)
+NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
