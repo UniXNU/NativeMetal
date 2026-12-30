@@ -603,12 +603,12 @@ int main(int argc, char **argv) {
     }
 
     std::printf("{\"fcnt\":%u,\"entries\":%u,\"skipped_vis\":%u,\"skipped_nobc\":%u,"
-                "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"fail\":%u,"
+                "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"missing_fc\":%u,\"fail\":%u,"
                 "\"fc_manifest_matched\":%u,\"fc_manifest_pass\":%u,\"fc_manifest_fail\":%u,"
                 "\"cache_hits\":%u,\"cache_stores\":%u,"
                 "\"ir3_bytes\":%llu,\"fp16\":%u,\"sg\":%u,\"ismp\":%u,\"statuses\":{",
                 fcnt, total_entries, skipped_visible, skipped_nobc,
-                pass, pass_fc0, pass_synthetic_fc, fail,
+                pass, pass_fc0, pass_synthetic_fc, missing_fc, fail,
                 fc_manifest_matched, fc_manifest_pass, fc_manifest_fail,
                 cache_hits, cache_stores,
                 static_cast<unsigned long long>(total_ir3_bytes),
