@@ -11504,6 +11504,10 @@ fn batch_commit_impl(
                 return NM_V2_ERR_FAULT;
             };
             if p.active_pass_id() != 0 {
+                let open = format!("pass {} of {} is still open at commit", p.active_pass_id(), p.pass_count());
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = open;
+                }
                 return NM_V2_ERR_PLAN;
             }
             core::mem::replace(&mut *p, replacement)

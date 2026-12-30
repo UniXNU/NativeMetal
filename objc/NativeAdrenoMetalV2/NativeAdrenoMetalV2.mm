@@ -990,9 +990,9 @@ static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
                 sCacheMetalNaming = metalNaming;
                 sCacheEnabled = YES;
                 setenv("NM_PROF_DIR", [picked stringByDeletingLastPathComponent].fileSystemRepresentation, 0);
-                // NM_AIR_HARVEST_FC_LOG=cache: the specializations go next to this process's own cache.
-                const char *harvest = getenv("NM_AIR_HARVEST_FC_LOG");
-                if (harvest && strcmp(harvest, "cache") == 0) {
+                // Specializations compiled on the device are recorded next to this process's cache, one line each: the build precompiles
+                // them (UniXNU scripts/data/ios-air-fc-manifest.jsonl). NM_AIR_HARVEST_FC_LOG names another file.
+                if (!getenv("NM_AIR_HARVEST_FC_LOG")) {
                     NSString *log = [[picked stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"nm-fc.jsonl"];
                     setenv("NM_AIR_HARVEST_FC_LOG", log.fileSystemRepresentation, 1);
                 }
