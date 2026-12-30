@@ -989,6 +989,12 @@ static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
                 memcpy(sCacheDir, utf8, len + 1u);
                 sCacheMetalNaming = metalNaming;
                 sCacheEnabled = YES;
+                // NM_AIR_HARVEST_FC_LOG=cache: the specializations go next to this process's own cache.
+                const char *harvest = getenv("NM_AIR_HARVEST_FC_LOG");
+                if (harvest && strcmp(harvest, "cache") == 0) {
+                    NSString *log = [[picked stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"nm-fc.jsonl"];
+                    setenv("NM_AIR_HARVEST_FC_LOG", log.fileSystemRepresentation, 1);
+                }
             }
         }
     });
@@ -3463,17 +3469,12 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
-// Boot argument nm-env=NAME:VALUE[,NAME:VALUE...] sets NATIVE_METAL_* / NM_* switches for processes
-// that cannot receive environment variables. Values already in the environment win.
-__attribute__((constructor(101))) static void nm_v2_init_env_from_bootargs(void) {
-    char args[2048] = {};
-    size_t sz = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
-    const char *tok = nm_v2_bootarg_token(args, "nm-env=");
-    if (!tok) return;
+// NAME:VALUE[,NAME:VALUE...] sets NATIVE_METAL_* / NM_* switches for processes that cannot receive environment variables, from
+// /private/var/ngpu/nm-env (read when a process starts) and from the boot argument nm-env=. The environment wins over the file, the file
+// over the boot argument.
+static void nm_v2_set_env_list(const char *text) {
     char list[1024] = {};
-    tok += strlen("nm-env=");
-    for (size_t i = 0; i + 1 < sizeof(list) && tok[i] && tok[i] != ' ' && tok[i] != '\t'; ++i) list[i] = tok[i];
+    for (size_t i = 0; i + 1 < sizeof(list) && text[i] && !strchr(" \t\n", text[i]); ++i) list[i] = text[i];
     char *save = nullptr;
     for (char *entry = strtok_r(list, ",", &save); entry; entry = strtok_r(nullptr, ",", &save)) {
         char *value = strchr(entry, ':');
@@ -3481,6 +3482,18 @@ __attribute__((constructor(101))) static void nm_v2_init_env_from_bootargs(void)
         *value++ = '\0';
         if (strncmp(entry, "NATIVE_METAL_", 13) == 0 || strncmp(entry, "NM_", 3) == 0) setenv(entry, value, 0);
     }
+}
+__attribute__((constructor(101))) static void nm_v2_init_env(void) {
+    char text[2048] = {};
+    const int fd = open("/private/var/ngpu/nm-env", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, text, sizeof(text) - 1) > 0) nm_v2_set_env_list(text);
+        close(fd);
+    }
+    memset(text, 0, sizeof(text));
+    size_t sz = sizeof(text) - 1;
+    if (sysctlbyname("kern.bootargs", text, &sz, nullptr, 0) != 0) return;
+    if (const char *tok = nm_v2_bootarg_token(text, "nm-env=")) nm_v2_set_env_list(tok + strlen("nm-env="));
 }
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
