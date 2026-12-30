@@ -3482,10 +3482,13 @@ fn resource_create_view_impl(
                     && view_size_bytes >= ls
                     && (view_size_bytes % ls) == 0;
                 // 1x TILE6_3 mip/sub-slice views may start on any 4 KiB mip offset when smaller
-                // than mip 0, or at/past one full mip-0 layer for mipmapped array slices.
+                // than mip 0, or at zero or past one full mip-0 layer for mipmapped array slices.
                 // MSAA parents and padded/mismatched parent strides stay strictly on exact slices.
                 let mip_subview_ok = parent_samples == 1
-                    && (!is_full_mip0 || (ls > 0 && byte_offset >= ls && view_size_bytes >= ls))
+                    && (!is_full_mip0
+                        || (ls > 0
+                            && (byte_offset == 0 || byte_offset >= ls)
+                            && view_size_bytes >= ls))
                     && pt.pitchalign_rel == vt.pitchalign_rel
                     && pt.height_align == vt.height_align
                     && stride_bytes >= vt.pixel_pitch
