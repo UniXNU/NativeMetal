@@ -374,7 +374,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|0x...]"
-                     " [--fc-manifest <json>]...\n",
+                     " [--fc-manifest <json>]... [--shard <k>/<n>]\n",
                      argv[0]);
         return 2;
     }
@@ -382,6 +382,7 @@ int main(int argc, char **argv) {
     const char *cache_dir = nullptr;
     bool fs_desc_set_1 = false;
     uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
+    uint32_t shard = 0u, shards = 1u;
     std::vector<std::string> manifest_paths;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
@@ -405,6 +406,12 @@ int main(int argc, char **argv) {
             }
         } else if (std::strcmp(argv[i], "--fc-manifest") == 0 && i + 1 < argc) {
             manifest_paths.emplace_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
+            // Compile every n-th entry point and specialization, so that several processes share one library.
+            if (std::sscanf(argv[++i], "%u/%u", &shard, &shards) != 2 || shards == 0u || shard >= shards) {
+                std::fprintf(stderr, "ERROR: invalid --shard '%s'\n", argv[i]);
+                return 2;
+            }
         }
     }
     if (manifest_paths.empty()) {
@@ -463,7 +470,7 @@ int main(int argc, char **argv) {
     }
 
     uint32_t total_entries = 0, skipped_visible = 0, skipped_nobc = 0;
-    uint32_t pass = 0, pass_fc0 = 0, pass_synthetic_fc = 0, fail = 0;
+    uint32_t pass = 0, pass_fc0 = 0, pass_synthetic_fc = 0, missing_fc = 0, fail = 0;
     uint32_t cache_hits = 0, cache_stores = 0;
     uint64_t total_ir3_bytes = 0;
     uint32_t fp16_count = 0, subgroup_count = 0, inline_smp_count = 0;
@@ -481,6 +488,7 @@ int main(int argc, char **argv) {
             continue;
         }
         fn_stage_by_name[fns[i].name] = fns[i].stage;
+        if (i % shards != shard) continue;
         ++total_entries;
 
         // Always compile first with func_constant_count=0 so cached entries match real
@@ -498,6 +506,12 @@ int main(int argc, char **argv) {
         NmAirStatus st = cache_dir ? nm_air_compile_cached(comp, cache_dir, &req, &sh, &hit)
                                    : nm_air_compile(comp, &req, &sh);
         bool used_synthetic_fc = false;
+        if (st == NM_AIR_ERR_MISSING_REQUIRED_FC && cache_dir) {
+            // Compiled below with the constants of the manifest, or on the device.
+            ++missing_fc;
+            nm_air_shader_free(&sh);
+            continue;
+        }
         if (st == NM_AIR_ERR_MISSING_REQUIRED_FC) {
             // Coverage probe with synthetic zero FCs ONLY when required FCs are absent;
             // never store synthetic probe keys into the runtime binary cache.
@@ -550,6 +564,7 @@ int main(int argc, char **argv) {
 
         const std::string dedup = canonical_manifest_key(me, req_flags);
         if (!seen_manifest_keys.insert(dedup).second) continue;
+        if (seen_manifest_keys.size() % shards != shard) continue;
         ++fc_manifest_matched;
 
         NmAirCompileRequest req{};
