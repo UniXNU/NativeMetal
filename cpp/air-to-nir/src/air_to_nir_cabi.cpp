@@ -417,6 +417,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_safe);
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
+        apply_gfx_const_partition(ctx->ir3_nosalu);
+        apply_gfx_const_partition(ctx->ir3_nosalu_safe);
     }
     glsl_type_singleton_init_or_ref();
 #endif
