@@ -280,6 +280,86 @@ mod tests {
     }
 
     #[test]
+    fn graphics_bindless_collection_survives_plan_transitions() {
+        use native_metal_schema::CommandOpcode;
+
+        let mut registry = ResourceRegistry::new(77, MemoryLimits::default());
+        let generation = registry.address_space_generation();
+        let pool = registry.register_resource(
+            make_buffer_desc(1, ADRENO740_VA_START, 65536, generation, CoherencyMode::OwnedCoherent),
+            None,
+            None,
+        ).unwrap();
+        let backend = BackendKind::XnuAdreno;
+        let mut plan = CommandPlan::new(1, backend, 0, 0);
+        let mut other = CommandPlan::new(2, backend, 0, 0);
+        let mut out = vec![pool];
+        other.set_compute_bindless(0, pool).unwrap();
+        other.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+
+        other.begin_render_pass(false).unwrap();
+        let rolled_back: Result<(), ()> = other.run_transactional(|p| {
+            p.set_graphics_bindless(0, pool).unwrap();
+            p.collect_pinned_bindless_tokens(&mut out);
+            assert_eq!(out, [pool]);
+            Err(())
+        });
+        assert_eq!(rolled_back, Err(()));
+        other.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+
+        other.set_graphics_bindless_at(0, pool, 0, 64, vec![]).unwrap();
+        other.set_graphics_bindless_at(0, pool, 64, 64, vec![]).unwrap();
+        other.end_render_pass().unwrap();
+        plan.append_from(&mut other).unwrap(); // Empty destination takes the source plan.
+        plan.collect_pinned_bindless_tokens(&mut out);
+        assert_eq!(out, [pool]);
+        other.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+
+        let mut nonempty = CommandPlan::new(3, backend, 0, 0);
+        nonempty.explicit_barrier(true, false);
+        nonempty.append_from(&mut plan).unwrap(); // Nonempty destination merges the source.
+        nonempty.collect_pinned_bindless_tokens(&mut out);
+        assert_eq!(out, [pool]);
+        plan.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+
+        let mut cache = CacheOwnershipTracker::default();
+        let mut prepared = nonempty.prepare_inprocess_in_place(&registry, &mut cache, 0).unwrap();
+        prepared.collect_pinned_bindless_tokens(&mut out);
+        assert_eq!(out, [pool]);
+        let descriptors = [42_u8; 128];
+        assert_eq!(prepared.dedup_graphics_bindless_by_content(|token| {
+            assert_eq!(token, pool);
+            Some((descriptors.as_ptr(), descriptors.len()))
+        }), 1);
+        let graphics_commands: Vec<_> = prepared.commands().iter()
+            .enumerate()
+            .filter(|(_, cmd)| cmd.opcode == CommandOpcode::SetGraphicsBindless as u16)
+            .collect();
+        assert_eq!(graphics_commands.len(), 2);
+        let (second_index, second) = graphics_commands[1];
+        assert_eq!(second.inline_args[1], ADRENO740_VA_START);
+        assert!(prepared.relocs().iter().any(|reloc|
+            reloc.command_index == second_index as u32
+                && reloc.expected_va == ADRENO740_VA_START
+                && reloc.offset_in_resource == 0
+        ));
+
+        nonempty.reset_for_reuse(4, backend, 0, 0);
+        nonempty.set_compute_bindless(0, pool).unwrap();
+        nonempty.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+        let mut prepared = nonempty.prepare_inprocess(&registry, &mut cache, 0).unwrap();
+        out.push(pool);
+        prepared.collect_pinned_bindless_tokens(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(prepared.dedup_graphics_bindless_by_content(|_| unreachable!()), 0);
+    }
+
+    #[test]
     fn rule1_4_8_deferred_destruction_and_1000x_zero_leak_loop() {
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
         let mut mgr = BatchLifecycleManager::new(16);

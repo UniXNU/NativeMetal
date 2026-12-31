@@ -624,6 +624,7 @@ pub struct CommandPlan {
     /// `PlanArenas::pass_descs` index of the open pass's descriptor, if it has one.
     active_pass_desc: Option<u32>,
     ops: Vec<PlannedOp>,
+    has_graphics_bindless: bool,
     arenas: PlanArenas,
     explicit_leases: ResourceLeaseSet,
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
@@ -729,6 +730,7 @@ impl CommandPlan {
             next_pass_id: 1,
             active_pass_desc: None,
             ops: Vec::with_capacity(256),
+            has_graphics_bindless: false,
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::with_capacity(64, 16),
             pass_use_resources: BTreeMap::new(),
@@ -761,6 +763,7 @@ impl CommandPlan {
             next_pass_id: 1,
             active_pass_desc: None,
             ops: Vec::new(),
+            has_graphics_bindless: false,
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
@@ -815,6 +818,7 @@ impl CommandPlan {
         self.next_pass_id = 1;
         self.active_pass_desc = None;
         clear_and_cap(&mut self.ops);
+        self.has_graphics_bindless = false;
         self.arenas.clear();
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
@@ -866,6 +870,9 @@ impl CommandPlan {
     /// that are present in `self.explicit_leases` (typically 1..4 arena BOs).
     pub fn collect_pinned_bindless_tokens(&self, out: &mut Vec<NmResourceToken>) {
         out.clear();
+        if !self.has_graphics_bindless {
+            return;
+        }
         let mut last: Option<(u64, u32)> = None;
         for op in &self.ops {
             let PlannedOp::SetGraphicsBindless { pool, .. } = *op else {
@@ -1203,6 +1210,8 @@ impl CommandPlan {
             self.ops.push(shifted);
         }
 
+        self.has_graphics_bindless |= core::mem::take(&mut other.has_graphics_bindless);
+
         // Merge leases and pass-scoped metadata.
         self.explicit_leases.merge_from(&mut other.explicit_leases);
         for (pid, vec) in core::mem::take(&mut other.pass_use_resources) {
@@ -1255,6 +1264,7 @@ impl CommandPlan {
         F: FnOnce(&mut Self) -> Result<R, E>,
     {
         let ops_len = self.ops.len();
+        let has_graphics_bindless = self.has_graphics_bindless;
         let patch_len = self.ubo_patch_entries.len();
         let arena_mark = self.arenas.mark();
         self.explicit_leases.begin_tx();
@@ -1265,6 +1275,7 @@ impl CommandPlan {
             }
             Err(e) => {
                 self.ops.truncate(ops_len);
+                self.has_graphics_bindless = has_graphics_bindless;
                 self.ubo_patch_entries.truncate(patch_len);
                 self.arenas.truncate_to(arena_mark);
                 self.explicit_leases.rollback_tx();
@@ -2291,6 +2302,7 @@ impl CommandPlan {
             len: self.arenas.resource_refs.len() as u32 - start,
         };
         self.ops.push(if graphics {
+            self.has_graphics_bindless = true;
             PlannedOp::SetGraphicsBindless {
                 slot,
                 pool,
@@ -3741,6 +3753,7 @@ impl CommandPlan {
         let mut cache_actions: Vec<CacheAction> = Vec::new();
         let mut pending_cache_prep = vecs.pending_cache_prep;
         let mut commands = vecs.commands;
+        let mut has_graphics_bindless = false;
         let mut fences = vecs.fences;
         let mut payload = vecs.payload;
         let hazards = &mut scratch.hazards;
@@ -7153,6 +7166,7 @@ impl CommandPlan {
                         }
                     }
                     let cmd_idx = commands.len() as u32;
+                    has_graphics_bindless = true;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::SetGraphicsBindless as u16,
                         flags: if bl_has_write {
@@ -9571,6 +9585,7 @@ impl CommandPlan {
                 self.batch_flags & !batch_flags::HAS_LARGE_PASS
             },
             address_space_generation: as_gen,
+            has_graphics_bindless,
             commands,
             resources,
             relocs,
@@ -9593,6 +9608,7 @@ pub struct PreparedInProcessBatch {
     feature_bits: u64,
     batch_flags: u32,
     pub address_space_generation: u64,
+    has_graphics_bindless: bool,
     commands: Vec<NmCommandRecord>,
     resources: Vec<NmResourceDescriptor>,
     relocs: Vec<NmRelocEntry>,
@@ -9779,6 +9795,9 @@ impl PreparedInProcessBatch {
     /// remain safely pinned if `dedup_graphics_bindless_by_content` runs unlocked in Phase 2).
     pub fn collect_pinned_bindless_tokens(&self, out: &mut Vec<NmResourceToken>) {
         out.clear();
+        if !self.has_graphics_bindless {
+            return;
+        }
         let mut last: Option<(u64, u32)> = None;
         for cmd in &self.commands {
             if cmd.opcode != CommandOpcode::SetGraphicsBindless as u16 {
@@ -9810,6 +9829,9 @@ impl PreparedInProcessBatch {
     where
         F: FnMut(NmResourceToken) -> Option<(*const u8, usize)>,
     {
+        if !self.has_graphics_bindless {
+            return 0;
+        }
         #[derive(Clone, Copy)]
         struct PrevSlice {
             va: u64,
