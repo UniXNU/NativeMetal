@@ -30,6 +30,13 @@
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
+#include "native_metal/resource_contract.h"
+extern "C" void nm_v2_test_manual_no_copy_retry(id device, bool *closed);
+extern "C" void nm_v2_test_fail_no_copy_destroy(uint64_t token);
+extern "C" void nm_v2_test_reap_no_copy(id device);
+extern "C" bool nm_v2_test_no_copy_counts(id device, size_t roots, size_t anchors, size_t pending);
+extern "C" void nm_v2_test_assert_residency_unlocked(id set);
+extern "C" id<MTLBuffer> nm_v2_test_standalone_no_copy(id, void *, uint32_t, void (^)(void *, NSUInteger));
 extern "C" void nm_v2_test_reset_dpu_ubwc_mode_cache(void);
 extern "C" void nm_v2_test_set_params_flags(NmV2Device *dev, uint32_t add_flags, uint32_t clear_flags);
 extern "C" void nm_v2_test_set_force_submit_status(NmV2Device *dev, int32_t has_status, int32_t status);
@@ -6080,6 +6087,245 @@ static uint32_t active_resources(id<MTLDevice> dev) {
     return stats.active_resources;
 }
 
+static void *no_copy_page() {
+    void *page = nullptr;
+    assert(posix_memalign(&page, vm_page_size, vm_page_size) == 0);
+    memset(page, 0x5a, vm_page_size);
+    return page;
+}
+
+static NmV2ResourceInfo no_copy_token(id<MTLBuffer> buffer, bool root = false) {
+    id owner = root ? object_getIvar(buffer, class_getInstanceVariable([buffer class], "_noCopyRoot")) : buffer;
+    assert(owner);
+    NmV2ResourceInfo res{};
+    get_ivar_bytes(owner, "_res", &res, sizeof(res));
+    assert(res.token_id);
+    return res;
+}
+
+// Lease the source and its ancestors without a command buffer retaining the wrapper.
+static uint64_t submit_no_copy_read(NmV2Device *ffi, const NmV2ResourceInfo &src) {
+    NmV2ResourceInfo dst{};
+    assert(nm_v2_resource_alloc(ffi, NM_RES_BUFFER, 4096, 4096, NM_FMT_NONE, 4096, 1, 4096, 0, &dst) == NM_V2_OK);
+    NmV2CommandBatch *batch = nullptr;
+    assert(nm_v2_batch_create(ffi, &batch) == NM_V2_OK);
+    assert(nm_v2_batch_blit_copy_buffer(batch, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0,
+                                         dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags, 0, 256) == NM_V2_OK);
+    uint64_t fence = 0;
+    assert(nm_v2_batch_commit(ffi, batch, &fence) == NM_V2_OK && fence);
+    nm_v2_batch_destroy(batch);
+    assert(nm_v2_resource_destroy(ffi, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags) == NM_V2_OK);
+    return fence;
+}
+
+static void check_no_copy_receipt_consumed(NmV2Device *ffi, const NmV2ResourceInfo &res) {
+    uint32_t status = NM_V2_DESTROY_FREED;
+    assert(nm_v2_resource_destroy_ex(ffi, res.token_id, res.token_generation, res.token_kind,
+                                     res.token_flags, &status) == NM_V2_ERR_PLAN);
+    assert(status == NM_V2_DESTROY_FAILED);
+}
+
+static void test_p1_03_no_copy_retirement() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        const uint32_t baseline = active_resources(dev);
+        for (bool rootOnly : {false, true}) {
+            void *page = no_copy_page();
+            std::atomic<unsigned> calls{0};
+            auto *count = &calls;
+            NmV2ResourceInfo view{}, root{};
+            uint64_t fence = 0;
+            @autoreleasepool {
+                id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == page && n == vm_page_size);
+                        // Reenter both the root condition and the backend reaper.
+                        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                        nm_v2_test_reap_no_copy(dev);
+                        assert(count->fetch_add(1) == 0);
+                        free(p);
+                    }];
+                view = no_copy_token(buffer);
+                root = no_copy_token(buffer, true);
+                fence = submit_no_copy_read(ffi, rootOnly ? root : view);
+            }
+            nm_v2_test_reap_no_copy(dev);
+            assert(calls.load() == 0 && nm_v2_test_no_copy_counts(dev, 0, 0, rootOnly ? 1 : 2));
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) != 0);
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            assert(calls.load() == 0);
+            if (rootOnly) {
+                // An ordinary completion also drains a previously retired import.
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(cb.status == MTLCommandBufferStatusCompleted && calls.load() == 1);
+                }
+            }
+            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+                nm_v2_test_reap_no_copy(dev);
+            });
+            assert(calls.load() == 1 && active_resources(dev) == baseline);
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) == 0);
+            check_no_copy_receipt_consumed(ffi, root);
+            check_no_copy_receipt_consumed(ffi, view);
+        }
+    }
+    printf("PASS: P1-03 pending bytesNoCopy view and root receipts gate exactly one host free\n");
+}
+
+static void test_p1_03_no_copy_siblings() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        const uint32_t baseline = active_resources(dev);
+        // Exercise both orders of the last view receipt and the root receipt.
+        for (bool viewLast : {false, true}) {
+            void *page = no_copy_page();
+            const NSUInteger half = vm_page_size / 2;
+            void *second = (uint8_t *)page + half;
+            __block unsigned calls = 0;
+            id<MTLBuffer> sibling;
+            NmV2ResourceInfo view{}, root{};
+            uint64_t fence = 0;
+            @autoreleasepool {
+                id<MTLBuffer> first = [dev newBufferWithBytesNoCopy:page length:half
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == page && n == half && calls++ == 0);
+                    }];
+                sibling = [dev newBufferWithBytesNoCopy:second length:half
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == second && n == half && calls++ == 1);
+                    }];
+                view = no_copy_token(first);
+                root = no_copy_token(first, true);
+                assert(root.token_id == no_copy_token(sibling, true).token_id);
+                assert(nm_v2_test_no_copy_counts(dev, 1, 2, 0));
+                fence = submit_no_copy_read(ffi, view);
+            }
+            assert(!calls && nm_v2_test_no_copy_counts(dev, 1, 1, 1));
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            nm_v2_test_fail_no_copy_destroy(viewLast ? view.token_id : root.token_id);
+            nm_v2_test_reap_no_copy(dev);
+            assert(!calls && nm_v2_test_no_copy_counts(dev, 1, 1, viewLast ? 1 : 0));
+            sibling = nil;
+            nm_v2_test_reap_no_copy(dev);
+            assert(!calls && nm_v2_test_no_copy_counts(dev, 0, 0, 1));
+            nm_v2_test_fail_no_copy_destroy(0);
+            nm_v2_test_reap_no_copy(dev);
+            nm_v2_test_reap_no_copy(dev);
+            assert(calls == 2 && nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+            assert(active_resources(dev) == baseline);
+            check_no_copy_receipt_consumed(ffi, view);
+            check_no_copy_receipt_consumed(ffi, root);
+            free(page);
+        }
+    }
+    printf("PASS: P1-03 shared bytesNoCopy sibling callbacks wait for both receipts across transient failures\n");
+}
+
+static void test_p1_03_no_copy_residency() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+        id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:desc error:nil];
+        assert(set);
+        __weak id<MTLResidencySet> weakSet = set;
+        for (bool committed : {false, true}) {
+            void *page = no_copy_page();
+            __block unsigned calls = 0;
+            @autoreleasepool {
+                id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        id<MTLResidencySet> owner = weakSet;
+                        assert(owner && p == page && n == vm_page_size);
+                        nm_v2_test_assert_residency_unlocked(owner);
+                        assert(!owner.allocationCount && !owner.allocatedSize);
+                        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                        ++calls;
+                        free(p);
+                    }];
+                [set addAllocation:buffer];
+                if (committed) [set commit];
+            }
+            assert(!calls && set.allocationCount == 1);
+            [set removeAllAllocations];
+            if (committed) {
+                assert(!calls);
+                [set commit];
+            }
+            assert(calls == 1);
+        }
+    }
+    printf("PASS: P1-03 bytesNoCopy deallocators reenter residency sets after unlock\n");
+}
+
+static void test_p1_03_no_copy_idle() {
+    __weak id weakDevice, weakBox;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        void *page = no_copy_page();
+        id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+            options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                // Deliberately capture the device. Only the weak timer can make progress.
+                assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                assert(p == page && n == vm_page_size);
+                free(p);
+                dispatch_semaphore_signal(done);
+            }];
+        weakBox = object_getIvar(buffer, class_getInstanceVariable([buffer class], "_backendBox"));
+        assert(weakBox);
+        submit_no_copy_read(nm_v2_test_device_ffi(dev), no_copy_token(buffer));
+    }
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    for (int i = 0; i < 200 && (weakBox || weakDevice); ++i) [NSThread sleepForTimeInterval:0.01];
+    assert(!weakDevice && !weakBox);
+    printf("PASS: P1-03 idle retry reclaims bytesNoCopy and releases a captured device\n");
+}
+
+static void test_p1_03_no_copy_device_close() {
+    for (bool standalone : {false, true}) {
+        __weak id weakDevice, weakBox;
+        bool closed = false;
+        bool *didClose = &closed;
+        __block unsigned calls = 0;
+        @autoreleasepool {
+            id<MTLBuffer> survivor;
+            @autoreleasepool {
+                id<MTLDevice> dev = nm_v2_create_host_test_device();
+                weakDevice = dev;
+                nm_v2_test_manual_no_copy_retry(dev, didClose);
+                void *page = no_copy_page();
+                auto callback = ^(void *p, NSUInteger n) {
+                    assert(*didClose && p == page && n == vm_page_size && calls++ == 0);
+                    free(p);
+                };
+                survivor = standalone ? nm_v2_test_standalone_no_copy(dev, page, vm_page_size, callback)
+                    : [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                                            options:MTLResourceStorageModeShared deallocator:callback];
+                assert(survivor);
+                weakBox = object_getIvar(survivor, class_getInstanceVariable([survivor class], "_backendBox"));
+                submit_no_copy_read(nm_v2_test_device_ffi(dev), no_copy_token(survivor));
+                if (standalone) survivor = nil;
+                assert(!closed && !calls);
+            }
+            assert(!weakDevice);
+            if (!standalone) {
+                assert(survivor && weakBox && !closed && !calls);
+                survivor = nil;
+            }
+        }
+        assert(closed && calls == 1 && !weakDevice && !weakBox);
+    }
+    printf("PASS: P1-03 standalone and surviving bytesNoCopy buffers release exactly once after backend close\n");
+}
+
 static void test_p1_07_shadow_ownership(id<MTLDevice> dev) {
     IOSurfaceRef surface = make_shadow_surface();
     const CFIndex retains = CFGetRetainCount(surface);
@@ -9313,6 +9559,11 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_p1_03_no_copy_retirement);
+        NMV2_RUN_TEST(test_p1_03_no_copy_siblings);
+        NMV2_RUN_TEST(test_p1_03_no_copy_residency);
+        NMV2_RUN_TEST(test_p1_03_no_copy_idle);
+        NMV2_RUN_TEST(test_p1_03_no_copy_device_close);
         NMV2_RUN_TEST(test_p1_07_shadow_retirement, dev);
         NMV2_RUN_TEST(test_p1_07_shadow_ownership, dev);
         NMV2_RUN_TEST(test_p1_07_shadow_csc, dev);

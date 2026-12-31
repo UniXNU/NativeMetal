@@ -1756,12 +1756,76 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 #ifdef NM_V2_HOST_TEST
 static thread_local bool tNMV2TestFailShadowAllocation = false;
 static thread_local bool tNMV2TestFailIoSurfaceDestroy = false;
+static thread_local uint64_t tNMV2TestFailNoCopyToken = 0;
 static thread_local unsigned tNMV2TestInvalidTextureView = 0;
 static thread_local bool tNMV2TestShadowCsc = false;
 // Scoped to the constructor tests on hosts without the IOSurface service.
 // This handle only participates in CFRetain/CFRelease and geometry queries.
 static thread_local IOSurfaceRef tNMV2TestShadowSurface = nullptr;
 #endif
+
+struct NMV2DeferredNoCopyDealloc {
+    void (^block)(void *pointer, NSUInteger length);
+    void *pointer;
+    NSUInteger length;
+};
+
+// A caller block may itself own a device or another buffer. Keep the blocks
+// outside the device, root and backend ownership graph. Only opaque group IDs
+// travel with the BOs. One hold covers the root (including all live siblings)
+// and each outstanding view receipt adds one more.
+struct NMV2NoCopyGroup {
+    size_t holds = 1;
+    std::vector<NMV2DeferredNoCopyDealloc> callbacks;
+};
+static NMV2Lock gNmV2NoCopyLock; // leaf, never nested with the box or root condition
+static auto &nm_v2_no_copy_groups() {
+    static auto *groups = new std::unordered_map<uint64_t, NMV2NoCopyGroup>();
+    return *groups;
+}
+static uint64_t nm_v2_record_no_copy_release(uint64_t &groupId, bool pendingView,
+                                            const NMV2DeferredNoCopyDealloc &callback) {
+    NMV2_LOCK_RAW(gNmV2NoCopyLock) {
+        static uint64_t nextId = 1;
+        if (!groupId) groupId = nextId++;
+        auto &group = nm_v2_no_copy_groups()[groupId];
+        if (pendingView) ++group.holds;
+        if (callback.block) group.callbacks.push_back(callback);
+        return groupId;
+    }
+}
+static void nm_v2_complete_no_copy_release(uint64_t groupId) {
+    if (!groupId) return;
+    std::vector<NMV2DeferredNoCopyDealloc> ready;
+    NMV2_LOCK_RAW(gNmV2NoCopyLock) {
+        auto &groups = nm_v2_no_copy_groups();
+        auto it = groups.find(groupId);
+        if (it == groups.end() || --it->second.holds) return;
+        ready.swap(it->second.callbacks);
+        groups.erase(it);
+    }
+    for (const auto &d : ready) d.block(d.pointer, d.length);
+}
+
+struct NMV2NoCopyDestroy {
+    NmResourceToken token;
+    uint64_t groupId;
+
+    explicit NMV2NoCopyDestroy(const NmV2ResourceInfo &res, uint64_t group = 0)
+        : token{res.token_id, res.token_generation, res.token_kind, res.token_flags}, groupId(group) {}
+
+    uint32_t destroy(NmV2Device *dev) const {
+        if (!token.id) return NM_V2_DESTROY_FREED;
+#ifdef NM_V2_HOST_TEST
+        if (token.id == tNMV2TestFailNoCopyToken) return NM_V2_DESTROY_FAILED;
+#endif
+        uint32_t status = NM_V2_DESTROY_FAILED;
+        if (!dev || nm_v2_resource_destroy_ex(dev, token.id, token.generation, token.kind,
+                                              token.flags, &status) != NM_V2_OK)
+            return NM_V2_DESTROY_FAILED;
+        return status;
+    }
+};
 
 // A destroy_ex receipt is keyed by the entire token and consumed exactly once.
 // Keep only the key and the transferred retain, never a stale BO mapping or a wrapper.
@@ -1794,7 +1858,12 @@ struct NMV2IoSurfaceDestroy {
     io_service_t _acceleratorPort;
     NmV2Device *_dev;
     std::vector<NMV2IoSurfaceDestroy> _deferredIoSurfaces; // protected by _lock
-    BOOL _ioSurfaceRetryScheduled;
+    std::vector<NMV2NoCopyDestroy> _deferredNoCopy; // protected by _lock
+    BOOL _destroyRetryScheduled;
+#ifdef NM_V2_HOST_TEST
+    BOOL _testManualNoCopyRetry;
+    bool *_testDeviceClosed;
+#endif
     // R14-3: Pure-leaf lock + device-level mirrors for linearizable `didModifyRange:` fast-path.
     // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending.
     // At high water Rust releases d.pending before probing inner and never waits for inner.
@@ -1804,7 +1873,9 @@ struct NMV2IoSurfaceDestroy {
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (void)_deferIoSurfaceDestroy:(const NMV2IoSurfaceDestroy &)item;
+- (void)_deferNoCopyDestroy:(const NMV2NoCopyDestroy &)item;
 - (void)_reapDeferredIoSurfaces;
+- (void)_reapDeferredNoCopy;
 @end
 
 @implementation NMV2BackendBox
@@ -1843,10 +1914,21 @@ struct NMV2IoSurfaceDestroy {
 - (void)_deferIoSurfaceDestroy:(const NMV2IoSurfaceDestroy &)item {
     NMV2_LOCK(self) {
         _deferredIoSurfaces.push_back(item);
-        if (_ioSurfaceRetryScheduled) return;
-        _ioSurfaceRetryScheduled = YES;
     }
-    // A standalone CSC submission may have no subsequent command buffer completion.
+    [self _scheduleDestroyRetry];
+}
+- (void)_deferNoCopyDestroy:(const NMV2NoCopyDestroy &)item {
+    NMV2_LOCK(self) {
+        _deferredNoCopy.push_back(item);
+    }
+    [self _scheduleDestroyRetry];
+}
+- (void)_scheduleDestroyRetry {
+    NMV2_LOCK(self) {
+        if (_destroyRetryScheduled) return;
+        _destroyRetryScheduled = YES;
+    }
+    // Standalone submissions may have no subsequent command buffer completion.
     // The box can outlive device state, but a scheduled poll must never keep it alive.
     __weak NMV2BackendBox *weakBox = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
@@ -1854,13 +1936,18 @@ struct NMV2IoSurfaceDestroy {
         NMV2BackendBox *box = weakBox;
         if (!box) return;
         NMV2_LOCK(box) {
-            box->_ioSurfaceRetryScheduled = NO;
-            if (box->_deferredIoSurfaces.empty()) return;
+            box->_destroyRetryScheduled = NO;
+            if (box->_deferredIoSurfaces.empty() && box->_deferredNoCopy.empty()) return;
+#ifdef NM_V2_HOST_TEST
+            // Keep mock fences outstanding for explicit retirement and close tests.
+            if (box->_testManualNoCopyRetry) return;
+#endif
         }
         // Without a status page, destroy_ex alone cannot advance an idle
         // timeline. Probe with zero timeout and still require each receipt.
         (void)nm_v2_device_wait_idle(box->_dev, 0);
         [box _reapDeferredIoSurfaces];
+        [box _reapDeferredNoCopy];
     });
 }
 - (void)_reapDeferredIoSurfaces {
@@ -1878,17 +1965,36 @@ struct NMV2IoSurfaceDestroy {
         }
     }
 }
+- (void)_reapDeferredNoCopy {
+    // Keep caller code out of IOSurface import/reservation paths. Claim
+    // receipts under the box lock and perform FFI and callbacks after unlock.
+    std::vector<NMV2NoCopyDestroy> noCopy;
+    NMV2_LOCK(self) {
+        noCopy.swap(_deferredNoCopy);
+    }
+    for (const auto &item : noCopy) {
+        if (item.destroy(_dev) == NM_V2_DESTROY_FREED)
+            nm_v2_complete_no_copy_release(item.groupId);
+        else
+            [self _deferNoCopyDestroy:item];
+    }
+}
 - (void)dealloc {
     // Destroy kernel connection FIRST so UniXNU `releaseAll()` drains jobs, unmaps all BOs,
-    // and calls `imported_->complete()` (unwiring pages) BEFORE releasing any deferred IOSurfaces!
+    // and calls `imported_->complete()` (unwiring pages) before releasing host memory.
     if (_dev) {
         nm_v2_device_destroy(_dev);
         _dev = nullptr;
+#ifdef NM_V2_HOST_TEST
+        if (_testDeviceClosed) *_testDeviceClosed = true;
+#endif
     }
     for (const auto &item : _deferredIoSurfaces) {
         if (item.surface) CFRelease(item.surface);
     }
     _deferredIoSurfaces.clear();
+    for (const auto &item : _deferredNoCopy) nm_v2_complete_no_copy_release(item.groupId);
+    _deferredNoCopy.clear();
     if (_acceleratorPort) {
         IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
@@ -2541,16 +2647,9 @@ typedef NS_ENUM(uint8_t, NMV2NoCopyRootState) {
     NMV2NoCopyRootStateDestroying = 2,
 };
 
-struct NMV2DeferredNoCopyDealloc {
-    void (^block)(void *pointer, NSUInteger length);
-    void *pointer;
-    NSUInteger length;
-};
-
 // nm03 P0-2: Refcounted 16 KiB-aligned host import root BO for `newBufferWithBytesNoCopy:`,
 // deduplicating exact & enclosing same-VM-object mappings into a single kernel BO handle.
-// All sibling buffer deallocators are deferred onto this root and executed strictly AFTER
-// `_refCount` hits 0 AND kernel `BO_FREE` returns `NM_V2_DESTROY_FREED` (outside all locks).
+// The last sibling hands off the root hold after publishing its own view receipt and callback.
 @interface NMV2NoCopyImportRoot : NSObject {
 @public
     __weak id<MTLDevice> _device;
@@ -2569,66 +2668,49 @@ struct NMV2DeferredNoCopyDealloc {
     BOOL _countedUnverified;  // R13 P0-5: protected by _ioSurfaceRootCond; YES if counted in _liveUnverifiedNoCopyCount
     BOOL _retiringForDealloc; // protected by st->_ioSurfaceRootCond; stops new sharing once a deallocator waits
     std::vector<NMV2VmSubrange> _vmSubranges;
-    NMV2Lock _deallocLock; // leaf lock; never nested with _ioSurfaceRootCond or FFI
-    std::vector<NMV2DeferredNoCopyDealloc> _deferredDeallocs;
-    BOOL _anyViewFailedDestroy;
+    uint64_t _deallocGroup; // gNmV2NoCopyLock until the last sibling drops _refCount
 }
 - (uint32_t)_destroyBoAndRunDeferredDeallocatorsWithDev:(NmV2Device *)dev;
 @end
 
 static inline BOOL nm_v2_fast_ro_dealloc_enabled(void);
 
+// Preserve the GPU-dirty CPU handoff before requesting destruction. Once
+// destroy_ex reports pending, only its full token is valid for further use.
+static void nm_v2_prepare_no_copy_release(NmV2Device *dev, const NmV2ResourceInfo &res,
+                                         const NmV2ResourceInfo &root, bool everWritten) {
+    if (!dev || !res.token_id || (nm_v2_fast_ro_dealloc_enabled() && !everWritten)) return;
+    if (!nm_v2_resource_is_gpu_dirty(dev, res.token_id, res.token_generation, res.token_kind, res.token_flags) &&
+        (!root.token_id || root.token_id == res.token_id ||
+         !nm_v2_resource_is_gpu_dirty(dev, root.token_id, root.token_generation, root.token_kind, root.token_flags)))
+        return;
+    const auto &mapping = root.cpu_ptr ? root : res;
+    if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK &&
+        nm_v2_vm_range_is_mapped_rw((uint64_t)(uintptr_t)mapping.cpu_ptr, mapping.size_bytes)) {
+        (void)nm_v2_resource_prepare_cpu_read(dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
+    }
+}
+
+static uint32_t nm_v2_destroy_no_copy_root(NMV2BackendBox *box, NmV2Device *dev,
+                                         NmV2ResourceInfo &res, uint64_t groupId, bool everWritten) {
+    nm_v2_prepare_no_copy_release(dev, res, res, everWritten);
+    const NMV2NoCopyDestroy item(res, groupId);
+    res.token_id = 0;
+    const uint32_t status = item.destroy(dev);
+    if (status == NM_V2_DESTROY_FREED)
+        nm_v2_complete_no_copy_release(groupId);
+    else
+        [box _deferNoCopyDestroy:item];
+    return status;
+}
+
 @implementation NMV2NoCopyImportRoot
 - (uint32_t)_destroyBoAndRunDeferredDeallocatorsWithDev:(NmV2Device *)dev {
-    uint32_t destroyStatus = NM_V2_DESTROY_FREED;
-    NmV2Device *effDev = _backendBox ? _backendBox->_dev : dev;
-    if (effDev && _res.token_id != 0) {
-        const NmV2ResourceInfo r = _res;
-        const bool maybeGpuDirty = !nm_v2_fast_ro_dealloc_enabled() ||
-                                   _everGpuWritten.load(std::memory_order_acquire);
-        if (maybeGpuDirty &&
-            nm_v2_resource_is_gpu_dirty(effDev, r.token_id, r.token_generation,
-                                        r.token_kind, r.token_flags) != 0) {
-            if (nm_v2_device_wait_idle(effDev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK &&
-                nm_v2_vm_range_is_mapped_rw((uint64_t)(uintptr_t)r.cpu_ptr, r.size_bytes)) {
-                (void)nm_v2_resource_prepare_cpu_read(effDev, r.token_id, r.token_generation,
-                                                      r.token_kind, r.token_flags);
-            }
-        }
-        (void)nm_v2_resource_destroy_ex(effDev, r.token_id, r.token_generation,
-                                        r.token_kind, r.token_flags, &destroyStatus);
-        if (destroyStatus == NM_V2_DESTROY_PENDING) {
-            if (nm_v2_device_wait_idle(effDev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
-                (void)nm_v2_resource_destroy_ex(effDev, r.token_id, r.token_generation,
-                                                r.token_kind, r.token_flags, &destroyStatus);
-            }
-        } else if (destroyStatus == NM_V2_DESTROY_FAILED) {
-            (void)nm_v2_resource_destroy_ex(effDev, r.token_id, r.token_generation,
-                                            r.token_kind, r.token_flags, &destroyStatus);
-        }
-        _res.token_id = 0;
-    }
-    std::vector<NMV2DeferredNoCopyDealloc> toRun;
-    BOOL anyViewFailed = NO;
-    NMV2_LOCK_RAW(_deallocLock) {
-        toRun.swap(_deferredDeallocs);
-        anyViewFailed = _anyViewFailedDestroy;
-    }
-    if (!toRun.empty()) {
-        if (destroyStatus != NM_V2_DESTROY_FREED || anyViewFailed) {
-            nm_v2_diag_logf("FAULT: shared noCopy root BO_FREE status=%u viewFailed=%d; "
-                            "skipping %zu host deallocator(s) to avoid DMA UAF",
-                            destroyStatus, (int)anyViewFailed, toRun.size());
-        } else {
-            for (auto &d : toRun) {
-                if (d.block) {
-                    d.block(d.pointer, d.length);
-                    d.block = nil;
-                }
-            }
-        }
-    }
-    return destroyStatus;
+    // All sibling publications precede the final acq_rel decrement. Detach
+    // once, so the subsequent -dealloc cannot consume the same hold again.
+    return nm_v2_destroy_no_copy_root(_backendBox, _backendBox ? _backendBox->_dev : dev,
+                                      _res, std::exchange(_deallocGroup, 0),
+                                      _everGpuWritten.load(std::memory_order_acquire));
 }
 - (void)dealloc {
     (void)[self _destroyBoAndRunDeferredDeallocatorsWithDev:nullptr];
@@ -3968,8 +4050,10 @@ struct NMV2CpuPrepHold {
     std::vector<NMV2PhysRange> ranges;
 };
 
+@class NMV2DeviceState;
 @interface NMV2HostImportLeaseAnchor : NSObject {
 @public
+    __weak NMV2DeviceState *_state;
     __weak id _owner; // Weak ref to NMV2Buffer; strong load prevents NMV2Buffer -dealloc during FFI!
     NmV2ResourceInfo _res;
     NMV2PhysRange _physRange;
@@ -4675,8 +4759,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NSMutableArray<NMV2NoCopyImportRoot *> *_liveNoCopyRoots; // nm03 P0-2: protected by _ioSurfaceRootCond
     uint32_t _liveUnverifiedNoCopyCount; // R13 P0-5: protected by _ioSurfaceRootCond
     std::atomic<uint32_t> _liveNoCopyTotalCount; // v436: lock-free check to skip mach_vm_region_recurse when 0
-    NSMutableArray<NMV2HostImportLeaseAnchor *> *_liveHostImportAnchors; // #510 P1 #9/#16: weak anchors to live bytesNoCopy buffers
-    NSUInteger _hostImportPruneThreshold; // #510 P2 #15: amortized O(1) compaction threshold
+    NSMutableSet<NMV2HostImportLeaseAnchor *> *_liveHostImportAnchors; // protected by _ioSurfaceRootCond
+
     // nm03 P0-3: Bounded 256 KiB small-buffer & shader-binary slabs (protected by _smallBufLock).
     NMV2Lock _smallBufLock;
     NSMutableArray<NMV2SmallBufferSlab *> *_activeSmallBufSlabs;
@@ -5315,8 +5399,7 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
     _liveIoSurfaceRoots = [[NSMutableArray alloc] init];
     _liveNoCopyRoots = [[NSMutableArray alloc] init];
     _liveNoCopyTotalCount.store(0u, std::memory_order_relaxed);
-    _liveHostImportAnchors = [[NSMutableArray alloc] init];
-    _hostImportPruneThreshold = 64u;
+    _liveHostImportAnchors = [[NSMutableSet alloc] init];
     _activeSmallBufSlabs = [[NSMutableArray alloc] init];
     _idleSmallBufSlabs = [[NSMutableArray alloc] init];
     _hasPendingSmallSlices.store(false, std::memory_order_relaxed);
@@ -9521,9 +9604,7 @@ nmv2_ios_root_unlocked:
     // range first and load the weak `_owner` only for anchors that may overlap. Unrelated buffers then
     // cost one range check: no objc_loadWeakRetained, no retain, and no strong ref that would have to be
     // dropped on `_deferredReleaseQueue` (so no user `deallocator` can run under `_ioSurfaceRootCond`).
-    // Dead anchors that never overlap are pruned when new anchors are registered (`_hostImportPruneThreshold`).
-    for (NSInteger i = (NSInteger)_liveHostImportAnchors.count - 1; i >= 0; --i) {
-        NMV2HostImportLeaseAnchor *a = _liveHostImportAnchors[(NSUInteger)i];
+    for (NMV2HostImportLeaseAnchor *a in _liveHostImportAnchors) {
         if (!a || a->_res.token_id == 0) continue;
         BOOL matched = NO;
         for (const NMV2PhysRange &rg : ranges) {
@@ -9534,10 +9615,7 @@ nmv2_ios_root_unlocked:
         }
         if (!matched) continue;
         id strongOwner = a->_owner;
-        if (!strongOwner) {
-            [_liveHostImportAnchors removeObjectAtIndex:(NSUInteger)i];
-            continue;
-        }
+        if (!strongOwner) continue; // deallocating owner will remove its anchor
         // The lease keeps `strongOwner`; `_releaseLiveDirectLeases:` drops it on `_deferredReleaseQueue`.
         if (!leases.hostImportOwners) leases.hostImportOwners = [[NSMutableArray alloc] init];
         [leases.hostImportOwners addObject:strongOwner];
@@ -11631,6 +11709,7 @@ nmv2_ios_root_unlocked:
     }
     NSMutableArray<NMV2IoSurfaceRoot *> *toDestroy = nil;
     __attribute__((objc_precise_lifetime)) NSArray<NMV2IoSurfaceRoot *> *remainingLive = nil;
+    __attribute__((objc_precise_lifetime)) NSArray<NMV2NoCopyImportRoot *> *remainingNoCopy = nil;
     __attribute__((objc_precise_lifetime)) NSArray *droppedTimedOut = nil;
     [_ioSurfaceRootCond lock];
     _ioSurfaceCacheClosing = YES;
@@ -11664,6 +11743,7 @@ nmv2_ios_root_unlocked:
     [_ioSurfaceRootCond lock];
     remainingLive = [_liveIoSurfaceRoots copy];
     [_liveIoSurfaceRoots removeAllObjects];
+    remainingNoCopy = [_liveNoCopyRoots copy];
     [_liveNoCopyRoots removeAllObjects];
     _liveUnverifiedNoCopyCount = 0u;
     _liveNoCopyTotalCount.store(0u, std::memory_order_release);
@@ -11693,13 +11773,15 @@ nmv2_ios_root_unlocked:
     }
 
     // Drop snapshots outside the locks. A surviving resource can keep the
-    // backend alive, so collect any available IOSurface receipts here too.
+    // backend alive, so collect any available destroy receipts here too.
     droppedTimedOut = _timedOutRetained;
     _timedOutRetained = nil;
     remainingLive = nil;
+    remainingNoCopy = nil;
     remainingShadow = nil;
     droppedTimedOut = nil;
     [_backendBox _reapDeferredIoSurfaces];
+    [_backendBox _reapDeferredNoCopy];
 
     _liveShadowRoots = nil;
     _shadowCond = nil;
@@ -11720,7 +11802,7 @@ nmv2_ios_root_unlocked:
             _glSurfaceConnect = 0;
         }
     }
-    // `_backendBox` owns `_dev` and back-pointer-free deferred IOSurface/deallocator releases.
+    // The box owns _dev and any outstanding receipts until kernel close.
     _dev = nullptr;
     _acceleratorPort = 0;
 }
@@ -12396,6 +12478,7 @@ static void nm_v2_register_spi_protocols(void);
     NmV2ResourceInfo _res;
     NmV2ResourceInfo _rootRes;
     NMV2IoSurfaceRoot *_iosurfaceRoot;
+    NMV2HostImportLeaseAnchor *_hostImportAnchor;
     NMV2NoCopyImportRoot *_noCopyRoot; // nm03 P0-2: shared 16 KiB-aligned host import root BO
     NMV2SmallBufferSlab *_smallSlab;   // nm03 P0-3: owned 256 KiB small-buffer slab
     uint64_t _smallSliceOffset;
@@ -17214,7 +17297,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 }
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocBuf);
-    NMV2DeviceState *st = nm_v2_state(_device);
+    NMV2DeviceState *st = _hostImportAnchor ? _hostImportAnchor->_state : nm_v2_state(_device);
+    if (_hostImportAnchor && st) {
+        [st->_ioSurfaceRootCond lock];
+        [st->_liveHostImportAnchors removeObject:_hostImportAnchor];
+        [st->_ioSurfaceRootCond unlock];
+        _hostImportAnchor = nil;
+    }
     if (st && _res.gpu_va != 0ULL && _res.token_id != 0ULL) {
         [st _unregisterBufferVa:_res.gpu_va tokenId:_res.token_id];
     }
@@ -17222,7 +17311,6 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         [st _invalidateShadowRootsOverlappingRange:_physRange];
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
-    uint32_t hostDestroyStatus = NM_V2_DESTROY_FREED;
     if (_smallSlab) {
         // nm03 P0-3: Dual-gate small-buffer slab slice teardown (ObjC dealloc + 0-trap status-page retire).
         const NmV2ResourceInfo savedRes = _res;
@@ -17245,152 +17333,67 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
             }
         }
         _smallSlab = nil;
-    } else if (_noCopyRoot) {
-        // nm03 P0-2: Shared 16 KiB-aligned noCopy host import root. Always destroy our view token
-        // first (waiting if GPU-dirty/in-flight), then decrement root refcount (freeing kernel BO
-        // strictly when the last sibling buffer releases), strictly BEFORE invoking `_deallocator`.
-        uint32_t viewDestroyStatus = NM_V2_DESTROY_FREED;
-        if (dev && _res.token_id != 0) {
-            const bool maybeGpuDirty = !nm_v2_fast_ro_dealloc_enabled() ||
-                _gpuEverWritten.load(std::memory_order_acquire) ||
-                _noCopyRoot->_everGpuWritten.load(std::memory_order_acquire);
-            if (maybeGpuDirty &&
-                (nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
-                                             _res.token_kind, _res.token_flags) != 0 ||
-                 (_noCopyRoot->_res.token_id != 0 &&
-                  nm_v2_resource_is_gpu_dirty(dev, _noCopyRoot->_res.token_id,
-                                              _noCopyRoot->_res.token_generation,
-                                              _noCopyRoot->_res.token_kind,
-                                              _noCopyRoot->_res.token_flags) != 0))) {
-                const uint64_t chkVa = _noCopyRoot->_res.cpu_ptr
-                    ? (uint64_t)(uintptr_t)_noCopyRoot->_res.cpu_ptr
-                    : (uint64_t)(uintptr_t)_res.cpu_ptr;
-                const uint64_t chkSz = _noCopyRoot->_res.cpu_ptr
-                    ? _noCopyRoot->_res.size_bytes
-                    : _res.size_bytes;
-                if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK &&
-                    nm_v2_vm_range_is_mapped_rw(chkVa, chkSz)) {
-                    (void)nm_v2_resource_prepare_cpu_read(dev, _res.token_id, _res.token_generation,
-                                                          _res.token_kind, _res.token_flags);
-                }
-            }
-            (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                            _res.token_kind, _res.token_flags, &viewDestroyStatus);
-            if (viewDestroyStatus == NM_V2_DESTROY_PENDING) {
-                if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
-                    (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                                    _res.token_kind, _res.token_flags, &viewDestroyStatus);
-                }
-            } else if (viewDestroyStatus == NM_V2_DESTROY_FAILED) {
-                (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
-                                                _res.token_kind, _res.token_flags, &viewDestroyStatus);
-            }
+    } else if (_noCopyRoot || _isHostImport || _deallocator) {
+        // The weak device can disappear first. Each import still owns its
+        // backend, including the legacy form with an optional separate view.
+        NMV2BackendBox *box = _noCopyRoot ? _noCopyRoot->_backendBox : _backendBox;
+        if (!box && st) box = st->_backendBox;
+        dev = box ? box->_dev : dev;
+        const bool hasView = _noCopyRoot || (_rootRes.token_id && _rootRes.token_id != _res.token_id);
+        NmV2ResourceInfo &root = _noCopyRoot ? _noCopyRoot->_res : (hasView ? _rootRes : _res);
+        const bool everWritten = _gpuEverWritten.load(std::memory_order_acquire) ||
+            (_noCopyRoot && _noCopyRoot->_everGpuWritten.load(std::memory_order_acquire));
+        NMV2NoCopyDestroy view(_res);
+        bool pendingView = false;
+        if (hasView) {
+            nm_v2_prepare_no_copy_release(dev, _res, root, everWritten);
+            pendingView = view.destroy(dev) != NM_V2_DESTROY_FREED;
             _res.token_id = 0;
         }
-        // nm03 P0-2: Queue our host deallocator onto `_noCopyRoot` strictly BEFORE decrementing
-        // `_refCount`, so sibling A never frees/unmaps shared pages while sibling B or the kernel
-        // BO mapping is still live! All queued deallocators run strictly AFTER `_refCount` hits 0
-        // AND kernel `BO_FREE` returns `NM_V2_DESTROY_FREED` (outside all locks).
-        const BOOL viewFreed = (viewDestroyStatus == NM_V2_DESTROY_FREED);
-        void (^myDealloc)(void *, NSUInteger) = _deallocator;
-        void *const myPtr = _noCopyPtr;
-        const NSUInteger myLen = _noCopyLen;
-        _deallocator = nil;
-        if (myDealloc || !viewFreed) {
-            NMV2_LOCK_RAW(_noCopyRoot->_deallocLock) {
-                if (!viewFreed) {
-                    _noCopyRoot->_anyViewFailedDestroy = YES;
-                }
-                if (myDealloc) {
-                    _noCopyRoot->_deferredDeallocs.push_back(
-                        NMV2DeferredNoCopyDealloc{myDealloc, myPtr, myLen});
-                }
-            }
+
+        // Publish BEFORE dropping our sibling ref, even for a pending view
+        // without a callback. It can still gate another sibling's host free.
+        const BOOL hasCallback = _deallocator != nil;
+        uint64_t standaloneGroup = 0;
+        if (pendingView || hasCallback) {
+            uint64_t &group = _noCopyRoot ? _noCopyRoot->_deallocGroup : standaloneGroup;
+            view.groupId = nm_v2_record_no_copy_release(group, pendingView,
+                NMV2DeferredNoCopyDealloc{_deallocator, _noCopyPtr, _noCopyLen});
+            _deallocator = nil;
+            if (pendingView) [box _deferNoCopyDestroy:view];
         }
-        uint32_t rootDestroyStatus = NM_V2_DESTROY_FREED;
-        if (st) {
-            [st _releaseNoCopyRoot:_noCopyRoot
-                hasDeferredDealloc:(myDealloc != nil)
-                  outDestroyStatus:&rootDestroyStatus];
-        } else {
-            const uint32_t prev = _noCopyRoot->_refCount.fetch_sub(1u, std::memory_order_acq_rel);
-            if (prev <= 1u) {
-                rootDestroyStatus = [_noCopyRoot _destroyBoAndRunDeferredDeallocatorsWithDev:dev];
-            }
+        if (!_noCopyRoot) {
+            nm_v2_destroy_no_copy_root(box, dev, root, standaloneGroup, everWritten);
+        } else if (st) {
+            [st _releaseNoCopyRoot:_noCopyRoot hasDeferredDealloc:hasCallback outDestroyStatus:nullptr];
+        } else if (_noCopyRoot->_refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            (void)[_noCopyRoot _destroyBoAndRunDeferredDeallocatorsWithDev:dev];
         }
         _noCopyRoot = nil;
-        hostDestroyStatus = (viewFreed && rootDestroyStatus == NM_V2_DESTROY_FREED)
-            ? NM_V2_DESTROY_FREED
-            : NM_V2_DESTROY_PENDING;
     } else if (dev) {
-        // Legacy/non-shared buffer teardown (IOSurface-backed, heap-backed, or standalone BO).
-        const BOOL hostView = _isHostImport && _rootRes.token_id != 0 && _rootRes.token_id != _res.token_id;
-        const bool hostMaybeGpuDirty = !nm_v2_fast_ro_dealloc_enabled() ||
-            _gpuEverWritten.load(std::memory_order_acquire);
-        if (hostView && _res.token_id != 0) {
-            if (hostMaybeGpuDirty &&
-                (nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
-                                             _res.token_kind, _res.token_flags) != 0 ||
-                 nm_v2_resource_is_gpu_dirty(dev, _rootRes.token_id, _rootRes.token_generation,
-                                             _rootRes.token_kind, _rootRes.token_flags) != 0)) {
-                if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK &&
-                    nm_v2_vm_range_is_mapped_rw((uint64_t)(uintptr_t)_rootRes.cpu_ptr, _rootRes.size_bytes)) {
-                    (void)nm_v2_resource_prepare_cpu_read(dev, _res.token_id, _res.token_generation,
-                                                          _res.token_kind, _res.token_flags);
-                }
-            }
-            nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
-                                   _res.token_kind, _res.token_flags);
-        }
-        const NmV2ResourceInfo hostRes = hostView ? _rootRes : _res;
+        const NmV2ResourceInfo hostRes = _res;
         if (hostRes.token_id != 0) {
-            if (_isHostImport) {
-                if (hostMaybeGpuDirty &&
-                    nm_v2_resource_is_gpu_dirty(dev, hostRes.token_id, hostRes.token_generation,
-                                                hostRes.token_kind, hostRes.token_flags) != 0) {
-                    if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK &&
-                        nm_v2_vm_range_is_mapped_rw((uint64_t)(uintptr_t)hostRes.cpu_ptr, hostRes.size_bytes)) {
-                        (void)nm_v2_resource_prepare_cpu_read(dev, hostRes.token_id, hostRes.token_generation,
-                                                              hostRes.token_kind, hostRes.token_flags);
-                    }
+            BOOL recycled = NO;
+            if (_ownedPoolBucketBytes > 0ULL && _ownedPoolEpoch != 0ULL && st &&
+                !_heap && !_iosurface && !_isHostImport && _rootRes.token_id == 0) {
+                if (_contentsTouched.load(std::memory_order_acquire)) {
+                    nm_v2_resource_mark_cpu_written(dev, hostRes.token_id, hostRes.token_generation,
+                                                    hostRes.token_kind, hostRes.token_flags);
                 }
-                (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
-                                                hostRes.token_kind, hostRes.token_flags,
-                                                &hostDestroyStatus);
-                if (hostDestroyStatus == NM_V2_DESTROY_PENDING) {
-                    if (nm_v2_device_wait_idle(dev, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
-                        (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
-                                                        hostRes.token_kind, hostRes.token_flags,
-                                                        &hostDestroyStatus);
-                    }
-                } else if (hostDestroyStatus == NM_V2_DESTROY_FAILED) {
-                    (void)nm_v2_resource_destroy_ex(dev, hostRes.token_id, hostRes.token_generation,
-                                                    hostRes.token_kind, hostRes.token_flags,
-                                                    &hostDestroyStatus);
-                }
-            } else {
-                BOOL recycled = NO;
-                if (_ownedPoolBucketBytes > 0ULL && _ownedPoolEpoch != 0ULL && st &&
-                    !_heap && !_iosurface && !_isHostImport && _rootRes.token_id == 0) {
-                    if (_contentsTouched.load(std::memory_order_acquire)) {
-                        nm_v2_resource_mark_cpu_written(dev, hostRes.token_id, hostRes.token_generation,
-                                                        hostRes.token_kind, hostRes.token_flags);
-                    }
-                    NMV2PooledOwnedBo pooled{};
-                    pooled.res = hostRes;
-                    pooled.allocBytes = _ownedPoolBucketBytes;
-                    pooled.epoch = _ownedPoolEpoch;
-                    pooled.kind = NM_RES_BUFFER;
-                    pooled.layout = NM_LAYOUT_LINEAR;
-                    recycled = [st _tryRecycleOwnedBo:pooled];
-                }
-                if (!recycled) {
-                    nm_v2_resource_destroy(dev, hostRes.token_id, hostRes.token_generation,
-                                           hostRes.token_kind, hostRes.token_flags);
-                }
+                NMV2PooledOwnedBo pooled{};
+                pooled.res = hostRes;
+                pooled.allocBytes = _ownedPoolBucketBytes;
+                pooled.epoch = _ownedPoolEpoch;
+                pooled.kind = NM_RES_BUFFER;
+                pooled.layout = NM_LAYOUT_LINEAR;
+                recycled = [st _tryRecycleOwnedBo:pooled];
+            }
+            if (!recycled) {
+                nm_v2_resource_destroy(dev, hostRes.token_id, hostRes.token_generation,
+                                       hostRes.token_kind, hostRes.token_flags);
             }
         }
-        if (!hostView && _rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
+        if (_rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _rootRes.token_id, _rootRes.token_generation,
                                    _rootRes.token_kind, _rootRes.token_flags);
         }
@@ -17422,20 +17425,6 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     }
     if (_heap && !_aliasable && _heapAllocSize > 0) {
         [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
-    }
-    if (_deallocator) {
-        if (_isHostImport && dev && hostDestroyStatus != NM_V2_DESTROY_FREED) {
-            // P1 #3: Kernel BO_FREE is still PENDING or FAILED; NEVER release caller host pages
-            // while kernel wiring may still be mapped, and NEVER retain caller blocks on `_backendBox`
-            // (which could capture another buffer and pin the device connection). Intentionally leak
-            // the host backing rather than risking DMA UAF or a retain cycle.
-            nm_v2_diag_logf("FAULT: host-import BO_FREE status=%u in NMV2Buffer -dealloc; "
-                            "skipping host deallocator for %p (%lu bytes) to avoid DMA UAF",
-                            hostDestroyStatus, _noCopyPtr, (unsigned long)_noCopyLen);
-        } else {
-            _deallocator(_noCopyPtr, _noCopyLen);
-        }
-        _deallocator = nil;
     }
 }
 // Remote (cross-GPU) views and MTLTensor are not supported (supportsTensors == NO).
@@ -21501,9 +21490,14 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     }
 }
 - (void)removeAllAllocations {
+    // The collection can own the final reference to a bytesNoCopy buffer.
+    // Detach it before releasing allocations that can reenter the set.
+    __attribute__((objc_precise_lifetime)) NSMutableOrderedSet *removed = nil;
     NMV2_LOCK(self) {
-        [_pending removeAllObjects];
+        removed = _pending;
+        _pending = nil;
     }
+    removed = nil;
 }
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
     if (!anAllocation) return NO;
@@ -21522,7 +21516,9 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     }
 }
 - (void)commit {
+    __attribute__((objc_precise_lifetime)) NSArray *previous = nil;
     NMV2_LOCK(self) {
+        previous = _committed;
         _committed = _pending ? [_pending.array copy] : @[];
         uint64_t total = 0;
         for (id<MTLAllocation> a in _committed) {
@@ -21534,6 +21530,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         }
         _allocatedSize = total;
     }
+    previous = nil;
 }
 - (NSArray<id<MTLAllocation>> *)_snapshotAllocations {
     NMV2_LOCK(self) {
@@ -27308,6 +27305,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev) {
         (void)nm_v2_device_wait_idle(st->_dev, nm_v2_fence_wait_timeout_ns());
+        [st->_backendBox _reapDeferredNoCopy];
     }
 }
 - (void)insertDebugCaptureBoundary {}
@@ -30089,6 +30087,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // happens strictly after `nm_v2_wait_fence == NM_V2_OK`; on 5s timeout/error, resources are
     // quarantined above and callers observe `MTLCommandBufferStatusError`).
     [self _markCompletionStatePublished];
+    [_backendBox _reapDeferredNoCopy];
     BOOL deferUntilSchedFinishes = NO;
     dispatch_queue_t cbQ = nil;
     NMV2_LOCK(self) {
@@ -45679,34 +45678,13 @@ static inline Class nm_v2_device_superclass(void) {
     if (st->_ioSurfaceRootCond && st->_liveHostImportAnchors) {
         NMV2HostImportLeaseAnchor *anchor = [[NMV2HostImportLeaseAnchor alloc] init];
         anchor->_owner = buf;
+        anchor->_state = st;
         anchor->_res = root->_res;
         anchor->_physRange = buf->_physRange;
-        __attribute__((objc_precise_lifetime)) NSMutableArray *keepAliveUntilUnlock = nil;
+        buf->_hostImportAnchor = anchor;
         [st->_ioSurfaceRootCond lock];
-        // #510 P2 #15: Amortized O(1) compaction of dead weak anchors so long-running processes
-        // creating/destroying `bytesNoCopy` buffers without shadow activity never grow unboundedly.
-        if (st->_liveHostImportAnchors.count >= st->_hostImportPruneThreshold) {
-            for (NSInteger i = (NSInteger)st->_liveHostImportAnchors.count - 1; i >= 0; --i) {
-                NMV2HostImportLeaseAnchor *old = st->_liveHostImportAnchors[(NSUInteger)i];
-                id strongOwner = old ? old->_owner : nil;
-                if (!strongOwner) {
-                    [st->_liveHostImportAnchors removeObjectAtIndex:(NSUInteger)i];
-                } else {
-                    if (!keepAliveUntilUnlock) keepAliveUntilUnlock = [[NSMutableArray alloc] init];
-                    [keepAliveUntilUnlock addObject:strongOwner];
-                }
-            }
-            st->_hostImportPruneThreshold = std::max<NSUInteger>(64u, st->_liveHostImportAnchors.count * 2u);
-        }
         [st->_liveHostImportAnchors addObject:anchor];
         [st->_ioSurfaceRootCond unlock];
-        if (keepAliveUntilUnlock.count > 0 && st->_deferredReleaseQueue) {
-            NSArray *drop = keepAliveUntilUnlock;
-            keepAliveUntilUnlock = nil;
-            dispatch_async(st->_deferredReleaseQueue, ^{ (void)drop; });
-        } else {
-            keepAliveUntilUnlock = nil;
-        }
     }
     [st _invalidateShadowRootsOverlappingRange:buf->_physRange];
     [st _registerBufferVa:viewInfo.gpu_va length:length res:viewInfo owner:buf];
@@ -54849,6 +54827,49 @@ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uin
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf) {
     if (![buf isKindOfClass:[NMV2Buffer class]]) return 0ULL;
     return nm_v2_buffer_root_token((NMV2Buffer *)buf);
+}
+
+extern "C" void nm_v2_test_manual_no_copy_retry(id device, bool *closed) {
+    NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
+    box->_testManualNoCopyRetry = YES;
+    box->_testDeviceClosed = closed;
+}
+extern "C" void nm_v2_test_fail_no_copy_destroy(uint64_t token) {
+    tNMV2TestFailNoCopyToken = token;
+}
+extern "C" void nm_v2_test_reap_no_copy(id device) {
+    [nm_v2_state(device)->_backendBox _reapDeferredNoCopy];
+}
+extern "C" bool nm_v2_test_no_copy_counts(id device, size_t roots, size_t anchors, size_t pending) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    os_unfair_lock_assert_not_owner(&gNmV2NoCopyLock.unfair);
+    os_unfair_lock_assert_not_owner(&st->_backendBox->_lock.unfair);
+    [st->_ioSurfaceRootCond lock];
+    const bool live = st->_liveNoCopyTotalCount.load() == roots &&
+                      st->_liveNoCopyRoots.count + st->_liveUnverifiedNoCopyCount == roots &&
+                      st->_liveHostImportAnchors.count == anchors;
+    [st->_ioSurfaceRootCond unlock];
+    NMV2_LOCK(st->_backendBox) {
+        return live && st->_backendBox->_deferredNoCopy.size() == pending;
+    }
+}
+extern "C" void nm_v2_test_assert_residency_unlocked(id set) {
+    os_unfair_lock_assert_not_owner(&((NMV2ResidencySet *)set)->_lock.unfair);
+}
+// Construct the legacy standalone form without publishing a shared root.
+extern "C" id<MTLBuffer> nm_v2_test_standalone_no_copy(id device, void *ptr, uint32_t size,
+                                                       void (^callback)(void *, NSUInteger)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+    buf->_backendBox = st->_backendBox;
+    buf->_device = device;
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, size, 4096, NM_FMT_NONE,
+                             size, 1, size, (uintptr_t)ptr, &buf->_res) != NM_V2_OK) return nil;
+    buf->_isHostImport = YES;
+    buf->_noCopyPtr = ptr;
+    buf->_noCopyLen = buf->_length = size;
+    buf->_deallocator = [callback copy];
+    return buf;
 }
 
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device) {
