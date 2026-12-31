@@ -1783,8 +1783,8 @@ extern "C" bool nm_v2_test_drain_releases() {
 #endif
 // Pass sole ownership as a raw context. Capturing an ARC snapshot in a
 // dispatch block would race the worker against the submitting stack's release.
-static void nm_v2_async_release(void *context, dispatch_function_t release) {
-    dispatch_queue_t queue = nm_v2_release_queue();
+static void nm_v2_async_release(void *context, dispatch_function_t release,
+                                dispatch_queue_t queue = nm_v2_release_queue()) {
 #ifdef NM_V2_HOST_TEST
     // Include nested tasks, e.g. a snapshot dropping the last no-copy view.
     dispatch_group_async_f(nm_v2_release_group(), queue, context, release);
@@ -1792,10 +1792,10 @@ static void nm_v2_async_release(void *context, dispatch_function_t release) {
     dispatch_async_f(queue, context, release);
 #endif
 }
-static void nm_v2_release_owned_cf(CFTypeRef owned) {
+static void nm_v2_release_owned_cf(CFTypeRef owned, dispatch_queue_t queue = nm_v2_release_queue()) {
     nm_v2_async_release(const_cast<void *>(owned), [](void *p) {
         @autoreleasepool { CFRelease(p); }
-    });
+    }, queue);
 }
 static void nm_v2_release_snapshot(NSArray *__strong &snapshot) {
     if (!snapshot) return;
@@ -1887,6 +1887,42 @@ struct NMV2IoSurfaceDestroy {
 
 using NMV2FenceSnapshots = std::multimap<uint64_t, NSArray *>;
 
+static void nm_v2_release_fence_snapshots(NMV2FenceSnapshots *snapshots) {
+    nm_v2_async_release(snapshots, [](void *p) {
+        @autoreleasepool { delete static_cast<NMV2FenceSnapshots *>(p); }
+    });
+}
+
+// Resource wrappers own the backend. Keep their optional late-retirement
+// retains on the public device, independently of the box and command buffers.
+// When the device disappears, wrapper destruction transfers outstanding BO
+// leases to Rust and pending import receipts to the box.
+@interface NMV2DeviceSnapshots : NSObject {
+@public
+    NMV2FenceSnapshots _wrappers; // protected by the box lock
+}
+@end
+@implementation NMV2DeviceSnapshots
+- (void)dealloc {
+    if (!_wrappers.empty()) nm_v2_release_fence_snapshots(new NMV2FenceSnapshots(std::move(_wrappers)));
+}
+@end
+
+// A callback also waits for all timeout holds, including a submission with
+// no known fence. The block itself remains in the independent receipt table.
+@interface NMV2NoCopyFenceLease : NSObject {
+@public
+    uint64_t _groupId;
+}
+@end
+@implementation NMV2NoCopyFenceLease
+- (void)dealloc {
+    nm_v2_complete_no_copy_release(_groupId);
+}
+@end
+
+static NSArray *nm_v2_fence_leases(NSArray *objects) NS_RETURNS_RETAINED;
+
 struct NMV2BackendShutdown {
     NmV2Device *dev;
     std::vector<NMV2IoSurfaceDestroy> surfaces;
@@ -1951,13 +1987,16 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
     NmV2Device *_dev;
     std::vector<NMV2IoSurfaceDestroy> _deferredIoSurfaces; // protected by _lock
     std::vector<NMV2NoCopyDestroy> _deferredNoCopy; // protected by _lock
-    // Fence zero has no retirement proof. Only verified shutdown releases it.
-    NMV2FenceSnapshots _timedOutRetained; // protected by _lock
+    __weak NMV2DeviceSnapshots *_deviceSnapshots;
+    // Only independent leases can outlive the device here. Fence zero
+    // has no retirement proof and requires verified shutdown.
+    NMV2FenceSnapshots _timedOutLeases; // protected by _lock
     std::atomic<uint64_t> _firstTimedOutFence;
     BOOL _destroyRetryScheduled;
 #ifdef NM_V2_HOST_TEST
     BOOL _testManualNoCopyRetry;
     bool *_testDeviceClosed;
+    dispatch_semaphore_t _testCloseAttempt;
 #endif
     // R14-3: Pure-leaf lock + device-level mirrors for linearizable `didModifyRange:` fast-path.
     // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending.
@@ -1973,6 +2012,7 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
 - (void)_reapDeferredIoSurfaces;
 - (void)_reapDeferredNoCopy;
 - (void)_quarantineSnapshot:(NSArray *__strong &)snapshot fence:(uint64_t)fence;
+- (void)_quarantineLeases:(NSArray *)leases wrappers:(NSArray *__strong &)wrappers fence:(uint64_t)fence;
 - (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
 @end
 
@@ -2084,14 +2124,24 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
 }
 - (void)_quarantineSnapshot:(NSArray *__strong &)snapshot fence:(uint64_t)fence {
     if (!snapshot.count) return;
+    NSArray *leases = nm_v2_fence_leases(snapshot);
+    [self _quarantineLeases:leases wrappers:snapshot fence:fence];
+}
+- (void)_quarantineLeases:(NSArray *)leases wrappers:(NSArray *__strong &)wrappers fence:(uint64_t)fence {
+    NMV2DeviceSnapshots *owner = _deviceSnapshots;
     NMV2_LOCK(self) {
-        _timedOutRetained.emplace(fence, snapshot);
-        snapshot = nil;
+        // Even an empty lease list indexes the corresponding wrapper snapshot.
+        _timedOutLeases.emplace(fence, leases);
+        if (owner && wrappers) {
+            owner->_wrappers.emplace(fence, wrappers);
+            wrappers = nil;
+        }
         const uint64_t first = _firstTimedOutFence.load(std::memory_order_relaxed);
         if (fence && (!first || fence < first)) {
             _firstTimedOutFence.store(fence, std::memory_order_release);
         }
     }
+    nm_v2_release_snapshot(wrappers);
     if (fence) [self _scheduleDestroyRetry];
 }
 
@@ -2114,17 +2164,19 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
         // Move whole nodes, including their ARC ownership, before any
         // destructor can reenter the device, a root condition or a queue.
         auto *retired = new NMV2FenceSnapshots();
+        NMV2DeviceSnapshots *owner = _deviceSnapshots;
         NMV2_LOCK(self) {
-            auto it = _timedOutRetained.upper_bound(0);
-            while (it != _timedOutRetained.end() && it->first <= completed) {
-                retired->insert(retired->end(), _timedOutRetained.extract(it++));
-            }
-            _firstTimedOutFence.store(it == _timedOutRetained.end() ? 0 : it->first,
-                                      std::memory_order_release);
+            auto collect = [&](NMV2FenceSnapshots &pending) {
+                auto it = pending.upper_bound(0);
+                while (it != pending.end() && it->first <= completed) {
+                    retired->insert(pending.extract(it++));
+                }
+                return it == pending.end() ? 0 : it->first;
+            };
+            if (owner) collect(owner->_wrappers);
+            _firstTimedOutFence.store(collect(_timedOutLeases), std::memory_order_release);
         }
-        nm_v2_async_release(retired, [](void *p) {
-            @autoreleasepool { delete static_cast<NMV2FenceSnapshots *>(p); }
-        });
+        nm_v2_release_fence_snapshots(retired);
     }
     if (idle && _firstTimedOutFence.load(std::memory_order_acquire)) {
         [self _scheduleDestroyRetry];
@@ -2137,11 +2189,14 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
         shutdown->dev = std::exchange(_dev, nullptr);
         shutdown->surfaces.swap(_deferredIoSurfaces);
         shutdown->imports.swap(_deferredNoCopy);
-        shutdown->snapshots.swap(_timedOutRetained);
+        shutdown->snapshots.swap(_timedOutLeases);
 #ifdef NM_V2_HOST_TEST
         shutdown->closed = _testDeviceClosed;
 #endif
         nm_v2_finish_shutdown(shutdown);
+#ifdef NM_V2_HOST_TEST
+        if (_testCloseAttempt) dispatch_semaphore_signal(_testCloseAttempt);
+#endif
     }
     if (_acceleratorPort) {
         IOObjectRelease(_acceleratorPort);
@@ -4734,6 +4789,7 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
 @public
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
+    __weak NMV2BackendBox *_retirementBox;
     NmV2ResourceInfo _res;        // Owned RW 64B-pitched GPU BO (NM_RES_BUFFER, 4K-aligned)
     IOSurfaceRef _iosurface;      // CFRetained strictly until confirmed BO free / backend close
     NMV2PhysRange _physRange;     // Verified physical surface identity + exact byte range
@@ -4766,7 +4822,7 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
 
 @implementation NMV2IoSurfaceShadowRoot
 - (void)dealloc {
-    nm_v2_destroy_iosurface_bo(_backendBox, _res, _iosurface);
+    nm_v2_destroy_iosurface_bo(_backendBox ?: _retirementBox, _res, _iosurface);
 }
 @end
 
@@ -9776,9 +9832,11 @@ nmv2_ios_root_unlocked:
     // #510 P5-6: Defer dropping strong `NMV2Buffer` owners onto `_deferredReleaseQueue` so user
     // `deallocator` blocks NEVER execute synchronously while holding an outer shadow reservation!
     if (leases.hostImportOwners.count > 0 && _deferredReleaseQueue) {
-        NSArray *drop = leases.hostImportOwners;
+        // Count the producer in the same host drain group as the callbacks
+        // it enqueues. Drop its last retain before the group can reach zero.
+        CFTypeRef drop = (__bridge_retained CFTypeRef)leases.hostImportOwners;
         leases.hostImportOwners = nil;
-        dispatch_async(_deferredReleaseQueue, ^{ (void)drop; });
+        nm_v2_release_owned_cf(drop, _deferredReleaseQueue);
     } else {
         leases.hostImportOwners = nil;
     }
@@ -10570,9 +10628,11 @@ nmv2_ios_root_unlocked:
         if (!r) continue;
         r->_faulted = YES;
         r->_state = NMV2IoSurfaceShadowRootStateFaulted;
-        // Without a fence the box owns this root through close. Its BO
-        // will be destroyed by shutdown, so drop the reverse reference.
-        if (!fence) r->_backendBox = nil;
+        // Faulted roots are terminal. The box owns their BO and surface
+        // through retirement or checked close. A late retirement can still
+        // use the live box to collect the individual destroy receipt.
+        r->_retirementBox = _backendBox;
+        r->_backendBox = nil;
         r->_shadowHasValidData = NO;
         r->_pendingWriteback = NO;
         r->_reserved = NO;
@@ -10583,8 +10643,8 @@ nmv2_ios_root_unlocked:
     [_shadowCond unlock];
 
     // Retirement releases ownership only. A faulted root is never reusable.
-    NSArray *snapshot = [roots copy];
-    [_backendBox _quarantineSnapshot:snapshot fence:fence];
+    NSArray *wrappers = nil;
+    [_backendBox _quarantineLeases:[roots copy] wrappers:wrappers fence:fence];
 }
 
 - (BOOL)_acquireSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root outFaulted:(BOOL *)outFaulted {
@@ -11929,8 +11989,7 @@ nmv2_ios_root_unlocked:
     remainingLive = nil;
     remainingNoCopy = nil;
     remainingShadow = nil;
-    // A quarantined wrapper can itself own the box. Give indexed work a
-    // nonblocking retirement probe here and keep polling without device state.
+    // Surviving resources can still retire indexed leases without device state.
     [_backendBox _reapTimedOutRetainedOnIdle:YES];
     [_backendBox _reapDeferredIoSurfaces];
     [_backendBox _reapDeferredNoCopy];
@@ -12293,6 +12352,15 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
 }
 
+static void nm_v2_attach_device_state(id device, NMV2DeviceState *state) {
+    static char snapshotsKey;
+    NMV2DeviceSnapshots *owner = [NMV2DeviceSnapshots new];
+    state->_backendBox->_deviceSnapshots = owner;
+    state->_device = device;
+    objc_setAssociatedObject(device, &snapshotsKey, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(device, &kNMV2DeviceStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // Optional board hooks live in the private build tree. Ordinary builds
 // support WindowServer intermediates without opting any IOSurface in.
 #if __has_include("NativeMetalXR10Board.h")
@@ -12652,6 +12720,7 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _parentGPUAddress;
     uint64_t _parentGPUSize;
     void (^_deallocator)(void *pointer, NSUInteger length);
+    NMV2NoCopyFenceLease *_noCopyFenceLease;
     void *_noCopyPtr;
     NSUInteger _noCopyLen;
     BOOL _isHostImport;
@@ -15230,6 +15299,14 @@ struct NMV2SingleSampleResolveCopy {
 @property(copy, nullable) NSString *label;
 @end
 
+static inline bool nm_v2_is_video_surface(IOSurfaceRef surface) {
+#ifdef NM_V2_HOST_TEST
+    // The fallback geometry fixture has no IOSurface client or use count.
+    if (surface == tNMV2TestShadowSurface) return false;
+#endif
+    return surface && IOSurfaceGetPlaneCount(surface) >= 2;
+}
+
 static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,
                                         __unsafe_unretained id obj) {
     if (!cb || !obj) return;
@@ -15254,7 +15331,7 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
         } else if (oCls == sBufCls) {
             srf = ((NMV2Buffer *)obj)->_iosurface;
         }
-        if (srf && IOSurfaceGetPlaneCount(srf) >= 2) {
+        if (nm_v2_is_video_surface(srf)) {
             cb->_hasMultiPlaneSurface = YES;
         }
     }
@@ -15779,6 +15856,13 @@ static int32_t nm_v2_submit_ycbcr_csc(NMV2DeviceState *st, NMV2Texture *tex,
     return rc;
 }
 
+// Views alias the RGB output. Only the conversion owner has the source
+// tokens, shadow reservations and seed used to validate that output.
+static inline NMV2Texture *nm_v2_standalone_csc_owner(NMV2Texture *tex) {
+    while (tex && !tex->_ycbcrCscFmt) tex = tex->_parentTexture;
+    return tex;
+}
+
 static int32_t nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st, NMV2Texture *tex,
                                                  BOOL waitForOutput,
                                                  const NMV2YCbCrCscPipeline *pipeline = nullptr) {
@@ -15884,9 +15968,9 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         return;
     }
 #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
-    if (tex->_ycbcrCscFmt != 0u) {
+    if (NMV2Texture *owner = nm_v2_standalone_csc_owner(tex)) {
         if (!isWrite) {
-            const int32_t rc = nm_v2_dispatch_ycbcr_csc_if_needed(nm_v2_state(tex->_device), tex, NO);
+            const int32_t rc = nm_v2_dispatch_ycbcr_csc_if_needed(nm_v2_state(owner->_device), owner, NO);
             if (rc != NM_V2_OK) out.emplace_back().conversionError = rc;
         }
         return;
@@ -17489,7 +17573,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         if (_deallocator) {
             uint64_t &group = _noCopyRoot ? _noCopyRoot->_deallocGroup : standaloneGroup;
             group = nm_v2_record_no_copy_release(new NMV2NoCopyGroup{
-                pendingView ? 2u : 1u, _deallocator, _noCopyPtr, _noCopyLen});
+                1u + pendingView + (_noCopyFenceLease != nil), _deallocator, _noCopyPtr, _noCopyLen});
+            if (_noCopyFenceLease) _noCopyFenceLease->_groupId = group;
             view.groupId = group;
             _deallocator = nil;
         }
@@ -19206,9 +19291,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
     const NSUInteger dstImageStride = bytesPerImage ? bytesPerImage : (dstStride * copyBy);
 #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
-    if (_ycbcrCscFmt != 0u) {
-        NMV2DeviceState *cscSt = nm_v2_state(_device);
-        if (!cscSt || nm_v2_dispatch_ycbcr_csc_if_needed(cscSt, self, YES) != NM_V2_OK) {
+    if (NMV2Texture *owner = nm_v2_standalone_csc_owner(self)) {
+        NMV2DeviceState *cscSt = nm_v2_state(owner->_device);
+        if (!cscSt || nm_v2_dispatch_ycbcr_csc_if_needed(cscSt, owner, YES) != NM_V2_OK) {
             return;
         }
     }
@@ -28246,6 +28331,46 @@ static inline uint32_t nm_v2_anchor_key_for_tex(NMV2Texture *baseTex) {
 }
 @end
 
+// Never copy an arbitrary retained object into the backend. In particular,
+// a residency array can contain views, imports and user-owned objects.
+static void nm_v2_collect_fence_leases(NSArray *objects, NSMutableArray *leases) {
+    for (id object in objects) {
+        const Class type = object_getClass(object);
+        if (type == [NMV2LinearUseLease class] || type == [NMV2VideoLease class]) {
+            [leases addObject:object];
+            continue;
+        }
+        if ([object isKindOfClass:[NSArray class]]) {
+            nm_v2_collect_fence_leases(object, leases);
+            continue;
+        }
+        NMV2Buffer *buffer = nil;
+        if (type == [NMV2Texture class]) {
+            NMV2Texture *texture = object;
+            while (texture->_parentTexture) texture = texture->_parentTexture;
+            if (texture->_iosurface) [leases addObject:(__bridge id)texture->_iosurface];
+            buffer = texture->_parentBuffer;
+        } else if (type == [NMV2Buffer class]) {
+            buffer = object;
+        }
+        if (!buffer) continue;
+        if (buffer->_iosurface) [leases addObject:(__bridge id)buffer->_iosurface];
+        if (buffer->_deallocator) {
+            // Multiple CBs can time out concurrently on the same import.
+            NMV2_LOCK_RAW(buffer->_purgeLock) {
+                if (!buffer->_noCopyFenceLease) buffer->_noCopyFenceLease = [NMV2NoCopyFenceLease new];
+                [leases addObject:buffer->_noCopyFenceLease];
+            }
+        }
+    }
+}
+
+static NSArray *nm_v2_fence_leases(NSArray *objects) {
+    NSMutableArray *leases = [NSMutableArray new];
+    nm_v2_collect_fence_leases(objects, leases);
+    return leases;
+}
+
 static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RETAINED {
     if (!objects || objects.count == 0) return nil;
     static Class const textureClass = [NMV2Texture class];
@@ -28265,7 +28390,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         } else if (type == bufferClass) {
             surface = ((NMV2Buffer *)object)->_iosurface;
         }
-        if (!surface || IOSurfaceGetPlaneCount(surface) < 2) continue;
+        if (!nm_v2_is_video_surface(surface)) continue;
         if (!lease) lease = [[NMV2VideoLease alloc] init];
         if (!lease) break;
         auto &held = lease->_surfaces;
@@ -41347,6 +41472,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u));
     BOOL preparedVsBindless = NO;
     BOOL preparedFsBindless = NO;
+    BOOL revalidateCsc[2] = {};
     if (needVsBindless || needFsBindless) {
         auto prepareStageBindless = [&](uint32_t bindlessSlot,
                                         BOOL usesArgbuf,
@@ -41729,8 +41855,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                                   bindlessSlot, t]];
                     return NO;
                 }
-                if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
+                if (tex->_ycbcrCscFmt || tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
                     tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+                    // A sibling can fault the planes between draws with unchanged bindings.
+                    if (nm_v2_standalone_csc_owner(tex)) revalidateCsc[bindlessSlot] = YES;
+#endif
                     nm_v2_append_texture_accesses(
                         _slots->scratchPhysAcc, tex, texWritable,
                         packedOk ? &snapRes : nullptr,
@@ -42355,13 +42485,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (needDepthBias) _depthBiasDirty = NO;
     if (_depthStencilDirty) _depthStencilDirty = NO;
     if (preparedVsBindless) {
-        _vsBindlessDirty = NO;
+        _vsBindlessDirty = revalidateCsc[0];
         _vsDirtyBufMask &= ~vsReflBufMask;
         _hasEmittedVsBindless = YES;
         _lastVsBindlessPso = _pipeline;
     }
     if (preparedFsBindless) {
-        _fsBindlessDirty = NO;
+        _fsBindlessDirty = revalidateCsc[1];
         _fsDirtyBufMask &= ~fsReflBufMask;
         _hasEmittedFsBindless = YES;
         _lastFsBindlessPso = _pipeline;
@@ -54599,9 +54729,7 @@ static Class nm_v2_metal_device_class(void) {
     if (!deviceObj) {
         return nil;
     }
-    state->_device = deviceObj;
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nm_v2_attach_device_state(deviceObj, state);
     nm_v2_fill_base_limits(deviceObj);
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
@@ -54840,8 +54968,7 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
     if (!cls) return nil;
     id deviceObj = [[cls alloc] init];
     if (!deviceObj) return nil;
-    state->_device = deviceObj;
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nm_v2_attach_device_state(deviceObj, state);
     nm_v2_fill_base_limits(deviceObj);
     SEL initFQ = sel_registerName("initFeatureQueries");
     if ([deviceObj respondsToSelector:initFQ]) {
@@ -54958,6 +55085,11 @@ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf
     return nm_v2_buffer_root_token((NMV2Buffer *)buf);
 }
 
+extern "C" void nm_v2_test_observe_close(id device, bool *closed, dispatch_semaphore_t attempted) {
+    NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
+    box->_testDeviceClosed = closed;
+    box->_testCloseAttempt = attempted;
+}
 extern "C" void nm_v2_test_manual_no_copy_retry(id device, bool *closed) {
     NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
     NMV2_LOCK(box) {
@@ -54982,7 +55114,7 @@ extern "C" id nm_v2_test_timeout_lease(id device, bool video) {
     NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
     Class cls = video ? [NMV2VideoLease class] : [NMV2LinearUseLease class];
     NMV2_LOCK(box) {
-        for (const auto &entry : box->_timedOutRetained) {
+        for (const auto &entry : box->_timedOutLeases) {
             for (id item in entry.second) if (object_getClass(item) == cls) return item;
         }
     }
@@ -55587,8 +55719,10 @@ extern "C" NSUInteger nm_v2_test_timed_out_retained_count(id devObj) {
     os_unfair_lock_assert_not_owner(&st->_lock.unfair);
     NSUInteger count = 0;
     NMV2BackendBox *box = st->_backendBox;
+    NMV2DeviceSnapshots *owner = box->_deviceSnapshots;
     NMV2_LOCK(box) {
-        for (const auto &entry : box->_timedOutRetained) count += entry.second.count;
+        if (owner) for (const auto &entry : owner->_wrappers) count += entry.second.count;
+        for (const auto &entry : box->_timedOutLeases) count += entry.second.count;
     }
     return count;
 }
