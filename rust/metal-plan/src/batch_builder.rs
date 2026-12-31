@@ -620,6 +620,7 @@ pub struct CommandPlan {
     feature_bits: u64,
     batch_flags: u32,
     active_pass_id: u32,
+    active_pass_begin: usize,
     next_pass_id: u32,
     /// `PlanArenas::pass_descs` index of the open pass's descriptor, if it has one.
     active_pass_desc: Option<u32>,
@@ -728,6 +729,7 @@ impl CommandPlan {
             feature_bits,
             batch_flags,
             active_pass_id: 0,
+            active_pass_begin: 0,
             next_pass_id: 1,
             active_pass_desc: None,
             ops: Vec::with_capacity(256),
@@ -761,6 +763,7 @@ impl CommandPlan {
             feature_bits,
             batch_flags,
             active_pass_id: 0,
+            active_pass_begin: 0,
             next_pass_id: 1,
             active_pass_desc: None,
             ops: Vec::new(),
@@ -1330,6 +1333,7 @@ impl CommandPlan {
         let pid = self.next_pass_id;
         self.next_pass_id += 1;
         self.active_pass_id = pid;
+        self.active_pass_begin = self.ops.len();
         self.active_pass_desc = None;
         self.ops.push(PlannedOp::BeginPass {
             pass_id: pid,
@@ -1375,6 +1379,7 @@ impl CommandPlan {
         let pid = self.next_pass_id;
         self.next_pass_id += 1;
         self.active_pass_id = pid;
+        self.active_pass_begin = self.ops.len();
         let desc_idx = self.arenas.pass_descs.len() as u32;
         self.arenas.pass_descs.push(desc);
         self.active_pass_desc = Some(desc_idx);
@@ -3071,10 +3076,17 @@ impl CommandPlan {
             size_bytes,
         };
         if self.active_pass_id != 0 {
-            if let Some(pos) = self.ops.iter().rposition(|o| {
-                matches!(o, PlannedOp::BeginPass { pass_id, .. } if *pass_id == self.active_pass_id)
-            }) {
+            let is_active_begin = |op: &PlannedOp| {
+                matches!(op, PlannedOp::BeginPass { pass_id, .. } if *pass_id == self.active_pass_id)
+            };
+            let pos = if self.ops.get(self.active_pass_begin).is_some_and(is_active_begin) {
+                Some(self.active_pass_begin)
+            } else {
+                self.ops.iter().rposition(is_active_begin)
+            };
+            if let Some(pos) = pos {
                 self.ops.insert(pos, op);
+                self.active_pass_begin = pos + 1;
                 for &mut (_, ref mut op_idx) in &mut self.ubo_patch_entries {
                     if *op_idx >= pos {
                         *op_idx += 1;
@@ -3109,6 +3121,9 @@ impl CommandPlan {
                 size_bytes,
             },
         );
+        if self.active_pass_id != 0 {
+            self.active_pass_begin += 1;
+        }
         for &mut (_, ref mut op_idx) in &mut self.ubo_patch_entries {
             *op_idx += 1;
         }
@@ -12716,6 +12731,44 @@ mod plan_arena_tests {
         let small = freeze_allocs(2, &mut warm);
         let large = freeze_allocs(12, &mut warm);
         assert_eq!(small, large, "freeze allocations must not grow with draw count");
+    }
+
+    #[test]
+    fn pre_pass_blits_keep_order_and_ubo_patch_positions() {
+        let (_, t) = setup();
+        let mut plan = new_plan();
+        let pid = plan.begin_render_pass(false).unwrap();
+        plan.set_shader_ubo_maybe_patch(0, 0, t.vb, 0, 16, 1).unwrap();
+        plan.blit_copy_buffer_before_active_pass(t.vb, 4, t.vb, 0, 16);
+        plan.prepend_blit_copy_buffer(t.vb, 8, t.vb, 0, 16);
+        let res: Result<(), ()> = plan.run_transactional(|p| {
+            p.set_shader_ubo_maybe_patch(0, 1, t.vb, 0, 16, 2).unwrap();
+            Err(())
+        });
+        assert_eq!(res, Err(()));
+        plan.blit_copy_buffer_before_active_pass(t.vb, 12, t.vb, 0, 16);
+        assert_eq!(plan.patch_shader_ubos(&[(1, t.vb, 64, 16)]), 1);
+        for (op, want) in plan.ops.iter().zip([8, 4, 12]) {
+            assert!(matches!(op, PlannedOp::BlitCopyBuffer { src_offset, .. } if *src_offset == want));
+        }
+        assert!(matches!(plan.ops[3], PlannedOp::BeginPass { pass_id, .. } if pass_id == pid));
+        assert!(matches!(plan.ops[4], PlannedOp::SetShaderUbo { offset: 64, .. }));
+        plan.end_render_pass().unwrap();
+        plan.blit_copy_buffer_before_active_pass(t.vb, 16, t.vb, 0, 16);
+        assert!(matches!(plan.ops[6], PlannedOp::BlitCopyBuffer { src_offset: 16, .. }));
+
+        let mut merged = new_plan();
+        merged.append_from(&mut plan).unwrap();
+        let pid = merged.begin_render_pass(false).unwrap();
+        merged.blit_copy_buffer_before_active_pass(t.vb, 20, t.vb, 0, 16);
+        assert!(matches!(merged.ops[7], PlannedOp::BlitCopyBuffer { src_offset: 20, .. }));
+        assert!(matches!(merged.ops[8], PlannedOp::BeginPass { pass_id, .. } if pass_id == pid));
+        merged.end_render_pass().unwrap();
+        merged.reset_for_reuse(7, BackendKind::XnuAdreno, 0, 0);
+        let pid = merged.begin_render_pass(false).unwrap();
+        merged.blit_copy_buffer_before_active_pass(t.vb, 24, t.vb, 0, 16);
+        assert!(matches!(merged.ops[0], PlannedOp::BlitCopyBuffer { src_offset: 24, .. }));
+        assert!(matches!(merged.ops[1], PlannedOp::BeginPass { pass_id, .. } if pass_id == pid));
     }
 
     #[test]
