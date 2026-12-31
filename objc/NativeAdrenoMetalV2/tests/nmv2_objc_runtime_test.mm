@@ -85,6 +85,15 @@ extern "C" BOOL nm_v2_test_compute_declared_has_write(id ceObj, id resObj);
 extern "C" void nm_v2_test_set_fail_ubwi_count(int count);
 extern "C" void nm_v2_test_set_mid_sync_copy_hook(void (*hook)(void));
 extern "C" void nm_v2_test_reap_pending_iosurface_roots(id devObj);
+extern "C" uint32_t nm_v2_test_live_shadow_count(id device);
+extern "C" void nm_v2_test_invalidate_texture_view(unsigned index);
+extern "C" void nm_v2_test_fail_shadow_rollback(void);
+extern "C" void nm_v2_test_set_shadow_surface(IOSurfaceRef);
+extern "C" id<MTLTexture> nm_v2_test_shadow_csc(id<MTLDevice>, MTLTextureDescriptor *, IOSurfaceRef);
+extern "C" BOOL nm_v2_test_shadow_tokens(id<MTLTexture>, NmV2ResourceInfo *, NmV2ResourceInfo *);
+extern "C" void nm_v2_test_fault_shadow(id<MTLTexture>);
+extern "C" dispatch_block_t nm_v2_test_commit_shadow_write(id<MTLTexture>);
+extern "C" dispatch_block_t nm_v2_test_reserve_shadow(id<MTLTexture>, BOOL single);
 extern "C" uint32_t nm_v2_test_ubwi_retry_needed_count(id devObj);
 extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
 extern "C" BOOL nm_v2_test_destroy_saw_tag_cleared(void);
@@ -6030,6 +6039,244 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+@protocol NMV2TestSliceImport
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface
+                                    plane:(NSUInteger)plane slice:(NSUInteger)slice;
+@end
+
+static IOSurfaceRef create_shadow_surface(NSDictionary *props) {
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (surface) {
+        // Some hosts round the requested pitch up to a direct-import stride.
+        const bool exactPitch = props[(id)kIOSurfacePlaneInfo]
+            ? IOSurfaceGetPlaneCount(surface) == 2 && IOSurfaceGetBytesPerRowOfPlane(surface, 0) == 32 &&
+              IOSurfaceGetBytesPerRowOfPlane(surface, 1) == 32
+            : IOSurfaceGetBytesPerRow(surface) == 32;
+        if (exactPitch) return surface;
+        CFRelease(surface);
+    }
+    // Without a usable IOSurface only the geometry and retained handle are
+    // simulated. The tests never ask the OS to map it.
+    CFMutableDataRef data = CFDataCreateMutable(nullptr, 0);
+    CFDataSetLength(data, [props[(id)kIOSurfaceAllocSize] longValue]);
+    surface = (IOSurfaceRef)data;
+    nm_v2_test_set_shadow_surface(surface);
+    return surface;
+}
+
+static IOSurfaceRef make_shadow_surface() {
+    // Two 32-byte-pitch slices. Both require a separate 64-byte-pitch BO.
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @8, (id)kIOSurfaceHeight: @8, (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @32, (id)kIOSurfaceAllocSize: @512,
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    return create_shadow_surface(props);
+}
+
+static uint32_t active_resources(id<MTLDevice> dev) {
+    NmV2MemoryStats stats{};
+    assert(nm_v2_device_memory_stats(nm_v2_test_device_ffi(dev), &stats) == NM_V2_OK);
+    return stats.active_resources;
+}
+
+static void test_p1_07_shadow_ownership(id<MTLDevice> dev) {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:8 height:8 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    auto checkClean = [&] {
+        assert(nm_v2_test_live_shadow_count(dev) == 0);
+        assert(active_resources(dev) == baseline);
+        assert(CFGetRetainCount(surface) == retains);
+        const uint32_t sid = CFGetTypeID(surface) == CFDataGetTypeID() ? UINT32_MAX : IOSurfaceGetID(surface);
+        assert(!nm_v2_test_anchor_map_has(sid));
+    };
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) id<MTLTexture> leaf = nil;
+        {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            __attribute__((objc_precise_lifetime)) id<MTLTexture> b =
+                [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            __attribute__((objc_precise_lifetime)) id<MTLTexture> slice =
+                [(id<NMV2TestSliceImport>)dev newTextureWithDescriptor:desc iosurface:surface plane:0 slice:1];
+            assert(a && b && slice && nm_v2_test_live_shadow_count(dev) == 2);
+            assert(active_resources(dev) == baseline + 5); // Two BOs, three independent views.
+            nm_v2_test_invalidate_texture_view(1);
+            assert(![a newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB]);
+            assert(active_resources(dev) == baseline + 5);
+            id<MTLTexture> child = [a newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+            leaf = [child newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            assert(leaf && active_resources(dev) == baseline + 7);
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 1);
+        assert(leaf.iosurface == surface);
+        assert(active_resources(dev) == baseline + 4);
+    }
+    checkClean();
+    nm_v2_test_invalidate_texture_view(1);
+    assert(![(id<NMV2TestSliceImport>)dev newTextureWithDescriptor:desc iosurface:surface plane:0 slice:1]);
+    checkClean();
+    @autoreleasepool {
+        // A failed BO allocation can leave a token for a failed rollback.
+        nm_v2_test_fail_shadow_rollback();
+        assert(![dev newTextureWithDescriptor:desc iosurface:surface plane:0]);
+    }
+    assert(nm_v2_test_live_shadow_count(dev) == 0);
+    nm_v2_test_reap_pending_iosurface_roots(dev);
+    checkClean();
+    for (bool single : {true, false}) {
+        for (bool finishFirst : {true, false}) {
+            @autoreleasepool {
+                id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+                assert(tex);
+                dispatch_block_t release = nm_v2_test_reserve_shadow(tex, single);
+                dispatch_block_t finish = nm_v2_test_commit_shadow_write(tex);
+                assert(release && finish);
+                tex = nil;
+                (finishFirst ? finish : release)();
+                assert(nm_v2_test_live_shadow_count(dev) == 1);
+                (finishFirst ? release : finish)();
+                assert(nm_v2_test_live_shadow_count(dev) == 0);
+            }
+            checkClean();
+        }
+    }
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 shadow root sharing, child views, slice rollback and last-owner cleanup\n");
+}
+
+static void test_p1_07_shadow_csc(id<MTLDevice> dev) {
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @32, (id)kIOSurfaceHeight: @16,
+        (id)kIOSurfacePixelFormat: @((uint32_t)'420v'), (id)kIOSurfaceAllocSize: @768,
+        (id)kIOSurfacePlaneInfo: @[
+            @{(id)kIOSurfacePlaneWidth: @32, (id)kIOSurfacePlaneHeight: @16,
+              (id)kIOSurfacePlaneBytesPerRow: @32, (id)kIOSurfacePlaneBytesPerElement: @1,
+              (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @512},
+            @{(id)kIOSurfacePlaneWidth: @16, (id)kIOSurfacePlaneHeight: @8,
+              (id)kIOSurfacePlaneBytesPerRow: @32, (id)kIOSurfacePlaneBytesPerElement: @2,
+              (id)kIOSurfacePlaneOffset: @512, (id)kIOSurfacePlaneSize: @256},
+        ],
+    };
+    IOSurfaceRef surface = create_shadow_surface(props);
+    assert(surface);
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
+                                                                                  width:32 height:16 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    for (unsigned invalidView : {1u, 2u, 0u}) {
+        @autoreleasepool {
+            nm_v2_test_invalidate_texture_view(invalidView);
+            id<MTLTexture> tex = nm_v2_test_shadow_csc(dev, desc, surface);
+            if (invalidView) {
+                assert(!tex);
+            } else {
+                assert(tex && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
+                assert(nm_v2_test_live_shadow_count(dev) == 2);
+                assert(active_resources(dev) == baseline + 5); // Y and UV roots, two views and RGB output.
+            }
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 0 && active_resources(dev) == baseline);
+        assert(CFGetRetainCount(surface) == retains);
+    }
+    @autoreleasepool {
+        // Apple combined formats attach both roots to the source texture itself.
+        desc.pixelFormat = (MTLPixelFormat)500;
+        __attribute__((objc_precise_lifetime)) id<MTLTexture> source = nm_v2_test_shadow_csc(dev, desc, surface);
+        assert(source && nm_v2_test_live_shadow_count(dev) == 2);
+        assert(active_resources(dev) == baseline + 4);
+    }
+    assert(nm_v2_test_live_shadow_count(dev) == 0 && active_resources(dev) == baseline);
+    assert(CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 YCbCr CSC shadow plane ownership and partial creation rollback\n");
+}
+
+static void test_p1_07_shadow_retirement(id<MTLDevice> dev) {
+    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:8 height:8 mipmapped:NO];
+    for (bool idle : {false, true}) {
+        NmV2ResourceInfo root{}, view{};
+        uint64_t fence = 0;
+        @autoreleasepool {
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(tex, &root, &view));
+            // As in standalone CSC, the batch leases the view without retaining its wrapper.
+            NmV2CommandBatch *batch = nullptr;
+            assert(nm_v2_batch_create(ffi, &batch) == NM_V2_OK);
+            assert(nm_v2_batch_blit_fill_buffer(batch, view.token_id, view.token_generation,
+                                                view.token_kind, view.token_flags, 0, 256, 0) == NM_V2_OK);
+            assert(nm_v2_batch_commit(ffi, batch, &fence) == NM_V2_OK && fence);
+            nm_v2_batch_destroy(batch);
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 0);
+        if (!idle) {
+            nm_v2_test_reap_pending_iosurface_roots(dev);
+            assert(CFGetRetainCount(surface) == retains + 1);
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) != 0);
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+                nm_v2_test_reap_pending_iosurface_roots(dev);
+            });
+        }
+        for (unsigned i = 0; i < 200 && CFGetRetainCount(surface) != retains; ++i) {
+            [NSThread sleepForTimeInterval:0.01];
+        }
+        assert(CFGetRetainCount(surface) == retains);
+        assert(active_resources(dev) == baseline);
+        assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) == 0);
+        // No unclaimed one-shot receipt may remain in the Rust backend.
+        uint32_t status = NM_V2_DESTROY_FREED;
+        assert(nm_v2_resource_destroy_ex(ffi, root.token_id, root.token_generation, root.token_kind,
+                                         root.token_flags, &status) == NM_V2_ERR_PLAN);
+        assert(status == NM_V2_DESTROY_FAILED);
+    }
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 pending shadow BO and IOSurface reclaimed on fence retirement and idle retry\n");
+}
+
+static void test_p1_07_shadow_device_teardown() {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    __weak id<MTLDevice> weakDevice;
+    @autoreleasepool {
+        id<MTLTexture> survivor;
+        @autoreleasepool {
+            id<MTLDevice> device = nm_v2_create_host_test_device();
+            weakDevice = device;
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:8 height:8 mipmapped:NO];
+            id<MTLTexture> faulted = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+            NmV2ResourceInfo oldRoot{}, newRoot{}, view{};
+            assert(nm_v2_test_shadow_tokens(faulted, &oldRoot, &view));
+            nm_v2_test_fault_shadow(faulted);
+            faulted = nil;
+            assert(nm_v2_test_live_shadow_count(device) == 0 && nm_v2_test_has_timed_out_retained(device));
+            id<MTLTexture> parent = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(parent, &newRoot, &view));
+            assert(newRoot.token_id != oldRoot.token_id);
+            survivor = [parent newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            assert(survivor && nm_v2_test_live_shadow_count(device) == 1);
+        }
+        assert(!weakDevice && survivor.iosurface == surface);
+    }
+    assert(CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 faulted root isolation and shadow view cleanup after device teardown\n");
+}
+
 // Regression test for WindowServer AirPlay virtual display SIGABRT:
 // When a 64B-aligned IOSurface is first imported with strict RO usage (ShaderRead = 0x1, mapped
 // coherent WB-IS in the process VM) and while that RO texture is still active a second caller
@@ -9066,6 +9313,10 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_p1_07_shadow_retirement, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_ownership, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_csc, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_device_teardown);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
