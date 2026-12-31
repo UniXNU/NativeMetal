@@ -2442,7 +2442,8 @@ void lower_ssbo_aligned_offset_shift(nir_shader *nir) {
 // A read-only buffer load may be reordered when nothing in the shader writes memory
 // (a write through another binding could alias it). Optional opt-in NM_AIR_RO_SSBO_ISAM=1
 // allows per-slot promotion of explicitly ACCESS_NON_WRITEABLE loads on unwritten slots
-// when there are no device barriers or unknown/global writes (default OFF for alias soundness).
+// when there are no device barriers or unknown/global writes (default OFF for alias soundness,
+// e.g. Unity/Genshin Impact shaders binding aliased ranges of the same MTLBuffer/MTLHeap).
 void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
     static const bool s_optin_per_slot = []() {
         const char *e = std::getenv("NM_AIR_RO_SSBO_ISAM");
@@ -2452,6 +2453,9 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
     bool has_device_barrier = false;
     bool has_unknown_write = false;
     uint64_t written_ssbo_slots = 0ULL;
+    uint32_t cs_slot_load_cnt[64]{};
+    uint64_t cs_slot_in_loop = 0ULL;
+    const bool is_compute = (nir->info.stage == MESA_SHADER_COMPUTE);
 
     nir_foreach_function_impl (impl, nir) {
         nir_foreach_block (block, impl) {
@@ -2511,6 +2515,21 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                         }
                         break;
                     }
+                    case nir_intrinsic_load_ssbo: {
+                        if (is_compute) {
+                            uint32_t slot = 0u;
+                            if (extract_const_ssbo_slot(intr->src[0], slot) && slot < 64u) {
+                                cs_slot_load_cnt[slot]++;
+                                for (nir_cf_node *p = block->cf_node.parent; p != nullptr; p = p->parent) {
+                                    if (p->type == nir_cf_node_loop) {
+                                        cs_slot_in_loop |= (1ULL << slot);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
                     default:
                         break;
                 }
@@ -2535,7 +2554,13 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                     if (!(acc & ACCESS_NON_WRITEABLE)) continue;
                     uint32_t slot = 0u;
                     if (!extract_const_ssbo_slot(intr->src[0], slot) ||
+                        slot >= 64u ||
                         (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
+                        continue;
+                    }
+                    if (is_compute &&
+                        (cs_slot_in_loop & (1ULL << slot)) == 0ULL &&
+                        cs_slot_load_cnt[slot] < 2u) {
                         continue;
                     }
                 }
@@ -3791,13 +3816,17 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
         const char *e = std::getenv("NM_AIR_UNROLL4_ALLOW_STRIDED");
         return e && e[0] == '1';
     }();
+    static const bool s_allow_strided_cs = []() {
+        const char *e = std::getenv("NM_AIR_UNROLL4_ALLOW_STRIDED_CS");
+        return !e || e[0] == '\0' || e[0] != '0';
+    }();
     static const unsigned s_contig_max_loads = []() -> unsigned {
         const char *e = std::getenv("NM_AIR_UNROLL4_CONTIG_MAX_LOADS");
         if (e && e[0]) {
             const unsigned long v = std::strtoul(e, nullptr, 10);
             if (v >= 1ul && v <= 8ul) return static_cast<unsigned>(v);
         }
-        return 3u;
+        return 4u;
     }();
     static const bool s_allow_ro_tex = []() {
         const char *e = std::getenv("NM_AIR_UNROLL4_RO_TEX");
@@ -3917,11 +3946,13 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                     }
                     if (op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_global) {
                         has_buf_load = true;
-                        nir_def *addr = (op == nir_intrinsic_load_ssbo) ? intr->src[1].ssa : intr->src[0].ssa;
-                        AddrCheck ac = check_addr(addr, 0);
-                        if (ac.bad_mul) {
-                            bad = true;
-                            return;
+                        if (is_frag_stage || !s_allow_strided_cs) {
+                            nir_def *addr = (op == nir_intrinsic_load_ssbo) ? intr->src[1].ssa : intr->src[0].ssa;
+                            AddrCheck ac = check_addr(addr, 0);
+                            if (ac.bad_mul) {
+                                bad = true;
+                                return;
+                            }
                         }
                     }
                 }
@@ -11671,7 +11702,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         !legacy_v34_mode() && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
         (entry.stage == AirStage::Fragment ||
-         (entry.stage == AirStage::Compute && cs_wg_size >= 128u));
+         (entry.stage == AirStage::Compute && (cs_wg_size == 0u || cs_wg_size >= 128u)));
     const bool eligible_cs_w8_occ_retry =
         !legacy_v34_mode() && !s_no_w8_occ_retry &&
         entry.stage == AirStage::Compute;
@@ -12252,10 +12283,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             struct ir3_shader_options dbl_opts = final_sh_opts;
             dbl_opts.api_wavesize = IR3_DOUBLE_ONLY;
             dbl_opts.real_wavesize = IR3_DOUBLE_ONLY;
-            const bool large_alu_fs =
-                entry.stage == AirStage::Fragment && s_w128_w4_min_insns > 0 &&
-                (v->info.sizedwords / 2u) >= static_cast<uint32_t>(s_w128_w4_min_insns);
-            const int eff_min_waves = large_alu_fs ? std::min(s_w128_min_waves, 4) : s_w128_min_waves;
+            const bool large_alu_fs_or_cs =
+                (entry.stage == AirStage::Fragment && s_w128_w4_min_insns > 0 &&
+                 (v->info.sizedwords / 2u) >= static_cast<uint32_t>(s_w128_w4_min_insns)) ||
+                (entry.stage == AirStage::Compute && (v->info.sizedwords / 2u) >= 800u);
+            const int eff_min_waves = large_alu_fs_or_cs ? std::min(s_w128_min_waves, 4) : s_w128_min_waves;
             if (cur_regs <= static_cast<unsigned>(s_w128_max_reg)) {
                 struct ir3_shader *s_dbl = ir3_shader_from_nir(compiler, w128_retry_nir, &dbl_opts);
                 w128_retry_nir = nullptr;
