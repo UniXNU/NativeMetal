@@ -143,5 +143,5 @@ fn bindless_compute_image_barriers() {
         assert_eq!(replays, 24);
         println!("PASS {replays} strict PM4 bindless batches and {replays} flag-cleared controls");
     }
-    nm_v2_device_destroy(dev);
+    unsafe { nm_v2_device_destroy(dev) };
 }

@@ -9394,6 +9394,9 @@ int main() {
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
     if (!test_v129_simd_and_quad_shuffle_and_fill(ir3)) ++failures;
     if (!test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(ir3)) ++failures;
+    if (!test_bitcode_alignment_shift_cap()) ++failures;
+    if (!test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(ir3)) ++failures;
+    if (!test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat(ir3)) ++failures;
 
     if (!test_bitcode_alignment_shift_cap()) ++failures;
     if (!test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(ir3)) ++failures;

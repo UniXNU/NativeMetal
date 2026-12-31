@@ -31,9 +31,30 @@
 
 #include "NativeMetalV2FFI.h"
 #include "native_metal/command_batch.h"
+#include "native_metal/resource_contract.h"
+extern "C" bool nm_v2_test_drain_releases();
+extern "C" void nm_v2_test_assert_release_queue();
+extern "C" bool nm_v2_test_retry_close(NmV2Device *dev);
+extern "C" void nm_v2_test_observe_close(id device, bool *closed, dispatch_semaphore_t attempted);
+extern "C" void nm_v2_test_enable_destroy_retry(id device);
+extern "C" void nm_v2_test_attach_timeout_leases(id buffer);
+extern "C" id nm_v2_test_timeout_lease(id device, bool video);
+extern "C" id<MTLTexture> nm_v2_test_create_converted_csc(id<MTLDevice>, MTLTextureDescriptor *, IOSurfaceRef,
+                                                         id<MTLComputePipelineState>);
+extern "C" int32_t nm_v2_test_dispatch_shadow_csc(id<MTLTexture>, id<MTLComputePipelineState>);
+extern "C" void nm_v2_test_manual_no_copy_retry(id device, bool *closed);
+extern "C" void nm_v2_test_probe_idle(id device, dispatch_block_t afterPoll);
+extern "C" void nm_v2_test_fail_no_copy_destroy(uint64_t token);
+extern "C" void nm_v2_test_reap_no_copy(id device);
+extern "C" bool nm_v2_test_no_copy_counts(id device, size_t roots, size_t anchors, size_t pending);
+extern "C" void nm_v2_test_assert_residency_unlocked(id set);
+extern "C" void nm_v2_test_gate_residency(id buffer, dispatch_block_t afterBatch, dispatch_semaphore_t waiter);
+extern "C" id<MTLBuffer> nm_v2_test_standalone_no_copy(id, void *, uint32_t, void (^)(void *, NSUInteger));
 extern "C" void nm_v2_test_reset_dpu_ubwc_mode_cache(void);
 extern "C" void nm_v2_test_set_params_flags(NmV2Device *dev, uint32_t add_flags, uint32_t clear_flags);
 extern "C" void nm_v2_test_set_force_submit_status(NmV2Device *dev, int32_t has_status, int32_t status);
+extern "C" void nm_v2_test_fail_bo_free(NmV2Device *dev, bool enabled);
+extern "C" void nm_v2_test_set_force_wait_timeout(NmV2Device *dev, bool enabled);
 extern "C" uint32_t nm_v2_test_copy_ubwc_meta_events(NmV2Device *dev, uint32_t *out_tags, uint64_t *out_gens, uint32_t cap);
 extern "C" void nm_v2_test_clear_ubwc_meta_events(NmV2Device *dev);
 extern "C" void nm_v2_test_reset_ubwc_companions(NmV2Device *dev);
@@ -41,6 +62,7 @@ extern "C" void nm_v2_test_ubwc_companion_state(NmV2Device *dev, int32_t *out_fo
 extern "C" NmV2Device *nm_v2_test_device_ffi(id devObj);
 extern "C" uint64_t nm_v2_test_device_cache_epoch(id devObj);
 extern "C" BOOL nm_v2_test_has_timed_out_retained(id devObj);
+extern "C" NSUInteger nm_v2_test_timed_out_retained_count(id devObj);
 extern "C" uint32_t nm_v2_test_lookup_ubwc_hint_companion(id devObj, IOSurfaceID surfId, uint64_t base, uint64_t pinBytes);
 extern "C" void nm_v2_test_release_tex_iosurface_root(id devObj, id texObj);
 extern "C" void nm_v2_test_set_fail_ubwc_child_view(BOOL fail);
@@ -86,6 +108,16 @@ extern "C" BOOL nm_v2_test_compute_declared_has_write(id ceObj, id resObj);
 extern "C" void nm_v2_test_set_fail_ubwi_count(int count);
 extern "C" void nm_v2_test_set_mid_sync_copy_hook(void (*hook)(void));
 extern "C" void nm_v2_test_reap_pending_iosurface_roots(id devObj);
+extern "C" uint32_t nm_v2_test_live_shadow_count(id device);
+extern "C" void nm_v2_test_invalidate_texture_view(unsigned index);
+extern "C" void nm_v2_test_fail_shadow_rollback(void);
+extern "C" void nm_v2_test_set_shadow_surface(IOSurfaceRef);
+extern "C" id<MTLTexture> nm_v2_test_shadow_csc(id<MTLDevice>, MTLTextureDescriptor *, IOSurfaceRef);
+extern "C" BOOL nm_v2_test_shadow_tokens(id<MTLTexture>, NmV2ResourceInfo *, NmV2ResourceInfo *);
+extern "C" void nm_v2_test_fault_shadow(id<MTLTexture>);
+extern "C" void nm_v2_test_fault_shadow_at_fence(id<MTLTexture>, uint64_t);
+extern "C" dispatch_block_t nm_v2_test_commit_shadow_write(id<MTLTexture>);
+extern "C" dispatch_block_t nm_v2_test_reserve_shadow(id<MTLTexture>, BOOL single);
 extern "C" uint32_t nm_v2_test_ubwi_retry_needed_count(id devObj);
 extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
 extern "C" BOOL nm_v2_test_destroy_saw_tag_cleared(void);
@@ -115,6 +147,26 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" void nm_v2_host_test_with_inline_submit_hook(dispatch_block_t hook, dispatch_block_t work);
+extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
+extern "C" void nm_v2_host_test_set_direct_range(id<MTLTexture> texture);
+extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> readTexture, id<MTLTexture> src,
+                                                              dispatch_block_t work);
+extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                 id<MTLTexture> src, id<MTLTexture> dst,
+                                                 id<MTLCommandBuffer> caller);
+extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                   id<MTLTexture> src, id<MTLTexture> dst);
+extern "C" BOOL nm_v2_host_test_ycbcr_publication(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                  id<MTLTexture> src, id<MTLTexture> dst);
+extern "C" BOOL nm_v2_host_test_ycbcr_matrix(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                             id<MTLTexture> src, id<MTLTexture> dst,
+                                             void (^duringAdmission)(dispatch_block_t submit, dispatch_block_t recycle));
+extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
+                                                          dispatch_semaphore_t waiting);
+extern "C" BOOL nm_v2_host_test_wait_for_pending_submissions(id<MTLCommandQueue> queue, uint32_t count);
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
@@ -538,6 +590,417 @@ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
     printf("PASS: host device, shared buffer and empty command buffer\n");
 }
 
+static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
+    // A worker must honor the same public limit without waiting for its own uncommitted buffer.
+    assert(nm_v2_host_test_on_completion_executor(dev, ^{
+        id<MTLCommandQueue> limited = [dev newCommandQueueWithMaxCommandBufferCount:1];
+        id<MTLCommandBuffer> held = [limited commandBuffer];
+        assert(held != nil);
+        assert([limited commandBuffer] == nil);
+        assert([limited commandBufferWithUnretainedReferences] == nil);
+        assert([limited commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]] == nil);
+        assert(held.status == MTLCommandBufferStatusNotEnqueued);
+    }));
+
+    __weak id<MTLCommandQueue> weakQueue;
+    __weak id<MTLCommandBuffer> weakBuffer;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        weakQueue = q;
+        weakBuffer = cb;
+        [cb enqueue];
+    }
+    assert(weakBuffer == nil && weakQueue == nil);
+
+    // Drop the committed follower first. Only releasing the head can start submission.
+    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:2];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        id<MTLCommandBuffer> head = [q commandBuffer];
+        weakBuffer = head;
+        [head enqueue];
+        @autoreleasepool {
+            id<MTLCommandBuffer> unused = [q commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]];
+            assert([q commandBuffer] == nil);
+            assert(unused != nil && unused.status == MTLCommandBufferStatusNotEnqueued);
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> follower = [q commandBuffer];
+            assert(follower != nil);
+            [follower enqueue];
+            [follower addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                dispatch_semaphore_signal(done);
+            }];
+            [follower commit];
+            assert(follower.status == MTLCommandBufferStatusCommitted);
+        }
+        assert([q commandBuffer] == nil);
+        assert(head.status == MTLCommandBufferStatusEnqueued);
+    }
+    assert(weakBuffer == nil);
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+
+    // Both slots are available again. Reverse commit order must preserve enqueue order.
+    id<MTLCommandBuffer> first = [q commandBuffer];
+    id<MTLCommandBuffer> second = [q commandBuffer];
+    assert(first != nil && second != nil && [q commandBufferWithUnretainedReferences] == nil);
+    [first enqueue];
+    [second enqueue];
+    __block int completed = 0;
+    [first addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 0);
+        ++completed;
+    }];
+    [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 1);
+        dispatch_semaphore_signal(done);
+    }];
+    [second commit];
+    assert(second.status == MTLCommandBufferStatusCommitted);
+    [first commit];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert([q commandBuffer] != nil);
+    assert(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted);
+    printf("PASS: P1-01 command queue abandonment, command buffer limit and enqueue order\n");
+}
+
+// Exercise conversion submission without requiring an IOSurface or an AIR compiler.
+static void submit_test_ycbcr_conversion(id<MTLDevice> dev, id<MTLCommandBuffer> caller) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+    assert(pso && src && dst);
+    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst, caller));
+}
+
+static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
+    dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    id<MTLCommandQueue> q = nm_v2_host_test_upload_queue(dev, waiting);
+    assert(q != nil);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex && nm_v2_host_test_texture_layout(tex) != NM_LAYOUT_LINEAR);
+    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+    const MTLRegion region = MTLRegionMake2D(0, 0, 32, 32);
+    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+    // The mock transport records commands without executing the GPU copy.
+    auto submitted = [ffi](uint32_t opcode) {
+        std::vector<uint8_t> bytes(262144);
+        size_t len = 0;
+        uint64_t gen = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(ffi, bytes.data(), bytes.size(), &len, &gen) == NM_V2_OK);
+        assert(len >= sizeof(NmCommandBatchHeader));
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
+        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
+        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
+        for (uint32_t i = 0; i < hdr->command_count; ++i) {
+            if (cmds[i].opcode == opcode) return true;
+        }
+        return false;
+    };
+
+    // Bound the test even if a single producer blocks on its own uncommitted buffers.
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            NSMutableArray<id<MTLCommandBuffer>> *held = [NSMutableArray array];
+            for (int i = 0; i < 8; ++i) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                assert(cb != nil);
+                [held addObject:cb];
+            }
+            assert([q commandBuffer] == nil);
+            float pixels[32 * 32] = {};
+            [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
+            assert([q commandBuffer] == nil);
+            assert(held.count == 8 && submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    assert(dispatch_semaphore_wait(waiting, DISPATCH_TIME_NOW) != 0);
+
+    // Stall the FIFO at an event until a real tiled readback is waiting for capacity.
+    id<MTLSharedEvent> gate = [dev newSharedEvent];
+    assert(gate != nil);
+    NSMutableArray<id<MTLCommandBuffer>> *committed = [NSMutableArray array];
+    for (int i = 0; i < 8; ++i) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        if (i == 0) [cb encodeWaitForEvent:gate value:1];
+        [cb commit];
+        [committed addObject:cb];
+    }
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            float pixels[32 * 32] = {};
+            [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
+    assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+    gate.signaledValue = 1;
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    for (id<MTLCommandBuffer> cb in committed) {
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
+    assert(nm_v2_host_test_upload_queue(dev, nil) == q);
+    printf("PASS: P1-01 tiled uploads survive uncommitted saturation and readbacks wait for completion\n");
+
+    // Force the shared upload queue to defer inline submission behind an event wait.
+    id<MTLCommandBuffer> ahead = [q commandBuffer];
+    [ahead encodeWaitForEvent:gate value:2];
+    [ahead commit];
+    assert(ahead.status == MTLCommandBufferStatusCommitted);
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            submit_test_ycbcr_conversion(dev, nil);
+            assert(gate.signaledValue == 2 && submitted(NM_CMD_DISPATCH_COMPUTE));
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(nm_v2_host_test_wait_for_pending_submissions(q, 2));
+    // A shared submission waiting for this signal must leave the cache lock available.
+    assert(nm_v2_host_test_on_completion_executor(dev, ^{
+        submit_test_ycbcr_conversion(dev, nil);
+        assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+        assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+        gate.signaledValue = 2;
+    }));
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    [ahead waitUntilCompleted];
+    assert(ahead.status == MTLCommandBufferStatusCompleted);
+
+    // The device completion executor itself is occupied until the block returns.
+    // Alternate opcodes so a skipped operation cannot match the previous frozen batch.
+    for (bool saturated : {true, false}) {
+        @autoreleasepool {
+            NSMutableArray *held = [NSMutableArray array];
+            if (saturated) {
+                for (int i = 0; i < 8; ++i) [held addObject:[q commandBuffer]];
+                assert([q commandBuffer] == nil);
+            }
+            id<MTLCommandQueue> callerQueue = [dev newCommandQueue];
+            id<MTLCommandBuffer> signal = [callerQueue commandBuffer];
+            id<MTLCommandBuffer> pending = [callerQueue commandBuffer];
+            id<MTLCommandBuffer> caller = [callerQueue commandBuffer];
+            id<MTLSharedEvent> event = [dev newSharedEvent];
+            assert(signal && pending && caller && event);
+            [signal encodeSignalEvent:event value:1];
+            [pending encodeWaitForEvent:event value:1];
+            assert(nm_v2_host_test_on_completion_executor(dev, ^{
+                float pixels[32 * 32] = {};
+                [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
+                assert(submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
+                [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
+                assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
+                // Only the completion queued behind this block can release the caller's FIFO.
+                [signal commit];
+                [signal waitUntilScheduled];
+                assert(signal.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+                [pending commit];
+                assert(pending.status == MTLCommandBufferStatusCommitted);
+                const uint64_t start = nmv2_now_ns();
+                submit_test_ycbcr_conversion(dev, caller);
+                assert(nmv2_now_ns() - start < 500 * NSEC_PER_MSEC);
+                assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+                assert(event.signaledValue == 0 && pending.status == MTLCommandBufferStatusCommitted);
+            }));
+            [pending waitUntilCompleted];
+            assert(signal.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
+            assert(pending.status == MTLCommandBufferStatusCompleted && pending.error == nil);
+            assert(held.count == (saturated ? 8u : 0u));
+        }
+    }
+    printf("PASS: P1-01 reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
+}
+
+static void test_command_queue_ubwc_shadow(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    const uint32_t chip = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    (void)nm_v2_host_test_set_chip_id(dev, chip);
+    assert(tex && nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_UBWC_4);
+    nm_v2_host_test_set_direct_range(tex);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> dst = [dev newBufferWithLength:256 * 256 * 4 options:MTLResourceStorageModeShared];
+    const MTLRegion region = MTLRegionMake2D(0, 0, 256, 256);
+    for (bool upload : {true, false}) {
+        id<MTLCommandBuffer> read = [q commandBuffer];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        id<MTLBlitCommandEncoder> blit = [read blitCommandEncoder];
+        assert(dst && read && event && blit);
+        [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:region.origin sourceSize:region.size
+                     toBuffer:dst destinationOffset:0 destinationBytesPerRow:1024 destinationBytesPerImage:dst.length];
+        [blit endEncoding];
+        [read encodeSignalEvent:event value:1];
+        assert(nm_v2_host_test_on_completion_executor(dev, ^{
+            [read commit];
+            [read waitUntilScheduled];
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+            assert(nm_v2_host_test_with_shadow_over_direct_read(tex, tex, ^{
+                std::vector<uint32_t> pixels(256 * 256);
+                if (upload) [tex replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:1024];
+                else [tex getBytes:pixels.data() bytesPerRow:1024 fromRegion:region mipmapLevel:0];
+            }));
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+        }));
+        [read waitUntilCompleted];
+        assert(read.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
+    }
+    printf("PASS: P1-01 reentrant UBWC upload and readback retire a direct read under a late shadow\n");
+}
+
+static void test_command_queue_ycbcr_invalidation(id<MTLDevice> dev) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr_invalidation", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+    assert(pso && src && dst);
+    assert(nm_v2_host_test_ycbcr_invalidation(dev, pso, src, dst));
+    printf("PASS: YCbCr wrapper invalidation survives an in-flight conversion until the next refresh\n");
+    assert(nm_v2_host_test_ycbcr_publication(dev, pso, src, dst));
+    printf("PASS: YCbCr cache rejects hits between a stale RGB submission and its publication\n");
+
+    assert(nm_v2_host_test_ycbcr_matrix(dev, pso, src, dst, ^(dispatch_block_t submit, dispatch_block_t recycle) {
+        // Hold every upload slot until the conversion is waiting for admission.
+        dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        id<MTLCommandQueue> q = nm_v2_host_test_upload_queue(dev, nil);
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        assert(q && gate);
+        for (int i = 0; i < 8; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb);
+            if (i == 0) [cb encodeWaitForEvent:gate value:1];
+            [cb commit];
+        }
+        assert(nm_v2_host_test_upload_queue(dev, waiting) == q);
+        NSThread *submitter = [[NSThread alloc] initWithBlock:^{
+            @autoreleasepool { submit(); }
+            dispatch_semaphore_signal(done);
+        }];
+        // Once admitted, the unoptimized Rust batch can submit inline.
+        submitter.stackSize = 2u << 20;
+        [submitter start];
+        auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+        assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
+        recycle();
+        gate.signaledValue = 1;
+        assert(dispatch_semaphore_wait(done, deadline()) == 0);
+        assert(nm_v2_host_test_upload_queue(dev, nil) == q);
+    }));
+    printf("PASS: YCbCr matrix is sampled after upload admission and rechecked at publication\n");
+}
+
+static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {
+    const NSUInteger w = 256, h = 64, planeBytes = w * h;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                 width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> copy = [dev newTextureWithDescriptor:td];
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr_shadow", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *rgb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:w height:h mipmapped:NO];
+    rgb.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:rgb];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(copy && pso && dst && q);
+
+    // Use a real direct import even on hosts where IOSurfaceCreate is unavailable.
+    // The same plane blocks reservation. Another plane of the same buffer can
+    // block the whole-root cache clean required after a shadow writeback.
+    enum class ShadowCase { SamePlane, OtherPlane, LateInline };
+    for (auto mode : {ShadowCase::SamePlane, ShadowCase::OtherPlane, ShadowCase::LateInline}) {
+        void *bytes = nullptr;
+        assert(posix_memalign(&bytes, 16384, 2 * planeBytes) == 0);
+        memset(bytes, 0, 2 * planeBytes);
+        id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:bytes length:2 * planeBytes options:MTLResourceStorageModeShared
+                                             deallocator:^(void *p, NSUInteger) { free(p); }];
+        id<MTLTexture> y = [buf newTextureWithDescriptor:td offset:0 bytesPerRow:w];
+        id<MTLTexture> prior = mode == ShadowCase::OtherPlane
+            ? [buf newTextureWithDescriptor:td offset:planeBytes bytesPerRow:w] : y;
+        id<MTLCommandBuffer> read = [q commandBuffer];
+        id<MTLCommandBuffer> caller = [q commandBuffer];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        assert(y && prior && read && caller && event);
+        id<MTLBlitCommandEncoder> blit = [read blitCommandEncoder];
+        [blit copyFromTexture:prior toTexture:copy];
+        [blit endEncoding];
+        [read encodeSignalEvent:event value:1];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [read addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(done); }];
+
+        // Only fence retirement may progress while this bounded block occupies
+        // the completion executor. The public CB and its signal must stay queued.
+        assert(nm_v2_host_test_on_completion_executor(dev, ^{
+            [read commit];
+            [read waitUntilScheduled];
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+            // Pause a normal conversion after its final inline overlap check.
+            // Its reservation will need the read lease owned by this executor.
+            const bool late = mode == ShadowCase::LateInline;
+            auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+            dispatch_semaphore_t checked = dispatch_semaphore_create(0);
+            dispatch_semaphore_t installed = dispatch_semaphore_create(0);
+            dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
+            if (late) {
+                id<MTLTexture> otherDst = [dev newTextureWithDescriptor:rgb];
+                assert(otherDst);
+                NSThread *submitter = [[NSThread alloc] initWithBlock:^{
+                    @autoreleasepool {
+                        nm_v2_host_test_with_inline_submit_hook(^{
+                            dispatch_semaphore_signal(checked);
+                            assert(dispatch_semaphore_wait(installed, deadline()) == 0);
+                        }, ^{
+                            assert(nm_v2_host_test_ycbcr_conversion(dev, pso, y, otherDst, nil));
+                        });
+                    }
+                    dispatch_semaphore_signal(submitted);
+                }];
+                // Match the host executor's stack for unoptimized Rust batch submission.
+                submitter.stackSize = 2u << 20;
+                [submitter start];
+                assert(dispatch_semaphore_wait(checked, deadline()) == 0);
+            }
+            assert(nm_v2_host_test_with_shadow_over_direct_read(prior, y, ^{
+                if (late) dispatch_semaphore_signal(installed);
+                assert(nm_v2_host_test_ycbcr_conversion(dev, pso, y, dst, caller));
+                if (late) assert(dispatch_semaphore_wait(submitted, deadline()) == 0);
+            }));
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+        }));
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(read.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
+    }
+    printf("PASS: P1-01 reentrant YCbCr conversion with a direct read and overlapping IOSurface shadow\n");
+    printf("PASS: P1-01 reentrant YCbCr conversion with a shadow installed during inline commit\n");
+}
+
 // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills
 // (IconRendering / iconservicesagent call them directly); they must agree with NMV2DeviceMethods.
 static void test_base_limits_table(id<MTLDevice> dev) {
@@ -625,6 +1088,7 @@ static void test_bytes_no_copy_unaligned_and_odd_length(id<MTLDevice> dev) {
             assert((b.gpuAddress & 4095ULL) == c.pageOff);
             assert(((const uint8_t *)b.contents)[c.len - 1] == 0x5A);
         }
+        assert(nm_v2_test_drain_releases());
         assert(calls == 1 && gotPtr == c.ptr && gotLen == c.len);
     }
     free(pages);
@@ -799,6 +1263,7 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
         }
+        assert(nm_v2_test_drain_releases());
         assert(deallocCalled);
 
         // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
@@ -872,6 +1337,7 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
                                                                                    width:96
                                                                                   height:40
                                                                                mipmapped:NO];
+#if __has_feature(objc_exceptions)
     sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     sd.storageMode = MTLStorageModePrivate;
     id<MTLTexture> tex = nil;
@@ -881,6 +1347,11 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
         fprintf(stderr, "newSharedTextureWithDescriptor: raised %s\n", e.reason.UTF8String);
         std::abort();
     }
+#else
+    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    sd.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [dev newSharedTextureWithDescriptor:sd];
+#endif
     assert(tex != nil && [(id)tex isKindOfClass:objc_getClass("NMV2Texture")]);
     assert(tex.isShareable && tex.width == 96 && tex.height == 40 && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
     assert(tex.iosurface != nullptr && IOSurfaceGetBytesPerRow(tex.iosurface) >= 96u * 4u);
@@ -2095,10 +2566,7 @@ static void test_direct_lease_scan_with_unrelated_host_imports(id<MTLDevice> dev
         if (bench) nsWithOthers = nmv2_bench_median_ns_per_iter(20000, 7, readPixel);
         others = nil;
     }
-    // Every deallocator runs once its buffer is gone (possibly on the deferred-release queue).
-    for (int spin = 0; spin < 1000 && (otherDeallocs != (int)kOthers || targetDeallocs != 1); ++spin) {
-        usleep(1000);
-    }
+    assert(nm_v2_test_drain_releases());
     assert(otherDeallocs == (int)kOthers && targetDeallocs == 1);
     free(region);
     if (nmv2_bench_enabled()) {
@@ -4987,9 +5455,6 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
     memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
 }
 
-extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
-    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
-
 #if !defined(NM_V2_NO_AIR_COMPILER)
 static void test_vfd_scaled_vertex_inputs(id<MTLDevice> dev) {
     // One buffer and identical UShort2 formats, with a sparse float/uint
@@ -5639,6 +6104,1911 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
 
         printf("PASS: test_occlusion_query_validation_dedup_batching_and_lazy_scratch\n");
     }
+}
+
+@protocol NMV2TestSliceImport
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface
+                                    plane:(NSUInteger)plane slice:(NSUInteger)slice;
+@end
+
+static IOSurfaceRef create_shadow_surface(NSDictionary *props) {
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (surface) {
+        // Some hosts round the requested pitch up to a direct-import stride.
+        const bool exactPitch = props[(id)kIOSurfacePlaneInfo]
+            ? IOSurfaceGetPlaneCount(surface) == 2 && IOSurfaceGetBytesPerRowOfPlane(surface, 0) == 32 &&
+              IOSurfaceGetBytesPerRowOfPlane(surface, 1) == 32
+            : IOSurfaceGetBytesPerRow(surface) == 32;
+        if (exactPitch) return surface;
+        CFRelease(surface);
+    }
+    // Without a usable IOSurface only the geometry and retained handle are
+    // simulated. The tests never ask the OS to map it.
+    CFMutableDataRef data = CFDataCreateMutable(nullptr, 0);
+    CFDataSetLength(data, [props[(id)kIOSurfaceAllocSize] longValue]);
+    surface = (IOSurfaceRef)data;
+    nm_v2_test_set_shadow_surface(surface);
+    return surface;
+}
+
+static IOSurfaceRef make_shadow_surface() {
+    // Two 32-byte-pitch slices. Both require a separate 64-byte-pitch BO.
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @8, (id)kIOSurfaceHeight: @8, (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @32, (id)kIOSurfaceAllocSize: @512,
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    return create_shadow_surface(props);
+}
+
+static uint32_t active_resources(id<MTLDevice> dev) {
+    NmV2MemoryStats stats{};
+    assert(nm_v2_device_memory_stats(nm_v2_test_device_ffi(dev), &stats) == NM_V2_OK);
+    return stats.active_resources;
+}
+
+static void *no_copy_page() {
+    void *page = nullptr;
+    assert(posix_memalign(&page, vm_page_size, vm_page_size) == 0);
+    memset(page, 0x5a, vm_page_size);
+    return page;
+}
+
+static NmV2ResourceInfo no_copy_token(id<MTLBuffer> buffer, bool root = false) {
+    id owner = root ? object_getIvar(buffer, class_getInstanceVariable([buffer class], "_noCopyRoot")) : buffer;
+    assert(owner);
+    NmV2ResourceInfo res{};
+    get_ivar_bytes(owner, "_res", &res, sizeof(res));
+    assert(res.token_id);
+    return res;
+}
+
+// Lease the source and its ancestors without a command buffer retaining the wrapper.
+static uint64_t submit_no_copy_read(NmV2Device *ffi, const NmV2ResourceInfo &src) {
+    NmV2ResourceInfo dst{};
+    assert(nm_v2_resource_alloc(ffi, NM_RES_BUFFER, 4096, 4096, NM_FMT_NONE, 4096, 1, 4096, 0, &dst) == NM_V2_OK);
+    NmV2CommandBatch *batch = nullptr;
+    assert(nm_v2_batch_create(ffi, &batch) == NM_V2_OK);
+    assert(nm_v2_batch_blit_copy_buffer(batch, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0,
+                                         dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags, 0, 256) == NM_V2_OK);
+    uint64_t fence = 0;
+    assert(nm_v2_batch_commit(ffi, batch, &fence) == NM_V2_OK && fence);
+    nm_v2_batch_destroy(batch);
+    assert(nm_v2_resource_destroy(ffi, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags) == NM_V2_OK);
+    return fence;
+}
+
+static void check_no_copy_receipt_consumed(NmV2Device *ffi, const NmV2ResourceInfo &res) {
+    uint32_t status = NM_V2_DESTROY_FREED;
+    assert(nm_v2_resource_destroy_ex(ffi, res.token_id, res.token_generation, res.token_kind,
+                                     res.token_flags, &status) == NM_V2_ERR_PLAN);
+    assert(status == NM_V2_DESTROY_FAILED);
+}
+
+struct TimedOutBlit {
+    __weak id<MTLBuffer> buffer;
+    __weak id<MTLTexture> texture;
+    uint64_t fence = 0;
+};
+
+static id<MTLCommandBuffer> encode_timeout_blit(id<MTLCommandQueue> queue, TimedOutBlit &refs,
+                                               id<MTLBuffer> source = nil) {
+    id<MTLBuffer> buffer = source ?: [queue.device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:16 height:16 mipmapped:NO];
+    id<MTLTexture> texture = [queue.device newTextureWithDescriptor:desc];
+    assert(buffer && texture);
+    refs.buffer = buffer;
+    refs.texture = texture;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:1024
+              sourceSize:MTLSizeMake(16, 16, 1) toTexture:texture destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    assert(cb && !cb.error);
+    return cb;
+}
+
+@protocol NMV2TestSplitBlit
+- (BOOL)_appendDeferredCpuBlit:(BOOL (^)(id, uint64_t, NSError **))block;
+@end
+
+static void submit_timeout_blit(id<MTLCommandQueue> queue, TimedOutBlit &refs, bool split) {
+    NmV2Device *ffi = nm_v2_test_device_ffi(queue.device);
+    nm_v2_test_set_force_wait_timeout(ffi, true);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = encode_timeout_blit(queue, refs);
+        if (split) {
+            // The GPU segment must retire before the CPU action or the tail can run.
+            assert([(id<NMV2TestSplitBlit>)cb _appendDeferredCpuBlit:^BOOL(id, uint64_t, NSError **) {
+                assert(false);
+                return NO;
+            }]);
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_TIMEOUT);
+        get_ivar_bytes(cb, "_fenceValue", &refs.fence, sizeof(refs.fence));
+    }
+    uint64_t submitted = 0, completed = 0;
+    assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+    assert(refs.fence == submitted && completed < refs.fence);
+    assert(refs.buffer && refs.texture && nm_v2_test_timed_out_retained_count(queue.device) >= 2);
+}
+
+static void test_p1_02_completion() {
+    for (bool split : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            id<MTLCommandQueue> queue = [dev newCommandQueue];
+            TimedOutBlit refs;
+            submit_timeout_blit(queue, refs, split);
+            // The old fence is outstanding at submission. Only the new
+            // command buffer's successful wait can retire it.
+            nm_v2_test_set_force_wait_timeout(nm_v2_test_device_ffi(dev), false);
+            id<MTLCommandBuffer> next = [queue commandBuffer];
+            [next commit];
+            [next waitUntilCompleted];
+            assert(next.status == MTLCommandBufferStatusCompleted);
+            assert(nm_v2_test_drain_releases());
+            assert(!refs.buffer && !refs.texture && nm_v2_test_timed_out_retained_count(dev) == 0);
+        }
+    }
+    printf("PASS: P1-02 timed-out tail and split blits retain buffers and textures until later completion\n");
+}
+
+static void test_p1_02_idle() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        TimedOutBlit refs;
+        submit_timeout_blit([dev newCommandQueue], refs, false);
+        // Let the weak timer retire the fence, then fail its first state
+        // query. With no new submits it must rearm and release both objects.
+        nm_v2_test_set_fail_fence_state(YES);
+        nm_v2_test_set_force_wait_timeout(ffi, false);
+        uint64_t submitted = 0, completed = 0;
+        for (int i = 0; i < 300 && completed < refs.fence; ++i) {
+            [NSThread sleepForTimeInterval:0.01];
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+        }
+        assert(submitted == refs.fence && completed == refs.fence);
+        assert(refs.buffer && refs.texture && nm_v2_test_has_timed_out_retained(dev));
+        nm_v2_test_set_fail_fence_state(NO);
+        for (int i = 0; i < 300 && (refs.buffer || refs.texture); ++i) {
+            [NSThread sleepForTimeInterval:0.01];
+        }
+        assert(!refs.buffer && !refs.texture && nm_v2_test_timed_out_retained_count(dev) == 0);
+    }
+    printf("PASS: P1-02 idle retry survives a failed fence query and frees the blit without new submits\n");
+}
+
+// Split submission from completion to control delivery order independently of the queue.
+static void submit_before_timeout(NmV2Device *ffi, id<MTLCommandBuffer> cb, TimedOutBlit &refs) {
+    NmV2CommandBatch *batch = nullptr;
+    get_ivar_bytes(cb, "_batch", &batch, sizeof(batch));
+    assert(nm_v2_batch_commit(ffi, batch, &refs.fence) == NM_V2_OK && refs.fence);
+    set_ivar_bytes(cb, "_fenceValue", &refs.fence, sizeof(refs.fence));
+}
+
+static void test_p1_02_staggered_fences() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        TimedOutBlit refs[2];
+        @autoreleasepool {
+            // Submit in order but deliver the timeout for F2 first.
+            id<MTLCommandBuffer> cb[2];
+            for (int i = 0; i < 2; ++i) {
+                cb[i] = encode_timeout_blit(queue, refs[i]);
+                submit_before_timeout(ffi, cb[i], refs[i]);
+            }
+            assert(refs[0].fence && refs[0].fence < refs[1].fence);
+            for (int i : {1, 0}) {
+                nm_v2_test_complete_cb_wait_after_cancel(cb[i], NM_V2_ERR_TIMEOUT, NO);
+                [cb[i] waitUntilCompleted];
+            }
+        }
+        assert(refs[0].buffer && refs[0].texture && refs[1].buffer && refs[1].texture);
+        const NSUInteger both = nm_v2_test_timed_out_retained_count(dev);
+        assert(nm_v2_wait_fence(ffi, refs[0].fence, NSEC_PER_SEC) == NM_V2_OK);
+        // Block this CB on an event so only the submission path can reap F1.
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        id<MTLCommandBuffer> next = [queue commandBuffer];
+        [next encodeWaitForEvent:gate value:1];
+        [next commit];
+        assert(nm_v2_test_drain_releases());
+        assert(!refs[0].buffer && !refs[0].texture && refs[1].buffer && refs[1].texture);
+        assert(both >= 4 && nm_v2_test_timed_out_retained_count(dev) == both / 2);
+        gate.signaledValue = 1;
+        [next waitUntilCompleted];
+        assert(next.status == MTLCommandBufferStatusCompleted);
+        assert(nm_v2_test_drain_releases());
+        assert(!refs[1].buffer && !refs[1].texture && nm_v2_test_timed_out_retained_count(dev) == 0);
+    }
+    printf("PASS: P1-02 reverse timeout delivery reclaims F1 on submission and keeps F2 until retirement\n");
+}
+
+static void test_p1_02_faulted_roots() {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    __weak id unknown, indexed, weakDevice;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:8 height:8 mipmapped:NO];
+        NmV2ResourceInfo oldRoot{}, newRoot{}, view{};
+        uint64_t fence = 0;
+        @autoreleasepool {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(a, &oldRoot, &view));
+            unknown = object_getIvar(a, class_getInstanceVariable([a class], "_iosurfaceShadowRoot"));
+            nm_v2_test_fault_shadow(a);
+            id<MTLTexture> b = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(b, &newRoot, &view) && newRoot.token_id != oldRoot.token_id);
+            indexed = object_getIvar(b, class_getInstanceVariable([b class], "_iosurfaceShadowRoot"));
+            NmV2CommandBatch *batch = nullptr;
+            assert(nm_v2_batch_create(ffi, &batch) == NM_V2_OK);
+            assert(nm_v2_batch_blit_fill_buffer(batch, view.token_id, view.token_generation,
+                                                view.token_kind, view.token_flags, 0, 256, 0) == NM_V2_OK);
+            assert(nm_v2_batch_commit(ffi, batch, &fence) == NM_V2_OK && fence);
+            nm_v2_batch_destroy(batch);
+            nm_v2_test_fault_shadow_at_fence(b, fence);
+        }
+        assert(unknown && indexed && nm_v2_test_live_shadow_count(dev) == 0);
+        assert(nm_v2_test_timed_out_retained_count(dev) == 2);
+        assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+        id<MTLCommandBuffer> next = [[dev newCommandQueue] commandBuffer];
+        [next commit];
+        [next waitUntilCompleted];
+        assert(next.status == MTLCommandBufferStatusCompleted);
+        assert(nm_v2_test_drain_releases());
+        assert(unknown && !indexed && nm_v2_test_timed_out_retained_count(dev) == 1);
+        assert(nm_v2_host_test_resource_kernel_handle(ffi, oldRoot.token_id) != 0);
+        assert(nm_v2_host_test_resource_kernel_handle(ffi, newRoot.token_id) == 0);
+    }
+    for (int i = 0; i < 200 && (weakDevice || unknown); ++i) [NSThread sleepForTimeInterval:0.01];
+    assert(nm_v2_test_drain_releases());
+    assert(!weakDevice && !unknown && CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-02 faulted shadow roots stay isolated through fence retirement or device teardown\n");
+}
+
+static void test_p1_02_no_copy_cleanup() {
+    for (bool close : {false, true}) {
+        __weak id weakDevice, weakBox;
+        TimedOutBlit refs;
+        bool closed = false;
+        bool *didClose = &closed;
+        __block unsigned calls = 0;
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            weakDevice = dev;
+            nm_v2_test_manual_no_copy_retry(dev, didClose);
+            NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+            @autoreleasepool {
+                void *page = no_copy_page();
+                id<MTLBuffer> source = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(calls++ == 0 && p == page && n == vm_page_size && *didClose == close);
+                        if (!close) {
+                            // Reenter the device, root condition and box after the snapshot is detached.
+                            assert(weakDevice && !nm_v2_test_has_timed_out_retained(weakDevice));
+                            assert(nm_v2_test_no_copy_counts(weakDevice, 0, 0, 0));
+                        }
+                        free(p);
+                    }];
+                assert(source);
+                weakBox = object_getIvar(source, class_getInstanceVariable([source class], "_backendBox"));
+                id<MTLCommandBuffer> cb = encode_timeout_blit([dev newCommandQueue], refs, source);
+                submit_before_timeout(ffi, cb, refs);
+                // Teardown can retire the CB's indexed fence. Keep a later
+                // independent view lease outstanding to require verified close.
+                if (close) assert(submit_no_copy_read(ffi, no_copy_token(source)) > refs.fence);
+                nm_v2_test_complete_cb_wait_after_cancel(cb, NM_V2_ERR_TIMEOUT, NO);
+                [cb waitUntilCompleted];
+            }
+            assert(nm_v2_test_drain_releases());
+            assert(!refs.buffer && !refs.texture && weakBox && !closed && !calls);
+            assert(nm_v2_test_has_timed_out_retained(dev));
+            if (!close) {
+                assert(nm_v2_wait_fence(ffi, refs.fence, NSEC_PER_SEC) == NM_V2_OK);
+                nm_v2_test_complete_cb_wait_after_cancel([[dev newCommandQueue] commandBuffer], NM_V2_OK, YES);
+                assert(nm_v2_test_drain_releases());
+                assert(!refs.buffer && !refs.texture && calls == 1);
+            }
+        }
+        assert(nm_v2_test_drain_releases());
+        assert(!weakDevice && !weakBox && !refs.buffer && !refs.texture && closed && calls == 1);
+    }
+    printf("PASS: P1-02 bytesNoCopy cleanup reenters after unlock or waits for backend close exactly once\n");
+}
+
+static void test_p1_03_no_copy_retirement() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        const uint32_t baseline = active_resources(dev);
+        for (bool rootOnly : {false, true}) {
+            void *page = no_copy_page();
+            std::atomic<unsigned> calls{0};
+            auto *count = &calls;
+            NmV2ResourceInfo view{}, root{};
+            uint64_t fence = 0;
+            @autoreleasepool {
+                id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == page && n == vm_page_size);
+                        // Reenter both the root condition and the backend reaper.
+                        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                        nm_v2_test_reap_no_copy(dev);
+                        assert(count->fetch_add(1) == 0);
+                        free(p);
+                    }];
+                view = no_copy_token(buffer);
+                root = no_copy_token(buffer, true);
+                fence = submit_no_copy_read(ffi, rootOnly ? root : view);
+            }
+            nm_v2_test_reap_no_copy(dev);
+            assert(calls.load() == 0 && nm_v2_test_no_copy_counts(dev, 0, 0, rootOnly ? 1 : 2));
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) != 0);
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            assert(calls.load() == 0);
+            if (rootOnly) {
+                // An ordinary completion also drains a previously retired import.
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(nm_v2_test_drain_releases());
+                    assert(cb.status == MTLCommandBufferStatusCompleted && calls.load() == 1);
+                }
+            }
+            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+                nm_v2_test_reap_no_copy(dev);
+            });
+            assert(nm_v2_test_drain_releases());
+            assert(calls.load() == 1 && active_resources(dev) == baseline);
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) == 0);
+            check_no_copy_receipt_consumed(ffi, root);
+            check_no_copy_receipt_consumed(ffi, view);
+        }
+    }
+    printf("PASS: P1-03 pending bytesNoCopy view and root receipts gate exactly one host free\n");
+}
+
+static void test_p1_03_no_copy_siblings() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        const uint32_t baseline = active_resources(dev);
+        // Exercise both orders of the last view receipt and the root receipt.
+        for (bool viewLast : {false, true}) {
+            void *page = no_copy_page();
+            const NSUInteger half = vm_page_size / 2;
+            void *second = (uint8_t *)page + half;
+            __block unsigned calls = 0;
+            id<MTLBuffer> sibling;
+            NmV2ResourceInfo view{}, root{};
+            uint64_t fence = 0;
+            @autoreleasepool {
+                id<MTLBuffer> first = [dev newBufferWithBytesNoCopy:page length:half
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == page && n == half && calls++ == 1);
+                    }];
+                sibling = [dev newBufferWithBytesNoCopy:second length:half
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == second && n == half && calls++ == 0);
+                    }];
+                view = no_copy_token(first);
+                root = no_copy_token(first, true);
+                assert(root.token_id != no_copy_token(sibling, true).token_id);
+                assert(nm_v2_test_no_copy_counts(dev, 2, 2, 0));
+                fence = submit_no_copy_read(ffi, view);
+            }
+            assert(!calls && nm_v2_test_no_copy_counts(dev, 1, 1, 2));
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            nm_v2_test_fail_no_copy_destroy(viewLast ? view.token_id : root.token_id);
+            nm_v2_test_reap_no_copy(dev);
+            assert(nm_v2_test_drain_releases());
+            assert(!calls && nm_v2_test_no_copy_counts(dev, 1, 1, 1));
+            sibling = nil;
+            nm_v2_test_reap_no_copy(dev);
+            assert(nm_v2_test_drain_releases());
+            assert(calls == 1 && nm_v2_test_no_copy_counts(dev, 0, 0, 1));
+            nm_v2_test_fail_no_copy_destroy(0);
+            nm_v2_test_reap_no_copy(dev);
+            nm_v2_test_reap_no_copy(dev);
+            assert(nm_v2_test_drain_releases());
+            assert(calls == 2 && nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+            assert(active_resources(dev) == baseline);
+            check_no_copy_receipt_consumed(ffi, view);
+            check_no_copy_receipt_consumed(ffi, root);
+            free(page);
+        }
+    }
+    printf("PASS: P1-03 bytesNoCopy siblings independently wait for both receipts across transient failures\n");
+}
+
+static void test_p1_03_no_copy_residency() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+        id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:desc error:nil];
+        assert(set);
+        __weak id<MTLResidencySet> weakSet = set;
+        for (bool committed : {false, true}) {
+            void *page = no_copy_page();
+            __block unsigned calls = 0;
+            @autoreleasepool {
+                id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        id<MTLResidencySet> owner = weakSet;
+                        assert(owner && p == page && n == vm_page_size);
+                        nm_v2_test_assert_residency_unlocked(owner);
+                        assert(!owner.allocationCount && !owner.allocatedSize);
+                        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                        ++calls;
+                        free(p);
+                    }];
+                [set addAllocation:buffer];
+                if (committed) [set commit];
+            }
+            assert(!calls && set.allocationCount == 1);
+            [set removeAllAllocations];
+            if (committed) {
+                assert(!calls);
+                [set commit];
+            }
+            assert(nm_v2_test_drain_releases());
+            assert(calls == 1);
+        }
+    }
+    printf("PASS: P1-03 bytesNoCopy deallocators reenter residency sets after unlock\n");
+}
+
+static void test_p1_03_no_copy_idle() {
+    __weak id weakDevice, weakBox;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        void *page = no_copy_page();
+        id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+            options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                // Deliberately capture the device. Only the weak timer can make progress.
+                assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+                assert(p == page && n == vm_page_size);
+                free(p);
+                dispatch_semaphore_signal(done);
+            }];
+        weakBox = object_getIvar(buffer, class_getInstanceVariable([buffer class], "_backendBox"));
+        assert(weakBox);
+        submit_no_copy_read(nm_v2_test_device_ffi(dev), no_copy_token(buffer));
+    }
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    for (int i = 0; i < 200 && (weakBox || weakDevice); ++i) [NSThread sleepForTimeInterval:0.01];
+    assert(!weakDevice && !weakBox);
+    printf("PASS: P1-03 idle retry reclaims bytesNoCopy and releases a captured device\n");
+}
+
+static void test_p1_03_no_copy_device_close() {
+    for (bool standalone : {false, true}) {
+        __weak id weakDevice, weakBox;
+        bool closed = false;
+        bool *didClose = &closed;
+        __block unsigned calls = 0;
+        @autoreleasepool {
+            id<MTLBuffer> survivor;
+            @autoreleasepool {
+                id<MTLDevice> dev = nm_v2_create_host_test_device();
+                weakDevice = dev;
+                nm_v2_test_manual_no_copy_retry(dev, didClose);
+                void *page = no_copy_page();
+                auto callback = ^(void *p, NSUInteger n) {
+                    assert(*didClose && p == page && n == vm_page_size && calls++ == 0);
+                    free(p);
+                };
+                survivor = standalone ? nm_v2_test_standalone_no_copy(dev, page, vm_page_size, callback)
+                    : [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                                            options:MTLResourceStorageModeShared deallocator:callback];
+                assert(survivor);
+                weakBox = object_getIvar(survivor, class_getInstanceVariable([survivor class], "_backendBox"));
+                submit_no_copy_read(nm_v2_test_device_ffi(dev), no_copy_token(survivor));
+                if (standalone) survivor = nil;
+                assert(!closed && !calls);
+            }
+            assert(!weakDevice);
+            if (!standalone) {
+                assert(survivor && weakBox && !closed && !calls);
+                survivor = nil;
+            }
+        }
+        assert(nm_v2_test_drain_releases());
+        assert(closed && calls == 1 && !weakDevice && !weakBox);
+    }
+    printf("PASS: P1-03 standalone and surviving bytesNoCopy buffers release exactly once after backend close\n");
+}
+
+static void test_p1_07_shadow_ownership(id<MTLDevice> dev) {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:8 height:8 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    auto checkClean = [&] {
+        assert(nm_v2_test_live_shadow_count(dev) == 0);
+        assert(active_resources(dev) == baseline);
+        assert(CFGetRetainCount(surface) == retains);
+        const uint32_t sid = CFGetTypeID(surface) == CFDataGetTypeID() ? UINT32_MAX : IOSurfaceGetID(surface);
+        assert(!nm_v2_test_anchor_map_has(sid));
+    };
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) id<MTLTexture> leaf = nil;
+        {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            __attribute__((objc_precise_lifetime)) id<MTLTexture> b =
+                [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            __attribute__((objc_precise_lifetime)) id<MTLTexture> slice =
+                [(id<NMV2TestSliceImport>)dev newTextureWithDescriptor:desc iosurface:surface plane:0 slice:1];
+            assert(a && b && slice && nm_v2_test_live_shadow_count(dev) == 2);
+            assert(active_resources(dev) == baseline + 5); // Two BOs, three independent views.
+            nm_v2_test_invalidate_texture_view(1);
+            assert(![a newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB]);
+            assert(active_resources(dev) == baseline + 5);
+            id<MTLTexture> child = [a newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+            leaf = [child newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            assert(leaf && active_resources(dev) == baseline + 7);
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 1);
+        assert(leaf.iosurface == surface);
+        assert(active_resources(dev) == baseline + 4);
+    }
+    checkClean();
+    nm_v2_test_invalidate_texture_view(1);
+    assert(![(id<NMV2TestSliceImport>)dev newTextureWithDescriptor:desc iosurface:surface plane:0 slice:1]);
+    checkClean();
+    @autoreleasepool {
+        // A failed BO allocation can leave a token for a failed rollback.
+        nm_v2_test_fail_shadow_rollback();
+        assert(![dev newTextureWithDescriptor:desc iosurface:surface plane:0]);
+    }
+    assert(nm_v2_test_live_shadow_count(dev) == 0);
+    nm_v2_test_reap_pending_iosurface_roots(dev);
+    assert(nm_v2_test_drain_releases());
+    checkClean();
+    for (bool single : {true, false}) {
+        for (bool finishFirst : {true, false}) {
+            @autoreleasepool {
+                id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+                assert(tex);
+                dispatch_block_t release = nm_v2_test_reserve_shadow(tex, single);
+                dispatch_block_t finish = nm_v2_test_commit_shadow_write(tex);
+                assert(release && finish);
+                tex = nil;
+                (finishFirst ? finish : release)();
+                assert(nm_v2_test_live_shadow_count(dev) == 1);
+                (finishFirst ? release : finish)();
+                assert(nm_v2_test_live_shadow_count(dev) == 0);
+            }
+            checkClean();
+        }
+    }
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 shadow root sharing, child views, slice rollback and last-owner cleanup\n");
+}
+
+static IOSurfaceRef make_csc_surface() {
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @32, (id)kIOSurfaceHeight: @16,
+        (id)kIOSurfacePixelFormat: @((uint32_t)'420v'), (id)kIOSurfaceAllocSize: @768,
+        (id)kIOSurfacePlaneInfo: @[
+            @{(id)kIOSurfacePlaneWidth: @32, (id)kIOSurfacePlaneHeight: @16,
+              (id)kIOSurfacePlaneBytesPerRow: @32, (id)kIOSurfacePlaneBytesPerElement: @1,
+              (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @512},
+            @{(id)kIOSurfacePlaneWidth: @16, (id)kIOSurfacePlaneHeight: @8,
+              (id)kIOSurfacePlaneBytesPerRow: @32, (id)kIOSurfacePlaneBytesPerElement: @2,
+              (id)kIOSurfacePlaneOffset: @512, (id)kIOSurfacePlaneSize: @256},
+        ],
+    };
+    return create_shadow_surface(props);
+}
+
+static void test_p1_07_shadow_csc(id<MTLDevice> dev) {
+    IOSurfaceRef surface = make_csc_surface();
+    assert(surface);
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
+                                                                                  width:32 height:16 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    for (unsigned invalidView : {1u, 2u, 0u}) {
+        @autoreleasepool {
+            nm_v2_test_invalidate_texture_view(invalidView);
+            id<MTLTexture> tex = nm_v2_test_shadow_csc(dev, desc, surface);
+            if (invalidView) {
+                assert(!tex);
+            } else {
+                assert(tex && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
+                assert(nm_v2_test_live_shadow_count(dev) == 2);
+                assert(active_resources(dev) == baseline + 5); // Y and UV roots, two views and RGB output.
+            }
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 0 && active_resources(dev) == baseline);
+        assert(CFGetRetainCount(surface) == retains);
+    }
+    @autoreleasepool {
+        // Apple combined formats attach both roots to the source texture itself.
+        desc.pixelFormat = (MTLPixelFormat)500;
+        __attribute__((objc_precise_lifetime)) id<MTLTexture> source = nm_v2_test_shadow_csc(dev, desc, surface);
+        assert(source && nm_v2_test_live_shadow_count(dev) == 2);
+        assert(active_resources(dev) == baseline + 4);
+    }
+    assert(nm_v2_test_live_shadow_count(dev) == 0 && active_resources(dev) == baseline);
+    assert(CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 YCbCr CSC shadow plane ownership and partial creation rollback\n");
+}
+
+static void test_p1_07_shadow_retirement(id<MTLDevice> dev) {
+    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    const uint32_t baseline = active_resources(dev);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:8 height:8 mipmapped:NO];
+    for (bool idle : {false, true}) {
+        if (!idle) nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2ResourceInfo root{}, view{};
+        uint64_t fence = 0;
+        @autoreleasepool {
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(tex, &root, &view));
+            // As in standalone CSC, the batch leases the view without retaining its wrapper.
+            NmV2CommandBatch *batch = nullptr;
+            assert(nm_v2_batch_create(ffi, &batch) == NM_V2_OK);
+            assert(nm_v2_batch_blit_fill_buffer(batch, view.token_id, view.token_generation,
+                                                view.token_kind, view.token_flags, 0, 256, 0) == NM_V2_OK);
+            assert(nm_v2_batch_commit(ffi, batch, &fence) == NM_V2_OK && fence);
+            nm_v2_batch_destroy(batch);
+        }
+        assert(nm_v2_test_live_shadow_count(dev) == 0);
+        if (!idle) {
+            nm_v2_test_reap_pending_iosurface_roots(dev);
+            assert(CFGetRetainCount(surface) == retains + 1);
+            assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) != 0);
+            assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+                nm_v2_test_reap_pending_iosurface_roots(dev);
+            });
+            nm_v2_test_enable_destroy_retry(dev);
+        }
+        for (unsigned i = 0; i < 200 && CFGetRetainCount(surface) != retains; ++i) {
+            [NSThread sleepForTimeInterval:0.01];
+        }
+        assert(CFGetRetainCount(surface) == retains);
+        assert(active_resources(dev) == baseline);
+        assert(nm_v2_host_test_resource_kernel_handle(ffi, root.token_id) == 0);
+        // No unclaimed one-shot receipt may remain in the Rust backend.
+        uint32_t status = NM_V2_DESTROY_FREED;
+        assert(nm_v2_resource_destroy_ex(ffi, root.token_id, root.token_generation, root.token_kind,
+                                         root.token_flags, &status) == NM_V2_ERR_PLAN);
+        assert(status == NM_V2_DESTROY_FAILED);
+    }
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 pending shadow BO and IOSurface reclaimed on fence retirement and idle retry\n");
+}
+
+static void test_phase2_r1_failed_close() {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex baseline = CFGetRetainCount(surface);
+    bool closed = false;
+    bool *didClose = &closed;
+    __block unsigned calls = 0;
+    __weak id weakBox, video, linear;
+    NmV2Device *ffi = nullptr;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        ffi = nm_v2_test_device_ffi(dev);
+        nm_v2_test_manual_no_copy_retry(dev, didClose);
+        nm_v2_test_set_close_failures(ffi, 2);
+        nm_v2_test_set_force_wait_timeout(ffi, true);
+        @autoreleasepool {
+            void *page = no_copy_page();
+            id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                    assert(*didClose && p == page && n == vm_page_size && calls++ == 0);
+                    free(p);
+                }];
+            weakBox = object_getIvar(buffer, class_getInstanceVariable([buffer class], "_backendBox"));
+            submit_no_copy_read(ffi, no_copy_token(buffer));
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:8 height:8 mipmapped:NO];
+            id<MTLTexture> texture = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            NmV2ResourceInfo root{}, view{};
+            assert(nm_v2_test_shadow_tokens(texture, &root, &view));
+            submit_no_copy_read(ffi, view);
+        }
+        assert(weakBox && nm_v2_test_no_copy_counts(dev, 0, 0, 2));
+        assert(CFGetRetainCount(surface) == baseline + 1);
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        nm_v2_test_attach_timeout_leases(cb);
+        nm_v2_test_complete_cb_wait_after_cancel(cb, NM_V2_ERR_TIMEOUT, NO);
+        [cb waitUntilCompleted];
+        video = nm_v2_test_timeout_lease(dev, true);
+        linear = nm_v2_test_timeout_lease(dev, false);
+    }
+    assert(nm_v2_test_drain_releases());
+    assert(!weakBox && video && linear && !closed && !calls && CFGetRetainCount(surface) == baseline + 1);
+    assert(!nm_v2_test_retry_close(ffi));
+    assert(nm_v2_test_drain_releases());
+    assert(video && linear && !closed && !calls && CFGetRetainCount(surface) == baseline + 1);
+    assert(nm_v2_test_retry_close(ffi));
+    assert(nm_v2_test_drain_releases());
+    assert(!video && !linear && closed && calls == 1 && CFGetRetainCount(surface) == baseline);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: Phase2-R1 P0-01 failed closes preserve IOSurface and bytesNoCopy holds until verified close\n");
+}
+
+// The buffer's last ARC release must also leave the reaper, independently
+// of where its caller-supplied block eventually runs.
+@interface NMV2ReleaseQueueProbe : NSObject
+@end
+@implementation NMV2ReleaseQueueProbe
+- (void)dealloc { nm_v2_test_assert_release_queue(); }
+@end
+
+static void test_phase2_r1_reentrant_release() {
+    for (bool precommit : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+            id<MTLCommandQueue> queue = [dev newCommandQueue];
+            id<MTLSharedEvent> gate = [dev newSharedEvent];
+            id<MTLCommandBuffer> next = [queue commandBuffer];
+            if (precommit) [next encodeWaitForEvent:gate value:1];
+            dispatch_semaphore_t committed = dispatch_semaphore_create(0);
+            dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            TimedOutBlit refs;
+            @autoreleasepool {
+                void *page = no_copy_page();
+                id<MTLBuffer> source = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        assert(p == page && n == vm_page_size);
+                        nm_v2_test_assert_release_queue();
+                        dispatch_semaphore_signal(entered);
+                        [next waitUntilCompleted];
+                        assert(next.status == MTLCommandBufferStatusCompleted);
+                        free(p);
+                        dispatch_semaphore_signal(done);
+                    }];
+                static char probeKey;
+                objc_setAssociatedObject(source, &probeKey, [NMV2ReleaseQueueProbe new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                id<MTLCommandBuffer> old = encode_timeout_blit(queue, refs, source);
+                source = nil; // Only the CB snapshot owns the wrapper at completion.
+                submit_before_timeout(ffi, old, refs);
+                nm_v2_test_complete_cb_wait_after_cancel(old, NM_V2_ERR_TIMEOUT, NO);
+                [old waitUntilCompleted];
+            }
+            assert(nm_v2_test_drain_releases());
+            assert(!refs.buffer && !refs.texture && nm_v2_test_has_timed_out_retained(dev));
+            assert(dispatch_semaphore_wait(entered, DISPATCH_TIME_NOW) != 0);
+            if (precommit) assert(nm_v2_wait_fence(ffi, refs.fence, NSEC_PER_SEC) == NM_V2_OK);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    [next commit];
+                    dispatch_semaphore_signal(committed);
+                }
+            });
+            // B cannot finish until the gate opens. Its commit must return
+            // independently of A's callback, which is waiting on B.
+            auto deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
+            assert(dispatch_semaphore_wait(committed, deadline) == 0);
+            assert(dispatch_semaphore_wait(entered, deadline) == 0);
+            if (precommit) {
+                assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+                gate.signaledValue = 1;
+            }
+            assert(dispatch_semaphore_wait(done, deadline) == 0);
+            assert(nm_v2_test_drain_releases());
+            assert(!refs.buffer && !refs.texture && !nm_v2_test_has_timed_out_retained(dev));
+            printf("PASS: Phase2-R1 P0-02 %s reclamation permits a deallocator to wait on the retiring CB\n",
+                   precommit ? "pre-commit" : "completion");
+        }
+    }
+}
+
+static void test_phase2_r1_sibling_capture() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        const uint32_t baseline = active_resources(dev);
+        void *page = no_copy_page();
+        const NSUInteger half = vm_page_size / 2;
+        void *second = (uint8_t *)page + half;
+        __weak id weakA, weakB;
+        __block unsigned calls = 0;
+        __block NmV2ResourceInfo rootA{}, rootB{};
+        uint64_t fence = 0;
+        @autoreleasepool {
+            id<MTLBuffer> a = [dev newBufferWithBytesNoCopy:page length:half
+                options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                    assert(p == page && n == half && calls++ == 1);
+                    assert(!nm_v2_host_test_resource_kernel_handle(ffi, rootA.token_id));
+                }];
+            weakA = a;
+            rootA = no_copy_token(a, true);
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:second length:half
+                options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                    assert(p == second && n == half && calls++ == 0);
+                    assert(a.contents == page && nm_v2_host_test_resource_kernel_handle(ffi, rootA.token_id));
+                    assert(!nm_v2_host_test_resource_kernel_handle(ffi, rootB.token_id));
+                }];
+            weakB = b;
+            rootB = no_copy_token(b, true);
+            assert(rootA.token_id != rootB.token_id && active_resources(dev) == baseline + 4);
+            fence = submit_no_copy_read(ffi, no_copy_token(b));
+        }
+        assert(weakA && !weakB && !calls && nm_v2_test_no_copy_counts(dev, 1, 1, 2));
+        assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+        nm_v2_test_reap_no_copy(dev);
+        assert(nm_v2_test_drain_releases());
+        assert(!weakA && !weakB && calls == 2 && active_resources(dev) == baseline);
+        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+        free(page);
+    }
+    printf("PASS: Phase2-R1 P1-01 captured sibling releases both independent imports after BO destruction\n");
+}
+
+static void test_phase2_r1_lease_teardown() {
+    for (bool indexed : {true, false}) {
+        @autoreleasepool {
+            __weak id weakDevice, weakState, video, linear;
+            id<MTLBuffer> survivor;
+            NmV2Device *ffi = nullptr;
+            TimedOutBlit refs;
+            NmV2ResourceInfo source{}, destination{};
+            bool closed = false;
+            @autoreleasepool {
+                id<MTLDevice> dev = nm_v2_create_host_test_device();
+                weakDevice = dev;
+                ffi = nm_v2_test_device_ffi(dev);
+                if (!indexed) nm_v2_test_manual_no_copy_retry(dev, &closed);
+                nm_v2_test_set_force_wait_timeout(ffi, true);
+                survivor = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                id<MTLCommandQueue> queue = [dev newCommandQueue];
+                id<MTLCommandBuffer> cb = indexed ? encode_timeout_blit(queue, refs) : [queue commandBuffer];
+                weakState = object_getIvar(cb, class_getInstanceVariable([cb class], "_deviceState"));
+                assert(weakState);
+                if (indexed) submit_before_timeout(ffi, cb, refs);
+                nm_v2_test_attach_timeout_leases(cb);
+                nm_v2_test_complete_cb_wait_after_cancel(cb, NM_V2_ERR_TIMEOUT, NO);
+                [cb waitUntilCompleted];
+                video = nm_v2_test_timeout_lease(dev, true);
+                linear = nm_v2_test_timeout_lease(dev, false);
+                assert(video && linear);
+                if (indexed) {
+                    assert(refs.buffer && refs.texture);
+                    get_ivar_bytes(refs.buffer, "_res", &source, sizeof(source));
+                    get_ivar_bytes(refs.texture, "_res", &destination, sizeof(destination));
+                }
+            }
+            assert(nm_v2_test_drain_releases());
+            assert(!weakDevice && !weakState && survivor && video && linear && !closed);
+            if (indexed) {
+                uint64_t submitted = 0, completed = 0;
+                assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+                assert(submitted == refs.fence && completed < refs.fence);
+                // After device teardown the fence owns the BOs independently
+                // of the public wrappers. Both tokens must still resolve.
+                assert(!refs.buffer && !refs.texture);
+                assert(nm_v2_host_test_resource_kernel_handle(ffi, source.token_id));
+                assert(nm_v2_host_test_resource_kernel_handle(ffi, destination.token_id));
+                nm_v2_test_set_force_wait_timeout(ffi, false);
+                assert(nm_v2_wait_fence(ffi, refs.fence, NSEC_PER_SEC) == NM_V2_OK);
+                // The box's idle timer must keep working without device state.
+                for (int i = 0; i < 300 && (video || linear); ++i) [NSThread sleepForTimeInterval:0.01];
+                assert(nm_v2_test_drain_releases());
+                assert(survivor && !video && !linear && !refs.buffer && !refs.texture);
+                assert(!nm_v2_host_test_resource_kernel_handle(ffi, source.token_id));
+                assert(!nm_v2_host_test_resource_kernel_handle(ffi, destination.token_id));
+            }
+            survivor = nil;
+            assert(nm_v2_test_drain_releases());
+            assert(!video && !linear && (indexed || closed));
+        }
+    }
+    printf("PASS: Phase2-R1 P1-02 video and linear leases survive device teardown until retirement or close\n");
+}
+
+static void test_phase2_r1_shared_csc_fault() {
+    IOSurfaceRef surface = make_csc_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_shadow_csc", MTLFunctionTypeKernel);
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
+                                                                                      width:32 height:16 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        assert(pso);
+        id<MTLTexture> cached = nm_v2_test_create_converted_csc(dev, desc, surface, pso);
+        id<MTLTexture> failing = nm_v2_test_shadow_csc(dev, desc, surface);
+        id<MTLTexture> fresh = nm_v2_test_shadow_csc(dev, desc, surface);
+        assert(cached && failing && fresh && nm_v2_test_live_shadow_count(dev) == 2);
+        auto checkPlanes = [&](bool faulted) {
+            for (const char *name : {"_ycbcrCscP0ShadowRoot", "_ycbcrCscP1ShadowRoot"}) {
+                Ivar iv = class_getInstanceVariable([cached class], name);
+                id root = object_getIvar(cached, iv);
+                assert(root && root == object_getIvar(failing, iv) && root == object_getIvar(fresh, iv));
+                BOOL valid = NO, isolated = NO, reserved = NO;
+                get_ivar_bytes(root, "_faulted", &isolated, sizeof(isolated));
+                get_ivar_bytes(root, "_shadowHasValidData", &valid, sizeof(valid));
+                get_ivar_bytes(root, "_reserved", &reserved, sizeof(reserved));
+                assert(isolated == faulted && valid != faulted && !reserved);
+            }
+        };
+        uint64_t first = 0, submitted = 0, completed = 0;
+        assert(nm_v2_device_fence_state(ffi, &first, &completed) == NM_V2_OK && first && first == completed);
+        assert(nm_v2_test_dispatch_shadow_csc(cached, pso) == NM_V2_OK);
+        assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK && submitted == first);
+        checkPlanes(false);
+        nm_v2_test_set_force_wait_timeout(ffi, true);
+        assert(nm_v2_test_dispatch_shadow_csc(failing, pso) == NM_V2_ERR_TIMEOUT);
+        assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+        assert(submitted > first && completed == first && nm_v2_test_timed_out_retained_count(dev) == 2);
+        assert(nm_v2_test_live_shadow_count(dev) == 0);
+        const uint64_t last = submitted;
+        for (bool retire : {false, true}) {
+            if (retire) {
+                nm_v2_test_set_force_wait_timeout(ffi, false);
+                assert(nm_v2_wait_fence(ffi, last, NSEC_PER_SEC) == NM_V2_OK);
+            }
+            // Neither a cached hit nor a fresh upload can reuse either plane.
+            assert(nm_v2_test_dispatch_shadow_csc(cached, pso) == NM_V2_ERR_FAULT);
+            assert(nm_v2_test_dispatch_shadow_csc(fresh, pso) == NM_V2_ERR_FAULT);
+            checkPlanes(true);
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK && submitted == last);
+        }
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc useResource:cached usage:MTLResourceUsageRead];
+        [enc endEncoding];
+        assert(cb.error.code == NM_V2_ERR_FAULT);
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && !nm_v2_test_has_timed_out_retained(dev));
+    }
+    assert(nm_v2_test_drain_releases());
+    assert(CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: Phase2-R1 P1-03 standalone YCbCr dispatch propagates timeout and rejects both shared faulted planes\n");
+}
+
+static void check_stalled_no_copy_shutdown(bool captureDevice) {
+    for (bool failFirst : {false, true}) {
+        IOSurfaceRef surface = make_shadow_surface();
+        const CFIndex baseline = CFGetRetainCount(surface);
+        dispatch_semaphore_t attempted = dispatch_semaphore_create(0);
+        __weak id weakDevice, weakBox, weakQueue, weakCB, video, linear, shadow;
+        TimedOutBlit refs;
+        NmV2Device *ffi = nullptr;
+        bool closed = false;
+        bool *didClose = &closed;
+        __block unsigned calls = 0;
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            weakDevice = dev;
+            ffi = nm_v2_test_device_ffi(dev);
+            id<MTLDevice> captured = captureDevice ? dev : nil;
+            nm_v2_test_observe_close(dev, didClose, attempted);
+            if (failFirst) nm_v2_test_set_close_failures(ffi, 1);
+            nm_v2_test_set_force_wait_timeout(ffi, true);
+            @autoreleasepool {
+                void *page = no_copy_page();
+                id<MTLBuffer> source = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        nm_v2_test_assert_release_queue();
+                        assert(*didClose && calls++ == 0 && p == page && n == vm_page_size);
+                        if (captureDevice) assert(captured && captured == weakDevice && captured.name.length);
+                        free(p);
+                    }];
+                assert(source);
+                weakBox = object_getIvar(source, class_getInstanceVariable([source class], "_backendBox"));
+                id<MTLCommandQueue> queue = [dev newCommandQueue];
+                weakQueue = queue;
+                id<MTLCommandBuffer> cb = encode_timeout_blit(queue, refs, source);
+                weakCB = cb;
+                nm_v2_test_attach_timeout_leases(cb);
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_TIMEOUT);
+                get_ivar_bytes(cb, "_fenceValue", &refs.fence, sizeof(refs.fence));
+                uint64_t submitted = 0, completed = 0;
+                assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+                assert(submitted == refs.fence && completed < submitted);
+                video = nm_v2_test_timeout_lease(dev, true);
+                linear = nm_v2_test_timeout_lease(dev, false);
+
+                // Also leave a separately submitted shadow plane outstanding.
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:8 height:8 mipmapped:NO];
+                id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surface plane:0];
+                NmV2ResourceInfo root{}, view{};
+                assert(nm_v2_test_shadow_tokens(tex, &root, &view));
+                shadow = object_getIvar(tex, class_getInstanceVariable([tex class], "_iosurfaceShadowRoot"));
+                const uint64_t fence = submit_no_copy_read(ffi, view);
+                assert(fence > refs.fence);
+                nm_v2_test_fault_shadow_at_fence(tex, fence);
+            }
+            assert(nm_v2_test_drain_releases());
+            assert(!refs.buffer && !refs.texture && weakBox && video && linear && shadow && !closed && !calls);
+            assert(nm_v2_test_has_timed_out_retained(dev));
+        }
+        // No client remains to advance the timeline. Wait for dealloc itself.
+        assert(dispatch_semaphore_wait(attempted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(nm_v2_test_drain_releases());
+        assert(!weakQueue && !weakCB && !weakBox && !refs.buffer && !refs.texture);
+        if (failFirst) {
+            assert((weakDevice != nil) == captureDevice);
+            assert(!closed && !calls && video && linear && shadow && CFGetRetainCount(surface) == baseline + 1);
+            assert(nm_v2_test_retry_close(ffi));
+            assert(nm_v2_test_drain_releases());
+        }
+        assert(!weakDevice && closed && calls == 1 && !video && !linear && !shadow && CFGetRetainCount(surface) == baseline);
+        nm_v2_test_set_shadow_surface(nullptr);
+        CFRelease(surface);
+    }
+}
+
+@protocol NMV2TestStallCheck
+- (void)_checkStalledImports;
+- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
+@end
+
+static void check_captured_oq_queue(bool keepDevice) {
+    dispatch_semaphore_t attempted = dispatch_semaphore_create(0);
+    bool closed = false;
+    bool *didClose = &closed;
+    __block unsigned calls = 0;
+    __weak id scratch;
+    id<MTLDevice> dev;
+    @autoreleasepool {
+        dev = nm_v2_create_host_test_device();
+        nm_v2_test_observe_close(dev, didClose, attempted);
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        @autoreleasepool {
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = make_private_rgba8_64(dev);
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.visibilityResultBuffer = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+            assert(enc);
+            scratch = object_getIvar(cb, class_getInstanceVariable([cb class], "_oqScratchBo"));
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+        }
+        assert(nm_v2_test_drain_releases() && scratch);
+        NSArray *idle = object_getIvar(queue, class_getInstanceVariable([queue class], "_queueOqScratchIdle"));
+        assert(idle.lastObject == scratch);
+        void *page = no_copy_page();
+        nm_v2_test_fail_bo_free(nm_v2_test_device_ffi(dev), true);
+        id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+            options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                nm_v2_test_assert_release_queue();
+                assert(*didClose && !scratch && ![queue commandBuffer]);
+                assert(p == page && n == vm_page_size && calls++ == 0);
+                free(p);
+            }];
+        assert(buffer);
+    }
+    if (!keepDevice) dev = nil;
+    assert(dispatch_semaphore_wait(attempted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(nm_v2_test_drain_releases() && closed && calls == 1 && !nm_v2_test_device_ffi(dev));
+}
+
+static void test_phase2_r5_captured_oq_queue() {
+    check_captured_oq_queue(true);
+    check_captured_oq_queue(false);
+    printf("PASS: Phase2-R5 captured queue drops cached occlusion scratch before checked close\n");
+}
+
+static void test_phase2_r5_invalidated_idle_probe() {
+    __block unsigned calls = 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        @autoreleasepool {
+            void *page = no_copy_page();
+            id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                    assert(p == page && n == vm_page_size && calls++ == 0);
+                    free(p);
+                }];
+            nm_v2_test_fail_bo_free(ffi, true);
+            assert(buffer);
+        }
+        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 1));
+        __block bool admitted = false;
+        nm_v2_test_probe_idle(dev, ^{
+            // End the work before validation, so only the epoch detects it.
+            @autoreleasepool { admitted = [queue commandBuffer] != nil; }
+        });
+        assert(admitted && nm_v2_test_device_ffi(dev) == ffi);
+        nm_v2_test_probe_idle(dev, nil);
+        assert(nm_v2_test_device_ffi(dev) == ffi && !calls);
+        nm_v2_test_probe_idle(dev, nil);
+        assert(!nm_v2_test_device_ffi(dev));
+    }
+    assert(nm_v2_test_drain_releases() && calls == 1);
+    printf("PASS: Phase2-R5 only two valid idle BO_FREE failures trigger detachment\n");
+}
+
+static void test_phase2_r4_stalled_cb_capture() {
+    for (bool failFirst : {false, true}) {
+        @autoreleasepool {
+            dispatch_semaphore_t attempted = dispatch_semaphore_create(0);
+            bool closed = false;
+            bool *didClose = &closed;
+            __block unsigned calls = 0;
+            __weak id weakCB, weakBuffer;
+            __weak id<NMV2TestStallCheck> box;
+            id<MTLDevice> dev;
+            id<MTLCommandQueue> queue;
+            id<MTLCommandBuffer> pending;
+            id<MTLSharedEvent> gate;
+            NmV2Device *ffi;
+            @autoreleasepool {
+                dev = nm_v2_create_host_test_device();
+                ffi = nm_v2_test_device_ffi(dev);
+                nm_v2_test_observe_close(dev, didClose, attempted);
+                if (failFirst) nm_v2_test_set_close_failures(ffi, 1);
+                nm_v2_test_set_force_wait_timeout(ffi, true);
+                queue = [dev newCommandQueue];
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                weakCB = cb;
+                void *page = no_copy_page();
+                id<MTLBuffer> source = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                    options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                        nm_v2_test_assert_release_queue();
+                        assert(*didClose && calls++ == 0 && p == page && n == vm_page_size);
+                        assert(cb.error.code == NM_V2_ERR_TIMEOUT && cb.commandQueue);
+                        free(p);
+                    }];
+                weakBuffer = source;
+                box = object_getIvar(source, class_getInstanceVariable([source class], "_backendBox"));
+                id<MTLBuffer> dst = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:source sourceOffset:0 toBuffer:dst destinationOffset:0 size:4096];
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_TIMEOUT);
+                uint64_t submitted = 0, completed = 0;
+                assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK && submitted > completed);
+                gate = [dev newSharedEvent];
+                pending = [queue commandBuffer];
+                [pending encodeWaitForEvent:gate value:1];
+                [pending commit];
+            }
+            // The blocked submission must prevent detachment even if the first
+            // timed-out CB has already handed off its last buffer.
+            @autoreleasepool {
+                assert(nm_v2_test_drain_releases() && !weakBuffer && box);
+                [box _checkStalledImports];
+                assert(nm_v2_test_device_ffi(dev) == ffi && !closed && !calls);
+                gate.signaledValue = 1;
+                [pending waitUntilCompleted];
+                pending = nil;
+                gate = nil;
+            }
+            // Keep the public device and queue alive without ever advancing the fence.
+            assert(dispatch_semaphore_wait(attempted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+            assert(![queue commandBuffer] && ![dev newCommandQueue] && !weakBuffer);
+            if (failFirst) {
+                assert(!closed && !calls && weakCB);
+                assert(nm_v2_test_retry_close(ffi));
+            }
+            assert(nm_v2_test_drain_releases() && closed && calls == 1 && !weakCB);
+        }
+    }
+    printf("PASS: Phase2-R4 stalled bytesNoCopy command buffer capture releases only after checked close\n");
+}
+
+static void test_phase2_r4_idle_free_failure() {
+    dispatch_semaphore_t attempted = dispatch_semaphore_create(0);
+    bool closed = false;
+    bool *didClose = &closed;
+    __block unsigned calls = 0;
+    __weak id weakDevice;
+    NmV2Device *ffi;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        ffi = nm_v2_test_device_ffi(dev);
+        nm_v2_test_observe_close(dev, didClose, attempted);
+        nm_v2_test_set_close_failures(ffi, 1);
+        @autoreleasepool {
+            void *page = no_copy_page();
+            id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                    nm_v2_test_assert_release_queue();
+                    assert(*didClose && calls++ == 0 && p == page && n == vm_page_size && dev == weakDevice);
+                    free(p);
+                }];
+            nm_v2_test_fail_bo_free(ffi, true);
+            assert(buffer);
+        }
+        assert(nm_v2_device_wait_idle(ffi, 0) == NM_V2_OK);
+        assert(nm_v2_test_no_copy_counts(dev, 0, 0, 1) && !calls && !closed);
+    }
+    assert(dispatch_semaphore_wait(attempted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(weakDevice && !closed && !calls);
+    assert(nm_v2_test_retry_close(ffi));
+    assert(nm_v2_test_drain_releases() && closed && calls == 1 && !weakDevice);
+    printf("PASS: Phase2-R4 idle BO_FREE failures escalate and preserve device capture through failed close\n");
+}
+
+// Observe the synchronous IOSurface notification inside event delivery, before
+// completion can move on to the waiter broadcast or snapshot teardown.
+@interface NMV2HeapSignalObserver : NSObject
+@property(nonatomic) uint64_t signaledValue;
+@property(nonatomic, copy) dispatch_block_t observe;
+@end
+@implementation NMV2HeapSignalObserver
+- (void)setSignaledValue:(uint64_t)value {
+    _signaledValue = value;
+    _observe();
+}
+@end
+
+static id<MTLHeap> phase2_r4_heap(id<MTLDevice> dev) {
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.size = 16384;
+    hd.storageMode = MTLStorageModeShared;
+    return [dev newHeapWithDescriptor:hd];
+}
+
+static void verify_heap_blit_fence(id<MTLDevice> dev, id<MTLCommandBuffer> cb) {
+    uint64_t fence = 0;
+    get_ivar_bytes(cb, "_fenceValue", &fence, sizeof(fence));
+    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+    nm_v2_test_set_force_wait_timeout(ffi, false);
+    assert(fence && nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+}
+
+static void retire_heap_blit(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLHeap> heap) {
+    verify_heap_blit_fence(dev, cb);
+    id<MTLCommandBuffer> next = [cb.commandQueue commandBuffer];
+    [next commit];
+    [next waitUntilCompleted];
+    assert(next.status == MTLCommandBufferStatusCompleted && nm_v2_test_drain_releases());
+    assert(heap.usedSize == 0 && [heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+}
+
+enum class HeapWait { Success, Timeout, SplitTimeout };
+
+static void check_heap_observer(std::initializer_list<HeapWait> waits, bool retireInCallback) {
+    for (auto mode : waits) {
+        @autoreleasepool {
+            const bool timeout = mode != HeapWait::Success;
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            nm_v2_test_set_force_wait_timeout(nm_v2_test_device_ffi(dev), timeout);
+            id<MTLHeap> heap = phase2_r4_heap(dev);
+            id<MTLBuffer> src = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            TimedOutBlit refs;
+            id<MTLCommandBuffer> cb = encode_timeout_blit([dev newCommandQueue], refs, src);
+            if (mode == HeapWait::SplitTimeout) {
+                assert([(id<NMV2TestSplitBlit>)cb _appendDeferredCpuBlit:^BOOL(id, uint64_t, NSError **) {
+                    assert(false);
+                    return NO;
+                }]);
+            }
+            id<MTLSharedEvent> event = [dev newSharedEvent];
+            NMV2HeapSignalObserver *observer = [NMV2HeapSignalObserver new];
+            observer.observe = ^{
+                assert(cb.status == (timeout ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted));
+                assert(nm_v2_test_has_timed_out_retained(dev) == timeout);
+                [src makeAliasable];
+                id<MTLBuffer> overlap = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0];
+                assert((overlap == nil) == timeout);
+                if (retireInCallback) {
+                    assert(cb.error.code == NM_V2_ERR_TIMEOUT && heap.usedSize == 4096);
+                    verify_heap_blit_fence(dev, cb);
+                    Ivar backend = class_getInstanceVariable([heap class], "_backendBox");
+                    id<NMV2TestStallCheck> box = object_getIvar(heap, backend);
+                    [box _reapTimedOutRetainedOnIdle:NO];
+                    assert(nm_v2_test_drain_releases() && !nm_v2_test_has_timed_out_retained(dev));
+                    assert(heap.usedSize == 0);
+                    assert([heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+                }
+            };
+            object_setIvar(event, class_getInstanceVariable([event class], "_ioSurfaceSharedEvent"), observer);
+            [cb encodeSignalEvent:event value:1];
+            if (mode == HeapWait::SplitTimeout) {
+                // A pending present puts completion on the executor held here.
+                // The split error is already observable at scheduling time.
+                id<MTLDrawable> drawable = [NSClassFromString(@"NMV2HostTestDrawable") new];
+                assert(drawable);
+                [cb presentDrawable:drawable];
+                assert(nm_v2_host_test_on_completion_executor(dev, ^{
+                    [cb commit];
+                    [cb waitUntilScheduled];
+                    assert(cb.status == MTLCommandBufferStatusError && !observer.signaledValue);
+                    assert(nm_v2_test_has_timed_out_retained(dev));
+                }));
+            } else {
+                [cb commit];
+            }
+            [cb waitUntilCompleted];
+            assert(observer.signaledValue == 1 && src.isAliasable);
+            observer.observe = nil;
+            if (timeout && !retireInCallback) {
+                assert(cb.error.code == NM_V2_ERR_TIMEOUT && heap.usedSize == 4096);
+                assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+                retire_heap_blit(dev, cb, heap);
+            }
+            assert(!nm_v2_test_has_timed_out_retained(dev));
+        }
+    }
+}
+
+static void test_phase2_r4_heap_observer() {
+    check_heap_observer({HeapWait::Success, HeapWait::Timeout}, false);
+    printf("PASS: Phase2-R4 synchronous event observer can reuse heap ranges only on verified retirement\n");
+}
+
+static void test_phase2_r5_heap_observer() {
+    check_heap_observer({HeapWait::Timeout, HeapWait::SplitTimeout}, true);
+    printf("PASS: Phase2-R5 synchronous observer reclaims quarantined tail and split pins during notification\n");
+}
+
+// A mid-buffer event wait runs after the pipelined blit submits, before the tail.
+@interface NMV2FailTailSubmit : NSObject
+@property(nonatomic) NmV2Device *ffi;
+@property(nonatomic) uint64_t signaledValue;
+@end
+@implementation NMV2FailTailSubmit
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)timeout {
+    assert(timeout && !_signaledValue);
+    nm_v2_test_set_force_submit_status(_ffi, 1, kIOReturnError);
+    _signaledValue = value;
+    return YES;
+}
+@end
+
+static void test_phase2_r6_retired_early_quarantine() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLHeap> heap = phase2_r4_heap(dev);
+        id<MTLBuffer> src = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        TimedOutBlit refs;
+        id<MTLCommandBuffer> cb = encode_timeout_blit([dev newCommandQueue], refs, src);
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        NMV2FailTailSubmit *failure = [NMV2FailTailSubmit new];
+        failure.ffi = ffi;
+        object_setIvar(gate, class_getInstanceVariable([gate class], "_ioSurfaceSharedEvent"), failure);
+        [cb encodeWaitForEvent:gate value:1];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        NMV2HeapSignalObserver *observer = [NMV2HeapSignalObserver new];
+        observer.observe = ^{
+            uint64_t submitted = 0, completed = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+            assert(submitted && completed == submitted && cb.error.code == NM_V2_ERR_BACKEND);
+            assert(heap.usedSize == 0);
+            assert([heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+        };
+        object_setIvar(event, class_getInstanceVariable([event class], "_ioSurfaceSharedEvent"), observer);
+        [cb encodeSignalEvent:event value:1];
+        assert(nm_v2_host_test_on_completion_executor(dev, ^{
+            [cb commit];
+            [cb waitUntilScheduled];
+            nm_v2_test_set_force_submit_status(ffi, 0, 0);
+            uint64_t submitted = 0, completed = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+            assert(failure.signaledValue == 1 && completed < submitted && !observer.signaledValue);
+            assert(cb.status == MTLCommandBufferStatusError && nm_v2_test_has_timed_out_retained(dev));
+            [src makeAliasable];
+            assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+        }));
+        [cb waitUntilCompleted];
+        assert(observer.signaledValue == 1 && !nm_v2_test_has_timed_out_retained(dev));
+        observer.observe = nil;
+    }
+    printf("PASS: Phase2-R6 failed tail releases quarantined heap pins after retirement and before event delivery\n");
+}
+
+static void test_phase2_r6_coalesced_timeout() {
+    for (bool syncWait : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+            nm_v2_test_set_force_wait_timeout(ffi, true);
+            id<MTLCommandQueue> queue = [dev newCommandQueue];
+            id<MTLHeap> heap = phase2_r4_heap(dev);
+            TimedOutBlit refs[3];
+            id<MTLCommandBuffer> leader = encode_timeout_blit(queue, refs[0]);
+            id<MTLBuffer> a = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared offset:0];
+            id<MTLBuffer> b = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared offset:4096];
+            id<MTLCommandBuffer> first = encode_timeout_blit(queue, refs[1], a);
+            id<MTLCommandBuffer> second = encode_timeout_blit(queue, refs[2], b);
+            // A tail signal disqualifies a leader. Use inline handler delivery
+            // so neither follower can complete until the observer returns.
+            object_setIvar(queue, class_getInstanceVariable([queue class], "_callbackQueue"), nil);
+            if (syncWait) {
+                id state = object_getIvar(leader, class_getInstanceVariable([leader class], "_deviceState"));
+                object_setIvar(state, class_getInstanceVariable([state class], "_completionQueue"), nil);
+            }
+            __block unsigned calls = 0;
+            [leader addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                assert(++calls == 1 && cb.error.code == NM_V2_ERR_TIMEOUT);
+                uint64_t fence = 0, submitted = 0, completed = 0;
+                get_ivar_bytes(cb, "_fenceValue", &fence, sizeof(fence));
+                assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+                assert(fence == submitted && completed < fence);
+                for (id<MTLCommandBuffer> follower in @[first, second]) {
+                    uint64_t shared = 0;
+                    get_ivar_bytes(follower, "_fenceValue", &shared, sizeof(shared));
+                    assert(shared == fence && follower.status == MTLCommandBufferStatusScheduled);
+                }
+                [a makeAliasable];
+                [b makeAliasable];
+                assert(heap.usedSize == 8192);
+                for (NSUInteger offset : {0u, 4096u})
+                    assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:offset]);
+                verify_heap_blit_fence(dev, cb);
+                id<NMV2TestStallCheck> box = object_getIvar(heap, class_getInstanceVariable([heap class], "_backendBox"));
+                [box _reapTimedOutRetainedOnIdle:NO];
+                assert(nm_v2_test_drain_releases() && heap.usedSize == 0);
+                for (NSUInteger offset : {0u, 4096u})
+                    assert([heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:offset]);
+            }];
+            [leader enqueue];
+            [first commit];
+            [second commit];
+            [leader commit];
+            [leader waitUntilCompleted];
+            [first waitUntilCompleted];
+            [second waitUntilCompleted];
+            assert(calls == 1 && first.error.code == NM_V2_ERR_TIMEOUT && second.error.code == NM_V2_ERR_TIMEOUT);
+            assert(!nm_v2_test_has_timed_out_retained(dev));
+        }
+    }
+    printf("PASS: Phase2-R6 coalesced timeout protects all followers until the leader observer reaps the shared fence\n");
+}
+
+static void check_heap_only_residency(bool observed) {
+    for (bool useSet : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            nm_v2_test_set_force_wait_timeout(nm_v2_test_device_ffi(dev), true);
+            id<MTLHeap> heap = phase2_r4_heap(dev);
+            NSObject *observer = [NSObject new];
+            if (observed) {
+                Class original = object_getClass(heap);
+                [(NSObject *)heap addObserver:observer forKeyPath:@"label" options:0 context:nullptr];
+                assert(object_getClass(heap) != original && [heap isKindOfClass:original]);
+            }
+            id<MTLBuffer> slice = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            TimedOutBlit refs;
+            id<MTLCommandBuffer> cb = encode_timeout_blit([dev newCommandQueue], refs);
+            if (useSet) {
+                id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+                [set addAllocation:heap];
+                [set commit];
+                [cb useResidencySet:set];
+            } else {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc useHeap:heap];
+                [enc endEncoding];
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(slice && cb.error.code == NM_V2_ERR_TIMEOUT);
+            [slice makeAliasable];
+            assert(heap.usedSize == heap.size && ![heap maxAvailableSizeWithAlignment:64]);
+            assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+            assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared]);
+            retire_heap_blit(dev, cb, heap);
+            if (observed) [(NSObject *)heap removeObserver:observer forKeyPath:@"label"];
+        }
+    }
+}
+
+static void test_phase2_r4_heap_only_residency() {
+    check_heap_only_residency(false);
+    printf("PASS: Phase2-R4 useHeap and heap-only residency protect placement until retirement\n");
+}
+
+static void test_phase2_r5_observed_heap() {
+    check_heap_only_residency(true);
+    printf("PASS: Phase2-R5 KVO-observed heaps stay pinned through useHeap and residency sets\n");
+}
+
+static void test_phase2_r5_queue_residency() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        nm_v2_test_set_force_wait_timeout(nm_v2_test_device_ffi(dev), true);
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        id<MTLHeap> heap = phase2_r4_heap(dev);
+        id<MTLHeap> replacement = phase2_r4_heap(dev);
+        id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+        [set addAllocation:heap];
+        [set commit];
+        [queue addResidencySet:set];
+        TimedOutBlit refs;
+        id<MTLCommandBuffer> cb = encode_timeout_blit(queue, refs);
+        dispatch_semaphore_t applied = dispatch_semaphore_create(0);
+        dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+        // Pause between the batch edit and the retain until the second
+        // implicit commit is waiting for the owner of the first snapshot.
+        nm_v2_test_gate_residency(cb, ^{
+            dispatch_semaphore_signal(applied);
+            assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
+        }, waiting);
+        NSThread *submitter = [[NSThread alloc] initWithBlock:^{
+            @autoreleasepool { [cb waitUntilScheduled]; }
+            dispatch_semaphore_signal(done);
+        }];
+        submitter.stackSize = 2u << 20;
+        [submitter start];
+        assert(dispatch_semaphore_wait(applied, deadline()) == 0);
+        [set removeAllAllocations];
+        [set addAllocation:replacement];
+        [set commit];
+        [cb waitUntilCompleted];
+        assert(dispatch_semaphore_wait(done, deadline()) == 0);
+        assert(cb.error.code == NM_V2_ERR_TIMEOUT && heap && replacement);
+        assert(heap.usedSize == heap.size && replacement.usedSize == 0);
+        assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+        [queue removeResidencySet:set];
+        retire_heap_blit(dev, cb, heap);
+    }
+    printf("PASS: Phase2-R5 concurrent implicit commits reserve only the applied queue residency snapshot\n");
+}
+
+static void test_phase2_r3_device_capture() {
+    check_stalled_no_copy_shutdown(true);
+    // Standalone imports have destroy receipts without a CB snapshot.
+    dispatch_semaphore_t attempted = dispatch_semaphore_create(0);
+    bool closed = false;
+    bool *didClose = &closed;
+    __weak id weakDevice;
+    __block unsigned calls = 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        nm_v2_test_observe_close(dev, didClose, attempted);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        nm_v2_test_set_force_wait_timeout(ffi, true);
+        void *page = no_copy_page();
+        id<MTLBuffer> source = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+            options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                assert(*didClose && calls++ == 0 && p == page && n == vm_page_size && dev == weakDevice);
+                free(p);
+            }];
+        submit_no_copy_read(ffi, no_copy_token(source));
+    }
+    assert(dispatch_semaphore_wait(attempted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(nm_v2_test_drain_releases() && !weakDevice && closed && calls == 1);
+    printf("PASS: Phase2-R3 stalled device-capturing bytesNoCopy callback waits for verified shutdown\n");
+}
+
+static void test_phase2_r2_cycle() {
+    check_stalled_no_copy_shutdown(false);
+    printf("PASS: Phase2-R2 P1-cycle stalled blit releases leases and imports only after verified close\n");
+}
+
+static void test_phase2_r3_heap_fence_ranges() {
+    __weak id weakDevice, weakBuffer, weakTexture;
+    id<MTLHeap> heap;
+    NmV2Device *ffi = nullptr;
+    uint64_t fence = 0;
+    NSUInteger occupied = 0, textureOffset = 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        weakDevice = dev;
+        ffi = nm_v2_test_device_ffi(dev);
+        nm_v2_test_set_force_wait_timeout(ffi, true);
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.storageMode = MTLStorageModeShared;
+        hd.size = 65536;
+        heap = [dev newHeapWithDescriptor:hd];
+        id<MTLBuffer> src = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:16 height:16 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dst = [heap newTextureWithDescriptor:td];
+        id<MTLTexture> view = [dst newTextureViewWithPixelFormat:dst.pixelFormat];
+        assert(src && src.heapOffset == 0 && dst && view && view != dst);
+        textureOffset = dst.heapOffset;
+        occupied = heap.usedSize;
+        assert(textureOffset == 4096 && occupied > textureOffset);
+        weakBuffer = src;
+        weakTexture = dst;
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:1024
+                  sourceSize:MTLSizeMake(16, 16, 1) toTexture:view destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_TIMEOUT);
+        get_ivar_bytes(cb, "_fenceValue", &fence, sizeof(fence));
+        assert(fence);
+        [src makeAliasable];
+        assert(src.isAliasable && heap.usedSize == occupied);
+    }
+    assert(nm_v2_test_drain_releases());
+    assert(!weakDevice && !weakBuffer && !weakTexture);
+    uint64_t submitted = 0, completed = 0;
+    assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+    assert(submitted == fence && completed < fence && heap.usedSize == occupied);
+    for (NSUInteger off : {0UL, textureOffset}) {
+        assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:off]);
+    }
+    @autoreleasepool {
+        id<MTLBuffer> other = [heap newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(other && other.heapOffset >= occupied);
+    }
+    nm_v2_test_set_force_wait_timeout(ffi, false);
+    assert(nm_v2_wait_fence(ffi, fence, NSEC_PER_SEC) == NM_V2_OK);
+    for (int i = 0; i < 300 && heap.usedSize; ++i) [NSThread sleepForTimeInterval:0.01];
+    assert(heap.usedSize == 0);
+    id<MTLBuffer> reused = [heap newBufferWithLength:occupied options:MTLResourceStorageModeShared];
+    assert(reused && reused.heapOffset == 0);
+    printf("PASS: Phase2-R3 surviving heap reserves blit buffer and texture view ranges until retirement\n");
+}
+
+static void test_phase2_r3_deferred_csc_blit() {
+    IOSurfaceRef dstSurface = make_shadow_surface();
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:8 height:8 mipmapped:NO];
+        id<MTLTexture> dst = [dev newTextureWithDescriptor:td iosurface:dstSurface plane:0];
+        NmV2ResourceInfo root{}, view{};
+        assert(dst && nm_v2_test_shadow_tokens(dst, &root, &view));
+        auto checkDestination = [&](bool initialize) {
+            const bool fixture = CFGetTypeID(dstSurface) == CFDataGetTypeID();
+            if (!fixture) assert(IOSurfaceLock(dstSurface, 0, nullptr) == kIOReturnSuccess);
+            uint8_t *bytes = fixture ? CFDataGetMutableBytePtr((CFMutableDataRef)dstSurface)
+                                     : (uint8_t *)IOSurfaceGetBaseAddress(dstSurface);
+            if (initialize) memset(bytes, 0xa5, 256);
+            for (size_t i = 0; i < 256; ++i) assert(bytes[i] == 0xa5);
+            if (!fixture) IOSurfaceUnlock(dstSurface, 0, nullptr);
+        };
+        checkDestination(true);
+        IOSurfaceRef srcSurface = make_csc_surface();
+        id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"blit_csc", MTLFunctionTypeKernel);
+        id<MTLComputePipelineState> cs = [dev newComputePipelineStateWithFunction:fn error:nil];
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
+                                                               width:32 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> rgb = nm_v2_test_create_converted_csc(dev, td, srcSurface, cs);
+        id<MTLTexture> sibling = nm_v2_test_shadow_csc(dev, td, srcSurface);
+        id<MTLTexture> child = [rgb newTextureViewWithPixelFormat:rgb.pixelFormat];
+        assert(cs && rgb && sibling && child && child != rgb);
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        uint64_t last = 0, completed = 0;
+        for (id<MTLTexture> src in @[child, rgb]) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(2, 1, 0)
+                       sourceSize:MTLSizeMake(4, 3, 1) toTexture:dst destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(1, 1, 0)];
+            [blit endEncoding];
+            BOOL deferred = NO;
+            get_ivar_bytes(cb, "_hasCpuBlitInFlight", &deferred, sizeof(deferred));
+            assert(deferred && !cb.error);
+            if (src == child) {
+                // Fault the shared planes after encoding, then retire the fence.
+                nm_v2_test_set_force_wait_timeout(ffi, true);
+                assert(nm_v2_test_dispatch_shadow_csc(sibling, cs) == NM_V2_ERR_TIMEOUT);
+                assert(nm_v2_device_fence_state(ffi, &last, &completed) == NM_V2_OK && last > completed);
+                nm_v2_test_set_force_wait_timeout(ffi, false);
+                assert(nm_v2_wait_fence(ffi, last, NSEC_PER_SEC) == NM_V2_OK);
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_FAULT);
+            uint64_t submitted = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK && submitted == last);
+            checkDestination(false);
+        }
+        CFRelease(srcSurface);
+    }
+    assert(nm_v2_test_drain_releases());
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(dstSurface);
+    printf("PASS: Phase2-R3 deferred CPU blits reject faulted CSC sources and views before copying\n");
+}
+
+static void test_phase2_r2_ycbcr_render() {
+    IOSurfaceRef surface = make_csc_surface();
+    const CFIndex baseline = CFGetRetainCount(surface);
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"render_csc", MTLFunctionTypeKernel);
+        id<MTLComputePipelineState> cs = [dev newComputePipelineStateWithFunction:fn error:nil];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatInvalid
+                                                                                      width:32 height:16 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> rgb = nm_v2_test_create_converted_csc(dev, desc, surface, cs);
+        id<MTLTexture> sibling = nm_v2_test_shadow_csc(dev, desc, surface);
+        id<MTLTexture> view = [rgb newTextureViewWithPixelFormat:rgb.pixelFormat];
+        assert(rgb && sibling && view && view != rgb && nm_v2_test_live_shadow_count(dev) == 2);
+
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = make_synthetic_ir3_function(dev, @"render_csc_vs", MTLFunctionTypeVertex);
+        pd.fragmentFunction = make_synthetic_ir3_function(dev, @"render_csc_fs", MTLFunctionTypeFragment);
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        desc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.usage = MTLTextureUsageRenderTarget;
+        pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:desc];
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        assert(cs && pipeline && pass.colorAttachments[0].texture && queue);
+
+        uint64_t last = 0, completed = 0;
+        // First reuse an unchanged binding, then bind the parent and view
+        // afresh after the fault. No explicit resource declaration is needed.
+        for (unsigned i = 0; i < 3; ++i) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:pipeline];
+            [enc setFragmentTexture:(i == 1 ? rgb : view) atIndex:0];
+            assert(enc && !cb.error);
+            if (i == 0) {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                assert(!cb.error);
+                nm_v2_test_set_force_wait_timeout(ffi, true);
+                assert(nm_v2_test_dispatch_shadow_csc(sibling, cs) == NM_V2_ERR_TIMEOUT);
+                assert(nm_v2_device_fence_state(ffi, &last, &completed) == NM_V2_OK && last > completed);
+                nm_v2_test_set_force_wait_timeout(ffi, false);
+                assert(nm_v2_wait_fence(ffi, last, NSEC_PER_SEC) == NM_V2_OK);
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            assert(cb.error.code == NM_V2_ERR_FAULT);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_FAULT);
+            uint64_t submitted = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK && submitted == last);
+        }
+    }
+    assert(nm_v2_test_drain_releases() && CFGetRetainCount(surface) == baseline);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: Phase2-R2 P1-ycbcr-render fragment draws reject faulted CSC textures and views\n");
+}
+
+static void test_phase2_r1_residency_capture() {
+    for (bool timeout : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+            __weak id weakBuffer, weakCB;
+            __block unsigned calls = 0;
+            @autoreleasepool {
+                id<MTLCommandQueue> queue = [dev newCommandQueue];
+                TimedOutBlit refs;
+                id<MTLCommandBuffer> cb = encode_timeout_blit(queue, refs);
+                weakCB = cb;
+                void *page = no_copy_page();
+                id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+                @autoreleasepool {
+                    id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:page length:vm_page_size
+                        options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) {
+                            assert(p == page && n == vm_page_size && calls++ == 0);
+                            assert(cb.status == (timeout ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted));
+                            free(p);
+                        }];
+                    weakBuffer = buffer;
+                    [set addAllocation:buffer];
+                    [set commit];
+                    [cb useResidencySet:set];
+                    [set removeAllAllocations];
+                    [set commit];
+                }
+                assert(weakBuffer && set.allocationCount == 0);
+                nm_v2_test_set_force_wait_timeout(ffi, timeout);
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (timeout) {
+                    assert(nm_v2_test_drain_releases());
+                    assert(cb.error.code == NM_V2_ERR_TIMEOUT && !weakBuffer && !calls);
+                    assert(nm_v2_test_has_timed_out_retained(dev));
+                    nm_v2_test_set_force_wait_timeout(ffi, false);
+                    id<MTLCommandBuffer> next = [queue commandBuffer];
+                    [next commit];
+                    [next waitUntilCompleted];
+                    assert(next.status == MTLCommandBufferStatusCompleted);
+                }
+            }
+            assert(nm_v2_test_drain_releases());
+            for (int i = 0; i < 200 && weakCB; ++i) [NSThread sleepForTimeInterval:0.01];
+            assert(!weakBuffer && !weakCB && calls == 1 && nm_v2_test_no_copy_counts(dev, 0, 0, 0));
+        }
+    }
+    printf("PASS: Phase2-R1 P1-04 residency buffer capturing its CB is reclaimed on normal and late retirement\n");
+}
+
+static void test_p1_07_shadow_device_teardown() {
+    IOSurfaceRef surface = make_shadow_surface();
+    const CFIndex retains = CFGetRetainCount(surface);
+    __weak id<MTLDevice> weakDevice;
+    @autoreleasepool {
+        id<MTLTexture> survivor;
+        @autoreleasepool {
+            id<MTLDevice> device = nm_v2_create_host_test_device();
+            weakDevice = device;
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:8 height:8 mipmapped:NO];
+            id<MTLTexture> faulted = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+            NmV2ResourceInfo oldRoot{}, newRoot{}, view{};
+            assert(nm_v2_test_shadow_tokens(faulted, &oldRoot, &view));
+            nm_v2_test_fault_shadow(faulted);
+            faulted = nil;
+            assert(nm_v2_test_live_shadow_count(device) == 0 && nm_v2_test_has_timed_out_retained(device));
+            id<MTLTexture> parent = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+            assert(nm_v2_test_shadow_tokens(parent, &newRoot, &view));
+            assert(newRoot.token_id != oldRoot.token_id);
+            survivor = [parent newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            assert(survivor && nm_v2_test_live_shadow_count(device) == 1);
+        }
+        assert(!weakDevice && survivor.iosurface == surface);
+    }
+    assert(nm_v2_test_drain_releases());
+    assert(CFGetRetainCount(surface) == retains);
+    nm_v2_test_set_shadow_surface(nullptr);
+    CFRelease(surface);
+    printf("PASS: P1-07 faulted root isolation and shadow view cleanup after device teardown\n");
 }
 
 // Regression test for WindowServer AirPlay virtual display SIGABRT:
@@ -8689,6 +11059,70 @@ static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
     }
 }
 
+@interface NMV2P201MockAppleFn : NSObject
+@end
+static std::atomic<int> gP201MockAppleFnDeallocs{0};
+@implementation NMV2P201MockAppleFn
+- (void)dealloc {
+    gP201MockAppleFnDeallocs.fetch_add(1, std::memory_order_relaxed);
+}
+@end
+
+@interface NMV2P201MockAppleLib : NSObject
+@property (nonatomic, weak) NMV2P201MockAppleFn *lastCreatedFn;
+@end
+@implementation NMV2P201MockAppleLib
+- (NSData *)bitcodeData {
+    return [NSData dataWithBytes:"XXXX" length:4];
+}
+- (NSArray<NSString *> *)functionNames {
+    return @[ @"p201_wrap_fn" ];
+}
+- (id)newFunctionWithName:(NSString *)name {
+    (void)name;
+    NMV2P201MockAppleFn *fn = [[NMV2P201MockAppleFn alloc] init];
+    self.lastCreatedFn = fn;
+    return fn;
+}
+@end
+
+static void test_p2_01_new_function_with_name_arc_ownership(id<MTLDevice> dev) {
+    gP201MockAppleFnDeallocs.store(0, std::memory_order_relaxed);
+    NMV2P201MockAppleLib *mockLib = [[NMV2P201MockAppleLib alloc] init];
+
+    // 1. NMV2Library -newFunctionWithName: fallback via objc_msgSend must not leak +1 appleFn.
+    @autoreleasepool {
+        Class libCls = objc_getClass("NMV2Library");
+        assert(libCls != Nil);
+        id lib = [[libCls alloc] init];
+        Ivar devIvar = class_getInstanceVariable(libCls, "_device");
+        Ivar appleIvar = class_getInstanceVariable(libCls, "_appleLibrary");
+        Ivar fnsIvar = class_getInstanceVariable(libCls, "_functions");
+        assert(devIvar != nullptr && appleIvar != nullptr && fnsIvar != nullptr);
+        object_setIvar(lib, devIvar, dev);
+        object_setIvar(lib, appleIvar, mockLib);
+        object_setIvar(lib, fnsIvar, [[NSMutableDictionary alloc] init]);
+
+        id<MTLFunction> fn = [(id<MTLLibrary>)lib newFunctionWithName:@"p201_direct_fn"];
+        assert(fn == nil);
+    }
+    assert(mockLib.lastCreatedFn == nil);
+    assert(gP201MockAppleFnDeallocs.load(std::memory_order_relaxed) == 1);
+
+    // 2. _nmV2WrapAppleLibrary: fallback loop via objc_msgSend must not leak +1 appleFn.
+    @autoreleasepool {
+        SEL wrapLibSel = sel_registerName("_nmV2WrapAppleLibrary:sourceName:error:");
+        assert([(id)dev respondsToSelector:wrapLibSel]);
+        NSError *err = nil;
+        id wrapped = ((id (*)(id, SEL, id, const char *, NSError **))objc_msgSend)(
+            dev, wrapLibSel, mockLib, "test_p2_01", &err);
+        assert(wrapped == nil);
+    }
+    assert(mockLib.lastCreatedFn == nil);
+    assert(gP201MockAppleFnDeallocs.load(std::memory_order_relaxed) == 2);
+    printf("PASS: P2-01 newFunctionWithName: ARC ownership (0 leaks across both objc_msgSend sites)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8697,7 +11131,49 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_phase2_r6_retired_early_quarantine);
+        NMV2_RUN_TEST(test_phase2_r6_coalesced_timeout);
+        NMV2_RUN_TEST(test_phase2_r5_captured_oq_queue);
+        NMV2_RUN_TEST(test_phase2_r5_invalidated_idle_probe);
+        NMV2_RUN_TEST(test_phase2_r5_heap_observer);
+        NMV2_RUN_TEST(test_phase2_r5_observed_heap);
+        NMV2_RUN_TEST(test_phase2_r5_queue_residency);
+        NMV2_RUN_TEST(test_phase2_r4_stalled_cb_capture);
+        NMV2_RUN_TEST(test_phase2_r4_idle_free_failure);
+        NMV2_RUN_TEST(test_phase2_r4_heap_observer);
+        NMV2_RUN_TEST(test_phase2_r4_heap_only_residency);
+        NMV2_RUN_TEST(test_phase2_r3_device_capture);
+        NMV2_RUN_TEST(test_phase2_r3_heap_fence_ranges);
+        NMV2_RUN_TEST(test_phase2_r3_deferred_csc_blit);
+        NMV2_RUN_TEST(test_phase2_r2_cycle);
+        NMV2_RUN_TEST(test_phase2_r2_ycbcr_render);
+        NMV2_RUN_TEST(test_phase2_r1_failed_close);
+        NMV2_RUN_TEST(test_phase2_r1_reentrant_release);
+        NMV2_RUN_TEST(test_phase2_r1_sibling_capture);
+        NMV2_RUN_TEST(test_phase2_r1_lease_teardown);
+        NMV2_RUN_TEST(test_phase2_r1_shared_csc_fault);
+        NMV2_RUN_TEST(test_phase2_r1_residency_capture);
+        NMV2_RUN_TEST(test_p1_02_completion);
+        NMV2_RUN_TEST(test_p1_02_idle);
+        NMV2_RUN_TEST(test_p1_02_staggered_fences);
+        NMV2_RUN_TEST(test_p1_02_faulted_roots);
+        NMV2_RUN_TEST(test_p1_02_no_copy_cleanup);
+        NMV2_RUN_TEST(test_p1_03_no_copy_retirement);
+        NMV2_RUN_TEST(test_p1_03_no_copy_siblings);
+        NMV2_RUN_TEST(test_p1_03_no_copy_residency);
+        NMV2_RUN_TEST(test_p1_03_no_copy_idle);
+        NMV2_RUN_TEST(test_p1_03_no_copy_device_close);
+        NMV2_RUN_TEST(test_p1_07_shadow_retirement, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_ownership, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_csc, dev);
+        NMV2_RUN_TEST(test_p1_07_shadow_device_teardown);
+        NMV2_RUN_TEST(test_p2_01_new_function_with_name_arc_ownership, dev);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
+        NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
+        NMV2_RUN_TEST(test_command_queue_ubwc_shadow, dev);
+        NMV2_RUN_TEST(test_command_queue_ycbcr_invalidation, dev);
+        NMV2_RUN_TEST(test_command_queue_ycbcr_shadow, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
