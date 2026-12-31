@@ -4695,7 +4695,47 @@ impl CommandPlan {
             }
             pending.record(tok, acc);
         };
-        let mut ubwc_flags_initialized: Vec<u64> = Vec::new();
+        // Keep emission order for the post-submit registry update. Use a
+        // separate membership index only once linear scans become expensive.
+        #[derive(Default)]
+        struct UbwcInitOwners {
+            ordered: Vec<u64>,
+            index: Option<crate::FxHashSet<u64>>,
+        }
+        impl UbwcInitOwners {
+            fn contains(&self, id: u64) -> bool {
+                match &self.index {
+                    Some(index) => index.contains(&id),
+                    None => self.ordered.contains(&id),
+                }
+            }
+
+            fn insert(&mut self, id: u64) -> bool {
+                const LINEAR_LIMIT: usize = 32;
+                match &mut self.index {
+                    Some(index) => {
+                        if !index.insert(id) {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if self.ordered.contains(&id) {
+                            return false;
+                        }
+                        if self.ordered.len() == LINEAR_LIMIT {
+                            let mut index = crate::FxHashSet::default();
+                            index.reserve(LINEAR_LIMIT * 2);
+                            index.extend(self.ordered.iter().copied());
+                            index.insert(id);
+                            self.index = Some(index);
+                        }
+                    }
+                }
+                self.ordered.push(id);
+                true
+            }
+        }
+        let mut ubwc_flags_initialized = UbwcInitOwners::default();
         let ensure_ubwc_flag_init =
             |tok: NmResourceToken,
              full_surface_clear_covers: bool,
@@ -4705,7 +4745,7 @@ impl CommandPlan {
              resources: &mut ResourceTable<'_>,
              res_index_by_id: &mut crate::FxHashMap<(u64, u32), u32>,
              relocs: &mut RelocSink<'_>,
-             ubwc_inited: &mut Vec<u64>|
+             ubwc_inited: &mut UbwcInitOwners|
              -> Result<bool, PlanError> {
                 if tok.id == 0 || !registry.has_pending_ubwc_flag_inits() {
                     return Ok(false);
@@ -4713,10 +4753,9 @@ impl CommandPlan {
                 let Some(tgt) = registry.ubwc_flag_init_target(tok.id) else {
                     return Ok(false);
                 };
-                if ubwc_inited.contains(&tgt.owner_token.id) {
+                if !ubwc_inited.insert(tgt.owner_token.id) {
                     return Ok(false);
                 }
-                ubwc_inited.push(tgt.owner_token.id);
                 // Fast path (0 extra GPU commands): a full-surface, UBWC-block-aligned RenderPass
                 // LoadAction::Clear on the owner itself overwrites every UBWC flag byte & pixel.
                 if full_surface_clear_covers && tgt.owner_token == tok {
@@ -7223,7 +7262,7 @@ impl CommandPlan {
                     if registry.has_pending_ubwc_flag_inits() {
                         for &(tok, _) in referenced_resources {
                             if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
-                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                if !ubwc_flags_initialized.contains(tgt.owner_token.id) {
                                     if in_concurrent_compute {
                                         flush_concurrent_compute(
                                             hazards,
@@ -7836,7 +7875,7 @@ impl CommandPlan {
                     if registry.has_pending_ubwc_flag_inits() {
                         for &(tok, _) in bound_resources {
                             if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
-                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                if !ubwc_flags_initialized.contains(tgt.owner_token.id) {
                                     if in_concurrent_compute {
                                         flush_concurrent_compute(
                                             hazards,
@@ -7972,7 +8011,7 @@ impl CommandPlan {
                     if registry.has_pending_ubwc_flag_inits() {
                         for &(tok, _) in bound_resources {
                             if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
-                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                if !ubwc_flags_initialized.contains(tgt.owner_token.id) {
                                     if in_concurrent_compute {
                                         flush_concurrent_compute(
                                             hazards,
@@ -9465,7 +9504,7 @@ impl CommandPlan {
                 PlannedOp::UseResource { token, access_mask } => {
                     if cur_pass_id == 0 && registry.has_pending_ubwc_flag_inits() {
                         if let Some(tgt) = registry.ubwc_flag_init_target(token.id) {
-                            if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                            if !ubwc_flags_initialized.contains(tgt.owner_token.id) {
                                 if in_concurrent_compute {
                                     flush_concurrent_compute(hazards, pending_concurrent_compute);
                                 }
@@ -9605,7 +9644,7 @@ impl CommandPlan {
             required_cache_actions: cache_actions,
             pending_cache_prep,
             telemetry,
-            ubwc_flags_initialized,
+            ubwc_flags_initialized: ubwc_flags_initialized.ordered,
         })
     }
 }
@@ -13437,6 +13476,54 @@ mod occlusion_query_tests {
                 && c.inline_args[1] as u32 == stage_mask::FRAGMENT
                 && c.inline_args[2] == 4
         }));
+    }
+
+    #[test]
+    fn ubwc_initialization_tracks_first_seen_owners_across_index_threshold() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let fmt = PixelFormat::Bgra8Unorm as u16;
+        let layout = crate::layout::compute_ubwc4_layout(32, 32, fmt, 1, 1, 1).unwrap();
+        let span = layout.total_bo_bytes.next_multiple_of(4096);
+        let heap = NmResourceToken { id: 500, generation: 1, kind: ResourceKind::Heap as u16, flags: 0 };
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        reg.register_resource(NmResourceDescriptor {
+            token: heap,
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x200_0000,
+                address_space_generation: 1,
+                size_bytes: span * 40,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: vis,
+            pixel_format: 0,
+            layout: ImageLayout::Linear as u16,
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+        }, None, None).unwrap();
+        let mut plan = CommandPlan::new(901, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_UBWC);
+        let mut tokens = Vec::new();
+        for i in (0..40).rev() {
+            let token = NmResourceToken {
+                id: 501 + i,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            };
+            reg.create_heap_subresource(heap, token, i * span, layout.total_bo_bytes, 4096,
+                ImageLayout::Ubwc4, fmt, 32, 32, layout.pixel_pitch).unwrap();
+            tokens.push(token);
+        }
+        for &token in tokens.iter().chain(tokens.iter().rev()) {
+            plan.blit_clear_texture(token, [0; 4]);
+        }
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        assert!(frozen.ubwc_flags_initialized.iter().copied().eq(tokens.iter().map(|t| t.id)));
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        assert_eq!(cmds.iter().filter(|c| c.opcode == CommandOpcode::BlitFillBuffer as u16).count(), 40);
     }
 
     #[test]
