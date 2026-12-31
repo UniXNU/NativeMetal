@@ -7446,6 +7446,123 @@ static void test_phase2_r5_heap_observer() {
     printf("PASS: Phase2-R5 synchronous observer reclaims quarantined tail and split pins during notification\n");
 }
 
+// A mid-buffer event wait runs after the pipelined blit submits, before the tail.
+@interface NMV2FailTailSubmit : NSObject
+@property(nonatomic) NmV2Device *ffi;
+@property(nonatomic) uint64_t signaledValue;
+@end
+@implementation NMV2FailTailSubmit
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)timeout {
+    assert(timeout && !_signaledValue);
+    nm_v2_test_set_force_submit_status(_ffi, 1, kIOReturnError);
+    _signaledValue = value;
+    return YES;
+}
+@end
+
+static void test_phase2_r6_retired_early_quarantine() {
+    @autoreleasepool {
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        nm_v2_test_manual_no_copy_retry(dev, nullptr);
+        NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+        id<MTLHeap> heap = phase2_r4_heap(dev);
+        id<MTLBuffer> src = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        TimedOutBlit refs;
+        id<MTLCommandBuffer> cb = encode_timeout_blit([dev newCommandQueue], refs, src);
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        NMV2FailTailSubmit *failure = [NMV2FailTailSubmit new];
+        failure.ffi = ffi;
+        object_setIvar(gate, class_getInstanceVariable([gate class], "_ioSurfaceSharedEvent"), failure);
+        [cb encodeWaitForEvent:gate value:1];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        NMV2HeapSignalObserver *observer = [NMV2HeapSignalObserver new];
+        observer.observe = ^{
+            uint64_t submitted = 0, completed = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+            assert(submitted && completed == submitted && cb.error.code == NM_V2_ERR_BACKEND);
+            assert(heap.usedSize == 0);
+            assert([heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+        };
+        object_setIvar(event, class_getInstanceVariable([event class], "_ioSurfaceSharedEvent"), observer);
+        [cb encodeSignalEvent:event value:1];
+        assert(nm_v2_host_test_on_completion_executor(dev, ^{
+            [cb commit];
+            [cb waitUntilScheduled];
+            nm_v2_test_set_force_submit_status(ffi, 0, 0);
+            uint64_t submitted = 0, completed = 0;
+            assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+            assert(failure.signaledValue == 1 && completed < submitted && !observer.signaledValue);
+            assert(cb.status == MTLCommandBufferStatusError && nm_v2_test_has_timed_out_retained(dev));
+            [src makeAliasable];
+            assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:0]);
+        }));
+        [cb waitUntilCompleted];
+        assert(observer.signaledValue == 1 && !nm_v2_test_has_timed_out_retained(dev));
+        observer.observe = nil;
+    }
+    printf("PASS: Phase2-R6 failed tail releases quarantined heap pins after retirement and before event delivery\n");
+}
+
+static void test_phase2_r6_coalesced_timeout() {
+    for (bool syncWait : {false, true}) {
+        @autoreleasepool {
+            id<MTLDevice> dev = nm_v2_create_host_test_device();
+            nm_v2_test_manual_no_copy_retry(dev, nullptr);
+            NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+            nm_v2_test_set_force_wait_timeout(ffi, true);
+            id<MTLCommandQueue> queue = [dev newCommandQueue];
+            id<MTLHeap> heap = phase2_r4_heap(dev);
+            TimedOutBlit refs[3];
+            id<MTLCommandBuffer> leader = encode_timeout_blit(queue, refs[0]);
+            id<MTLBuffer> a = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared offset:0];
+            id<MTLBuffer> b = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared offset:4096];
+            id<MTLCommandBuffer> first = encode_timeout_blit(queue, refs[1], a);
+            id<MTLCommandBuffer> second = encode_timeout_blit(queue, refs[2], b);
+            // A tail signal disqualifies a leader. Use inline handler delivery
+            // so neither follower can complete until the observer returns.
+            object_setIvar(queue, class_getInstanceVariable([queue class], "_callbackQueue"), nil);
+            if (syncWait) {
+                id state = object_getIvar(leader, class_getInstanceVariable([leader class], "_deviceState"));
+                object_setIvar(state, class_getInstanceVariable([state class], "_completionQueue"), nil);
+            }
+            __block unsigned calls = 0;
+            [leader addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                assert(++calls == 1 && cb.error.code == NM_V2_ERR_TIMEOUT);
+                uint64_t fence = 0, submitted = 0, completed = 0;
+                get_ivar_bytes(cb, "_fenceValue", &fence, sizeof(fence));
+                assert(nm_v2_device_fence_state(ffi, &submitted, &completed) == NM_V2_OK);
+                assert(fence == submitted && completed < fence);
+                for (id<MTLCommandBuffer> follower in @[first, second]) {
+                    uint64_t shared = 0;
+                    get_ivar_bytes(follower, "_fenceValue", &shared, sizeof(shared));
+                    assert(shared == fence && follower.status == MTLCommandBufferStatusScheduled);
+                }
+                [a makeAliasable];
+                [b makeAliasable];
+                assert(heap.usedSize == 8192);
+                for (NSUInteger offset : {0u, 4096u})
+                    assert(![heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:offset]);
+                verify_heap_blit_fence(dev, cb);
+                id<NMV2TestStallCheck> box = object_getIvar(heap, class_getInstanceVariable([heap class], "_backendBox"));
+                [box _reapTimedOutRetainedOnIdle:NO];
+                assert(nm_v2_test_drain_releases() && heap.usedSize == 0);
+                for (NSUInteger offset : {0u, 4096u})
+                    assert([heap newBufferWithLength:256 options:MTLResourceStorageModeShared offset:offset]);
+            }];
+            [leader enqueue];
+            [first commit];
+            [second commit];
+            [leader commit];
+            [leader waitUntilCompleted];
+            [first waitUntilCompleted];
+            [second waitUntilCompleted];
+            assert(calls == 1 && first.error.code == NM_V2_ERR_TIMEOUT && second.error.code == NM_V2_ERR_TIMEOUT);
+            assert(!nm_v2_test_has_timed_out_retained(dev));
+        }
+    }
+    printf("PASS: Phase2-R6 coalesced timeout protects all followers until the leader observer reaps the shared fence\n");
+}
+
 static void check_heap_only_residency(bool observed) {
     for (bool useSet : {false, true}) {
         @autoreleasepool {
@@ -10885,6 +11002,8 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_phase2_r6_retired_early_quarantine);
+        NMV2_RUN_TEST(test_phase2_r6_coalesced_timeout);
         NMV2_RUN_TEST(test_phase2_r5_captured_oq_queue);
         NMV2_RUN_TEST(test_phase2_r5_invalidated_idle_probe);
         NMV2_RUN_TEST(test_phase2_r5_heap_observer);

@@ -13021,6 +13021,29 @@ struct NMV2HeapPin {
 - (instancetype)initWithHeap:(NMV2Heap *)heap offset:(uint64_t)offset size:(uint64_t)size;
 @end
 
+// A successful wait must finish releasing the pins even if the backend
+// reaper already claimed the snapshot for asynchronous destruction.
+struct NMV2QuarantinedHeapPins {
+    NSArray<NMV2HeapRangeLease *> *leases;
+    std::once_flag once;
+    explicit NMV2QuarantinedHeapPins(NSArray<NMV2HeapRangeLease *> *pins) : leases(pins) {}
+    void retire() {
+        std::call_once(once, [this] { leases = nil; });
+    }
+};
+
+// The backend can retire the pins even while the CB still awaits completion.
+@interface NMV2HeapFenceLease : NSObject {
+@public
+    std::shared_ptr<NMV2QuarantinedHeapPins> _pins;
+}
+@end
+@implementation NMV2HeapFenceLease
+- (void)dealloc {
+    if (_pins) _pins->retire();
+}
+@end
+
 @interface NMV2Heap : NMV2Object <MTLHeap> {
 @public
     NMV2Lock _lock;
@@ -15016,6 +15039,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uintptr_t _retainedRecent[256];
     id _videoLease;
     NSMutableArray<NMV2HeapRangeLease *> *_heapLeases;
+    std::shared_ptr<NMV2QuarantinedHeapPins> _quarantinedHeapPins;
     BOOL _hasMultiPlaneSurface;
     BOOL _inlineSafeWaitsAtCommit;
     NMV2TransientBO *_dataArenaChunk;
@@ -30189,7 +30213,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 // A split failure can publish an error before the normal completion path.
 // Consume the snapshot once, so an observer can reap even during notification.
-- (void)_quarantineUnretiredResourcesAtFence:(uint64_t)fence {
+- (void)_quarantineUnretiredResourcesAtFence:(uint64_t)fence waitPending:(BOOL)waitPending {
     NSArray *snapshot;
     NSMutableArray *leases;
     NMV2BackendBox *box;
@@ -30208,13 +30232,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         snapshot = _retainedObjects;
         _retainedObjects = nil;
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
-        leases = _heapLeases;
+        if (waitPending && _heapLeases) {
+            // Share only the pin release with the outstanding wait. All other
+            // leases and wrappers keep their normal backend lifetime.
+            NMV2HeapFenceLease *lease = [NMV2HeapFenceLease new];
+            lease->_pins = std::make_shared<NMV2QuarantinedHeapPins>(_heapLeases);
+            _quarantinedHeapPins = lease->_pins;
+            leases = [NSMutableArray new];
+            [leases addObject:lease];
+        } else {
+            leases = _heapLeases;
+        }
         _heapLeases = nil;
     }
     if (!snapshot.count && !leases) return;
     if (!leases) leases = [NSMutableArray new];
     nm_v2_collect_fence_leases(snapshot, leases);
     [box _quarantineLeases:leases wrappers:snapshot fence:fence];
+}
+- (void)_retireHeapLeases {
+    // Releasing a pin can reenter the heap and device. Hold no CB or box lock.
+    _heapLeases = nil;
+    if (_quarantinedHeapPins) _quarantinedHeapPins->retire();
 }
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
@@ -30227,10 +30266,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (_completing || _finished) return;
         _completing = YES;
     }
-    // Releasing a pin can reenter the heap and device. Keep this outside the
-    // CB lock and before any completion observer can attempt placement.
-    if (fenceRetired) _heapLeases = nil;
-    else [self _quarantineUnretiredResourcesAtFence:_fenceValue];
+    if (fenceRetired) [self _retireHeapLeases];
+    else [self _quarantineUnretiredResourcesAtFence:_fenceValue waitPending:NO];
+    _quarantinedHeapPins.reset();
     if (nm_v2_prof_enabled() && !_profDispatches.empty() && _profSubmitT0 > 0.0) {
         const double dtMs = std::max(0.0, (nm_v2_uptime_sec() - _profSubmitT0) * 1000.0);
         uint64_t sumTgs = 0;
@@ -30665,7 +30703,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
     }
     // Queue residency has been applied and encoding is sealed. Each coalesced
-    // CB owns its own snapshot and transfers its pins on its own completion.
+    // CB owns a separate snapshot for the shared fence.
     [self _reserveHeapRanges];
     for (NMV2CommandBuffer *f in coalescedFollowers) [f _reserveHeapRanges];
     // Re-mark all shared transient arena chunks touched by this CB right before GPU submission
@@ -30807,7 +30845,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             if (segWaitRc != NM_V2_OK) {
                                 segRetired = NO;
                                 allSubmittedFencesRetired = NO;
-                                [self _quarantineUnretiredResourcesAtFence:segFence];
+                                [self _quarantineUnretiredResourcesAtFence:segFence waitPending:NO];
                             }
                         } else if (segFence > lastAsyncSegFence) {
                             lastAsyncSegFence = segFence;
@@ -31043,7 +31081,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 
     // A later failure can also leave an earlier asynchronous segment live.
     if (lastAsyncSegFence && (hasExistingError || !st || !st->_dev || !_batch)) {
-        [self _quarantineUnretiredResourcesAtFence:_fenceValue];
+        [self _quarantineUnretiredResourcesAtFence:_fenceValue waitPending:YES];
     }
     if (hasExistingError) {
         if (commitRc == NM_V2_OK) commitRc = NM_V2_ERR_UNSUPPORTED;
@@ -31136,9 +31174,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (commitRc != NM_V2_OK) {
             if (submittedFence || lastAsyncSegFence) {
                 const uint64_t fence = submittedFence ?: _fenceValue;
-                [self _quarantineUnretiredResourcesAtFence:fence];
+                [self _quarantineUnretiredResourcesAtFence:fence waitPending:YES];
                 for (NMV2CommandBuffer *f in coalescedFollowers)
-                    [f _quarantineUnretiredResourcesAtFence:fence];
+                    [f _quarantineUnretiredResourcesAtFence:fence waitPending:YES];
             }
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
@@ -31377,6 +31415,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _countedDeferredPresent = YES;
         st->_pendingDeferredPresents.fetch_add(1u, std::memory_order_acq_rel);
     }
+    // A synchronous leader observer can verify and reap the shared fence.
+    // Settle every follower's pins before the leader enters completion.
+    auto prepareFollowers = [coalescedFollowers, submittedFence](BOOL retired) {
+        for (NMV2CommandBuffer *f in coalescedFollowers) {
+            if (retired) [f _retireHeapLeases];
+            else [f _quarantineUnretiredResourcesAtFence:submittedFence waitPending:NO];
+        }
+    };
     if (needSyncRetire) {
         int32_t finalRc = commitRc;
         BOOL allRetired = allSubmittedFencesRetired;
@@ -31422,6 +31468,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             [st _finishCommittedShadowWrites:committedWrites
                       committedDirectWriteId:committedDirectWriteId];
         }
+        prepareFollowers(allRetired);
         if (st && st->_completionQueue) {
             nm_v2_dispatch_completion(st, _queue, ^{
                 [self _completeWithWaitCode:finalRc
@@ -31512,10 +31559,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     }
                 }
                 const int32_t wrc = nm_v2_wait_async_tail(st, self);
-                const BOOL tailRetired = (wrc == NM_V2_OK);
+                const BOOL allRetired = allSubmittedFencesRetired && wrc == NM_V2_OK;
                 const int32_t finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+                prepareFollowers(allRetired);
                 [self _completeWithWaitCode:finalRc
-                               fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                               fenceRetired:allRetired
                                 deviceState:st
                             tailShadowSyncs:nil
                        tailReservationsHeld:NO
@@ -31523,7 +31571,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                           tailDirectLeaseId:0ULL];
                 for (NMV2CommandBuffer *f in coalescedFollowers) {
                     [f _completeWithWaitCode:finalRc
-                                fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                                fenceRetired:allRetired
                                  deviceState:st
                              tailShadowSyncs:nil
                         tailReservationsHeld:NO
@@ -31533,10 +31581,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             });
         } else {
             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
-            const BOOL tailRetired = (wrc == NM_V2_OK);
+            const BOOL allRetired = allSubmittedFencesRetired && wrc == NM_V2_OK;
             const int32_t finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+            prepareFollowers(allRetired);
             [self _completeWithWaitCode:finalRc
-                           fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                           fenceRetired:allRetired
                             deviceState:st
                         tailShadowSyncs:nil
                    tailReservationsHeld:NO
@@ -31544,7 +31593,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                       tailDirectLeaseId:tailDirectLeaseId];
             for (NMV2CommandBuffer *f in coalescedFollowers) {
                 [f _completeWithWaitCode:finalRc
-                            fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                            fenceRetired:allRetired
                              deviceState:st
                          tailShadowSyncs:nil
                     tailReservationsHeld:NO
