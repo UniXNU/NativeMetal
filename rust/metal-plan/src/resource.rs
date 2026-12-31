@@ -1059,7 +1059,10 @@ impl ResourceRegistry {
             let can_clear = is_single_slice
                 && !is_depth
                 && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
-                && crate::layout::validate_ubwc4_surface(&desc, 1).is_some();
+                // The matching single-sample layout is already available. A
+                // fallback layout may have been selected despite a stride mismatch.
+                && (desc.gpu_addr.va & (crate::layout::ADRENO740_UBWC_BASE_ALIGN - 1)) == 0
+                && desc.stride_bytes == u.pixel_pitch;
             (desc.gpu_addr.va, flag_bytes, can_clear)
         };
         Some(UbwcFlagInitTarget {
@@ -2403,6 +2406,50 @@ impl<'a> RegistryView<'a> {
         match self {
             Self::Live(r) => r.has_ancestor_with_heap_range(token, heap_token, offset, size),
             Self::Snap(_, _) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod ubwc_flag_init_tests {
+    use super::*;
+    use crate::layout::{compute_ubwc4_layout, validate_ubwc4_surface};
+    use native_metal_schema::PixelFormat;
+
+    #[test]
+    fn ubwc_color_clear_keeps_single_sample_stride_and_alignment_checks() {
+        let mut registry = ResourceRegistry::new(1, MemoryLimits::default());
+        let token = NmResourceToken { id: 1, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
+        let pixel_format = PixelFormat::Bgra8Unorm as u16;
+        let u = compute_ubwc4_layout(128, 32, pixel_format, 1, 1, 1).unwrap();
+        let va = native_metal_schema::ADRENO740_VA_START + 0x200_0000;
+        let desc = NmResourceDescriptor {
+            token,
+            gpu_addr: NmGpuAddress { va, address_space_generation: 1, size_bytes: u.total_bo_bytes * 2, align_bytes: 4096, flags: 0 },
+            visibility: ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false),
+            pixel_format,
+            layout: ImageLayout::Ubwc4 as u16,
+            width: 128,
+            height: 32,
+            stride_bytes: u.pixel_pitch,
+        };
+        registry.register_resource(desc, None, None).unwrap();
+        registry.set_needs_ubwc_flag_init(token.id, true);
+        for (case_va, stride, logical_size, can_clear) in [
+            (va, u.pixel_pitch, u.total_bo_bytes, true),
+            (va, u.pixel_pitch + 1, u.total_bo_bytes, false),
+            (va + 1, u.pixel_pitch, u.total_bo_bytes, false),
+            (va, u.pixel_pitch, u.total_bo_bytes * 2, false),
+        ] {
+            let r = registry.resources.get_mut(&token.id).unwrap();
+            r.descriptor.gpu_addr.va = case_va;
+            r.descriptor.stride_bytes = stride;
+            r.logical_size_bytes = logical_size;
+            assert_eq!(validate_ubwc4_surface(&r.descriptor, 1).is_some() && logical_size == u.total_bo_bytes, can_clear);
+            let target = registry.ubwc_flag_init_target(token.id).unwrap();
+            assert_eq!(target.flag_va, case_va);
+            assert_eq!(target.can_clear_color, can_clear);
+            assert_eq!(target.flag_bytes, u64::from(u.flag_layer_size) * (logical_size / u.total_bo_bytes));
         }
     }
 }
