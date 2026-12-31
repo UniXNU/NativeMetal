@@ -3187,7 +3187,7 @@ fn resource_alloc_impl(
     // P1-08: Reclaim over-budget pending_fence_bo_frees (including queued destroys) before allocating.
     {
         let mut alloc_bg_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
-        let over_budget = {
+        let needs_reclaim = {
             let Ok(mut g0) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
@@ -3196,10 +3196,10 @@ fn resource_alloc_impl(
                 false,
                 if d.has_unlocked_free_tunnel() { Some(&mut alloc_bg_frees) } else { None },
             );
-            g0.pending_fence_bo_free_bytes > g0.pending_fence_bo_free_budget_bytes
+            g0.pending_fence_bo_free_bytes > 0
         };
         let _ = d.run_unlocked_bo_frees(alloc_bg_frees);
-        if over_budget {
+        if needs_reclaim {
             reclaim_deferred_bo_free_budget(dev);
         }
     }
@@ -3333,6 +3333,8 @@ fn resource_alloc_impl(
                             "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
                             tok.id, e
                         );
+                        drop(g1);
+                        reclaim_deferred_bo_free_budget(dev);
                         return NM_V2_ERR_BACKEND;
                     }
                     let is_retryable = matches!(
@@ -3389,6 +3391,8 @@ fn resource_alloc_impl(
                             "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
                             tok.id, e
                         );
+                        drop(g);
+                        reclaim_deferred_bo_free_budget(dev);
                         return NM_V2_ERR_BACKEND;
                     }
                     // 0-trap reclaim: drain deferred destroys, retire GPU-completed fences, free PendingDestroy
@@ -3422,6 +3426,8 @@ fn resource_alloc_impl(
                         "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
                         tok.id, e
                     );
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_BACKEND;
                 }
                 let is_import_alias_conflict = matches!(
@@ -3453,6 +3459,8 @@ fn resource_alloc_impl(
                         e, req.kind, req.layout, req.pixel_format, req.width, req.height,
                         req.stride_bytes, req.size_bytes, host_import_addr != 0
                     );
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_BACKEND;
                 }
                 // Wait & retire the latest in-flight fence so PendingDestroy BOs and in-flight IBs
@@ -3601,9 +3609,9 @@ fn resource_alloc_impl(
         };
     }
     // Retry drains during allocation can introduce deferred frees after the initial budget check.
-    let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+    let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
     drop(g);
-    if over_budget {
+    if needs_reclaim {
         reclaim_deferred_bo_free_budget(dev);
     }
     NM_V2_OK
@@ -4738,7 +4746,7 @@ fn resource_destroy_impl(
                 };
                 if need_drain {
                     let mut unlocked_frees = Vec::new();
-                    let mut over_budget = false;
+                    let mut needs_reclaim = false;
                     if let Ok(mut g) = d.inner.lock() {
                         d.drain_pending_destroys(
                             &mut g,
@@ -4749,10 +4757,10 @@ fn resource_destroy_impl(
                                 None
                             },
                         );
-                        over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                        needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                     }
                     let _ = d.run_unlocked_bo_frees(unlocked_frees);
-                    if over_budget {
+                    if needs_reclaim {
                         reclaim_deferred_bo_free_budget(dev);
                     }
                 }
@@ -4968,8 +4976,9 @@ fn resource_destroy_impl(
             g.poll_status_page_retire();
             g.drain_retired_fence_bo_frees_collecting(false, None);
         }
-        over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
     }
+    let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+    let _ = over_budget;
 
     drop(g);
 
@@ -5014,7 +5023,7 @@ fn resource_destroy_impl(
     #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
     let _ = (bg_unlocked_frees, target_prep);
 
-    if over_budget {
+    if needs_reclaim {
         reclaim_deferred_bo_free_budget(dev);
     }
     immediate_ret.unwrap_or((NM_V2_ERR_PLAN, NM_V2_DESTROY_FAILED))
@@ -13569,10 +13578,10 @@ fn batch_commit_impl(
                 let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                 g.finish_retired_tokens(freed);
             }
-            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
             drop(g);
-            if over_budget {
+            if needs_reclaim {
                 reclaim_deferred_bo_free_budget(dev);
             }
             return NM_V2_ERR_BACKEND;
@@ -13595,10 +13604,10 @@ fn batch_commit_impl(
             if g.backend.address_space_generation() != as_gen {
                 let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                 g.finish_retired_tokens(freed);
-                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                 g.last_error = "address-space generation changed during unlocked dcache clean".to_string();
                 drop(g);
-                if over_budget {
+                if needs_reclaim {
                     reclaim_deferred_bo_free_budget(dev);
                 }
                 return NM_V2_ERR_BACKEND;
@@ -13692,10 +13701,10 @@ fn batch_commit_impl(
         let prepared_submit = match prepared_submit {
             Ok(p) => p,
             Err(e) => {
-                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
                 drop(g);
-                if over_budget {
+                if needs_reclaim {
                     reclaim_deferred_bo_free_budget(dev);
                 }
                 return NM_V2_ERR_PLAN;
@@ -13782,9 +13791,14 @@ fn batch_commit_impl(
             }
             g.managed_roots_phase3.clear();
             let mut elided_leases = prepared_submit.into_leases();
+            let mut elided_unlocked_frees = Vec::new();
             if pre_pin_leases {
                 let freed = g.registry.unpin_prepared_leases(&elided_leases);
-                g.finish_retired_tokens(freed);
+                if d.has_unlocked_free_tunnel() {
+                    g.finish_retired_tokens_collecting(freed, Some(&mut elided_unlocked_frees));
+                } else {
+                    g.finish_retired_tokens(freed);
+                }
             }
             direct_ring_pin.abort_locked(&mut g);
             lrz_commit_pin.disarm_locked(&mut g);
@@ -13792,6 +13806,7 @@ fn batch_commit_impl(
             let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
             drop(borrowed_pm4);
             drop(g);
+            let _ = d.run_unlocked_bo_frees(elided_unlocked_frees);
             if needs_reclaim {
                 reclaim_deferred_bo_free_budget(dev);
             }
@@ -13830,10 +13845,10 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             drop(borrowed_pm4);
-                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                             g.last_error = format!("prepare_submit_direct_ring failed: {:?}", e);
                             drop(g);
-                            if over_budget {
+                            if needs_reclaim {
                                 reclaim_deferred_bo_free_budget(dev);
                             }
                             return NM_V2_ERR_BACKEND;
@@ -13865,10 +13880,10 @@ fn batch_commit_impl(
                             }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
-                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                             g.last_error = format!("submit_direct_ring failed: {:?}", e);
                             drop(g);
-                            if over_budget {
+                            if needs_reclaim {
                                 reclaim_deferred_bo_free_budget(dev);
                             }
                             return NM_V2_ERR_BACKEND;
@@ -13894,10 +13909,10 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                         }
-                        let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                        let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                         let err = record_submit_error(&mut g, &e);
                         drop(g);
-                        if over_budget {
+                        if needs_reclaim {
                             reclaim_deferred_bo_free_budget(dev);
                         }
                         return err;
@@ -14112,10 +14127,10 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             drop(borrowed_pm4);
-                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                             g.last_error = format!("prepare_submit_ibs failed: {:?}", e);
                             drop(g);
-                            if over_budget {
+                            if needs_reclaim {
                                 reclaim_deferred_bo_free_budget(dev);
                             }
                             return NM_V2_ERR_BACKEND;
@@ -14150,10 +14165,10 @@ fn batch_commit_impl(
                             }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
-                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                             let err = record_submit_error(&mut g, &e);
                             drop(g);
-                            if over_budget {
+                            if needs_reclaim {
                                 reclaim_deferred_bo_free_budget(dev);
                             }
                             return err;
@@ -14307,9 +14322,9 @@ fn batch_commit_impl(
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
         }
-        let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+        let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
         drop(g);
-        if over_budget {
+        if needs_reclaim {
             reclaim_deferred_bo_free_budget(dev);
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
