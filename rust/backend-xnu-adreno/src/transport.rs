@@ -49,7 +49,11 @@ where
     None
 }
 
-pub trait XnuAdrenoTransport: Send {
+/// # Safety
+/// Mappings must remain valid for their advertised size until explicitly
+/// unmapped, freed or closed by the owning backend. Shared references and
+/// other handles must never be able to revoke or replace them.
+pub unsafe trait XnuAdrenoTransport: Send {
     /// Terminal for all operations except checked close, even if close failed.
     fn is_closed(&self) -> bool;
 
@@ -165,7 +169,7 @@ pub mod iokit {
     /// Executes an arbitrary `Tunnel`-mode ABI call directly on an IOKit `io_connect_t` without
     /// requiring `&mut IoKitAdrenoTransport` (used to run blocking `SUBMIT` / `SUBMIT_MANIFEST`
     /// ioctls outside `DeviceInner`'s mutex while serialized by a dedicated submit-ioctl mutex).
-    pub fn call_tunnel_raw(
+    pub(crate) fn call_tunnel_raw(
         connect: IoConnect,
         selector: u32,
         abi_method: u32,
@@ -218,7 +222,7 @@ pub mod iokit {
     /// without holding `DeviceInner`'s mutex (paired with unlocked `BO_CPU_UNMAP` / `BO_FREE`).
     /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
     /// without requiring mutable access to the owning transport or holding `DeviceInner`.
-    pub fn map_cpu_view_raw(
+    pub(crate) fn map_cpu_view_raw(
         connect: IoConnect,
         token: u32,
     ) -> Result<(*mut u8, usize), XnuAdrenoError> {
@@ -243,7 +247,7 @@ pub mod iokit {
         Ok((addr as *mut u8, size as usize))
     }
 
-    pub fn unmap_cpu_view_raw(
+    pub(crate) fn unmap_cpu_view_raw(
         connect: IoConnect,
         token: u32,
         addr: *mut u8,
@@ -500,7 +504,8 @@ pub mod iokit {
         }
     }
 
-    impl XnuAdrenoTransport for IoKitAdrenoTransport {
+    // SAFETY: The transport owns the connection and its kernel mappings.
+    unsafe impl XnuAdrenoTransport for IoKitAdrenoTransport {
         fn is_closed(&self) -> bool {
             matches!(self.channel, TransportChannel::Closed)
         }
@@ -1039,7 +1044,8 @@ impl MockXnuTransport {
     }
 }
 
-impl XnuAdrenoTransport for MockXnuTransport {
+// SAFETY: BO storage and the status page have stable, privately owned allocations.
+unsafe impl XnuAdrenoTransport for MockXnuTransport {
     fn is_closed(&self) -> bool {
         self.closed
     }

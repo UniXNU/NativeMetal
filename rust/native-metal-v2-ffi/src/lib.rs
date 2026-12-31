@@ -1532,7 +1532,6 @@ pub struct NmV2Device {
     wait_fence_handle: Option<(u32, u32)>,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     queue_id: u32,
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
     /// A single leaf lock orders write coalescing against deferred destruction. Never
     /// acquire inner while holding it, even for a high-water drain.
@@ -1553,6 +1552,13 @@ pub struct NmV2Device {
 }
 
 impl NmV2Device {
+    #[cfg(any(test, all(any(target_os = "macos", target_os = "ios"), not(feature = "host-mock"))))]
+    fn peek_status_page(&self) -> Option<(u32, u32, u32, u32)> {
+        // SAFETY: Device destruction requires exclusive access and clears the
+        // cached address before the backend can unmap it, even on failure.
+        unsafe { XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(self.status_page_ptr?) }
+    }
+
     fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
         // Pop under `self.pools` in O(1), then initialize/attach leases outside the lock so
         // `nm_v2_batch_create` on worker threads never contends with `checkin_plan`'s reset/free.
@@ -2066,7 +2072,6 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let wait_fence_handle = backend.transport().wait_fence_handle();
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let queue_id = backend.queue_id() as u32;
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let gpu_dirty_filter = Arc::new(AtomicBloom128K::new());
@@ -2103,7 +2108,6 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         wait_fence_handle,
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         queue_id,
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
         has_pending_cpu_writes: std::sync::atomic::AtomicBool::new(false),
         pending: FastMutex::new(PendingNotifications {
@@ -2231,7 +2235,14 @@ pub extern "C" fn nm_v2_device_destroy_checked(dev: *mut NmV2Device) -> i32 {
             return NM_V2_ERR_INVALID_ARG;
         }
         {
-            let d = unsafe { &*dev };
+            // Exclusive ownership also excludes all unlocked status-page readers.
+            let d = unsafe { &mut *dev };
+            d.status_page_ptr = None;
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+            {
+                d.wait_fence_handle = None;
+                d.queue_id = 0;
+            }
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_BACKEND;
             };
@@ -2791,16 +2802,12 @@ pub extern "C" fn nm_v2_device_fence_state(
         if d.wait_fence_handle.is_some() {
             let sub = d.submitted_fence.load(Ordering::Acquire);
             let mut comp = d.retired_fence.load(Ordering::Acquire);
-            if let Some(sp_ptr) = d.status_page_ptr {
-                if let Some((flags, sp_sub, global_retired, _)) =
-                    XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+            if let Some((flags, sp_sub, global_retired, _)) = d.peek_status_page() {
+                if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+                    && sub <= u32::MAX as u64
+                    && (sp_sub.wrapping_sub(global_retired) as i32) >= 0
                 {
-                    if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
-                        && sub <= u32::MAX as u64
-                        && (sp_sub.wrapping_sub(global_retired) as i32) >= 0
-                    {
-                        comp = comp.max(u64::from(global_retired).min(sub));
-                    }
+                    comp = comp.max(u64::from(global_retired).min(sub));
                 }
             }
             if !out_submitted.is_null() {
@@ -2844,12 +2851,8 @@ pub extern "C" fn nm_v2_device_status_flags(dev: *mut NmV2Device) -> u32 {
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     {
         let d = unsafe { &*dev };
-        if let Some(sp_ptr) = d.status_page_ptr {
-            if let Some((flags, _, _, _)) =
-                XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
-            {
-                return flags;
-            }
+        if let Some((flags, _, _, _)) = d.peek_status_page() {
+            return flags;
         }
     }
     0
@@ -14233,8 +14236,8 @@ pub extern "C" fn nm_v2_host_test_set_dpu_ubwc_mode(dev: *mut NmV2Device, mode: 
         };
         let shift = backend_xnu_adreno::abi::params_flags::DPU_UBWC_MODE_SHIFT;
         let mask = backend_xnu_adreno::abi::params_flags::DPU_UBWC_MODE_MASK << shift;
-        let Ok(tr) = g.backend.transport_mut() else { return NM_V2_ERR_BACKEND; };
-        tr.params_flags = (tr.params_flags & !mask) | ((mode & 3) << shift);
+        let Ok(tr) = g.backend.mock_controls() else { return NM_V2_ERR_BACKEND; };
+        *tr.params_flags = (*tr.params_flags & !mask) | ((mode & 3) << shift);
         let _ = g.backend.query_dpu_ubwc_scanout_mode();
         NM_V2_OK
     })
@@ -14283,8 +14286,8 @@ pub extern "C" fn nm_v2_host_test_ubwc_inject_no_resources(dev: *mut NmV2Device,
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let Ok(tr) = g.backend.transport_mut() else { return NM_V2_ERR_BACKEND; };
-        tr.ubwc_pair_no_resources_remaining = count;
+        let Ok(tr) = g.backend.mock_controls() else { return NM_V2_ERR_BACKEND; };
+        *tr.ubwc_pair_no_resources_remaining = count;
         NM_V2_OK
     })
 }
@@ -14300,8 +14303,8 @@ pub extern "C" fn nm_v2_host_test_ubwc_set_ubw0_unsupported(dev: *mut NmV2Device
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let Ok(tr) = g.backend.transport_mut() else { return NM_V2_ERR_BACKEND; };
-        tr.ubw0_unsupported = unsupported != 0;
+        let Ok(tr) = g.backend.mock_controls() else { return NM_V2_ERR_BACKEND; };
+        *tr.ubw0_unsupported = unsupported != 0;
         NM_V2_OK
     })
 }
@@ -14388,12 +14391,10 @@ pub extern "C" fn nm_v2_wait_fence(
                 let mut hw_retired_u64 = fence_value;
                 let mut kernel_timeout_ns = timeout_ns;
                 if fence_value <= u32::MAX as u64 {
-                    if let Some(sp_ptr) = d.status_page_ptr {
+                    if d.status_page_ptr.is_some() {
                         let f32v = fence_value as u32;
                         let mut can_spin = false;
-                        if let Some((flags, submitted, global_retired, max_ring_retired)) =
-                            XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
-                        {
+                        if let Some((flags, submitted, global_retired, max_ring_retired)) = d.peek_status_page() {
                             if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
                                 && (submitted.wrapping_sub(f32v) as i32) >= 0
                             {
@@ -14417,9 +14418,7 @@ pub extern "C" fn nm_v2_wait_fence(
                                 let t0 = std::time::Instant::now();
                                 let mut iters: u32 = 0;
                                 loop {
-                                    if let Some((flags, submitted, global_retired, _)) =
-                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
-                                    {
+                                    if let Some((flags, submitted, global_retired, _)) = d.peek_status_page() {
                                         if !status_page_can_spin(flags, submitted, f32v) {
                                             break;
                                         }
@@ -14455,16 +14454,12 @@ pub extern "C" fn nm_v2_wait_fence(
                         kernel_timeout_ns,
                     ) {
                         Ok(()) => {
-                            if let Some(sp_ptr) = d.status_page_ptr {
-                                if let Some((flags, submitted, global_retired, _)) =
-                                    XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                            if let Some((flags, submitted, global_retired, _)) = d.peek_status_page() {
+                                if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+                                    && (submitted.wrapping_sub(global_retired) as i32) >= 0
+                                    && (global_retired.wrapping_sub(fence_value as u32) as i32) >= 0
                                 {
-                                    if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
-                                        && (submitted.wrapping_sub(global_retired) as i32) >= 0
-                                        && (global_retired.wrapping_sub(fence_value as u32) as i32) >= 0
-                                    {
-                                        hw_retired_u64 = u64::from(global_retired).max(fence_value);
-                                    }
+                                    hw_retired_u64 = u64::from(global_retired).max(fence_value);
                                 }
                             }
                         }
@@ -17518,7 +17513,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().enforce_import_alias_class = true;
+            *g.backend.mock_controls().unwrap().enforce_import_alias_class = true;
         }
 
         let mut nv12_buf = vec![0u8; 20480];
@@ -18334,7 +18329,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().faults += 1;
+            *g.backend.mock_controls().unwrap().faults += 1;
             assert!(g.backend.poll_status().is_err());
         }
         // Creating a view over a stale-generation parent MUST fail with NM_V2_ERR_FAULT!
@@ -18990,7 +18985,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().auto_retire_status_page = false;
+            *g.backend.mock_controls().unwrap().auto_retire_status_page = false;
         }
 
         // Batch 1: copy imp_a -> imp_b; only imp_a carries an IOSurface seed (seed = 42).
@@ -19049,7 +19044,7 @@ mod tests {
             let mut g = d.inner.lock().unwrap();
             assert_eq!(g.backend.transport().wait_fence_calls, wait_calls_before);
             // Publish global_retired = 1 on shared status page -> 0-trap fast wait succeeds!
-            g.backend.transport_mut().unwrap().publish_mock_status_page(
+            g.backend.publish_mock_status_page(
                 backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
                 1,
                 1,
@@ -19114,7 +19109,7 @@ mod tests {
                 .collect();
             tags.sort_unstable();
             assert_eq!(tags, vec![0, expected_tag_2]);
-            g.backend.transport_mut().unwrap().publish_mock_status_page(
+            g.backend.publish_mock_status_page(
                 backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
                 2,
                 2,
@@ -19136,7 +19131,7 @@ mod tests {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
             assert!(g.backend.pm4_ring_active() || g.backend.pooled_ib_count() >= 1);
-            g.backend.transport_mut().unwrap().params_flags |=
+            *g.backend.mock_controls().unwrap().params_flags |=
                 backend_xnu_adreno::abi::params_flags::MEMORY_PRESSURE;
         }
         assert_eq!(
@@ -19327,7 +19322,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().publish_mock_status_page(
+            g.backend.publish_mock_status_page(
                 backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
                 fence0 as u32,
                 fence0 as u32,
@@ -19471,7 +19466,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().publish_mock_status_page(
+            g.backend.publish_mock_status_page(
                 backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
                 fence1 as u32,
                 fence1 as u32,
@@ -19852,7 +19847,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().auto_retire_status_page = false;
+            *g.backend.mock_controls().unwrap().auto_retire_status_page = false;
         }
         assert_eq!(nm_v2_batch_commit(dev, b_commit, &mut fence), NM_V2_OK);
         nm_v2_batch_destroy(b_commit);
@@ -19862,7 +19857,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             let mut g = d.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().publish_mock_status_page(
+            g.backend.publish_mock_status_page(
                 backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
                 fence as u32,
                 fence as u32,
@@ -23183,7 +23178,7 @@ mod tests {
         // Failed temp-BO free on UBWQ exposes has_quarantined_raw_bos()==1 & sweep retry 500ms,
         // and recovers to 0 once BO_FREE succeeds again.
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
+            *g.backend.mock_controls().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
         }
         assert_eq!(
             nm_v2_query_ubwc_companion_address(
@@ -23198,7 +23193,7 @@ mod tests {
         assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
         assert_eq!(retry_ms, 500);
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().fail_method = None;
+            *g.backend.mock_controls().unwrap().fail_method = None;
         }
         assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
         assert_eq!(nm_v2_device_has_quarantined_raw_bos(dev), 0);
@@ -23219,7 +23214,7 @@ mod tests {
         );
         // Operational readiness loss (native kIOReturnUnsupported) maps to NM_V2_ERR_UNSUPPORTED (-5).
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = false;
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = false;
         }
         assert_eq!(
             nm_v2_query_ubwc_companion_address(
@@ -23230,7 +23225,7 @@ mod tests {
             NM_V2_ERR_UNSUPPORTED
         );
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = true;
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = true;
         }
         // UBWI stays allowed when operational readiness drops during shutdown.
         assert_eq!(
@@ -23242,7 +23237,7 @@ mod tests {
             NM_V2_OK
         );
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = false;
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = false;
         }
         assert_eq!(
             nm_v2_resource_commit_ubwc_companion(
@@ -23258,7 +23253,7 @@ mod tests {
         );
         // Deferred destruction of direct ROOT tokens rejects immediate commit & query-first calls.
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = true;
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = true;
         }
         let anchor2_pages = vec![0u8; 8192];
         let comp2_pages = vec![0u8; 16384];
@@ -23461,13 +23456,13 @@ mod tests {
             g.pending_ex_roots.insert(ex_root_key(tracked_tok));
             g.backend.retry_quarantined_raw_bos();
             assert!(g.backend.has_quarantined_raw_bos());
-            g.backend.transport_mut().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
+            *g.backend.mock_controls().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
         }
         assert_eq!(nm_v2_device_has_quarantined_raw_bos(dev), 1);
         assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
         assert_eq!(retry_ms, 500);
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().fail_method = None;
+            *g.backend.mock_controls().unwrap().fail_method = None;
         }
         assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
         assert_eq!(retry_ms, 0);
@@ -23487,8 +23482,8 @@ mod tests {
         let rb_pages = vec![0u8; 65536];
         let mut rb_res = NmV2ResourceInfo::default();
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = false;
-            g.backend.transport_mut().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = false;
+            *g.backend.mock_controls().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::BO_FREE);
         }
         assert_eq!(
             nm_v2_resource_alloc_with_layout(
@@ -23501,8 +23496,8 @@ mod tests {
         assert_ne!(rb_res.token_id, 0);
         assert_eq!(nm_v2_device_has_quarantined_raw_bos(dev), 1);
         if let Ok(mut g) = unsafe { &*dev }.inner.lock() {
-            g.backend.transport_mut().unwrap().mock_dpu_ubwc_ready = true;
-            g.backend.transport_mut().unwrap().fail_method = None;
+            *g.backend.mock_controls().unwrap().mock_dpu_ubwc_ready = true;
+            *g.backend.mock_controls().unwrap().fail_method = None;
             g.backend.retry_quarantined_raw_bos();
             assert!(g.backend.has_quarantined_raw_bos());
         }
@@ -23628,7 +23623,7 @@ mod tests {
         );
         {
             let mut g = unsafe { &*dev }.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::SET_METADATA);
+            *g.backend.mock_controls().unwrap().fail_method = Some(backend_xnu_adreno::abi::method::SET_METADATA);
             assert_eq!(
                 nm_v2_resource_destroy(
                     dev, m2_c3.token_id, m2_c3.token_generation, m2_c3.token_kind, m2_c3.token_flags
@@ -23647,7 +23642,7 @@ mod tests {
         {
             let mut g = unsafe { &*dev }.inner.lock().unwrap();
             assert!(!g.backend.transport().ubwc_companions.values().any(|e| e.ready));
-            g.backend.transport_mut().unwrap().fail_method = None;
+            *g.backend.mock_controls().unwrap().fail_method = None;
         }
         // Second commit after SET_METADATA recovers sees tombstone, retries UBWI, clears kernel entry, returns INVALID_ARG.
         assert_eq!(
@@ -23823,7 +23818,7 @@ mod tests {
         );
         {
             let mut g = unsafe { &*dev_m1 }.inner.lock().unwrap();
-            g.backend.transport_mut().unwrap().faults += 1;
+            *g.backend.mock_controls().unwrap().faults += 1;
             assert!(g.backend.poll_status().is_err());
         }
         assert_eq!(
@@ -23913,8 +23908,8 @@ pub extern "C" fn nm_v2_test_set_force_submit_status(
     }
     let d = unsafe { &*dev };
     if let Ok(mut g) = d.inner.lock() {
-        let Ok(tr) = g.backend.transport_mut() else { return; };
-        tr.force_submit_status = if has_status != 0 {
+        let Ok(tr) = g.backend.mock_controls() else { return; };
+        *tr.force_submit_status = if has_status != 0 {
             Some(status)
         } else {
             None
@@ -23958,7 +23953,7 @@ pub extern "C" fn nm_v2_test_clear_ubwc_meta_events(dev: *mut NmV2Device) {
     }
     let d = unsafe { &*dev };
     if let Ok(mut g) = d.inner.lock() {
-        let Ok(tr) = g.backend.transport_mut() else { return; };
+        let Ok(tr) = g.backend.mock_controls() else { return; };
         tr.ubwc_meta_events.clear();
     }
 }
@@ -23971,7 +23966,7 @@ pub extern "C" fn nm_v2_test_reset_ubwc_companions(dev: *mut NmV2Device) {
     }
     let d = unsafe { &*dev };
     if let Ok(mut g) = d.inner.lock() {
-        let Ok(tr) = g.backend.transport_mut() else { return; };
+        let Ok(tr) = g.backend.mock_controls() else { return; };
         tr.ubwc_companions.clear();
         tr.ubwc_comp_by_anchor.clear();
     }
@@ -23995,7 +23990,7 @@ pub extern "C" fn nm_v2_test_register_mock_ubwc_companion(
     let d = unsafe { &*dev };
     if let Ok(mut g) = d.inner.lock() {
         let synthetic_key = 0x8000_0000_0000_0000u64 ^ anchor_addr;
-        let Ok(tr) = g.backend.transport_mut() else { return; };
+        let Ok(tr) = g.backend.mock_controls() else { return; };
         tr.ubwc_companions.insert(
             synthetic_key,
             backend_xnu_adreno::transport::MockUbwcCompanion {
@@ -24032,6 +24027,24 @@ pub extern "C" fn nm_v2_test_set_close_failures(dev: *mut NmV2Device, failures: 
             g.backend.set_mock_close_failures(failures);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn checked_close_invalidates_cached_status_page_before_retry() {
+    let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+    mock.params_flags |= backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+    mock.close_failures = 1;
+    let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
+    assert!(unsafe { &*dev }.peek_status_page().is_some());
+    assert_ne!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
+    let device = unsafe { &*dev };
+    assert!(device.peek_status_page().is_none());
+    let inner = device.inner.lock().unwrap();
+    assert!(inner.backend.status_page_raw_ptr().is_none());
+    assert!(!inner.backend.status_page_active());
+    drop(inner);
+    assert_eq!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
 }
 
 #[cfg(all(test, feature = "host-mock"))]
@@ -24090,8 +24103,7 @@ pub extern "C" fn nm_v2_test_set_fence_state(
             let sp = &g.backend.transport().status_page_box;
             (sp.flags, sp.fault_epoch, sp.suspends)
         };
-        let Ok(tr) = g.backend.transport_mut() else { return; };
-        tr.publish_mock_status_page(
+        g.backend.publish_mock_status_page(
             flags,
             submitted as u32,
             completed as u32,

@@ -837,14 +837,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
-    /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
+    /// Raw read-only mapping for lock-free pre-wait peeks. Expires at the first close attempt.
     pub fn status_page_raw_ptr(&self) -> Option<usize> {
         self.ensure_open().ok()?;
         self.status_page.map(|p| p.0 as usize)
     }
 
     /// Lock-free peek of `(flags, submitted, global_retired, max_ring_retired)` from the RO shared status page.
-    pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
+    ///
+    /// # Safety
+    /// A nonzero `ptr` must come from `status_page_raw_ptr` on a live backend.
+    /// Exclude close, drop and non-atomic writes for the entire read.
+    /// Never reuse the address after a close attempt, even if it failed.
+    pub unsafe fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
         if ptr == 0 {
             return None;
         }
@@ -1070,7 +1075,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &self.transport
     }
 
-    pub fn transport_mut(&mut self) -> Result<&mut T, XnuAdrenoError> {
+    #[cfg(test)]
+    fn transport_mut(&mut self) -> Result<&mut T, XnuAdrenoError> {
         self.ensure_open()?;
         Ok(&mut self.transport)
     }
@@ -5745,13 +5751,68 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 }
 
+/// Only mock inputs and observations are mutable outside the backend.
+/// The connection, BOs and status-page allocation remain exclusively owned.
+pub struct MockControls<'a> {
+    pub params_flags: &'a mut u32,
+    pub fail_method: &'a mut Option<u32>,
+    pub force_submit_status: &'a mut Option<i32>,
+    pub enforce_import_alias_class: &'a mut bool,
+    pub faults: &'a mut u64,
+    pub auto_retire_status_page: &'a mut bool,
+    pub mock_dpu_ubwc_ready: &'a mut bool,
+    pub ubwc_pair_no_resources_remaining: &'a mut u32,
+    pub ubw0_unsupported: &'a mut bool,
+    pub ubwc_meta_events: &'a mut Vec<([u8; 4], u64, u64)>,
+    pub ubwc_companions: &'a mut BTreeMap<u64, transport::MockUbwcCompanion>,
+    pub ubwc_comp_by_anchor: &'a mut BTreeMap<usize, u64>,
+}
+
 impl XnuAdrenoBackend<crate::transport::MockXnuTransport> {
+    pub fn mock_controls(&mut self) -> Result<MockControls<'_>, XnuAdrenoError> {
+        self.ensure_open()?;
+        let tr = &mut self.transport;
+        Ok(MockControls {
+            params_flags: &mut tr.params_flags,
+            fail_method: &mut tr.fail_method,
+            force_submit_status: &mut tr.force_submit_status,
+            enforce_import_alias_class: &mut tr.enforce_import_alias_class,
+            faults: &mut tr.faults,
+            auto_retire_status_page: &mut tr.auto_retire_status_page,
+            mock_dpu_ubwc_ready: &mut tr.mock_dpu_ubwc_ready,
+            ubwc_pair_no_resources_remaining: &mut tr.ubwc_pair_no_resources_remaining,
+            ubw0_unsupported: &mut tr.ubw0_unsupported,
+            ubwc_meta_events: &mut tr.ubwc_meta_events,
+            ubwc_companions: &mut tr.ubwc_companions,
+            ubwc_comp_by_anchor: &mut tr.ubwc_comp_by_anchor,
+        })
+    }
+
+    pub fn publish_mock_status_page(
+        &mut self,
+        flags: u32,
+        submitted: u32,
+        global_retired: u32,
+        ring_retired: [u32; 2],
+        fault_epoch: u32,
+        suspends: u32,
+    ) {
+        if !self.shutdown_started() {
+            self.transport.publish_mock_status_page(
+                flags, submitted, global_retired, ring_retired, fault_epoch, suspends,
+            );
+        }
+    }
+
     /// Allow host tests to change only the result of a pending close retry.
     pub fn set_mock_close_failures(&mut self, failures: u32) {
         self.transport.close_failures = failures;
     }
 
     pub fn set_test_params_flags(&mut self, flags: u32) {
+        if self.shutdown_started() {
+            return;
+        }
         self.params.flags = flags;
         self.transport.params_flags = flags;
         self.note_params_flags(flags);
@@ -6579,7 +6640,7 @@ mod tests {
             assert_eq!(backend.transport().live_bo_count() != 0, failed);
             assert!(backend.shutdown_started() && backend.queue_id() == 0);
             assert!(backend.bos.is_empty() && backend.pm4_ring.is_none());
-            assert!(matches!(backend.transport_mut(), Err(XnuAdrenoError::ConnectionClosed)));
+            assert!(matches!(backend.mock_controls(), Err(XnuAdrenoError::ConnectionClosed)));
             assert_eq!(backend.read_bo(token, 0, 1), Err(XnuAdrenoError::ConnectionClosed));
             assert_eq!(backend.write_bo(token, 0, &[1]), Err(XnuAdrenoError::ConnectionClosed));
             assert!(backend.bo_cpu_ptr(token).is_none() && backend.status_page_raw_ptr().is_none());
