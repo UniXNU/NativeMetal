@@ -1758,6 +1758,7 @@ static std::atomic<bool> gNmV2TestFailFenceState{false};
 static thread_local bool tNMV2TestFailShadowAllocation = false;
 static thread_local bool tNMV2TestFailIoSurfaceDestroy = false;
 static thread_local uint64_t tNMV2TestFailNoCopyToken = 0;
+static thread_local const void *tNMV2TestAfterIdlePoll = nullptr;
 static thread_local unsigned tNMV2TestInvalidTextureView = 0;
 static thread_local bool tNMV2TestShadowCsc = false;
 // Scoped to the constructor tests on hosts without the IOSurface service.
@@ -1975,6 +1976,10 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
 }
 #endif
 
+@protocol NMV2QueueScratchCache
+- (void)_purgeQueueOqScratchIdle;
+@end
+
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
 // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
@@ -1988,6 +1993,7 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
     std::vector<NMV2NoCopyDestroy> _deferredNoCopy; // protected by _lock
     __weak NMV2DeviceSnapshots *_deviceSnapshots;
     __weak id _device;
+    NSHashTable<id<NMV2QueueScratchCache>> *_queues; // weak, sealed by _detached under _lock
     NSUInteger _activeWork; // admitted command buffers and standalone conversions, under _lock
     uint64_t _admissionEpoch;
     BOOL _checkingStall;
@@ -2018,7 +2024,7 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
 - (void)_checkStalledImports;
 - (void)_reapDeferredIoSurfaces;
 - (void)_reapDeferredNoCopy;
-- (void)_reapDeferredNoCopyAfterIdle:(BOOL)idle;
+- (void)_reapDeferredNoCopyWithIdleFailures:(std::vector<NMV2NoCopyDestroy> *)failures;
 - (void)_quarantineLeases:(NSArray *)leases wrappers:(NSArray *__strong &)wrappers fence:(uint64_t)fence;
 - (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
 @end
@@ -2034,6 +2040,8 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
     IOObjectRetain(port);
 #endif
     _acceleratorPort = port;
+    _queues = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory |
+                                               NSPointerFunctionsObjectPointerPersonality];
     _firstTimedOutFence.store(0, std::memory_order_relaxed);
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
@@ -2122,7 +2130,6 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
 // concurrent readers still own the box, so checked close remains in dealloc.
 - (void)_checkStalledImports {
     id device = _device;
-    if (!device) return;
     uint64_t epoch;
     uint64_t fence = 0;
     bool hasLease = false;
@@ -2153,23 +2160,34 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
                                   : nm_v2_device_wait_idle(_dev, budget) == NM_V2_OK;
     // wait_idle can itself finish a pending free. Consume that receipt before
     // deciding whether the same import is still failing on an idle device.
-    if (retired && !hasLease) [self _reapDeferredNoCopyAfterIdle:YES];
+    std::vector<NMV2NoCopyDestroy> failures;
+    if (retired && !hasLease) {
+        [self _reapDeferredNoCopyWithIdleFailures:&failures];
+#ifdef NM_V2_HOST_TEST
+        if (tNMV2TestAfterIdlePoll) ((__bridge dispatch_block_t)tNMV2TestAfterIdlePoll)();
+#endif
+    }
+    bool detach = false;
     NMV2_LOCK(self) {
         _checkingStall = NO;
-        if (_activeWork || epoch != _admissionEpoch ||
-            (hasLease ? !_timedOutLeases.contains(fence) : !hasReceiptLocked())) return;
-        // An idle timeline says nothing about BO_FREE. Require repeated failures
-        // of the same receipt, excluding ordinary deferred retirement.
-        if (retired && !hasLease &&
-            std::none_of(_deferredNoCopy.begin(), _deferredNoCopy.end(), [](const auto &item) {
-                return item.groupId && item.failedIdlePolls >= 2;
-            })) return;
-        if (!retired || !hasLease) _detached = YES;
+        const bool valid = !_activeWork && epoch == _admissionEpoch;
+        if (hasLease && (!valid || !_timedOutLeases.contains(fence))) return;
+        // Keep failed receipts private until the probe is validated. Even
+        // work that began and ended during polling invalidates this sample.
+        for (auto &item : failures) {
+            if (valid && item.groupId && ++item.failedIdlePolls >= 2) detach = true;
+            _deferredNoCopy.push_back(item);
+        }
+        if (!retired) detach = valid && (hasLease || hasReceiptLocked());
+        if (detach) _detached = YES;
     }
-    if (retired && hasLease) {
-        [self _reapTimedOutRetainedOnIdle:NO];
-        return;
-    }
+    if (!failures.empty()) [self _scheduleDestroyRetry];
+    if (retired && hasLease) [self _reapTimedOutRetainedOnIdle:NO];
+    if (!detach) return;
+    // A captured queue can outlive the public device. The registry is now
+    // sealed, and dropping a cached BO can reenter the backend.
+    for (id<NMV2QueueScratchCache> queue in _queues.allObjects) [queue _purgeQueueOqScratchIdle];
+    if (!device) return;
     objc_setAssociatedObject(device, &kNMV2DeviceSnapshotsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(device, &kNMV2DeviceStateKey, nil, OBJC_ASSOCIATION_RETAIN);
 }
@@ -2189,9 +2207,9 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
     }
 }
 - (void)_reapDeferredNoCopy {
-    [self _reapDeferredNoCopyAfterIdle:NO];
+    [self _reapDeferredNoCopyWithIdleFailures:nullptr];
 }
-- (void)_reapDeferredNoCopyAfterIdle:(BOOL)idle {
+- (void)_reapDeferredNoCopyWithIdleFailures:(std::vector<NMV2NoCopyDestroy> *)failures {
     // Keep caller code out of IOSurface import/reservation paths. Claim
     // receipts under the box lock and perform FFI and callbacks after unlock.
     std::vector<NMV2NoCopyDestroy> noCopy;
@@ -2202,9 +2220,10 @@ extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
         const uint32_t status = item.destroy(_dev);
         if (status == NM_V2_DESTROY_FREED) {
             nm_v2_complete_no_copy_release(item.groupId);
+        } else if (status == NM_V2_DESTROY_FAILED && failures) {
+            failures->push_back(item);
         } else {
             if (status != NM_V2_DESTROY_FAILED) item.failedIdlePolls = 0;
-            else if (idle) ++item.failedIdlePolls;
             [self _deferNoCopyDestroy:item];
         }
     }
@@ -14546,7 +14565,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
 @implementation NMV2EnqueueSlot
 @end
 
-@interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+@interface NMV2CommandQueue : NMV2Object <MTLCommandQueue, NMV2QueueScratchCache> {
 @public
     NMV2Lock _lock;
     __weak id<MTLDevice> _device;
@@ -14604,7 +14623,6 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
 }
 - (NMV2TransientBO *)_takeQueueOqScratchBo;
 - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
-- (void)_purgeQueueOqScratchIdle;
 @property(copy, nullable) NSString *label;
 - (BOOL)setGPUPriority:(NSUInteger)priority;
 - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
@@ -14990,6 +15008,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
+#ifdef NM_V2_HOST_TEST
+    dispatch_block_t _testAfterResidencyBatch;
+    dispatch_semaphore_t _testCommitWaiter;
+#endif
     NSMutableArray *_retainedObjects;
     uintptr_t _retainedRecent[256];
     id _videoLease;
@@ -15123,7 +15145,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_recordLinearAnchorUse:(NMV2Texture *)tex;
 - (NMV2LinearUseLease *)_detachLinearAnchorUseLease;
 - (void)_releaseEncodedLinearTexUses;
-- (void)_registerCommittedShadowWritesIfNeeded;
+- (void)_prepareCommitIfNeeded:(NMV2DeviceState *)st;
 - (BOOL)_hasAnyDirectShadowOverlapForDeviceState:(NMV2DeviceState *)st;
 - (BOOL)_appendDeferredCpuBlit:(BOOL (^)(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr))block;
 - (BOOL)_appendDeferredCpuBlitToRootToken:(uint64_t)dstRootToken
@@ -27808,18 +27830,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         commitSt = cb->_deviceState;
     }
     [commitSt->_backendBox _reapTimedOutRetainedOnIdle:NO];
-    [cb _emitPendingGpuRotPresents];
-    [cb _runCommitTimeUboCopies];
-    NSArray<NMV2ResidencySet *> *queueSets = nil;
-    NMV2_LOCK(self) {
-        if (_residencySets.count > 0) queueSets = [_residencySets copy];
-    }
-    for (NMV2ResidencySet *rs in queueSets) {
-        [cb useResidencySet:rs];
-    }
-    // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
-    // (and outside `_queueCond` to maintain strict lock hierarchy!).
-    [cb _registerCommittedShadowWritesIfNeeded];
+    [cb _prepareCommitIfNeeded:commitSt];
     BOOL runInline = NO;
     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
@@ -28504,16 +28515,15 @@ static void nm_v2_reserve_heap_ranges(NSArray *objects, NSMutableArray<NMV2HeapR
         [pins addObject:[[NMV2HeapRangeLease alloc] initWithHeap:heap offset:offset size:size]];
     };
     for (__unsafe_unretained id object in objects) {
-        const Class type = object_getClass(object);
         NMV2Buffer *buffer = nil;
-        if (type == [NMV2Buffer class]) {
+        if ([object isKindOfClass:[NMV2Buffer class]]) {
             buffer = object;
-        } else if (type == [NMV2Texture class]) {
+        } else if ([object isKindOfClass:[NMV2Texture class]]) {
             NMV2Texture *texture = object;
             while (texture->_parentTexture) texture = texture->_parentTexture;
             if (texture->_heap) pin(texture->_heap, texture->_heapOffset, texture->_heapAllocSize);
             buffer = texture->_parentBuffer;
-        } else if (type == [NMV2Heap class]) {
+        } else if ([object isKindOfClass:[NMV2Heap class]]) {
             // Indirect reads through useHeap: or residency can address any interval.
             NMV2Heap *heap = object;
             pin(heap, 0, heap.size);
@@ -28673,6 +28683,9 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     for (NMV2CmdSegment *seg in _segments) {
         if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
     }
+#ifdef NM_V2_HOST_TEST
+    if (_testAfterResidencyBatch) _testAfterResidencyBatch();
+#endif
     NMV2_LOCK(self) {
         [_retainedObjects addObject:allocs];
     }
@@ -29448,15 +29461,15 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     return YES;
 }
-- (void)_registerCommittedShadowWritesIfNeeded {
-    NMV2DeviceState *st;
-    NMV2_LOCK(self) { st = _deviceState; }
-    if (!st || !st->_shadowCond || !_waitCond) return;
-    // #510 F7: 3-state registration (`0=NotStarted, 1=Registering, 2=Registered`) under `_waitCond`
-    // ensures concurrent implicit commits (e.g. `waitUntilScheduled`) wait until `_committedShadowWriteRoots`
-    // and `_committedDirectWriteId` are fully stored before enqueueing/retiring the CB!
+- (void)_prepareCommitIfNeeded:(NMV2DeviceState *)st {
+    // One caller finishes all batch edits, retention and shadow registration
+    // before any implicit commit can enqueue the CB. Never hold _queueCond
+    // while waiting, or _waitCond while applying the queue snapshot.
     [_waitCond lock];
     while (_commitRegState == 1u) {
+#ifdef NM_V2_HOST_TEST
+        if (_testCommitWaiter) dispatch_semaphore_signal(_testCommitWaiter);
+#endif
         _waitCondWaiters += 1u;
         [_waitCond wait];
         _waitCondWaiters -= 1u;
@@ -29467,6 +29480,16 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     _commitRegState = 1u;
     [_waitCond unlock];
+
+    [self _emitPendingGpuRotPresents];
+    [self _runCommitTimeUboCopies];
+    NSArray<NMV2ResidencySet *> *queueSets = nil;
+    if (_queue) {
+        NMV2_LOCK(_queue) {
+            if (_queue->_residencySets.count) queueSets = [_queue->_residencySets copy];
+        }
+    }
+    for (NMV2ResidencySet *rs in queueSets) [self useResidencySet:rs];
 
     static const BOOL sEnableVideoLease = []() -> BOOL {
         const char *e = getenv("NM_V2_DISABLE_VIDEO_LEASE");
@@ -30164,6 +30187,35 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (void)_releaseEncodedLinearTexUses {
     (void)[self _detachLinearAnchorUseLease];
 }
+// A split failure can publish an error before the normal completion path.
+// Consume the snapshot once, so an observer can reap even during notification.
+- (void)_quarantineUnretiredResourcesAtFence:(uint64_t)fence {
+    NSArray *snapshot;
+    NSMutableArray *leases;
+    NMV2BackendBox *box;
+    NMV2_LOCK(self) {
+        if (!_retainedObjects) return;
+        box = _deviceState->_backendBox;
+        if (!_linearAnchorRefs.empty()) {
+            NMV2LinearUseLease *linear = [NMV2LinearUseLease new];
+            linear->_anchorIds.swap(_linearAnchorRefs);
+            [_retainedObjects addObject:linear];
+        }
+        if (_videoLease) {
+            [_retainedObjects addObject:_videoLease];
+            _videoLease = nil;
+        }
+        snapshot = _retainedObjects;
+        _retainedObjects = nil;
+        memset(_retainedRecent, 0, sizeof(_retainedRecent));
+        leases = _heapLeases;
+        _heapLeases = nil;
+    }
+    if (!snapshot.count && !leases) return;
+    if (!leases) leases = [NSMutableArray new];
+    nm_v2_collect_fence_leases(snapshot, leases);
+    [box _quarantineLeases:leases wrappers:snapshot fence:fence];
+}
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -30178,6 +30230,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Releasing a pin can reenter the heap and device. Keep this outside the
     // CB lock and before any completion observer can attempt placement.
     if (fenceRetired) _heapLeases = nil;
+    else [self _quarantineUnretiredResourcesAtFence:_fenceValue];
     if (nm_v2_prof_enabled() && !_profDispatches.empty() && _profSubmitT0 > 0.0) {
         const double dtMs = std::max(0.0, (nm_v2_uptime_sec() - _profSubmitT0) * 1000.0);
         uint64_t sumTgs = 0;
@@ -30259,22 +30312,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [_queue _releaseCommandBufferSlot:_queuedForSubmit];
         _gpuEndTime = nowSec;
         if (!_linearAnchorRefs.empty()) {
-            NMV2LinearUseLease *ll = [[NMV2LinearUseLease alloc] init];
-            ll->_anchorIds.swap(_linearAnchorRefs);
-            if (!fenceRetired) {
-                [_retainedObjects addObject:ll];
-            } else {
-                releaseLinearLease = ll;
-            }
+            releaseLinearLease = [NMV2LinearUseLease new];
+            releaseLinearLease->_anchorIds.swap(_linearAnchorRefs);
         }
-        if (_videoLease) {
-            if (!fenceRetired) {
-                [_retainedObjects addObject:_videoLease];
-            } else {
-                releaseVideoLease = _videoLease;
-            }
-            _videoLease = nil;
-        }
+        releaseVideoLease = _videoLease;
+        _videoLease = nil;
         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
@@ -30443,7 +30485,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2DeviceState *recycleSt = capturedState ?: _deviceState;
     NMV2BackendBox *box = recycleSt->_backendBox;
     NSArray *snapshot = nil;
-    NMV2TransientBO *oqToReturn = nil;
+    __attribute__((objc_precise_lifetime)) NMV2TransientBO *oqToReturn = nil;
     BOOL shouldPurgeQueueOqIdle = NO;
     NMV2_LOCK(self) {
         _finished = YES;
@@ -30457,6 +30499,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             wrc == NM_V2_ERR_PANIC;
         if (shouldDetachOq) {
             shouldPurgeQueueOqIdle = YES;
+            // A timeout may already have dropped the wrapper snapshot.
+            oqToReturn = _oqScratchBo;
         } else if (wrc == NM_V2_OK && _oqScratchBo && !_oqScratchBo->_poolEligible) {
             oqToReturn = _oqScratchBo;
         }
@@ -30476,8 +30520,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDescLocalEnd = 0ULL;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
         _sharedArenaDirtyBos.clear();
-        // Detach the sole snapshot, including residency allocations and
-        // timeout leases. Never drop its last retain under the CB lock.
+        // Unretired snapshots were already transferred before notification.
         if (_retainedObjects.count) snapshot = _retainedObjects;
         _retainedObjects = nil;
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
@@ -30490,12 +30533,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     oqToReturn = nil;
     _gpuUboStageBo = nil;
     _scratchPassAccesses.clear();
-    if (!fenceRetired && (snapshot || _heapLeases)) {
-        NSMutableArray *leases = _heapLeases ?: [NSMutableArray new];
-        _heapLeases = nil;
-        nm_v2_collect_fence_leases(snapshot, leases);
-        [box _quarantineLeases:leases wrappers:snapshot fence:_fenceValue];
-    }
     if (wrc != NM_V2_OK && recycleSt) {
         const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
         const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
@@ -30560,8 +30597,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)_reserveHeapRanges {
-    // Concurrent implicit commits can also apply queue residency. Snapshot
-    // under the CB lock, then take heap locks only after releasing it.
+    // Snapshot under the CB lock, then take heap locks after releasing it.
     NSArray *objects;
     NMV2_LOCK(self) { objects = [_retainedObjects copy]; }
     nm_v2_reserve_heap_ranges(objects, _heapLeases);
@@ -30771,6 +30807,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             if (segWaitRc != NM_V2_OK) {
                                 segRetired = NO;
                                 allSubmittedFencesRetired = NO;
+                                [self _quarantineUnretiredResourcesAtFence:segFence];
                             }
                         } else if (segFence > lastAsyncSegFence) {
                             lastAsyncSegFence = segFence;
@@ -31004,6 +31041,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    // A later failure can also leave an earlier asynchronous segment live.
+    if (lastAsyncSegFence && (hasExistingError || !st || !st->_dev || !_batch)) {
+        [self _quarantineUnretiredResourcesAtFence:_fenceValue];
+    }
     if (hasExistingError) {
         if (commitRc == NM_V2_OK) commitRc = NM_V2_ERR_UNSUPPORTED;
         NMV2_LOCK(self) {
@@ -31093,6 +31134,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             subNo = ++st->_diagSubmitCount;
         }
         if (commitRc != NM_V2_OK) {
+            if (submittedFence || lastAsyncSegFence) {
+                const uint64_t fence = submittedFence ?: _fenceValue;
+                [self _quarantineUnretiredResourcesAtFence:fence];
+                for (NMV2CommandBuffer *f in coalescedFollowers)
+                    [f _quarantineUnretiredResourcesAtFence:fence];
+            }
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
             nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu detail=%s",
@@ -32261,9 +32308,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK(self) { commitSt = _deviceState; }
     if (!commitSt) return;
     [commitSt->_backendBox _reapTimedOutRetainedOnIdle:NO];
-    [self _emitPendingGpuRotPresents];
-    [self _runCommitTimeUboCopies];
-    [self _registerCommittedShadowWritesIfNeeded];
+    [self _prepareCommitIfNeeded:commitSt];
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
         if (_status < MTLCommandBufferStatusCommitted) {
@@ -49504,6 +49549,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     q->_device = (id<MTLDevice>)self;
     NMV2_LOCK(st->_backendBox) {
         if (st->_backendBox->_detached) return nil;
+        [st->_backendBox->_queues addObject:q];
     }
     dispatch_queue_attr_t qAttr = dispatch_queue_attr_make_with_autorelease_frequency(
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
@@ -55365,6 +55411,10 @@ extern "C" id nm_v2_test_timeout_lease(id device, bool video) {
 extern "C" void nm_v2_test_fail_no_copy_destroy(uint64_t token) {
     tNMV2TestFailNoCopyToken = token;
 }
+extern "C" void nm_v2_test_probe_idle(id device, dispatch_block_t afterPoll) {
+    NMV2ThreadPtrScope scope(&tNMV2TestAfterIdlePoll, (__bridge const void *)afterPoll);
+    [nm_v2_state(device)->_backendBox _checkStalledImports];
+}
 extern "C" void nm_v2_test_reap_no_copy(id device) {
     [nm_v2_state(device)->_backendBox _reapDeferredNoCopy];
 }
@@ -55383,6 +55433,11 @@ extern "C" bool nm_v2_test_no_copy_counts(id device, size_t roots, size_t anchor
 }
 extern "C" void nm_v2_test_assert_residency_unlocked(id set) {
     os_unfair_lock_assert_not_owner(&((NMV2ResidencySet *)set)->_lock.unfair);
+}
+extern "C" void nm_v2_test_gate_residency(id buffer, dispatch_block_t afterBatch, dispatch_semaphore_t waiter) {
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)buffer;
+    cb->_testAfterResidencyBatch = [afterBatch copy];
+    cb->_testCommitWaiter = waiter;
 }
 // Construct the legacy standalone form without publishing a shared root.
 extern "C" id<MTLBuffer> nm_v2_test_standalone_no_copy(id device, void *ptr, uint32_t size,
