@@ -123,6 +123,9 @@ extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLCom
                                                  id<MTLCommandBuffer> caller);
 extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLComputePipelineState> pso,
                                                    id<MTLTexture> src, id<MTLTexture> dst);
+extern "C" BOOL nm_v2_host_test_ycbcr_matrix(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                             id<MTLTexture> src, id<MTLTexture> dst,
+                                             void (^duringAdmission)(dispatch_block_t submit, dispatch_block_t recycle));
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
                                                           dispatch_semaphore_t waiting);
 extern "C" BOOL nm_v2_host_test_wait_for_pending_submissions(id<MTLCommandQueue> queue, uint32_t count);
@@ -802,6 +805,36 @@ static void test_command_queue_ycbcr_invalidation(id<MTLDevice> dev) {
     assert(pso && src && dst);
     assert(nm_v2_host_test_ycbcr_invalidation(dev, pso, src, dst));
     printf("PASS: YCbCr wrapper invalidation survives an in-flight conversion until the next refresh\n");
+
+    assert(nm_v2_host_test_ycbcr_matrix(dev, pso, src, dst, ^(dispatch_block_t submit, dispatch_block_t recycle) {
+        // Hold every upload slot until the conversion is waiting for admission.
+        dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        id<MTLCommandQueue> q = nm_v2_host_test_upload_queue(dev, nil);
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        assert(q && gate);
+        for (int i = 0; i < 8; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb);
+            if (i == 0) [cb encodeWaitForEvent:gate value:1];
+            [cb commit];
+        }
+        assert(nm_v2_host_test_upload_queue(dev, waiting) == q);
+        NSThread *submitter = [[NSThread alloc] initWithBlock:^{
+            @autoreleasepool { submit(); }
+            dispatch_semaphore_signal(done);
+        }];
+        // Once admitted, the unoptimized Rust batch can submit inline.
+        submitter.stackSize = 2u << 20;
+        [submitter start];
+        auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+        assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
+        recycle();
+        gate.signaledValue = 1;
+        assert(dispatch_semaphore_wait(done, deadline()) == 0);
+        assert(nm_v2_host_test_upload_queue(dev, nil) == q);
+    }));
+    printf("PASS: YCbCr matrix is sampled after upload admission and rechecked at publication\n");
 }
 
 static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {

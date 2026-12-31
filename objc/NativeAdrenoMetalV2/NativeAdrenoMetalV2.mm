@@ -44037,6 +44037,9 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
     std::atomic<uint64_t> _lastRefreshCbSeq;
     std::atomic<bool> _forceRefresh;
     std::atomic<bool> _hasConverted;
+#ifdef NM_V2_HOST_TEST
+    CFStringRef _testMatrix; // CFSTR metadata for wrappers without an IOSurface
+#endif
 }
 @end
 @implementation NMV2YcbcrRgbEntry
@@ -44095,25 +44098,26 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
 }
 
 static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
-                                                            OSType fourcc,
-                                                            uint32_t width,
-                                                            uint32_t height,
-                                                            uint32_t eotfMode,
+                                                            NMV2YcbcrRgbEntry *entry,
                                                             NMV2YcbcrCscParams *outParams) {
+    const uint32_t width = entry->_width, height = entry->_height;
+    const uint32_t eotfMode = entry->_eotfMode;
+    const OSType fourcc = surf ? IOSurfaceGetPixelFormat(surf) : 0u;
     // 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = SMPTE 240M
     uint32_t matId = (width >= 1280u || height >= 720u) ? 0u : 1u;
-    if (surf) {
-        CFTypeRef mv = IOSurfaceCopyValue(surf, CFSTR("IOSurfaceYCbCrMatrix"));
-        if (mv) {
-            if (CFGetTypeID(mv) == CFStringGetTypeID()) {
-                CFStringRef s = (CFStringRef)mv;
-                if (CFStringCompare(s, CFSTR("ITU_R_709_2"), 0) == kCFCompareEqualTo) matId = 0u;
-                else if (CFStringCompare(s, CFSTR("ITU_R_601_4"), 0) == kCFCompareEqualTo) matId = 1u;
-                else if (CFStringCompare(s, CFSTR("ITU_R_2020"), 0) == kCFCompareEqualTo) matId = 2u;
-                else if (CFStringCompare(s, CFSTR("SMPTE_240M_1995"), 0) == kCFCompareEqualTo) matId = 3u;
-            }
-            CFRelease(mv);
+    CFTypeRef mv = surf ? IOSurfaceCopyValue(surf, CFSTR("IOSurfaceYCbCrMatrix")) : nullptr;
+#ifdef NM_V2_HOST_TEST
+    if (!surf && entry->_testMatrix) mv = CFRetain(entry->_testMatrix);
+#endif
+    if (mv) {
+        if (CFGetTypeID(mv) == CFStringGetTypeID()) {
+            CFStringRef s = (CFStringRef)mv;
+            if (CFStringCompare(s, CFSTR("ITU_R_709_2"), 0) == kCFCompareEqualTo) matId = 0u;
+            else if (CFStringCompare(s, CFSTR("ITU_R_601_4"), 0) == kCFCompareEqualTo) matId = 1u;
+            else if (CFStringCompare(s, CFSTR("ITU_R_2020"), 0) == kCFCompareEqualTo) matId = 2u;
+            else if (CFStringCompare(s, CFSTR("SMPTE_240M_1995"), 0) == kCFCompareEqualTo) matId = 3u;
         }
+        CFRelease(mv);
     }
     const BOOL isP010 = (fourcc == 0x78343230u /* 'x420' */ || fourcc == 0x78663230u /* 'xf20' */ ||
                          fourcc == 0x70343230u /* 'p420' */ || fourcc == 0x70663230u /* 'pf20' */);
@@ -44305,8 +44309,7 @@ static id<MTLComputePipelineState> nm_v2_get_p420_to_rgb_pso(id<MTLDevice> devOb
 }
 
 static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
-                                         id<MTLComputePipelineState> pso, uint32_t matKey,
-                                         const NMV2YcbcrCscParams &params);
+                                         id<MTLComputePipelineState> pso);
 
 static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
     if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
@@ -44314,34 +44317,30 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
     const bool converted = entry->_hasConverted.load(std::memory_order_acquire);
     const bool forced = entry->_forceRefresh.load(std::memory_order_acquire);
-    if (__builtin_expect(converted && !forced && cbSeq != 0ULL &&
-                         entry->_lastRefreshCbSeq.load(std::memory_order_relaxed) == cbSeq, 1)) {
-        return;
-    }
-    const uint32_t curSeed = IOSurfaceGetSeed(tex->_iosurface);
-    const uint64_t curHash = nm_v2_ycbcr_sample_hash(tex);
-    if (__builtin_expect(converted && !forced &&
-                         entry->_lastSeed.load(std::memory_order_relaxed) == curSeed &&
-                         curHash != 0ULL &&
-                         entry->_lastSampleHash.load(std::memory_order_relaxed) == curHash, 1)) {
-        if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
-        return;
+    if (__builtin_expect(converted && !forced, 1)) {
+        const bool sameCb = cbSeq != 0ULL && entry->_lastRefreshCbSeq.load(std::memory_order_relaxed) == cbSeq;
+        bool sameContent = sameCb;
+        if (!sameCb && entry->_lastSeed.load(std::memory_order_relaxed) == IOSurfaceGetSeed(tex->_iosurface)) {
+            const uint64_t curHash = nm_v2_ycbcr_sample_hash(tex);
+            sameContent = curHash != 0ULL && entry->_lastSampleHash.load(std::memory_order_relaxed) == curHash;
+        }
+        // Matrix metadata can change without changing the sampled luma.
+        if (sameContent && entry->_lastMatrixKey.load(std::memory_order_relaxed) ==
+                           nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, nullptr)) {
+            if (!sameCb && cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
+            return;
+        }
     }
     id<MTLDevice> devObj = tex->_device;
     NMV2DeviceState *st = nm_v2_state(devObj);
     if (!devObj || !st) return;
-
-    NMV2YcbcrCscParams params{};
-    const OSType fourcc = IOSurfaceGetPixelFormat(tex->_iosurface);
-    const uint32_t matKey = nm_v2_ycbcr_csc_params_for_iosurface(
-        tex->_iosurface, fourcc, entry->_width, entry->_height, entry->_eotfMode, &params);
 
     const BOOL isPacked10 = (tex->_ycbcrSourceTexPlane1 != nil);
     id<MTLComputePipelineState> pso = isPacked10
         ? nm_v2_get_p420_to_rgb_pso(devObj, st)
         : nm_v2_get_ycbcr_to_rgb_pso(devObj, st);
     if (!pso) return;
-    nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso, matKey, params);
+    nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso);
 }
 
 // A submitter may already be asleep on a lease whose completion is queued
@@ -44366,8 +44365,7 @@ struct NMV2ReentrantConversionWaiter {
 };
 
 static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
-                                         id<MTLComputePipelineState> pso, uint32_t matKey,
-                                         const NMV2YcbcrCscParams &params) {
+                                         id<MTLComputePipelineState> pso) {
     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
     const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
     id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:tex->_device];
@@ -44395,15 +44393,18 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
     uint32_t seedNow;
     uint64_t hashNow;
     uint64_t sampledGeneration;
+    uint32_t matKey;
+    NMV2YcbcrCscParams params{};
     // A local pool lets an unused buffer return its slot via dealloc on early exit.
     @autoreleasepool {
         cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
         if (!cb) return;
         NMV2ReentrantConversionWaiter waiter(onCompletion ? st : nil);
 
-        // Admission may wait for an earlier upload. Revalidate after that wait.
+        // Admission can span a recycle. Sample the coefficients and generation together.
         NMV2_LOCK_RAW(st->_ycbcrLock) {
             sampledGeneration = entry->_invalidationGeneration;
+            matKey = nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, &params);
             seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
             hashNow = nm_v2_ycbcr_sample_hash(tex);
             const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
@@ -44466,7 +44467,8 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         const auto submission = std::make_pair(cb->_fenceValue, cb->_submitSeq);
         if (submission < entry->_lastSubmission) return;
         entry->_lastSubmission = submission;
-        if (sampledGeneration != entry->_invalidationGeneration) {
+        if (sampledGeneration != entry->_invalidationGeneration ||
+            matKey != nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, nullptr)) {
             // This write may even have submitted after a newer sample cleared the flag.
             entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
             entry->_forceRefresh.store(true, std::memory_order_release);
@@ -54450,7 +54452,7 @@ extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLCom
                                                  id<MTLCommandBuffer> caller) {
     NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
     NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
-    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, (NMV2CommandBuffer *)caller, pso, 0u, {});
+    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, (NMV2CommandBuffer *)caller, pso);
     return entry->_hasConverted.load(std::memory_order_acquire);
 }
 
@@ -54459,22 +54461,51 @@ extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLC
     NMV2DeviceState *st = nm_v2_state(device);
     NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
     NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
-    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 0u, {});
-    if (!entry->_hasConverted.load()) return NO;
+    entry->_testMatrix = CFSTR("ITU_R_709_2");
+    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso);
+    if (!entry->_hasConverted.load() || entry->_lastMatrixKey.load() != 0u) return NO;
     const auto initial = entry->_lastSubmission;
 
     // Recycle again while the first forced refresh is between sampling and publication.
+    entry->_testMatrix = CFSTR("ITU_R_601_4");
     nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
     nm_v2_host_test_with_inline_submit_hook(^{
         nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
     }, ^{
-        nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 1u, {});
+        nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso);
     });
     if (entry->_lastSubmission <= initial || !entry->_forceRefresh.load() ||
         entry->_lastMatrixKey.load() != 0u) return NO;
 
-    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 1u, {});
-    return !entry->_forceRefresh.load() && entry->_lastMatrixKey.load() == 1u;
+    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso);
+    return !entry->_forceRefresh.load() && entry->_lastMatrixKey.load() == 0x10u;
+}
+
+extern "C" BOOL nm_v2_host_test_ycbcr_matrix(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                             id<MTLTexture> src, id<MTLTexture> dst,
+                                             void (^duringAdmission)(dispatch_block_t submit, dispatch_block_t recycle)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
+    NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
+    entry->_testMatrix = CFSTR("ITU_R_709_2");
+    dispatch_block_t submit = ^{ nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso); };
+    duringAdmission(submit, ^{
+        entry->_testMatrix = CFSTR("ITU_R_2020");
+        nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
+    });
+    if (!entry->_hasConverted.load() || entry->_forceRefresh.load() ||
+        entry->_lastMatrixKey.load() != 0x20u) return NO;
+
+    // A metadata-only change after encoding must also keep the next refresh pending.
+    const auto initial = entry->_lastSubmission;
+    nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
+    nm_v2_host_test_with_inline_submit_hook(^{
+        entry->_testMatrix = CFSTR("ITU_R_601_4");
+    }, submit);
+    if (entry->_lastSubmission <= initial || !entry->_forceRefresh.load() ||
+        entry->_lastMatrixKey.load() != 0x20u) return NO;
+    submit();
+    return !entry->_forceRefresh.load() && entry->_lastMatrixKey.load() == 0x10u;
 }
 
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
