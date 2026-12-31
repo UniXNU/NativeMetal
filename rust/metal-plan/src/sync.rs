@@ -489,6 +489,7 @@ impl SortedRangeVec {
         hr_size: u64,
         cur_writes: bool,
         drop_overlapping: bool,
+        record_same_range: bool,
     ) {
         if range_disjoint_from_bounds(self.min_off, self.max_end, hr_offset, hr_size) {
             return;
@@ -506,7 +507,13 @@ impl SortedRangeVec {
                         break;
                     }
                     let keep = if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
-                        if drop_overlapping {
+                        // The caller records this exact range immediately after
+                        // clearing. Keep its slot to avoid shifting the tail
+                        // out and back in on repeated writes.
+                        if record_same_range && (off, sz) == (hr_offset, hr_size) {
+                            self.entries[i].2 = AccessSummary::default();
+                            true
+                        } else if drop_overlapping {
                             false
                         } else {
                             self.entries[i].2.clear_synced(cur_writes)
@@ -1276,6 +1283,7 @@ impl HazardTracker {
                         hr.size,
                         cur_writes,
                         false,
+                        push_access && cur_writes,
                     );
                     if !state.written_ranges.is_empty() {
                         state.written_ranges.clear_overlapping(
@@ -1286,6 +1294,7 @@ impl HazardTracker {
                             hr.size,
                             cur_writes,
                             true,
+                            push_access && cur_writes,
                         );
                         state.any_range_write = !state.written_ranges.is_empty();
                     }
@@ -1459,5 +1468,34 @@ impl HazardTracker {
     }
     pub(crate) fn debug_total_written_ranges(&self) -> usize {
         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+    }
+}
+
+#[cfg(test)]
+mod sorted_range_tests {
+    use super::*;
+
+    #[test]
+    fn overwriting_an_exact_range_matches_removal_then_insertion() {
+        let registry = ResourceRegistry::new(1, crate::MemoryLimits::default());
+        let registry = RegistryView::Live(&registry);
+        let token = NmResourceToken { id: 1, generation: 1, kind: 0, flags: 0 };
+        for drop_overlapping in [false, true] {
+            let run = |reuse_slot| {
+                let mut vec = SortedRangeVec::default();
+                vec.record(0, 32, 1, false, true); // Adjacent on the left.
+                vec.record(32, 32, 2, true, true); // Exact match with stale stages.
+                vec.record(32, 16, 4, false, true); // Same start, different length.
+                vec.record(48, 32, 8, true, true); // Partial overlap.
+                vec.record(80, 32, 16, false, true); // Disjoint on the right.
+                vec.clear_overlapping(registry, token, token, 32, 32, true, drop_overlapping, reuse_slot);
+                vec.record(32, 32, 32, false, true);
+                vec
+            };
+            let baseline = run(false);
+            let reused = run(true);
+            assert_eq!(reused.entries.len(), 3);
+            assert_eq!(format!("{:?}", reused.entries), format!("{:?}", baseline.entries));
+        }
     }
 }
