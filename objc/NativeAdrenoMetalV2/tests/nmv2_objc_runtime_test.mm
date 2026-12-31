@@ -4172,6 +4172,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         assert(cb.error == nil);
     }
     uint64_t hits0 = 0, misses0 = 0, stageA0 = 0, idleBuf0 = 0;
+    assert(nm_v2_test_drain_releases()); // Command buffers release what they held on another queue.
     nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &stageA0, &idleBuf0);
     assert(idleBuf0 >= 2);
 
@@ -8809,6 +8810,7 @@ static void test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion(id<MTLDevice
         assert(paired == 1u);
     }
     // Companion root must now sit idle in _idleIoSurfaceLru.
+    assert(nm_v2_test_drain_releases());
     assert(nm_v2_host_test_iosurface_idle_ubwc_count(dev, surfId) == 1u);
 
     // 2. Rotate to Landscape (p0RotMode == 1, p0GpuRotEligible == YES):
@@ -9825,6 +9827,7 @@ static void test_ubwc_companion_state_machine(id<MTLDevice> dev) {
             assert(readCompIdProp(s9sp) == 0u);
             run_single_pass(q, lt9, MTLLoadActionClear);
         }
+        assert(nm_v2_test_drain_releases());
         @autoreleasepool {
             nm_v2_test_reset_ubwc_companions(fdev);
             nm_v2_test_clear_ubwc_meta_events(fdev);
@@ -10634,6 +10637,7 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
             assert(cidExp != 0u);
             tExp = nil;
         }
+        assert(nm_v2_test_drain_releases());
         nm_v2_test_force_expire_idle_iosurface_roots(dev);
         assert(nm_v2_test_pin_ready_ubwc_companion(
             dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == YES);
@@ -11131,6 +11135,8 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        // The driver logs at most 96 error lines per process, and the fault tests below use them up.
+        NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_phase2_r6_retired_early_quarantine);
         NMV2_RUN_TEST(test_phase2_r6_coalesced_timeout);
         NMV2_RUN_TEST(test_phase2_r5_captured_oq_queue);
@@ -11186,7 +11192,6 @@ int main() {
         NMV2_RUN_TEST(test_device_capability_answers, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
-        NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
