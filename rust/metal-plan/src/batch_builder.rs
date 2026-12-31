@@ -13173,6 +13173,43 @@ mod occlusion_query_tests {
     }
 
     #[test]
+    fn render_feedback_scan_survives_compute_only_scratch_reuse() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let shader = reg_buf(&mut reg, 10, 4096);
+        let indirect = reg_buf(&mut reg, 11, 4096);
+        let backend = BackendKind::XnuAdreno;
+        let mut plan = CommandPlan::new(1, backend, 0, 0);
+        let mut scratch = PrepareScratch::default();
+        let mut cache = CacheOwnershipTracker::default();
+
+        for (batch_id, render) in [(1, true), (2, false), (3, true)] {
+            plan.reset_for_reuse(batch_id, backend, 0, 0);
+            plan.bind_compute_pipeline(shader, 0, 8, 8, 1, 1);
+            plan.dispatch_compute_indirect(indirect, 0, [8, 8, 1], 0, None, vec![], vec![])
+                .unwrap();
+            let mut tail = CommandPlan::new(batch_id + 10, backend, 0, 0);
+            tail.explicit_barrier(true, true);
+            if render {
+                tail.begin_render_pass(false).unwrap();
+                tail.explicit_barrier(true, true);
+                tail.end_render_pass().unwrap();
+            }
+            plan.append_from(&mut tail).unwrap();
+
+            let prepared = plan
+                .prepare_inprocess_in_place_with_scratch(
+                    &reg, &mut cache, 1, &mut scratch, PreparedVecs::default(),
+                )
+                .unwrap();
+            let commands = prepared.commands();
+            assert!(commands.iter().any(|c| c.opcode == CommandOpcode::DispatchComputeIndirect as u16));
+            assert!(commands.iter().any(|c| c.pass_id == 0 && c.opcode == CommandOpcode::Barrier as u16));
+            assert_eq!(commands.iter().any(|c| c.opcode == CommandOpcode::BeginPass as u16), render);
+            assert_eq!(has_pass_flag(&scratch.pass_flags, 1, PASS_FLAG_MIDPASS_BARRIER), render);
+        }
+    }
+
+    #[test]
     fn cd88bu_empty_plan_scoped_fence_and_render_barrier() {
         let reg = ResourceRegistry::new(1, MemoryLimits::default());
         let mut empty = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
