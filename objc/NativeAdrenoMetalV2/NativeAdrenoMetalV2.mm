@@ -8570,9 +8570,11 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                 }
                 if (!overlaps) continue;
                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
+                // A linear root maps the whole surface: the planes of a biplanar one, of different format and size, share it. Only
+                // UBWC depends on the layout.
                 const BOOL accessMatches = wantGpuReadOnly ||
-                    (rIsRw && r->_fmt == fmt && r->_width == width &&
-                     r->_height == height && r->_strideBytes == bpr);
+                    (rIsRw && ((!wantUbwc4 && !r->_isUbwc4) ||
+                     (r->_fmt == fmt && r->_width == width && r->_height == height && r->_strideBytes == bpr)));
                 const BOOL idleGeomMatches =
                     accessMatches && (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired && !_ioSurfaceCacheFaulted &&
                     iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId &&
@@ -8624,8 +8626,8 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                     r->_totalPinBytes == totalPinBytes) {
                     const BOOL canReuseActive = (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired &&
                         (wantGpuReadOnly ||
-                         (rIsRw && r->_fmt == fmt && r->_width == width &&
-                          r->_height == height && r->_strideBytes == bpr));
+                         (rIsRw && ((!wantUbwc4 && !r->_isUbwc4) ||
+                          (r->_fmt == fmt && r->_width == width && r->_height == height && r->_strideBytes == bpr))));
                     if (canReuseActive) {
                         activeHit = r;
                     }
