@@ -10994,6 +10994,70 @@ static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
     }
 }
 
+@interface NMV2P201MockAppleFn : NSObject
+@end
+static std::atomic<int> gP201MockAppleFnDeallocs{0};
+@implementation NMV2P201MockAppleFn
+- (void)dealloc {
+    gP201MockAppleFnDeallocs.fetch_add(1, std::memory_order_relaxed);
+}
+@end
+
+@interface NMV2P201MockAppleLib : NSObject
+@property (nonatomic, weak) NMV2P201MockAppleFn *lastCreatedFn;
+@end
+@implementation NMV2P201MockAppleLib
+- (NSData *)bitcodeData {
+    return [NSData dataWithBytes:"XXXX" length:4];
+}
+- (NSArray<NSString *> *)functionNames {
+    return @[ @"p201_wrap_fn" ];
+}
+- (id)newFunctionWithName:(NSString *)name {
+    (void)name;
+    NMV2P201MockAppleFn *fn = [[NMV2P201MockAppleFn alloc] init];
+    self.lastCreatedFn = fn;
+    return fn;
+}
+@end
+
+static void test_p2_01_new_function_with_name_arc_ownership(id<MTLDevice> dev) {
+    gP201MockAppleFnDeallocs.store(0, std::memory_order_relaxed);
+    NMV2P201MockAppleLib *mockLib = [[NMV2P201MockAppleLib alloc] init];
+
+    // 1. NMV2Library -newFunctionWithName: fallback via objc_msgSend must not leak +1 appleFn.
+    @autoreleasepool {
+        Class libCls = objc_getClass("NMV2Library");
+        assert(libCls != Nil);
+        id lib = [[libCls alloc] init];
+        Ivar devIvar = class_getInstanceVariable(libCls, "_device");
+        Ivar appleIvar = class_getInstanceVariable(libCls, "_appleLibrary");
+        Ivar fnsIvar = class_getInstanceVariable(libCls, "_functions");
+        assert(devIvar != nullptr && appleIvar != nullptr && fnsIvar != nullptr);
+        object_setIvar(lib, devIvar, dev);
+        object_setIvar(lib, appleIvar, mockLib);
+        object_setIvar(lib, fnsIvar, [[NSMutableDictionary alloc] init]);
+
+        id<MTLFunction> fn = [(id<MTLLibrary>)lib newFunctionWithName:@"p201_direct_fn"];
+        assert(fn == nil);
+    }
+    assert(mockLib.lastCreatedFn == nil);
+    assert(gP201MockAppleFnDeallocs.load(std::memory_order_relaxed) == 1);
+
+    // 2. _nmV2WrapAppleLibrary: fallback loop via objc_msgSend must not leak +1 appleFn.
+    @autoreleasepool {
+        SEL wrapLibSel = sel_registerName("_nmV2WrapAppleLibrary:sourceName:error:");
+        assert([(id)dev respondsToSelector:wrapLibSel]);
+        NSError *err = nil;
+        id wrapped = ((id (*)(id, SEL, id, const char *, NSError **))objc_msgSend)(
+            dev, wrapLibSel, mockLib, "test_p2_01", &err);
+        assert(wrapped == nil);
+    }
+    assert(mockLib.lastCreatedFn == nil);
+    assert(gP201MockAppleFnDeallocs.load(std::memory_order_relaxed) == 2);
+    printf("PASS: P2-01 newFunctionWithName: ARC ownership (0 leaks across both objc_msgSend sites)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -11038,6 +11102,7 @@ int main() {
         NMV2_RUN_TEST(test_p1_07_shadow_ownership, dev);
         NMV2_RUN_TEST(test_p1_07_shadow_csc, dev);
         NMV2_RUN_TEST(test_p1_07_shadow_device_teardown);
+        NMV2_RUN_TEST(test_p2_01_new_function_with_name_arc_ownership, dev);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);

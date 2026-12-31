@@ -26191,6 +26191,14 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLLibrary error"}];
 }
 
+// P2-01: ARC-safe helper for invoking -newFunctionWithName: (+1 retained per Metal/Cocoa naming)
+// via objc_msgSend without double-retaining the returned function.
+static inline id nm_v2_call_new_function_with_name(id lib, NSString *name) NS_RETURNS_RETAINED {
+    return CFBridgingRelease(
+        ((void *(*)(id, SEL, NSString *))objc_msgSend)(
+            lib, @selector(newFunctionWithName:), name));
+}
+
 @implementation NMV2Library
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
 // A fresh clone of the cached compile for `cacheKey`, or nil.
@@ -26271,8 +26279,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         if (!proto) appleLib = _appleLibrary;
     }
     if (!proto && appleLib && [appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
-        id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(
-            appleLib, @selector(newFunctionWithName:), functionName);
+        id appleFn = nm_v2_call_new_function_with_name(appleLib, functionName);
         const SEL wrapSel = sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
         if (appleFn && [_device respondsToSelector:wrapSel]) {
             id<MTLFunction> wrapped = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
@@ -50705,7 +50712,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
             lib->_externFunctionNames = [[NSMutableArray alloc] init];
             for (NSString *fnName in fnNames) {
                 if (![fnName isKindOfClass:[NSString class]] || fnName.length == 0) continue;
-                id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(mtlLib, @selector(newFunctionWithName:), fnName);
+                id appleFn = nm_v2_call_new_function_with_name(mtlLib, fnName);
                 if (!appleFn) continue;
                 id<MTLFunction> wrappedFn = [self _nmV2WrapAppleFunction:appleFn functionType:(MTLFunctionType)0 sourceName:srcName];
                 if (wrappedFn) {
