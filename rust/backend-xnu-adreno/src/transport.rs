@@ -50,6 +50,10 @@ where
 }
 
 pub trait XnuAdrenoTransport: Send {
+    /// Only success proves that the user client released its mappings.
+    /// A failed close must never turn into success merely because the handle is gone.
+    fn close_connection(&mut self) -> Result<(), i32>;
+
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
     /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
     fn call_tunnel(
@@ -487,27 +491,37 @@ pub mod iokit {
     impl Drop for IoKitAdrenoTransport {
         fn drop(&mut self) {
             if self.connect != 0 {
-                if let TransportChannel::Mailbox { base, .. } = self.channel {
-                    if !base.is_null() {
-                        unsafe {
-                            let _ = IOConnectUnmapMemory64(
-                                self.connect,
-                                NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
-                                mach_task_self(),
-                                base as MachVmAddress,
-                            );
-                        }
-                    }
-                }
-                unsafe {
-                    let _ = IOServiceClose(self.connect);
-                }
-                self.connect = 0;
+                let _ = self.close_connection();
             }
         }
     }
 
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
+        fn close_connection(&mut self) -> Result<(), i32> {
+            // IOServiceClose may consume the send right even on error. Never
+            // issue a second close on a potentially recycled Mach port name.
+            let connect = std::mem::take(&mut self.connect);
+            if connect == 0 {
+                return Err(-1);
+            }
+            if let TransportChannel::Mailbox { base, .. } = self.channel {
+                if !base.is_null() {
+                    unsafe {
+                        let _ = IOConnectUnmapMemory64(
+                            connect,
+                            NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+                            mach_task_self(),
+                            base as MachVmAddress,
+                        );
+                    }
+                }
+            }
+            match unsafe { IOServiceClose(connect) } {
+                KERN_SUCCESS => Ok(()),
+                status => Err(status),
+            }
+        }
+
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
         }
@@ -728,6 +742,8 @@ pub struct MockXnuTransport {
     pub params_flags: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
+    /// Mock close failures before success. u32::MAX keeps the connection unresolved.
+    pub close_failures: u32,
     /// Optional status returned as `IoKitError` from `SUBMIT` / `SUBMIT_MANIFEST` / `SUBMIT_MANIFEST_FLEX`.
     pub force_submit_status: Option<i32>,
     pub fail_map_cpu_view: bool,
@@ -821,6 +837,7 @@ impl Default for MockXnuTransport {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
             fail_method: None,
+            close_failures: 0,
             force_submit_status: None,
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
@@ -987,13 +1004,29 @@ impl MockXnuTransport {
 }
 
 impl XnuAdrenoTransport for MockXnuTransport {
+    fn close_connection(&mut self) -> Result<(), i32> {
+        if self.close_failures != 0 {
+            if self.close_failures != u32::MAX {
+                self.close_failures -= 1;
+            }
+            return Err(-536_870_212); // kIOReturnError
+        }
+        self.bos.clear();
+        self.tokens.clear();
+        Ok(())
+    }
+
     fn call_tunnel(
         &mut self,
         abi_method: u32,
         input: &[u8],
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError> {
-        if self.fail_method == Some(abi_method) {
+        // During injected shutdown failures the queue also remains live.
+        // This exercises the case where the kernel still owns mapped BOs.
+        if self.fail_method == Some(abi_method)
+            || (abi_method == method::CLOSE_QUEUE && self.close_failures != 0)
+        {
             return Err(XnuAdrenoError::IoKitError {
                 method: abi_method,
                 status: -536_870_212, // kIOReturnError

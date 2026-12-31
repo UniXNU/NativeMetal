@@ -1754,6 +1754,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 }
 
 #ifdef NM_V2_HOST_TEST
+static std::atomic<bool> gNmV2TestFailFenceState{false};
 static thread_local bool tNMV2TestFailShadowAllocation = false;
 static thread_local bool tNMV2TestFailIoSurfaceDestroy = false;
 static thread_local uint64_t tNMV2TestFailNoCopyToken = 0;
@@ -1764,47 +1765,83 @@ static thread_local bool tNMV2TestShadowCsc = false;
 static thread_local IOSurfaceRef tNMV2TestShadowSurface = nullptr;
 #endif
 
-struct NMV2DeferredNoCopyDealloc {
+static dispatch_queue_t nm_v2_release_queue() {
+    static dispatch_queue_t queue = dispatch_queue_create("org.blu-sharky.NativeMetal.release", DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+#ifdef NM_V2_HOST_TEST
+extern "C" void nm_v2_test_assert_release_queue() {
+    dispatch_assert_queue(nm_v2_release_queue());
+}
+static dispatch_group_t nm_v2_release_group() {
+    static dispatch_group_t group = dispatch_group_create();
+    return group;
+}
+extern "C" bool nm_v2_test_drain_releases() {
+    return dispatch_group_wait(nm_v2_release_group(), dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+}
+#endif
+// Pass sole ownership as a raw context. Capturing an ARC snapshot in a
+// dispatch block would race the worker against the submitting stack's release.
+static void nm_v2_async_release(void *context, dispatch_function_t release) {
+    dispatch_queue_t queue = nm_v2_release_queue();
+#ifdef NM_V2_HOST_TEST
+    // Include nested tasks, e.g. a snapshot dropping the last no-copy view.
+    dispatch_group_async_f(nm_v2_release_group(), queue, context, release);
+#else
+    dispatch_async_f(queue, context, release);
+#endif
+}
+static void nm_v2_release_owned_cf(CFTypeRef owned) {
+    nm_v2_async_release(const_cast<void *>(owned), [](void *p) {
+        @autoreleasepool { CFRelease(p); }
+    });
+}
+static void nm_v2_release_snapshot(NSArray *__strong &snapshot) {
+    if (!snapshot) return;
+    CFTypeRef owned = (__bridge_retained CFTypeRef)snapshot;
+    snapshot = nil;
+    nm_v2_release_owned_cf(owned);
+}
+
+// One independently owned import, with one root receipt and possibly one
+// outstanding view receipt. Only opaque IDs travel with the BOs.
+struct NMV2NoCopyGroup {
+    size_t holds;
     void (^block)(void *pointer, NSUInteger length);
     void *pointer;
     NSUInteger length;
 };
-
-// A caller block may itself own a device or another buffer. Keep the blocks
-// outside the device, root and backend ownership graph. Only opaque group IDs
-// travel with the BOs. One hold covers the root (including all live siblings)
-// and each outstanding view receipt adds one more.
-struct NMV2NoCopyGroup {
-    size_t holds = 1;
-    std::vector<NMV2DeferredNoCopyDealloc> callbacks;
-};
 static NMV2Lock gNmV2NoCopyLock; // leaf, never nested with the box or root condition
 static auto &nm_v2_no_copy_groups() {
-    static auto *groups = new std::unordered_map<uint64_t, NMV2NoCopyGroup>();
+    static auto *groups = new std::unordered_map<uint64_t, NMV2NoCopyGroup *>();
     return *groups;
 }
-static uint64_t nm_v2_record_no_copy_release(uint64_t &groupId, bool pendingView,
-                                            const NMV2DeferredNoCopyDealloc &callback) {
+static uint64_t nm_v2_record_no_copy_release(NMV2NoCopyGroup *group) {
     NMV2_LOCK_RAW(gNmV2NoCopyLock) {
         static uint64_t nextId = 1;
-        if (!groupId) groupId = nextId++;
-        auto &group = nm_v2_no_copy_groups()[groupId];
-        if (pendingView) ++group.holds;
-        if (callback.block) group.callbacks.push_back(callback);
-        return groupId;
+        const uint64_t id = nextId++;
+        nm_v2_no_copy_groups().emplace(id, group);
+        return id;
     }
 }
 static void nm_v2_complete_no_copy_release(uint64_t groupId) {
     if (!groupId) return;
-    std::vector<NMV2DeferredNoCopyDealloc> ready;
+    NMV2NoCopyGroup *ready;
     NMV2_LOCK_RAW(gNmV2NoCopyLock) {
         auto &groups = nm_v2_no_copy_groups();
         auto it = groups.find(groupId);
-        if (it == groups.end() || --it->second.holds) return;
-        ready.swap(it->second.callbacks);
+        if (it == groups.end() || --it->second->holds) return;
+        ready = it->second;
         groups.erase(it);
     }
-    for (const auto &d : ready) d.block(d.pointer, d.length);
+    nm_v2_async_release(ready, [](void *p) {
+        @autoreleasepool {
+            auto *group = static_cast<NMV2NoCopyGroup *>(p);
+            group->block(group->pointer, group->length);
+            delete group;
+        }
+    });
 }
 
 struct NMV2NoCopyDestroy {
@@ -1848,9 +1885,60 @@ struct NMV2IoSurfaceDestroy {
     }
 };
 
-@protocol NMV2FenceReaper
-- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
-@end
+using NMV2FenceSnapshots = std::multimap<uint64_t, NSArray *>;
+
+struct NMV2BackendShutdown {
+    NmV2Device *dev;
+    std::vector<NMV2IoSurfaceDestroy> surfaces;
+    std::vector<NMV2NoCopyDestroy> imports;
+    NMV2FenceSnapshots snapshots;
+#ifdef NM_V2_HOST_TEST
+    bool *closed;
+#endif
+};
+
+// A failed IOServiceClose gives no proof of unmapping and the port name
+// may already be invalid. Keep these holds even through static destruction.
+static NMV2Lock gNmV2ShutdownLock;
+static auto &nm_v2_unresolved_shutdowns() {
+    static auto *pending = new std::unordered_map<NmV2Device *, NMV2BackendShutdown *>();
+    return *pending;
+}
+static bool nm_v2_finish_shutdown(NMV2BackendShutdown *shutdown) {
+    const int32_t rc = nm_v2_device_destroy_checked(shutdown->dev);
+    if (rc != NM_V2_OK) {
+        nm_v2_oslog_err("backend close failed rc=%d, retaining unresolved GPU mappings", rc);
+        NMV2_LOCK_RAW(gNmV2ShutdownLock) {
+            nm_v2_unresolved_shutdowns().emplace(shutdown->dev, shutdown);
+        }
+        return false;
+    }
+#ifdef NM_V2_HOST_TEST
+    if (shutdown->closed) *shutdown->closed = true;
+#endif
+    nm_v2_async_release(shutdown, [](void *p) {
+        @autoreleasepool {
+            auto *done = static_cast<NMV2BackendShutdown *>(p);
+            for (const auto &item : done->surfaces) {
+                if (item.surface) CFRelease(item.surface);
+            }
+            for (const auto &item : done->imports) nm_v2_complete_no_copy_release(item.groupId);
+            delete done;
+        }
+    });
+    return true;
+}
+#ifdef NM_V2_HOST_TEST
+extern "C" bool nm_v2_test_retry_close(NmV2Device *dev) {
+    NMV2BackendShutdown *pending;
+    NMV2_LOCK_RAW(gNmV2ShutdownLock) {
+        auto node = nm_v2_unresolved_shutdowns().extract(dev);
+        if (node.empty()) return false;
+        pending = node.mapped();
+    }
+    return nm_v2_finish_shutdown(pending);
+}
+#endif
 
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
@@ -1863,7 +1951,9 @@ struct NMV2IoSurfaceDestroy {
     NmV2Device *_dev;
     std::vector<NMV2IoSurfaceDestroy> _deferredIoSurfaces; // protected by _lock
     std::vector<NMV2NoCopyDestroy> _deferredNoCopy; // protected by _lock
-    __weak id<NMV2FenceReaper> _fenceReaper;
+    // Fence zero has no retirement proof. Only verified shutdown releases it.
+    NMV2FenceSnapshots _timedOutRetained; // protected by _lock
+    std::atomic<uint64_t> _firstTimedOutFence;
     BOOL _destroyRetryScheduled;
 #ifdef NM_V2_HOST_TEST
     BOOL _testManualNoCopyRetry;
@@ -1882,6 +1972,8 @@ struct NMV2IoSurfaceDestroy {
 - (void)_scheduleDestroyRetry;
 - (void)_reapDeferredIoSurfaces;
 - (void)_reapDeferredNoCopy;
+- (void)_quarantineSnapshot:(NSArray *__strong &)snapshot fence:(uint64_t)fence;
+- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
 @end
 
 @implementation NMV2BackendBox
@@ -1895,6 +1987,7 @@ struct NMV2IoSurfaceDestroy {
     IOObjectRetain(port);
 #endif
     _acceleratorPort = port;
+    _firstTimedOutFence.store(0, std::memory_order_relaxed);
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
@@ -1957,7 +2050,7 @@ struct NMV2IoSurfaceDestroy {
             [box _reapDeferredIoSurfaces];
             [box _reapDeferredNoCopy];
         }
-        [box->_fenceReaper _reapTimedOutRetainedOnIdle:YES];
+        [box _reapTimedOutRetainedOnIdle:YES];
     });
 }
 - (void)_reapDeferredIoSurfaces {
@@ -1971,7 +2064,7 @@ struct NMV2IoSurfaceDestroy {
         if (!item.destroy(_dev)) {
             [self _deferIoSurfaceDestroy:item];
         } else if (item.surface) {
-            CFRelease(item.surface);
+            nm_v2_release_owned_cf(item.surface);
         }
     }
 }
@@ -1989,22 +2082,67 @@ struct NMV2IoSurfaceDestroy {
             [self _deferNoCopyDestroy:item];
     }
 }
-- (void)dealloc {
-    // Destroy kernel connection FIRST so UniXNU `releaseAll()` drains jobs, unmaps all BOs,
-    // and calls `imported_->complete()` (unwiring pages) before releasing host memory.
-    if (_dev) {
-        nm_v2_device_destroy(_dev);
-        _dev = nullptr;
-#ifdef NM_V2_HOST_TEST
-        if (_testDeviceClosed) *_testDeviceClosed = true;
+- (void)_quarantineSnapshot:(NSArray *__strong &)snapshot fence:(uint64_t)fence {
+    if (!snapshot.count) return;
+    NMV2_LOCK(self) {
+        _timedOutRetained.emplace(fence, snapshot);
+        snapshot = nil;
+        const uint64_t first = _firstTimedOutFence.load(std::memory_order_relaxed);
+        if (fence && (!first || fence < first)) {
+            _firstTimedOutFence.store(fence, std::memory_order_release);
+        }
+    }
+    if (fence) [self _scheduleDestroyRetry];
+}
+
+- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle {
+    const uint64_t first = _firstTimedOutFence.load(std::memory_order_acquire);
+    if (!first || !_dev) return;
+    // A later submission may still be busy. On an idle device without a
+    // status page, probe the oldest indexed fence without blocking on it.
+    if (idle) (void)nm_v2_wait_fence(_dev, first, 0);
+
+    // Rust tracks the exact generation of each submission on this device's
+    // fence timeline. A cache epoch bump or a failed poll proves nothing.
+    uint64_t submitted = 0, completed = 0;
+    if (
+#if NM_V2_HOST_TEST
+        !gNmV2TestFailFenceState.load(std::memory_order_acquire) &&
 #endif
+        nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK &&
+        completed >= first && completed <= submitted) {
+        // Move whole nodes, including their ARC ownership, before any
+        // destructor can reenter the device, a root condition or a queue.
+        auto *retired = new NMV2FenceSnapshots();
+        NMV2_LOCK(self) {
+            auto it = _timedOutRetained.upper_bound(0);
+            while (it != _timedOutRetained.end() && it->first <= completed) {
+                retired->insert(retired->end(), _timedOutRetained.extract(it++));
+            }
+            _firstTimedOutFence.store(it == _timedOutRetained.end() ? 0 : it->first,
+                                      std::memory_order_release);
+        }
+        nm_v2_async_release(retired, [](void *p) {
+            @autoreleasepool { delete static_cast<NMV2FenceSnapshots *>(p); }
+        });
     }
-    for (const auto &item : _deferredIoSurfaces) {
-        if (item.surface) CFRelease(item.surface);
+    if (idle && _firstTimedOutFence.load(std::memory_order_acquire)) {
+        [self _scheduleDestroyRetry];
     }
-    _deferredIoSurfaces.clear();
-    for (const auto &item : _deferredNoCopy) nm_v2_complete_no_copy_release(item.groupId);
-    _deferredNoCopy.clear();
+}
+
+- (void)dealloc {
+    if (_dev) {
+        auto *shutdown = new NMV2BackendShutdown{};
+        shutdown->dev = std::exchange(_dev, nullptr);
+        shutdown->surfaces.swap(_deferredIoSurfaces);
+        shutdown->imports.swap(_deferredNoCopy);
+        shutdown->snapshots.swap(_timedOutRetained);
+#ifdef NM_V2_HOST_TEST
+        shutdown->closed = _testDeviceClosed;
+#endif
+        nm_v2_finish_shutdown(shutdown);
+    }
     if (_acceleratorPort) {
         IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
@@ -2172,7 +2310,6 @@ static std::atomic<bool> gNmV2TestBumpBackingGenAfterPack{false};
 static std::atomic<bool> gNmV2TestLastDestroySawTagCleared{false};
 static std::atomic<bool> gNmV2TestFailPublishUbwcTag{false};
 static std::atomic<bool> gNmV2TestFailUbwcChildView{false};
-static std::atomic<bool> gNmV2TestFailFenceState{false};
 static std::atomic<int> gNmV2TestFailUbwiCount{0};
 static void (*gNmV2TestMidSyncCopyHook)(void) = nullptr;
 #endif
@@ -2658,8 +2795,8 @@ typedef NS_ENUM(uint8_t, NMV2NoCopyRootState) {
 };
 
 // nm03 P0-2: Refcounted 16 KiB-aligned host import root BO for `newBufferWithBytesNoCopy:`,
-// deduplicating exact & enclosing same-VM-object mappings into a single kernel BO handle.
-// The last sibling hands off the root hold after publishing its own view receipt and callback.
+// deduplicating verified mappings only when neither import has a deallocator.
+// Independent callbacks can own each other's siblings and require distinct BO lifetimes.
 @interface NMV2NoCopyImportRoot : NSObject {
 @public
     __weak id<MTLDevice> _device;
@@ -2676,9 +2813,9 @@ typedef NS_ENUM(uint8_t, NMV2NoCopyRootState) {
     std::atomic<bool> _everGpuWritten;        // R14-3: latched true on first GPU write or linear texture view
     BOOL _managedTagDraining; // R13 P0-5: protected by _ioSurfaceRootCond; YES while draining in-flight seed=1u commit
     BOOL _countedUnverified;  // R13 P0-5: protected by _ioSurfaceRootCond; YES if counted in _liveUnverifiedNoCopyCount
-    BOOL _retiringForDealloc; // protected by st->_ioSurfaceRootCond; stops new sharing once a deallocator waits
+    BOOL _exclusiveImport; // fixed before publication under _ioSurfaceRootCond
     std::vector<NMV2VmSubrange> _vmSubranges;
-    uint64_t _deallocGroup; // gNmV2NoCopyLock until the last sibling drops _refCount
+    uint64_t _deallocGroup; // nonzero only on an exclusive import
 }
 - (uint32_t)_destroyBoAndRunDeferredDeallocatorsWithDev:(NmV2Device *)dev;
 @end
@@ -2716,8 +2853,7 @@ static uint32_t nm_v2_destroy_no_copy_root(NMV2BackendBox *box, NmV2Device *dev,
 
 @implementation NMV2NoCopyImportRoot
 - (uint32_t)_destroyBoAndRunDeferredDeallocatorsWithDev:(NmV2Device *)dev {
-    // All sibling publications precede the final acq_rel decrement. Detach
-    // once, so the subsequent -dealloc cannot consume the same hold again.
+    // Detach once so -dealloc cannot consume the same hold again.
     return nm_v2_destroy_no_copy_root(_backendBox, _backendBox ? _backendBox->_dev : dev,
                                       _res, std::exchange(_deallocGroup, 0),
                                       _everGpuWritten.load(std::memory_order_acquire));
@@ -4641,6 +4777,7 @@ struct NMV2CmdPhysAccess {
     BOOL isWrite;
     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
     id gpuRotTex = nil;
+    int32_t conversionError = NM_V2_OK;
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -4687,7 +4824,7 @@ struct NMV2AirInFlightCompile {
 };
 #endif
 
-#if NM_V2_HAS_AIR_COMPILER
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 struct NMV2YCbCrCscPipeline {
     NmV2ResourceInfo shaderRes;
     NMV2ShaderBinarySlab *shaderSlab;
@@ -4708,11 +4845,14 @@ struct NMV2YCbCrCscPipeline {
     BOOL attempted;
     BOOL ok;
 };
+#ifdef NM_V2_HOST_TEST
+static thread_local const NMV2YCbCrCscPipeline *tNMV2TestCscPipeline = nullptr;
+#endif
 #endif
 
 static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated);
 
-@interface NMV2DeviceState : NSObject <NMV2FenceReaper> {
+@interface NMV2DeviceState : NSObject {
 @public
     NMV2Lock _lock;
     NMV2Lock _ioSurfaceTimerUnfairLock;
@@ -4744,10 +4884,6 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
-    // One snapshot per CB or faulted root group. Zero has no retirement proof
-    // and stays until teardown. The atomic skips polling on the normal path.
-    std::multimap<uint64_t, NSArray *> _timedOutRetained; // protected by _lock
-    std::atomic<uint64_t> _firstTimedOutFence;
     NSMutableArray<NMV2TransientBO *> *_transientBoPool;
     uint64_t _transientBoPoolBytes;
     uint64_t _transientBoPoolEpoch;
@@ -4906,8 +5042,10 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NMV2AirInFlightCompile>,
                        NMV2AirCacheKeyHash> _airInFlight;
     std::mutex _ycbcrCscPipeMu;           // guards _ycbcrCscPipelines[12] (never held across nm_air_compile_ycbcr_csc_cs)
-    std::mutex _ycbcrCscDispatchMu;       // serializes per-texture lazy GPU YCbCr CSC seed check + batch commit
     NMV2YCbCrCscPipeline _ycbcrCscPipelines[12];
+#endif
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+    std::mutex _ycbcrCscDispatchMu; // serializes seed check through RGB publication
 #endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -4956,10 +5094,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
                                              pinBytes:(uint64_t)pinBytes
                                                wantRo:(BOOL)wantRo
                                             isManaged:(BOOL)isManaged
+                                            exclusive:(BOOL)exclusive
                                                 outRc:(int32_t *)outRc;
-- (void)_releaseNoCopyRoot:(NMV2NoCopyImportRoot *)root
-        hasDeferredDealloc:(BOOL)hasDeferredDealloc
-          outDestroyStatus:(uint32_t *)outStatus;
 - (void)_releaseNoCopyRoot:(NMV2NoCopyImportRoot *)root
           outDestroyStatus:(uint32_t *)outStatus;
 - (NMV2SmallBufferSlab *)_allocSmallBufferSliceBytes:(uint64_t)alignedBytes
@@ -5127,7 +5263,6 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
                                                             outCommittedDirectWriteId:(uint64_t *)outCommittedDirectWriteId;
 - (void)_finishCommittedShadowWrites:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots
                committedDirectWriteId:(uint64_t)committedDirectWriteId;
-- (void)_quarantineObjects:(NSArray *)objects fence:(uint64_t)fence;
 - (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots fence:(uint64_t)fence;
 - (BOOL)_acquireSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root outFaulted:(BOOL *)outFaulted;
 - (void)_releaseSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root;
@@ -5406,8 +5541,6 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
     _airCompilerLastUseNs = 0ULL;
     _airCompilerTeardownPending = NO;
 #endif
-    _firstTimedOutFence.store(0, std::memory_order_relaxed);
-    _backendBox->_fenceReaper = self;
     _transientBoPool = [[NSMutableArray alloc] init];
     _transientBoPoolBytes = 0ULL;
     _transientBoPoolEpoch = 1ULL;
@@ -6565,6 +6698,7 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
                                              pinBytes:(uint64_t)pinBytes
                                                wantRo:(BOOL)wantRo
                                             isManaged:(BOOL)isManaged
+                                            exclusive:(BOOL)exclusive
                                                 outRc:(int32_t *)outRc {
     if (outRc) *outRc = NM_V2_OK;
     if (!_dev || pageBase == 0ULL || pinBytes == 0ULL || pinBytes > UINT64_MAX - pageBase) {
@@ -6640,9 +6774,11 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
                         mustWait = YES;
                         break;
                     }
-                    if (!r->_retiringForDealloc && vaOvl && r->_gpuAccessMask == 3u) overlapsLiveRwRoot = YES;
+                    if (vaOvl && r->_gpuAccessMask == 3u) overlapsLiveRwRoot = YES;
                 }
-                if (r->_retiringForDealloc) continue;
+                // Keep overlap, alias-class and managed demotion checks even
+                // when these two imports must have separate lifetimes.
+                if (exclusive || r->_exclusiveImport) continue;
                 if (!matchedActive &&
                     r->_pageBase <= pageBase && reqEnd <= rEnd &&
                     (effectiveWantRo || r->_gpuAccessMask == 3u) &&
@@ -6730,6 +6866,7 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
         pending->_pinBytes = pinBytes;
         pending->_gpuAccessMask = effectiveWantRo ? 1u : 3u;
         pending->_refCount.store(1u, std::memory_order_relaxed);
+        pending->_exclusiveImport = exclusive;
         pending->_state = NMV2NoCopyRootStateImporting;
         pending->_vmVerified = reqVerified;
         pending->_allViewsManaged =
@@ -6923,17 +7060,11 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
 }
 
 - (void)_releaseNoCopyRoot:(NMV2NoCopyImportRoot *)root
-        hasDeferredDealloc:(BOOL)hasDeferredDealloc
           outDestroyStatus:(uint32_t *)outStatus {
     if (outStatus) *outStatus = NM_V2_DESTROY_FREED;
     if (!root) return;
     BOOL shouldDestroy = NO;
     [_ioSurfaceRootCond lock];
-    if (hasDeferredDealloc) {
-        // Prevent new siblings from extending this root's lifetime once a sibling's
-        // host deallocator is waiting for the last existing sibling to release.
-        root->_retiringForDealloc = YES;
-    }
     const uint32_t prev = root->_refCount.fetch_sub(1u, std::memory_order_acq_rel);
     if (prev <= 1u) {
         shouldDestroy = YES;
@@ -6952,11 +7083,6 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
     }
     const uint32_t destroyStatus = [root _destroyBoAndRunDeferredDeallocatorsWithDev:_dev];
     if (outStatus) *outStatus = destroyStatus;
-}
-
-- (void)_releaseNoCopyRoot:(NMV2NoCopyImportRoot *)root
-          outDestroyStatus:(uint32_t *)outStatus {
-    [self _releaseNoCopyRoot:root hasDeferredDealloc:NO outDestroyStatus:outStatus];
 }
 
 // nm03 P0-3: Coalescing free-list helper for 256 KiB owned small-buffer slabs.
@@ -10437,52 +10563,6 @@ nmv2_ios_root_unlocked:
     [_shadowCond unlock];
 }
 
-- (void)_quarantineObjects:(NSArray *)objects fence:(uint64_t)fence {
-    if (!objects.count) return;
-    NSArray *snapshot = [objects copy];
-    NMV2_LOCK(self) {
-        _timedOutRetained.emplace(fence, snapshot);
-        const uint64_t first = _firstTimedOutFence.load(std::memory_order_relaxed);
-        if (fence && (!first || fence < first)) {
-            _firstTimedOutFence.store(fence, std::memory_order_release);
-        }
-    }
-    if (fence) [_backendBox _scheduleDestroyRetry];
-}
-
-- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle {
-    const uint64_t first = _firstTimedOutFence.load(std::memory_order_acquire);
-    if (!first || !_dev) return;
-    // A later submission may still be busy. On an idle device without a
-    // status page, probe the oldest indexed fence without blocking on it.
-    if (idle) (void)nm_v2_wait_fence(_dev, first, 0);
-
-    // Rust tracks the exact generation of each submission on this device's
-    // fence timeline. A cache epoch bump or a failed poll proves nothing.
-    uint64_t submitted = 0, completed = 0;
-    if (
-#if NM_V2_HOST_TEST
-        !gNmV2TestFailFenceState.load(std::memory_order_acquire) &&
-#endif
-        nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK &&
-        completed >= first && completed <= submitted) {
-        // Move whole nodes, including their ARC ownership, before any
-        // destructor can reenter the device, a root condition or a queue.
-        decltype(_timedOutRetained) retired;
-        NMV2_LOCK(self) {
-            auto it = _timedOutRetained.upper_bound(0);
-            while (it != _timedOutRetained.end() && it->first <= completed) {
-                retired.insert(retired.end(), _timedOutRetained.extract(it++));
-            }
-            _firstTimedOutFence.store(it == _timedOutRetained.end() ? 0 : it->first,
-                                      std::memory_order_release);
-        }
-    }
-    if (idle && _firstTimedOutFence.load(std::memory_order_acquire)) {
-        [_backendBox _scheduleDestroyRetry];
-    }
-}
-
 - (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots fence:(uint64_t)fence {
     if (!roots || roots.count == 0 || !_shadowCond) return;
     [_shadowCond lock];
@@ -10490,6 +10570,9 @@ nmv2_ios_root_unlocked:
         if (!r) continue;
         r->_faulted = YES;
         r->_state = NMV2IoSurfaceShadowRootStateFaulted;
+        // Without a fence the box owns this root through close. Its BO
+        // will be destroyed by shutdown, so drop the reverse reference.
+        if (!fence) r->_backendBox = nil;
         r->_shadowHasValidData = NO;
         r->_pendingWriteback = NO;
         r->_reserved = NO;
@@ -10500,7 +10583,8 @@ nmv2_ios_root_unlocked:
     [_shadowCond unlock];
 
     // Retirement releases ownership only. A faulted root is never reusable.
-    [self _quarantineObjects:roots fence:fence];
+    NSArray *snapshot = [roots copy];
+    [_backendBox _quarantineSnapshot:snapshot fence:fence];
 }
 
 - (BOOL)_acquireSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root outFaulted:(BOOL *)outFaulted {
@@ -10845,7 +10929,7 @@ nmv2_ios_root_unlocked:
     }();
     if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
-            if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
+            if (!nc || !nc->_allViewsManaged ||
                 nc->_state != NMV2NoCopyRootStateActive || nc->_res.token_id == 0ULL || !used(nc->_res.token_id)) {
                 continue;
             }
@@ -11152,7 +11236,12 @@ nmv2_ios_root_unlocked:
                 ((e->_accessFlags & (kNMV2ShadowAccessDirectRead | kNMV2ShadowAccessDirectWrite)) != 0u);
 
             uint32_t curSeed = 0u;
-            if (!r->_iosurface || IOSurfaceLock(r->_iosurface, kIOSurfaceLockReadOnly, &curSeed) != kIOReturnSuccess) {
+#ifdef NM_V2_HOST_TEST
+            const bool fixture = r->_iosurface && r->_iosurface == tNMV2TestShadowSurface;
+#else
+            constexpr bool fixture = false;
+#endif
+            if (!r->_iosurface || (!fixture && IOSurfaceLock(r->_iosurface, kIOSurfaceLockReadOnly, &curSeed) != kIOReturnSuccess)) {
                 [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
                 if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"IOSurfaceLock(RO) failed during shadow upload");
                 return NO;
@@ -11163,8 +11252,10 @@ nmv2_ios_root_unlocked:
             [_shadowCond unlock];
             BOOL copyOk = YES;
             if (needsUpload) {
-                void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
-                const size_t allocSize = IOSurfaceGetAllocSize(r->_iosurface);
+                const void *surfBase = fixture ? CFDataGetBytePtr((CFDataRef)r->_iosurface)
+                                               : IOSurfaceGetBaseAddress(r->_iosurface);
+                const size_t allocSize = fixture ? (size_t)CFDataGetLength((CFDataRef)r->_iosurface)
+                                                 : IOSurfaceGetAllocSize(r->_iosurface);
                 if (!surfBase || !r->_res.cpu_ptr ||
                     r->_physRange.relOffset > (uint64_t)allocSize ||
                     r->_physRange.byteExtent > (uint64_t)allocSize - r->_physRange.relOffset) {
@@ -11196,7 +11287,8 @@ nmv2_ios_root_unlocked:
                     }
                 }
             }
-            const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+            const IOReturn unlockRc = fixture ? kIOReturnSuccess
+                                              : IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
             [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
             if (!copyOk || unlockRc != kIOReturnSuccess) {
                 [_shadowCond lock];
@@ -11837,7 +11929,9 @@ nmv2_ios_root_unlocked:
     remainingLive = nil;
     remainingNoCopy = nil;
     remainingShadow = nil;
-    _timedOutRetained.clear();
+    // A quarantined wrapper can itself own the box. Give indexed work a
+    // nonblocking retirement probe here and keep polling without device state.
+    [_backendBox _reapTimedOutRetainedOnIdle:YES];
     [_backendBox _reapDeferredIoSurfaces];
     [_backendBox _reapDeferredNoCopy];
 
@@ -14811,7 +14905,6 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _diagMaxCsTpgY;
     uint32_t _diagMaxCsPvt;
     uint32_t _diagMaxCsRegs;
-    NSMutableArray<NSArray<id<MTLAllocation>> *> *_residencySnapshots;
     MTLCommandBufferErrorOption _errorOptions;
     BOOL _profilingEnabled;
     BOOL _sharedIndirectionTable;
@@ -15483,309 +15576,291 @@ static uint8_t nm_v2_query_ycbcr_matrix(IOSurfaceRef iosurface, size_t width, si
         ? (uint8_t)NM_AIR_YCBCR_BT709
         : (uint8_t)NM_AIR_YCBCR_BT601;
 }
+#endif
 
-static BOOL nm_v2_refresh_ycbcr_raw_shadow_plane(NMV2DeviceState *st,
-                                                 NMV2IoSurfaceShadowRoot *sr,
-                                                 uint32_t curSeed) {
-    if (!st || !st->_dev || !sr || !sr->_iosurface || !sr->_res.cpu_ptr) return NO;
-    BOOL needsUpload = NO;
-    [st->_shadowCond lock];
-    needsUpload = (!sr->_shadowHasValidData || sr->_lastSyncedSeed != curSeed);
-    [st->_shadowCond unlock];
-    if (!needsUpload) return YES;
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+static int32_t nm_v2_submit_ycbcr_csc(NMV2DeviceState *st, NMV2Texture *tex,
+                                      const NMV2YCbCrCscPipeline &pipe,
+                                      uint64_t directLease, uint64_t *fence) {
+    const uint32_t w = (uint32_t)tex->_desc.width;
+    const uint32_t h = (uint32_t)tex->_desc.height;
+    const uint32_t dstBpr = (uint32_t)tex->_bytesPerRow;
+    if (!w || !h || !dstBpr || !tex->_ycbcrCscSrcPlane0.token_id ||
+        !tex->_ycbcrCscSrcPlane1.token_id || !tex->_res.token_id) return NM_V2_ERR_INVALID_ARG;
 
-    if (IOSurfaceLock(sr->_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        return NO;
+    // Pack bindless desc_set=0: slot0=2-plane YCbCr tex, slot1=linear sampler,
+    // slot2=dst BGRA8 SSBO, slot3=params UBO (data at +256).
+    NmV2ResourceInfo descPool{};
+    if (nm_v2_resource_alloc(st->_dev, NM_RES_DESCRIPTOR_POOL, 4096ULL, 4096u, NM_FMT_NONE,
+                             4096u, 1u, 4096u, 0ULL, &descPool) != NM_V2_OK ||
+        descPool.token_id == 0u || !descPool.cpu_ptr || descPool.gpu_va == 0ULL) {
+        nm_v2_destroy_iosurface_bo(st->_backendBox, descPool, nullptr);
+        return NM_V2_ERR_BACKEND;
     }
-    BOOL copyOk = YES;
-    void *surfBase = IOSurfaceGetBaseAddress(sr->_iosurface);
-    const size_t allocSize = IOSurfaceGetAllocSize(sr->_iosurface);
-    if (!surfBase || sr->_physRange.relOffset > (uint64_t)allocSize ||
-        sr->_physRange.byteExtent > (uint64_t)allocSize - sr->_physRange.relOffset) {
-        copyOk = NO;
-    } else {
-        const uint8_t *srcBase = (const uint8_t *)surfBase + sr->_physRange.relOffset;
-        uint8_t *dstBase = (uint8_t *)sr->_res.cpu_ptr;
-        for (size_t y = 0; y < sr->_planeHeight; ++y) {
-            const size_t rowCopy = (y + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
-            uint8_t *dstRow = dstBase + y * (size_t)sr->_shadowBpr;
-            memcpy(dstRow, srcBase + y * sr->_origBpr, rowCopy);
-            if ((size_t)sr->_shadowBpr > rowCopy) {
-                memset(dstRow + rowCopy, 0, (size_t)sr->_shadowBpr - rowCopy);
-            }
+    uint8_t *poolPtr = (uint8_t *)descPool.cpu_ptr;
+    memset(poolPtr, 0, 320u);
+
+    NmA740TextureDescParams tp{};
+    tp.gpu_va = tex->_ycbcrCscSrcPlane0.gpu_va;
+    tp.plane1_gpu_va = tex->_ycbcrCscSrcPlane1.gpu_va;
+    tp.width = w;
+    tp.height = h;
+    tp.depth_or_layers = 1u;
+    tp.stride_bytes = tex->_ycbcrCscPlane0Stride;
+    tp.plane1_stride_bytes = tex->_ycbcrCscPlane1Stride;
+    tp.mip_levels = 1u;
+    tp.sample_count = 1u;
+    tp.pixel_format = tex->_ycbcrCscFmt;
+    tp.layout = NM_LAYOUT_LINEAR;
+    tp.tex_type = NM_A740_TEX_2D;
+    tp.chroma_midpoint_x = 1u;
+    tp.chroma_midpoint_y = 1u;
+
+    NmA740SamplerDescParams sp{};
+    sp.min_filter = NM_A740_FILTER_LINEAR;
+    sp.mag_filter = NM_A740_FILTER_LINEAR;
+    sp.mip_filter = NM_A740_MIP_NONE;
+    sp.max_anisotropy = 1u;
+    sp.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
+    sp.addr_t = NM_A740_ADDR_CLAMP_TO_EDGE;
+    sp.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE;
+    sp.border_color = NM_A740_BORDER_TRANSPARENT_BLACK;
+    sp.chroma_linear = 1u;
+    sp.lod_max_clamp = 1000.0f;
+
+    const uint64_t dstBytes = (uint64_t)dstBpr * (uint64_t)h;
+    const BOOL packOk =
+        (nm_a740_pack_texture_descriptor(&tp, (uint32_t *)(poolPtr + 0u)) == NM_EMIT_OK) &&
+        (nm_a740_pack_sampler_descriptor(&sp, (uint32_t *)(poolPtr + 64u)) == NM_EMIT_OK) &&
+        (nm_a740_pack_buffer_descriptor(tex->_res.gpu_va, dstBytes,
+                                         (uint32_t *)(poolPtr + 128u)) == NM_EMIT_OK) &&
+        (nm_a740_pack_ubo_descriptor(descPool.gpu_va + 256ULL, 16ULL,
+                                      (uint32_t *)(poolPtr + 192u)) == NM_EMIT_OK);
+    uint32_t *uboParams = (uint32_t *)(poolPtr + 256u);
+    uboParams[0] = w;
+    uboParams[1] = h;
+    uboParams[2] = dstBpr;
+    uboParams[3] = 0u;
+    if (!packOk ||
+        nm_v2_resource_mark_cpu_written(st->_dev, descPool.token_id, descPool.token_generation,
+                                        descPool.token_kind, descPool.token_flags) != NM_V2_OK) {
+        nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
+                               descPool.token_kind, descPool.token_flags);
+        return NM_V2_ERR_BACKEND;
+    }
+
+    NmV2CommandBatch *cscBatch = nullptr;
+    if (nm_v2_batch_create(st->_dev, &cscBatch) != NM_V2_OK || !cscBatch) {
+        nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
+                               descPool.token_kind, descPool.token_flags);
+        return NM_V2_ERR_BACKEND;
+    }
+
+    int32_t rc = nm_v2_batch_use_resource(
+        cscBatch, tex->_ycbcrCscSrcPlane0.token_id, tex->_ycbcrCscSrcPlane0.token_generation,
+        tex->_ycbcrCscSrcPlane0.token_kind, tex->_ycbcrCscSrcPlane0.token_flags, 0u);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_use_resource(
+            cscBatch, tex->_ycbcrCscSrcPlane1.token_id, tex->_ycbcrCscSrcPlane1.token_generation,
+            tex->_ycbcrCscSrcPlane1.token_kind, tex->_ycbcrCscSrcPlane1.token_flags, 0u);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_use_resource(
+            cscBatch, tex->_res.token_id, tex->_res.token_generation,
+            tex->_res.token_kind, tex->_res.token_flags, 1u);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_use_resource(
+            cscBatch, pipe.shaderRes.token_id, pipe.shaderRes.token_generation,
+            pipe.shaderRes.token_kind, pipe.shaderRes.token_flags, 0u);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_use_resource(
+            cscBatch, descPool.token_id, descPool.token_generation,
+            descPool.token_kind, descPool.token_flags, 0u);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_bind_compute_pipeline_ex2(
+            cscBatch,
+            pipe.shaderRes.token_id, pipe.shaderRes.token_generation,
+            pipe.shaderRes.token_kind, pipe.shaderRes.token_flags,
+            0ULL,
+            pipe.constlenVec4s, pipe.fullRegs, pipe.halfRegs,
+            pipe.branchstack, pipe.instrlenBlocks,
+            0u,
+            pipe.threadsizeMode, pipe.reflectFlags,
+            pipe.localIdRegid, pipe.wgidConstid,
+            0xFCu, 0xFCu,
+            0ULL, 0u, 0u, 0u,
+            0u, 0u, 0u, 0u);
+    }
+    if (rc == NM_V2_OK) {
+        const uint64_t refIds[4] = {
+            tex->_ycbcrCscSrcPlane0.token_id,
+            tex->_ycbcrCscSrcPlane1.token_id,
+            tex->_res.token_id,
+            descPool.token_id,
+        };
+        const uint32_t refGens[4] = {
+            tex->_ycbcrCscSrcPlane0.token_generation,
+            tex->_ycbcrCscSrcPlane1.token_generation,
+            tex->_res.token_generation,
+            descPool.token_generation,
+        };
+        const uint16_t refKinds[4] = {
+            tex->_ycbcrCscSrcPlane0.token_kind,
+            tex->_ycbcrCscSrcPlane1.token_kind,
+            tex->_res.token_kind,
+            descPool.token_kind,
+        };
+        const uint16_t refFlags[4] = {
+            tex->_ycbcrCscSrcPlane0.token_flags,
+            tex->_ycbcrCscSrcPlane1.token_flags,
+            tex->_res.token_flags,
+            descPool.token_flags,
+        };
+        const uint8_t refWrites[4] = {0u, 0u, 1u, 0u};
+
+        NmV2ComputeBundle bnd{};
+        bnd.flags = NM_V2_COMPUTE_BUNDLE_BINDLESS | NM_V2_COMPUTE_BUNDLE_DISPATCH;
+        bnd.bl_slot = 0u;
+        bnd.bl_pool_id = descPool.token_id;
+        bnd.bl_pool_gen = descPool.token_generation;
+        bnd.bl_pool_kind = descPool.token_kind;
+        bnd.bl_pool_flags = descPool.token_flags;
+        bnd.bl_offset = 0ULL;
+        bnd.bl_slice_bytes = 256ULL;
+        bnd.bl_ref_ids = refIds;
+        bnd.bl_ref_gens = refGens;
+        bnd.bl_ref_kinds = refKinds;
+        bnd.bl_ref_flags = refFlags;
+        bnd.bl_ref_writes = refWrites;
+        bnd.bl_ref_count = 4u;
+        if (pipe.constsUboIdx >= 0 && pipe.constDataSize > 0u) {
+            bnd.flags |= NM_V2_COMPUTE_BUNDLE_CONSTS_UBO;
+            bnd.ubo_idx = (uint32_t)pipe.constsUboIdx;
+            bnd.ubo_id = pipe.shaderRes.token_id;
+            bnd.ubo_gen = pipe.shaderRes.token_generation;
+            bnd.ubo_kind = pipe.shaderRes.token_kind;
+            bnd.ubo_flags = pipe.shaderRes.token_flags;
+            bnd.ubo_offset = (uint64_t)pipe.constDataOffset;
+            bnd.ubo_size = (uint64_t)pipe.constDataSize;
         }
+        if (pipe.immWords.length > 0) {
+            bnd.flags |= NM_V2_COMPUTE_BUNDLE_IMM_CONSTS;
+            bnd.imm_dst_off_vec4s = pipe.immConstOffsetVec4;
+            bnd.imm_byte_len = (uint32_t)pipe.immWords.length;
+            bnd.imm_data = (const uint8_t *)pipe.immWords.bytes;
+        }
+        bnd.gx = (w + 7u) / 8u;
+        bnd.gy = (h + 7u) / 8u;
+        bnd.gz = 1u;
+        bnd.lx = 8u;
+        bnd.ly = 8u;
+        bnd.lz = 1u;
+        bnd.last_lx = 8u;
+        bnd.last_ly = 8u;
+        bnd.last_lz = 1u;
+        rc = nm_v2_batch_commit_compute_bundle(cscBatch, &bnd);
     }
-    const IOReturn unlockRc = IOSurfaceUnlock(sr->_iosurface, kIOSurfaceLockReadOnly, nullptr);
-    if (!copyOk || unlockRc != kIOReturnSuccess) {
-        [st->_shadowCond lock];
-        sr->_shadowHasValidData = NO;
-        [st->_shadowCond unlock];
-        return NO;
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_barrier(cscBatch, 1u, 1u);
     }
-    if (nm_v2_resource_mark_cpu_written(st->_dev, sr->_res.token_id, sr->_res.token_generation,
-                                        sr->_res.token_kind, sr->_res.token_flags) != NM_V2_OK) {
-        [st->_shadowCond lock];
-        sr->_shadowHasValidData = NO;
-        [st->_shadowCond unlock];
-        return NO;
+    if (rc == NM_V2_OK) {
+        rc = [st _commitBatchWithDirectLease:directLease batch:cscBatch outFence:fence outFaulted:nullptr];
     }
-    [st->_shadowCond lock];
-    sr->_lastSyncedSeed = curSeed;
-    sr->_shadowHasValidData = YES;
-    [st->_shadowCond unlock];
-    st->_diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
-    return YES;
+    nm_v2_batch_destroy(cscBatch);
+    nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
+                           descPool.token_kind, descPool.token_flags);
+    if (rc != NM_V2_OK) {
+        nm_v2_diag_logf("ycbcr_csc_dispatch_fail rc=%d %ux%u fmt=%u",
+                        (int)rc, w, h, (unsigned)tex->_ycbcrCscFmt);
+    }
+    return rc;
 }
 
-static BOOL nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st,
-                                               __unsafe_unretained NMV2Texture *tex,
-                                               BOOL waitFence) {
-    if (!st || !st->_dev || !tex || tex->_ycbcrCscFmt == 0u || !tex->_iosurface || !tex->_desc) {
-        return NO;
-    }
-    uint64_t waitFenceVal = 0ULL;
-    BOOL needWait = NO;
+static int32_t nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st, NMV2Texture *tex,
+                                                 BOOL waitForOutput,
+                                                 const NMV2YCbCrCscPipeline *pipeline = nullptr) {
+    if (!st || !st->_dev || !tex || !tex->_ycbcrCscFmt || !tex->_iosurface || !tex->_desc)
+        return NM_V2_ERR_INVALID_ARG;
+
+    NMV2ReentrantConversionWaiter waiter(nm_v2_on_completion_executor(st) ? st : nil);
+    // Claim both planes together, including direct planes that may now
+    // overlap a shadow. Even a cached RGB image must pass fault validation.
+    NSMutableArray<NMV2ShadowSyncEntry *> *entries = [NSMutableArray arrayWithCapacity:2];
+    std::vector<NMV2DirectAccessRecord> direct;
+    auto addPlane = [&](NMV2IoSurfaceShadowRoot *root, const NMV2PhysRange &range,
+                        const NmV2ResourceInfo &token) {
+        if (root) {
+            NMV2ShadowSyncEntry *entry = [NMV2ShadowSyncEntry new];
+            entry->_root = root;
+            entry->_accessFlags = kNMV2ShadowAccessShadowRead;
+            [entries addObject:entry];
+        } else {
+            direct.push_back({range, token, NO});
+        }
+    };
+    addPlane(tex->_ycbcrCscP0ShadowRoot, tex->_physRange, tex->_ycbcrCscSrcPlane0);
+    addPlane(tex->_ycbcrCscP1ShadowRoot, tex->_plane1PhysRange, tex->_ycbcrCscSrcPlane1);
+    NSArray<NMV2ShadowSyncEntry *> *merged = nil;
+    uint64_t directLease = 0;
+    BOOL faulted = NO;
+    if (![st _acquireShadowReservationsForEntries:entries directAccesses:direct outMergedEntries:&merged
+                                  outDirectLeaseId:&directLease outFaulted:&faulted])
+        return faulted ? NM_V2_ERR_FAULT : NM_V2_ERR_BACKEND;
+
+    uint64_t fence = 0;
+    int32_t rc = NM_V2_OK;
+    BOOL retired = YES;
     {
         std::lock_guard<std::mutex> dg(st->_ycbcrCscDispatchMu);
-        const uint32_t curSeed = IOSurfaceGetSeed(tex->_iosurface);
-        if (tex->_ycbcrCscValid && tex->_ycbcrCscLastSeed == curSeed) {
-            if (!waitFence) return YES;
+#ifdef NM_V2_HOST_TEST
+        const uint32_t seed = tex->_iosurface == tNMV2TestShadowSurface ? 0 : IOSurfaceGetSeed(tex->_iosurface);
+#else
+        const uint32_t seed = IOSurfaceGetSeed(tex->_iosurface);
+#endif
+        if (tex->_ycbcrCscValid && tex->_ycbcrCscLastSeed == seed) {
+            if (waitForOutput) {
+                rc = nm_v2_resource_wait_idle(st->_dev, tex->_res.token_id, tex->_res.token_generation,
+                                              tex->_res.token_kind, tex->_res.token_flags,
+                                              nm_v2_fence_wait_timeout_ns());
+            }
         } else {
-            const uint32_t w = (uint32_t)tex->_desc.width;
-            const uint32_t h = (uint32_t)tex->_desc.height;
-            const uint32_t dstBpr = (uint32_t)tex->_bytesPerRow;
-            if (w == 0u || h == 0u || dstBpr == 0u ||
-                tex->_ycbcrCscSrcPlane0.token_id == 0u || tex->_ycbcrCscSrcPlane1.token_id == 0u ||
-                tex->_res.token_id == 0u) {
-                return NO;
-            }
-            const BOOL isP010 = (tex->_ycbcrCscFmt == NM_FMT_YCBCR_P010);
-            NMV2YCbCrCscPipeline pipe{};
-            if (![st _ycbcrCscPipelineForMatrix:tex->_ycbcrCscMatrix
-                                      fullRange:(tex->_ycbcrCscFullRange != 0u)
-                                         isP010:isP010
-                                        outPipe:&pipe]) {
-                return NO;
-            }
-            // Refresh raw byte staging ONLY for unaligned planes (aligned planes are 100% zero-copy).
-            if (tex->_ycbcrCscP0ShadowRoot &&
-                !nm_v2_refresh_ycbcr_raw_shadow_plane(st, tex->_ycbcrCscP0ShadowRoot, curSeed)) {
-                return NO;
-            }
-            if (tex->_ycbcrCscP1ShadowRoot &&
-                !nm_v2_refresh_ycbcr_raw_shadow_plane(st, tex->_ycbcrCscP1ShadowRoot, curSeed)) {
-                return NO;
-            }
-
-            // Pack bindless desc_set=0: slot0=2-plane YCbCr tex, slot1=linear sampler,
-            // slot2=dst BGRA8 SSBO, slot3=params UBO (data at +256).
-            NmV2ResourceInfo descPool{};
-            if (nm_v2_resource_alloc(st->_dev, NM_RES_DESCRIPTOR_POOL, 4096ULL, 4096u, NM_FMT_NONE,
-                                     4096u, 1u, 4096u, 0ULL, &descPool) != NM_V2_OK ||
-                descPool.token_id == 0u || !descPool.cpu_ptr || descPool.gpu_va == 0ULL) {
-                nm_v2_destroy_iosurface_bo(st->_backendBox, descPool, nullptr);
-                return NO;
-            }
-            uint8_t *poolPtr = (uint8_t *)descPool.cpu_ptr;
-            memset(poolPtr, 0, 320u);
-
-            NmA740TextureDescParams tp{};
-            tp.gpu_va = tex->_ycbcrCscSrcPlane0.gpu_va;
-            tp.plane1_gpu_va = tex->_ycbcrCscSrcPlane1.gpu_va;
-            tp.width = w;
-            tp.height = h;
-            tp.depth_or_layers = 1u;
-            tp.stride_bytes = tex->_ycbcrCscPlane0Stride;
-            tp.plane1_stride_bytes = tex->_ycbcrCscPlane1Stride;
-            tp.mip_levels = 1u;
-            tp.sample_count = 1u;
-            tp.pixel_format = tex->_ycbcrCscFmt;
-            tp.layout = NM_LAYOUT_LINEAR;
-            tp.tex_type = NM_A740_TEX_2D;
-            tp.chroma_midpoint_x = 1u;
-            tp.chroma_midpoint_y = 1u;
-
-            NmA740SamplerDescParams sp{};
-            sp.min_filter = NM_A740_FILTER_LINEAR;
-            sp.mag_filter = NM_A740_FILTER_LINEAR;
-            sp.mip_filter = NM_A740_MIP_NONE;
-            sp.max_anisotropy = 1u;
-            sp.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
-            sp.addr_t = NM_A740_ADDR_CLAMP_TO_EDGE;
-            sp.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE;
-            sp.border_color = NM_A740_BORDER_TRANSPARENT_BLACK;
-            sp.chroma_linear = 1u;
-            sp.lod_max_clamp = 1000.0f;
-
-            const uint64_t dstBytes = (uint64_t)dstBpr * (uint64_t)h;
-            const BOOL packOk =
-                (nm_a740_pack_texture_descriptor(&tp, (uint32_t *)(poolPtr + 0u)) == NM_EMIT_OK) &&
-                (nm_a740_pack_sampler_descriptor(&sp, (uint32_t *)(poolPtr + 64u)) == NM_EMIT_OK) &&
-                (nm_a740_pack_buffer_descriptor(tex->_res.gpu_va, dstBytes,
-                                                 (uint32_t *)(poolPtr + 128u)) == NM_EMIT_OK) &&
-                (nm_a740_pack_ubo_descriptor(descPool.gpu_va + 256ULL, 16ULL,
-                                              (uint32_t *)(poolPtr + 192u)) == NM_EMIT_OK);
-            uint32_t *uboParams = (uint32_t *)(poolPtr + 256u);
-            uboParams[0] = w;
-            uboParams[1] = h;
-            uboParams[2] = dstBpr;
-            uboParams[3] = 0u;
-            if (!packOk ||
-                nm_v2_resource_mark_cpu_written(st->_dev, descPool.token_id, descPool.token_generation,
-                                                descPool.token_kind, descPool.token_flags) != NM_V2_OK) {
-                nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
-                                       descPool.token_kind, descPool.token_flags);
-                return NO;
-            }
-
-            NmV2CommandBatch *cscBatch = nullptr;
-            if (nm_v2_batch_create(st->_dev, &cscBatch) != NM_V2_OK || !cscBatch) {
-                nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
-                                       descPool.token_kind, descPool.token_flags);
-                return NO;
-            }
-
-            int32_t rc = nm_v2_batch_use_resource(
-                cscBatch, tex->_ycbcrCscSrcPlane0.token_id, tex->_ycbcrCscSrcPlane0.token_generation,
-                tex->_ycbcrCscSrcPlane0.token_kind, tex->_ycbcrCscSrcPlane0.token_flags, 0u);
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_use_resource(
-                    cscBatch, tex->_ycbcrCscSrcPlane1.token_id, tex->_ycbcrCscSrcPlane1.token_generation,
-                    tex->_ycbcrCscSrcPlane1.token_kind, tex->_ycbcrCscSrcPlane1.token_flags, 0u);
-            }
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_use_resource(
-                    cscBatch, tex->_res.token_id, tex->_res.token_generation,
-                    tex->_res.token_kind, tex->_res.token_flags, 1u);
-            }
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_use_resource(
-                    cscBatch, pipe.shaderRes.token_id, pipe.shaderRes.token_generation,
-                    pipe.shaderRes.token_kind, pipe.shaderRes.token_flags, 0u);
-            }
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_use_resource(
-                    cscBatch, descPool.token_id, descPool.token_generation,
-                    descPool.token_kind, descPool.token_flags, 0u);
-            }
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_bind_compute_pipeline_ex2(
-                    cscBatch,
-                    pipe.shaderRes.token_id, pipe.shaderRes.token_generation,
-                    pipe.shaderRes.token_kind, pipe.shaderRes.token_flags,
-                    0ULL,
-                    pipe.constlenVec4s, pipe.fullRegs, pipe.halfRegs,
-                    pipe.branchstack, pipe.instrlenBlocks,
-                    0u,
-                    pipe.threadsizeMode, pipe.reflectFlags,
-                    pipe.localIdRegid, pipe.wgidConstid,
-                    0xFCu, 0xFCu,
-                    0ULL, 0u, 0u, 0u,
-                    0u, 0u, 0u, 0u);
-            }
-            if (rc == NM_V2_OK) {
-                const uint64_t refIds[4] = {
-                    tex->_ycbcrCscSrcPlane0.token_id,
-                    tex->_ycbcrCscSrcPlane1.token_id,
-                    tex->_res.token_id,
-                    descPool.token_id,
-                };
-                const uint32_t refGens[4] = {
-                    tex->_ycbcrCscSrcPlane0.token_generation,
-                    tex->_ycbcrCscSrcPlane1.token_generation,
-                    tex->_res.token_generation,
-                    descPool.token_generation,
-                };
-                const uint16_t refKinds[4] = {
-                    tex->_ycbcrCscSrcPlane0.token_kind,
-                    tex->_ycbcrCscSrcPlane1.token_kind,
-                    tex->_res.token_kind,
-                    descPool.token_kind,
-                };
-                const uint16_t refFlags[4] = {
-                    tex->_ycbcrCscSrcPlane0.token_flags,
-                    tex->_ycbcrCscSrcPlane1.token_flags,
-                    tex->_res.token_flags,
-                    descPool.token_flags,
-                };
-                const uint8_t refWrites[4] = {0u, 0u, 1u, 0u};
-
-                NmV2ComputeBundle bnd{};
-                bnd.flags = NM_V2_COMPUTE_BUNDLE_BINDLESS | NM_V2_COMPUTE_BUNDLE_DISPATCH;
-                bnd.bl_slot = 0u;
-                bnd.bl_pool_id = descPool.token_id;
-                bnd.bl_pool_gen = descPool.token_generation;
-                bnd.bl_pool_kind = descPool.token_kind;
-                bnd.bl_pool_flags = descPool.token_flags;
-                bnd.bl_offset = 0ULL;
-                bnd.bl_slice_bytes = 256ULL;
-                bnd.bl_ref_ids = refIds;
-                bnd.bl_ref_gens = refGens;
-                bnd.bl_ref_kinds = refKinds;
-                bnd.bl_ref_flags = refFlags;
-                bnd.bl_ref_writes = refWrites;
-                bnd.bl_ref_count = 4u;
-                if (pipe.constsUboIdx >= 0 && pipe.constDataSize > 0u) {
-                    bnd.flags |= NM_V2_COMPUTE_BUNDLE_CONSTS_UBO;
-                    bnd.ubo_idx = (uint32_t)pipe.constsUboIdx;
-                    bnd.ubo_id = pipe.shaderRes.token_id;
-                    bnd.ubo_gen = pipe.shaderRes.token_generation;
-                    bnd.ubo_kind = pipe.shaderRes.token_kind;
-                    bnd.ubo_flags = pipe.shaderRes.token_flags;
-                    bnd.ubo_offset = (uint64_t)pipe.constDataOffset;
-                    bnd.ubo_size = (uint64_t)pipe.constDataSize;
+            tex->_ycbcrCscValid = NO;
+#if NM_V2_HAS_AIR_COMPILER
+            NMV2YCbCrCscPipeline compiled{};
+            if (!pipeline && [st _ycbcrCscPipelineForMatrix:tex->_ycbcrCscMatrix
+                                                   fullRange:(tex->_ycbcrCscFullRange != 0u)
+                                                      isP010:(tex->_ycbcrCscFmt == NM_FMT_YCBCR_P010)
+                                                     outPipe:&compiled]) pipeline = &compiled;
+#endif
+            NSError *error = nil;
+            if (!pipeline) {
+                rc = NM_V2_ERR_BACKEND;
+            } else if (![st _prepareShadowEntriesForSubmit:merged selfDirectLeaseId:directLease outError:&error]) {
+                rc = error ? (int32_t)error.code : NM_V2_ERR_BACKEND;
+            } else {
+                rc = nm_v2_submit_ycbcr_csc(st, tex, *pipeline, directLease, &fence);
+                // This standalone batch has no CB completion to carry the
+                // reservations. Retire its reads before allowing any refresh.
+                if (rc == NM_V2_OK || fence) {
+                    const int32_t waitRc = fence ? nm_v2_wait_fence(st->_dev, fence, nm_v2_fence_wait_timeout_ns())
+                                                 : NM_V2_ERR_BACKEND;
+                    retired = waitRc == NM_V2_OK;
+                    if (!retired) rc = waitRc;
                 }
-                if (pipe.immWords.length > 0) {
-                    bnd.flags |= NM_V2_COMPUTE_BUNDLE_IMM_CONSTS;
-                    bnd.imm_dst_off_vec4s = pipe.immConstOffsetVec4;
-                    bnd.imm_byte_len = (uint32_t)pipe.immWords.length;
-                    bnd.imm_data = (const uint8_t *)pipe.immWords.bytes;
-                }
-                bnd.gx = (w + 7u) / 8u;
-                bnd.gy = (h + 7u) / 8u;
-                bnd.gz = 1u;
-                bnd.lx = 8u;
-                bnd.ly = 8u;
-                bnd.lz = 1u;
-                bnd.last_lx = 8u;
-                bnd.last_ly = 8u;
-                bnd.last_lz = 1u;
-                rc = nm_v2_batch_commit_compute_bundle(cscBatch, &bnd);
-            }
-            if (rc == NM_V2_OK) {
-                rc = nm_v2_batch_barrier(cscBatch, 1u, 1u);
-            }
-            if (rc == NM_V2_OK) {
-                if (tex->_iosurfaceRoot && tex->_iosurfaceRoot->_res.token_id != 0u) {
-                    const NmV2ImportSeed seed{tex->_iosurfaceRoot->_res.token_id, curSeed, 0u};
-                    rc = nm_v2_batch_commit_with_seeds(st->_dev, cscBatch, &seed, 1u, &waitFenceVal);
-                } else {
-                    rc = nm_v2_batch_commit(st->_dev, cscBatch, &waitFenceVal);
+                if (rc == NM_V2_OK) {
+                    tex->_ycbcrCscLastSeed = seed;
+                    tex->_ycbcrCscValid = YES;
                 }
             }
-            nm_v2_batch_destroy(cscBatch);
-            nm_v2_resource_destroy(st->_dev, descPool.token_id, descPool.token_generation,
-                                   descPool.token_kind, descPool.token_flags);
-            if (rc != NM_V2_OK) {
-                nm_v2_diag_logf("ycbcr_csc_dispatch_fail rc=%d %ux%u fmt=%u",
-                                (int)rc, w, h, (unsigned)tex->_ycbcrCscFmt);
-                return NO;
-            }
-            tex->_ycbcrCscLastSeed = curSeed;
-            tex->_ycbcrCscValid = YES;
-            needWait = (waitFence && waitFenceVal != 0ULL);
         }
     }
-    if (waitFence) {
-        if (needWait) {
-            (void)nm_v2_wait_fence(st->_dev, waitFenceVal, nm_v2_fence_wait_timeout_ns());
-        } else {
-            (void)nm_v2_resource_wait_idle(st->_dev, tex->_res.token_id, tex->_res.token_generation,
-                                           tex->_res.token_kind, tex->_res.token_flags,
-                                           nm_v2_fence_wait_timeout_ns());
-        }
-    }
-    return YES;
+    [st _retireOrDeferDirectLease:directLease waitCode:rc fenceRetired:retired fence:fence];
+    [st _finalizeShadowEntriesAfterRetire:merged commitOk:(rc == NM_V2_OK)
+                             fenceRetired:retired fence:fence outError:nullptr];
+    return rc;
 }
 #endif
 
@@ -15808,10 +15883,11 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
                          tex->_ycbcrCscFmt == 0u, 1)) {
         return;
     }
-#if NM_V2_HAS_AIR_COMPILER
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
     if (tex->_ycbcrCscFmt != 0u) {
         if (!isWrite) {
-            (void)nm_v2_dispatch_ycbcr_csc_if_needed(nm_v2_state(tex->_device), tex, NO);
+            const int32_t rc = nm_v2_dispatch_ycbcr_csc_if_needed(nm_v2_state(tex->_device), tex, NO);
+            if (rc != NM_V2_OK) out.emplace_back().conversionError = rc;
         }
         return;
     }
@@ -17409,21 +17485,19 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
             _res.token_id = 0;
         }
 
-        // Publish BEFORE dropping our sibling ref, even for a pending view
-        // without a callback. It can still gate another sibling's host free.
-        const BOOL hasCallback = _deallocator != nil;
         uint64_t standaloneGroup = 0;
-        if (pendingView || hasCallback) {
+        if (_deallocator) {
             uint64_t &group = _noCopyRoot ? _noCopyRoot->_deallocGroup : standaloneGroup;
-            view.groupId = nm_v2_record_no_copy_release(group, pendingView,
-                NMV2DeferredNoCopyDealloc{_deallocator, _noCopyPtr, _noCopyLen});
+            group = nm_v2_record_no_copy_release(new NMV2NoCopyGroup{
+                pendingView ? 2u : 1u, _deallocator, _noCopyPtr, _noCopyLen});
+            view.groupId = group;
             _deallocator = nil;
-            if (pendingView) [box _deferNoCopyDestroy:view];
         }
+        if (pendingView) [box _deferNoCopyDestroy:view];
         if (!_noCopyRoot) {
             nm_v2_destroy_no_copy_root(box, dev, root, standaloneGroup, everWritten);
         } else if (st) {
-            [st _releaseNoCopyRoot:_noCopyRoot hasDeferredDealloc:hasCallback outDestroyStatus:nullptr];
+            [st _releaseNoCopyRoot:_noCopyRoot outDestroyStatus:nullptr];
         } else if (_noCopyRoot->_refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             (void)[_noCopyRoot _destroyBoAndRunDeferredDeallocatorsWithDev:dev];
         }
@@ -19131,10 +19205,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     const NSUInteger dstImageStride = bytesPerImage ? bytesPerImage : (dstStride * copyBy);
-#if NM_V2_HAS_AIR_COMPILER
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
     if (_ycbcrCscFmt != 0u) {
         NMV2DeviceState *cscSt = nm_v2_state(_device);
-        if (!cscSt || !nm_v2_dispatch_ycbcr_csc_if_needed(cscSt, self, YES)) {
+        if (!cscSt || nm_v2_dispatch_ycbcr_csc_if_needed(cscSt, self, YES) != NM_V2_OK) {
             return;
         }
     }
@@ -27363,7 +27437,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev) {
         (void)nm_v2_device_wait_idle(st->_dev, nm_v2_fence_wait_timeout_ns());
-        [st _reapTimedOutRetainedOnIdle:NO];
+        [st->_backendBox _reapTimedOutRetainedOnIdle:NO];
         [st->_backendBox _reapDeferredNoCopy];
     }
 }
@@ -27483,7 +27557,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (!cb) return;
     // Reclaim before taking queue ownership or registering shadow writes.
     NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);
-    [commitSt _reapTimedOutRetainedOnIdle:NO];
+    [cb->_backendBox _reapTimedOutRetainedOnIdle:NO];
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
@@ -28151,6 +28225,9 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
 }
 
 static inline uint32_t nm_v2_anchor_key_for_tex(NMV2Texture *baseTex) {
+#ifdef NM_V2_HOST_TEST
+    if (baseTex && tNMV2TestShadowSurface && baseTex->_iosurface == tNMV2TestShadowSurface) return UINT32_MAX;
+#endif
     return (baseTex && baseTex->_iosurface) ? (uint32_t)IOSurfaceGetID(baseTex->_iosurface) : 0u;
 }
 
@@ -28283,8 +28360,6 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
     }
     NMV2_LOCK(self) {
-        if (!_residencySnapshots) _residencySnapshots = [[NSMutableArray alloc] init];
-        [_residencySnapshots addObject:allocs];
         [_retainedObjects addObject:allocs];
     }
 }
@@ -28758,6 +28833,12 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     BOOL hasGpuRot = NO;
     BOOL hasNonGpuRot = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
+        if (a.conversionError != NM_V2_OK) {
+            NMV2_LOCK(self) {
+                if (!_error) _error = nm_make_error(a.conversionError, @"YCbCr conversion failed");
+            }
+            return NO;
+        }
         if (a.gpuRotTex != nil) {
             hasGpuRot = YES;
         } else {
@@ -30036,9 +30117,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         _error.localizedDescription.UTF8String ?: "");
     }
     NMV2DeviceState *recycleSt = capturedState ?: nm_v2_state(_device);
-    __attribute__((objc_precise_lifetime)) NSArray *retiredToRecycle = nil;
-    __attribute__((objc_precise_lifetime)) NSArray *droppedRetained = nil;
-    __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
+    NSArray *snapshot = nil;
     NMV2TransientBO *oqToReturn = nil;
     BOOL shouldPurgeQueueOqIdle = NO;
     NMV2_LOCK(self) {
@@ -30069,23 +30148,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDescLocalEnd = 0ULL;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
         _sharedArenaDirtyBos.clear();
-        // Pass D1/D2 P1 + Phase 5 P0: Whenever any submitted kernel fence is NOT confirmed retired
-        // (whether timeout OR fault/I/O error), the GPU may STILL be reading transient/arena BOs!
-        // Quarantine ALL _retainedObjects on NMV2DeviceState (no retain cycle with `_backendBox`;
-        // on device teardown, each unretired root/buffer transfers its back-pointer-free IOSurface
-        // or host deallocator to `_backendBox` until kernel connection close!).
-        if (!fenceRetired) {
-            if (_retainedObjects.count > 0) {
-                toQuarantine = [_retainedObjects copy];
-            }
-        } else if (wrc == NM_V2_OK && recycleSt && _retainedObjects.count > 0) {
-            retiredToRecycle = [_retainedObjects copy];
-        } else if (_retainedObjects.count > 0) {
-            // Release strictly outside `@synchronized(self)` so wrapper dealloc -> `_releaseIoSurfaceRoot:`
-            // never nests inside CB lock.
-            droppedRetained = [_retainedObjects copy];
-        }
-        [_retainedObjects removeAllObjects];
+        // Detach the sole snapshot, including residency allocations and
+        // timeout leases. Never drop its last retain under the CB lock.
+        if (_retainedObjects.count) snapshot = _retainedObjects;
+        _retainedObjects = nil;
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
     }
     if (shouldPurgeQueueOqIdle && _queue) {
@@ -30094,10 +30160,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [_queue _returnQueueOqScratchBo:oqToReturn];
     }
     oqToReturn = nil;
-    if (toQuarantine) [recycleSt _quarantineObjects:toQuarantine fence:_fenceValue];
-    // `objc_precise_lifetime` guarantees ARC releases these snapshots strictly AFTER `@synchronized(self)`.
-    toQuarantine = nil;
-    droppedRetained = nil;
+    if (!fenceRetired && snapshot) [_backendBox _quarantineSnapshot:snapshot fence:_fenceValue];
     if (wrc != NM_V2_OK && recycleSt) {
         const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
         const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
@@ -30124,9 +30187,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             [recycleSt _reapPendingSharedTransientBos];
         }
     } else if (recycleSt) {
-        if (retiredToRecycle) {
+        if (snapshot) {
             static Class const sTransientBoCls = [NMV2TransientBO class];
-            for (id obj in retiredToRecycle) {
+            for (__unsafe_unretained id obj in snapshot) {
                 if (__builtin_expect(object_getClass(obj) == sTransientBoCls, 0)) {
                     NMV2TransientBO *tbo = (NMV2TransientBO *)obj;
                     if (tbo->_poolEligible && !tbo->_sharedArena) {
@@ -30140,12 +30203,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [recycleSt _reapPendingSmallBufSlices];
         [recycleSt _reapPendingSharedTransientBos];
     }
-    retiredToRecycle = nil;
+    nm_v2_release_snapshot(snapshot);
     // Publish completion state BEFORE delivering completedHandlers (for normal retirement this
     // happens strictly after `nm_v2_wait_fence == NM_V2_OK`; on 5s timeout/error, resources are
     // quarantined above and callers observe `MTLCommandBufferStatusError`).
     [self _markCompletionStatePublished];
-    [recycleSt _reapTimedOutRetainedOnIdle:NO];
+    [_backendBox _reapTimedOutRetainedOnIdle:NO];
     [_backendBox _reapDeferredNoCopy];
     BOOL deferUntilSchedFinishes = NO;
     dispatch_queue_t cbQ = nil;
@@ -31831,7 +31894,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         nm_v2_cpuprof_on_commit();
         return;
     }
-    [_deviceState _reapTimedOutRetainedOnIdle:NO];
+    [_backendBox _reapTimedOutRetainedOnIdle:NO];
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
     [self _registerCommittedShadowWritesIfNeeded];
@@ -45643,8 +45706,7 @@ static inline Class nm_v2_device_superclass(void) {
     }
     // nm03 P0-2: Align host import pins to Darwin `vm_page_size` (16 KiB on ARM64) so kernel
     // `IOMemoryDescriptor::withAddressRange(..., kIOMemoryPersistent)` succeeds (`plain -> 0`),
-    // and deduplicate exact/enclosing same-VM-object mappings via refcounted `NMV2NoCopyImportRoot`
-    // so sibling sub-page allocations share ONE kernel BO handle instead of exhausting SubmitManifest!
+    // and share verified sub-page mappings only for imports without callbacks.
     const uint64_t pageSz = nm_v2_import_page_size();
     const uint64_t pageMask = pageSz - 1ULL;
     const uintptr_t addr = (uintptr_t)pointer;
@@ -45669,6 +45731,7 @@ static inline Class nm_v2_device_superclass(void) {
                                                         pinBytes:pinBytes
                                                           wantRo:wantRo
                                                        isManaged:isManaged
+                                                       exclusive:(deallocator != nil)
                                                            outRc:&rootRc];
     if (!root || root->_res.token_id == 0) {
         static std::atomic<uint64_t> sRootFailNoCopyLogs{0ULL};
@@ -47876,7 +47939,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_ycbcrCscPlane1Stride = (uint32_t)plane1Bpr;
                 tex->_ycbcrCscValid = NO;
                 nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-                if (!nm_v2_dispatch_ycbcr_csc_if_needed(st, tex, NO)) {
+                if (nm_v2_dispatch_ycbcr_csc_if_needed(st, tex, NO) != NM_V2_OK) {
                     nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_init_dispatch_err", desc, ycbcrFmt, -1);
                     tex = nil;
                     return nil;
@@ -48515,17 +48578,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_ycbcrCscPlane1Stride = (uint32_t)activePlane1GpuBpr;
         tex->_ycbcrCscValid = NO;
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        const NMV2YCbCrCscPipeline *pipeline = nullptr;
 #ifdef NM_V2_HOST_TEST
-        if (tNMV2TestShadowCsc) return tex; // Exercise ownership without compiling a conversion shader.
+        pipeline = tNMV2TestCscPipeline;
+        if (tNMV2TestShadowCsc && !pipeline) return tex; // Ownership-only fixture.
 #endif
 #if NM_V2_HAS_AIR_COMPILER
-        tex->_ycbcrCscMatrix = nm_v2_query_ycbcr_matrix(iosurface, (size_t)desc.width, (size_t)desc.height);
-        if (!nm_v2_dispatch_ycbcr_csc_if_needed(st, tex, NO)) {
+        if (!pipeline) tex->_ycbcrCscMatrix = nm_v2_query_ycbcr_matrix(iosurface, (size_t)desc.width, (size_t)desc.height);
+#endif
+        if (nm_v2_dispatch_ycbcr_csc_if_needed(st, tex, NO, pipeline) != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_shadow_init_dispatch_err", desc, ycbcrFmt, -1);
-            tex = nil;
             return nil;
         }
-#endif
         return tex;
     }
 #endif
@@ -54896,8 +54960,33 @@ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf
 
 extern "C" void nm_v2_test_manual_no_copy_retry(id device, bool *closed) {
     NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
-    box->_testManualNoCopyRetry = YES;
-    box->_testDeviceClosed = closed;
+    NMV2_LOCK(box) {
+        box->_testManualNoCopyRetry = YES;
+        box->_testDeviceClosed = closed;
+    }
+}
+extern "C" void nm_v2_test_enable_destroy_retry(id device) {
+    NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
+    NMV2_LOCK(box) { box->_testManualNoCopyRetry = NO; }
+}
+
+extern "C" void nm_v2_test_attach_timeout_leases(id buffer) {
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)buffer;
+    cb->_videoLease = [NMV2VideoLease new];
+    cb->_linearAnchorRefs.push_back(UINT32_MAX);
+    NMV2_LOCK_RAW(gNmV2WsUbwcPromoteLock) {
+        ++nm_v2_ubwc_anchor_map()[UINT32_MAX].activeCbRefs;
+    }
+}
+extern "C" id nm_v2_test_timeout_lease(id device, bool video) {
+    NMV2BackendBox *box = nm_v2_state(device)->_backendBox;
+    Class cls = video ? [NMV2VideoLease class] : [NMV2LinearUseLease class];
+    NMV2_LOCK(box) {
+        for (const auto &entry : box->_timedOutRetained) {
+            for (id item in entry.second) if (object_getClass(item) == cls) return item;
+        }
+    }
+    return nil;
 }
 extern "C" void nm_v2_test_fail_no_copy_destroy(uint64_t token) {
     tNMV2TestFailNoCopyToken = token;
@@ -54975,6 +55064,34 @@ extern "C" id<MTLTexture> nm_v2_test_shadow_csc(id<MTLDevice> device, MTLTexture
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
     tNMV2TestShadowCsc = false;
     return tex;
+}
+
+// Substitute only the shader normally supplied by AIR. Plane reservation,
+// upload, descriptor packing, compute submission and fence waits are real.
+static NMV2YCbCrCscPipeline nm_v2_test_csc_pipeline(id<MTLComputePipelineState> shader) {
+    NMV2ComputePipelineState *pso = (NMV2ComputePipelineState *)shader;
+    NMV2YCbCrCscPipeline pipe{};
+    pipe.shaderRes = pso->_shaderRes;
+    pipe.fullRegs = pso->_fullRegs;
+    pipe.instrlenBlocks = pso->_instrlenBlocks;
+    pipe.localIdRegid = pso->_localIdRegid;
+    pipe.wgidConstid = pso->_wgidConstid;
+    pipe.constsUboIdx = -1;
+    return pipe;
+}
+
+extern "C" id<MTLTexture> nm_v2_test_create_converted_csc(id<MTLDevice> device, MTLTextureDescriptor *desc,
+                                                         IOSurfaceRef surface, id<MTLComputePipelineState> shader) {
+    const auto pipe = nm_v2_test_csc_pipeline(shader);
+    tNMV2TestCscPipeline = &pipe;
+    id<MTLTexture> texture = nm_v2_test_shadow_csc(device, desc, surface);
+    tNMV2TestCscPipeline = nullptr;
+    return texture;
+}
+
+extern "C" int32_t nm_v2_test_dispatch_shadow_csc(id<MTLTexture> texture, id<MTLComputePipelineState> shader) {
+    const auto pipe = nm_v2_test_csc_pipeline(shader);
+    return nm_v2_dispatch_ycbcr_csc_if_needed(nm_v2_state(texture.device), (NMV2Texture *)texture, NO, &pipe);
 }
 
 extern "C" BOOL nm_v2_test_shadow_tokens(id<MTLTexture> texture, NmV2ResourceInfo *root,
@@ -55469,8 +55586,9 @@ extern "C" NSUInteger nm_v2_test_timed_out_retained_count(id devObj) {
     if (!st) return 0;
     os_unfair_lock_assert_not_owner(&st->_lock.unfair);
     NSUInteger count = 0;
-    NMV2_LOCK(st) {
-        for (const auto &entry : st->_timedOutRetained) count += entry.second.count;
+    NMV2BackendBox *box = st->_backendBox;
+    NMV2_LOCK(box) {
+        for (const auto &entry : box->_timedOutRetained) count += entry.second.count;
     }
     return count;
 }

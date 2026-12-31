@@ -846,6 +846,10 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
+        // Checked shutdown already handled all BOs before closing the transport.
+        if self.backend.shutdown_started() {
+            return;
+        }
         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
@@ -2217,20 +2221,35 @@ pub extern "C" fn nm_v2_device_create(
     })
 }
 
+/// Requires exclusive ownership. Success consumes the device. On close
+/// failure keep it isolated, with only a checked close retry permitted.
+/// The return value preserves the transport's kernel status.
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
-    let _ = guard_ffi(|| {
-        if !dev.is_null() {
-            unsafe {
-                let d = Box::from_raw(dev);
-                if let Ok(mut g) = d.inner.lock() {
-                    d.drain_pending_destroys(&mut g, false, None);
-                }
-                drop(d);
+pub extern "C" fn nm_v2_device_destroy_checked(dev: *mut NmV2Device) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        {
+            let d = unsafe { &*dev };
+            let Ok(mut g) = d.inner.lock() else {
+                return NM_V2_ERR_BACKEND;
+            };
+            if !g.backend.shutdown_started() {
+                d.drain_pending_destroys(&mut g, false, None);
+            }
+            if let Err(status) = g.backend.close_connection() {
+                return status;
             }
         }
+        unsafe { drop(Box::from_raw(dev)) };
         NM_V2_OK
-    });
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+    let _ = nm_v2_device_destroy_checked(dev);
 }
 
 /// Copies the most recent FFI diagnostic detail string for `dev` into `buf` (NUL-terminated).
@@ -23998,6 +24017,41 @@ pub extern "C" fn nm_v2_test_ubwc_query_calls(dev: *mut NmV2Device) -> u64 {
         .lock()
         .map(|g| g.backend.transport().ubwc_query_calls)
         .unwrap_or(0)
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_test_set_close_failures(dev: *mut NmV2Device, failures: u32) {
+    if let Some(d) = unsafe { dev.as_ref() } {
+        if let Ok(mut g) = d.inner.lock() {
+            g.backend.transport_mut().close_failures = failures;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "host-mock"))]
+#[test]
+fn checked_close_preserves_failure_until_transport_confirms_shutdown() {
+    let mut dev = core::ptr::null_mut();
+    assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+    let mut bo = NmV2ResourceInfo::default();
+    assert_eq!(
+        nm_v2_resource_alloc(
+            dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16,
+            4096, 1, 4096, 0, &mut bo,
+        ),
+        NM_V2_OK
+    );
+    nm_v2_test_set_close_failures(dev, u32::MAX);
+    for _ in 0..2 {
+        assert_eq!(nm_v2_device_destroy_checked(dev), -536_870_212);
+        let device = unsafe { &*dev };
+        let inner = device.inner.lock().unwrap();
+        assert!(inner.backend.transport().live_bo_count() > 0);
+    }
+    nm_v2_test_set_close_failures(dev, 1);
+    assert_eq!(nm_v2_device_destroy_checked(dev), -536_870_212);
+    assert_eq!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
 }
 
 /// Keep real mock submissions and their leases outstanding until waits are enabled again.

@@ -532,6 +532,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     params: NativeAdrenoAbiParams,
     dev_info: NativeAdrenoAbiDeviceInfo,
     queue_id: u64,
+    shutdown_started: bool,
     address_space_generation: u64,
     next_token_id: u64,
     iova_alloc: IovaAllocator,
@@ -719,6 +720,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             params,
             dev_info,
             queue_id: q_rep.queue,
+            shutdown_started: false,
             address_space_generation,
             next_token_id: 1,
             iova_alloc,
@@ -5714,12 +5716,24 @@ impl XnuAdrenoBackend<crate::transport::MockXnuTransport> {
     }
 }
 
-impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
-    fn drop(&mut self) {
-        // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
-        // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
-        // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
-        let mut queue_closed_ok = true;
+impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    pub fn shutdown_started(&self) -> bool {
+        self.shutdown_started
+    }
+
+    /// Terminal operation. On failure only another checked close is allowed.
+    pub fn close_connection(&mut self) -> Result<(), i32> {
+        if !self.shutdown_started {
+            self.shutdown_started = true;
+            self.shutdown_queue();
+        }
+        // Even a failed queue teardown can be superseded by user-client close.
+        self.transport.close_connection()
+    }
+
+    fn shutdown_queue(&mut self) {
+        // Without a confirmed queue close, leave all backing mappings for
+        // user-client teardown, even if no pending IB is tracked locally.
         if self.queue_id != 0 {
             let q = NativeAdrenoAbiQueue {
                 queue: self.queue_id,
@@ -5727,18 +5741,14 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             if self
                 .transport
                 .call_tunnel(method::CLOSE_QUEUE, as_bytes(&q), &mut [])
-                .is_ok()
+                .is_err()
             {
-                self.queue_id = 0;
-            } else {
-                queue_closed_ok = false;
+                if let Some(sp) = self.status_page.take() {
+                    self.transport.unmap_status_page(sp.0);
+                }
+                return;
             }
-        }
-        if !queue_closed_ok && self.pending_ib_count() > 0 {
-            if let Some(sp) = self.status_page.take() {
-                self.transport.unmap_status_page(sp.0);
-            }
-            return;
+            self.queue_id = 0;
         }
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
         for t in tokens {
@@ -5752,6 +5762,14 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
         self.retry_quarantined_raw_bos_impl(true);
         if let Some(sp) = self.status_page.take() {
             self.transport.unmap_status_page(sp.0);
+        }
+    }
+}
+
+impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
+    fn drop(&mut self) {
+        if !self.shutdown_started {
+            let _ = self.close_connection();
         }
     }
 }
