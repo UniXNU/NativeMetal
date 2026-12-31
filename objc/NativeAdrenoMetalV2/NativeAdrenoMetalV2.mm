@@ -44030,6 +44030,7 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
     uint32_t _eotfMode;
     NMV2Texture *_rgbTex; // Owned LINEAR RGBA8Unorm / RGBA16Float texture (ShaderRead|ShaderWrite)
     std::pair<uint64_t, uint64_t> _lastSubmission; // Fence and queue sequence, protected by _ycbcrLock
+    uint64_t _invalidationGeneration; // Protected by _ycbcrLock
     std::atomic<uint32_t> _lastSeed;
     std::atomic<uint32_t> _lastMatrixKey;
     std::atomic<uint64_t> _lastSampleHash;
@@ -44040,6 +44041,15 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
 @end
 @implementation NMV2YcbcrRgbEntry
 @end
+
+static void nm_v2_invalidate_ycbcr_rgb_entry(NMV2DeviceState *st, NMV2YcbcrRgbEntry *entry) {
+    NMV2_LOCK_RAW(st->_ycbcrLock) {
+        // Each recycle matters, even if a forced refresh is already in flight.
+        ++entry->_invalidationGeneration;
+        entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
+        entry->_forceRefresh.store(true, std::memory_order_release);
+    }
+}
 
 // Fast (~0.3 us) sparse 24-word FNV-1a content fingerprint across plane 0 (Y luma) of a
 // mapped YCbCr IOSurface. Hardware video decoders write decoded frames into pooled
@@ -44384,6 +44394,7 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
     NMV2CommandBuffer *cb;
     uint32_t seedNow;
     uint64_t hashNow;
+    uint64_t sampledGeneration;
     // A local pool lets an unused buffer return its slot via dealloc on early exit.
     @autoreleasepool {
         cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
@@ -44392,6 +44403,7 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
 
         // Admission may wait for an earlier upload. Revalidate after that wait.
         NMV2_LOCK_RAW(st->_ycbcrLock) {
+            sampledGeneration = entry->_invalidationGeneration;
             seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
             hashNow = nm_v2_ycbcr_sample_hash(tex);
             const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
@@ -44454,6 +44466,12 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         const auto submission = std::make_pair(cb->_fenceValue, cb->_submitSeq);
         if (submission < entry->_lastSubmission) return;
         entry->_lastSubmission = submission;
+        if (sampledGeneration != entry->_invalidationGeneration) {
+            // This write may even have submitted after a newer sample cleared the flag.
+            entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
+            entry->_forceRefresh.store(true, std::memory_order_release);
+            return;
+        }
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
@@ -44498,7 +44516,8 @@ static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> devObj,
         }
     }
 
-    if (!entry) {
+    const bool reusedEntry = entry != nil;
+    if (!reusedEntry) {
         MTLTextureDescriptor *rgbDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rgbMtlFmt width:w height:h mipmapped:NO];
         rgbDesc.storageMode = MTLStorageModeShared;
@@ -44562,15 +44581,11 @@ static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> devObj,
     wrapped->_layout = rgbTex->_layout;
     wrapped->_gpuReadOnly = YES;
     nm_v2_init_swizzle_from_channels(desc.swizzle, wrapped->_swizzle);
-    // Only perform initial synchronous conversion for a brand-new _rgbTex (zero prior GPU
-    // readers). Recycled surfIds mark _forceRefresh=true and defer refresh to the first GPU
-    // bind / useResource / gpuResourceID so WindowServer's _rtSubmitExecutor drains strictly
-    // ahead of overwriting _rgbTex.
+    // Invalidate even if the first conversion is still awaiting publication. Once
+    // converted, defer refresh to the first GPU use so prior readers drain first.
+    if (reusedEntry) nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
     if (!entry->_hasConverted.load(std::memory_order_acquire)) {
         nm_v2_refresh_ycbcr_rgb_texture(wrapped, nil);
-    } else {
-        entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
-        entry->_forceRefresh.store(true, std::memory_order_release);
     }
     return wrapped;
 }
@@ -54418,9 +54433,7 @@ extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> read
     return retired;
 }
 
-extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
-                                                 id<MTLTexture> src, id<MTLTexture> dst,
-                                                 id<MTLCommandBuffer> caller) {
+static NMV2Texture *nm_v2_host_test_ycbcr_wrapper(id<MTLDevice> device, id<MTLTexture> src, id<MTLTexture> dst) {
     NMV2YcbcrRgbEntry *entry = [NMV2YcbcrRgbEntry new];
     entry->_width = (uint32_t)dst.width;
     entry->_height = (uint32_t)dst.height;
@@ -54429,8 +54442,39 @@ extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLCom
     wrapper->_device = device;
     wrapper->_ycbcrSourceTex = (NMV2Texture *)src;
     wrapper->_ycbcrRgbEntry = entry;
+    return wrapper;
+}
+
+extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                 id<MTLTexture> src, id<MTLTexture> dst,
+                                                 id<MTLCommandBuffer> caller) {
+    NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
+    NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
     nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, (NMV2CommandBuffer *)caller, pso, 0u, {});
     return entry->_hasConverted.load(std::memory_order_acquire);
+}
+
+extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                   id<MTLTexture> src, id<MTLTexture> dst) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
+    NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
+    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 0u, {});
+    if (!entry->_hasConverted.load()) return NO;
+    const auto initial = entry->_lastSubmission;
+
+    // Recycle again while the first forced refresh is between sampling and publication.
+    nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
+    nm_v2_host_test_with_inline_submit_hook(^{
+        nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
+    }, ^{
+        nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 1u, {});
+    });
+    if (entry->_lastSubmission <= initial || !entry->_forceRefresh.load() ||
+        entry->_lastMatrixKey.load() != 0u) return NO;
+
+    nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso, 1u, {});
+    return !entry->_forceRefresh.load() && entry->_lastMatrixKey.load() == 1u;
 }
 
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,

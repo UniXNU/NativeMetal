@@ -121,6 +121,8 @@ extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> read
 extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
                                                  id<MTLTexture> src, id<MTLTexture> dst,
                                                  id<MTLCommandBuffer> caller);
+extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                   id<MTLTexture> src, id<MTLTexture> dst);
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
                                                           dispatch_semaphore_t waiting);
 extern "C" BOOL nm_v2_host_test_wait_for_pending_submissions(id<MTLCommandQueue> queue, uint32_t count);
@@ -786,6 +788,20 @@ static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
         }
     }
     printf("PASS: P1-01 reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
+}
+
+static void test_command_queue_ycbcr_invalidation(id<MTLDevice> dev) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr_invalidation", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+    assert(pso && src && dst);
+    assert(nm_v2_host_test_ycbcr_invalidation(dev, pso, src, dst));
+    printf("PASS: YCbCr wrapper invalidation survives an in-flight conversion until the next refresh\n");
 }
 
 static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {
@@ -8976,6 +8992,7 @@ int main() {
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
+        NMV2_RUN_TEST(test_command_queue_ycbcr_invalidation, dev);
         NMV2_RUN_TEST(test_command_queue_ycbcr_shadow, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
