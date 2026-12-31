@@ -4553,7 +4553,7 @@ struct NMV2YCbCrCscPipeline {
 };
 #endif
 
-static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, NSUInteger capacity);
+static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated);
 
 @interface NMV2DeviceState : NSObject {
 @public
@@ -7910,7 +7910,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     NMV2_LOCK(self) {
         if (_internalUploadQueue) return _internalUploadQueue;
     }
-    id<MTLCommandQueue> created = nm_v2_new_upload_queue(device, 8);
+    id<MTLCommandQueue> created = nm_v2_new_upload_queue(device, NO);
     if (!created) return nil;
     NMV2_LOCK(self) {
         if (!_internalUploadQueue) {
@@ -14109,6 +14109,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     std::atomic<NSUInteger> _activeCommandBufferCount;   // Created but not yet completed or abandoned
     // Private uploads only. Leaf condition, never acquire a queue or CB lock under it.
     NSCondition *_uploadCapacity;
+    BOOL _isolatedUpload; // One-use queue with its own completion path
     NSUInteger _runnableUploads; // Ready through GPU completion, excluding blocked enqueue followers
 #ifdef NM_V2_HOST_TEST
     dispatch_semaphore_t _testUploadWait;
@@ -14155,22 +14156,47 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
 - (void)_releaseCommandBufferSlot:(BOOL)wasRunnable;
 @end
 
-static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, NSUInteger capacity) {
-    NMV2CommandQueue *q = (NMV2CommandQueue *)[device newCommandQueueWithMaxCommandBufferCount:capacity];
-    if (q) q->_uploadCapacity = [[NSCondition alloc] init];
+static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated) {
+    NMV2CommandQueue *q = (NMV2CommandQueue *)[device newCommandQueueWithMaxCommandBufferCount:isolated ? 1 : 8];
+    if (q) {
+        q->_uploadCapacity = [[NSCondition alloc] init];
+        q->_isolatedUpload = isolated;
+        if (isolated) {
+            // Resource release during retirement can itself reenter a transfer
+            // while the device completion worker is waiting for this queue.
+            dispatch_queue_set_specific(q->_callbackQueue, &kNMV2DeviceCompletionQueueKey,
+                                        (__bridge void *)nm_v2_state(device), nullptr);
+        }
+    }
     return q;
 }
 
-static id<MTLCommandBuffer> nm_v2_upload_command_buffer(id<MTLCommandQueue> q) {
-    id<MTLCommandBuffer> cb = [q commandBuffer];
+static BOOL nm_v2_on_upload_worker(NMV2DeviceState *st, NMV2CommandQueue *q) {
+    return tNMV2ActiveSubmitQueue == (__bridge const void *)q || [q _isOnSubmitQueue] ||
+        dispatch_get_specific(&kNMV2DeviceCompletionQueueKey) == (__bridge void *)st ||
+        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread());
+}
+
+static id<MTLCommandBuffer> nm_v2_upload_command_buffer(NMV2DeviceState *st, id<MTLCommandQueue> q) {
+    // Even a free slot would put synchronous work behind the calling worker.
+    const BOOL reentrant = st && q && nm_v2_on_upload_worker(st, (NMV2CommandQueue *)q);
+    id<MTLCommandBuffer> cb = reentrant ? nil : [q commandBuffer];
     if (q && !cb) {
-        // All slots can be held by encoders that have yet to commit. Waiting on
-        // those (or on our own submit worker) can deadlock. Keep the shared
-        // queue's limit intact and submit this operation on a one-use queue.
-        cb = [nm_v2_new_upload_queue(q.device, 1) commandBuffer];
-        if (!cb) nm_v2_oslog_err("Internal texture transfer failed to allocate a command buffer");
+        // Uncommitted saturation and worker reentry both need independent progress.
+        cb = [nm_v2_new_upload_queue(q.device, YES) commandBuffer];
     }
+    if (!cb) nm_v2_oslog_err("Internal texture transfer failed to allocate a command buffer");
     return cb;
+}
+
+static inline void nm_v2_dispatch_completion(NMV2DeviceState *st, NMV2CommandQueue *q, dispatch_block_t block) {
+    // The caller may be waiting on the device completion executor. This private
+    // queue has no client handlers, so its own serial callback queue is free.
+    if (q && q->_isolatedUpload) {
+        dispatch_async(q->_callbackQueue, block);
+    } else {
+        [st _dispatchCompletion:block];
+    }
 }
 
 @interface NMV2PendingEventOp : NSObject {
@@ -18566,7 +18592,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
-        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(q);
+        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
         if (!q || !cb || !blit) {
             nm_v2_oslog_err("replaceRegion tiled upload: failed to create blit encoder (q=%d cb=%d blit=%d)",
@@ -18875,13 +18901,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         id<MTLDevice> devObj = _device;
         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
-        if (!stage || !stage.contents) return;
+        if (!stage || !stage.contents) {
+            nm_v2_oslog_err("getBytes tiled readback: staging buffer alloc failed bytes=%llu",
+                            (unsigned long long)stageBytes);
+            return;
+        }
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
-        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(q);
+        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
-        if (!q || !cb || !blit) return;
+        if (!blit) {
+            nm_v2_oslog_err("getBytes tiled readback: failed to create blit encoder");
+            return;
+        }
         [blit copyFromTexture:(id<MTLTexture>)self
                   sourceSlice:slice
                   sourceLevel:level
@@ -18912,6 +18945,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                     }
                 }
             }
+        } else {
+            nm_v2_oslog_err("getBytes tiled readback failed status=%lu err=%s",
+                            (unsigned long)cb.status, cb.error.localizedDescription.UTF8String ?: "nil");
         }
         return;
     }
@@ -27690,13 +27726,9 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     if (_uploadCapacity) {
         // _inFlightCommitted ends at submission. Count runnable buffers through
         // completion so asynchronous GPU work also provides backpressure.
-        const BOOL onWorker = tNMV2ActiveSubmitQueue == (__bridge const void *)self ||
-            [self _isOnSubmitQueue] ||
-            dispatch_get_specific(&kNMV2DeviceCompletionQueueKey) == (__bridge void *)st ||
-            (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread());
         [_uploadCapacity lock];
         while (_activeCommandBufferCount.load(std::memory_order_relaxed) >= _maxCommandBufferCount) {
-            if (onWorker || _runnableUploads == 0) {
+            if (_runnableUploads == 0 || nm_v2_on_upload_worker(st, self)) {
                 [_uploadCapacity unlock];
                 return nil;
             }
@@ -30209,7 +30241,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                             const uint64_t waitSegFence = segFence;
                             NMV2BackendBox *sigBox = st->_backendBox;
-                            [st _dispatchCompletion:^{
+                            nm_v2_dispatch_completion(st, _queue, ^{
                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                     for (NMV2PendingEventOp *sig in asyncSigs) {
@@ -30218,7 +30250,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                         }
                                     }
                                 }
-                            }];
+                            });
                         } else {
                             for (NMV2PendingEventOp *sig in seg->_signals) {
                                 if (sig->_event) {
@@ -30738,7 +30770,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                       committedDirectWriteId:committedDirectWriteId];
         }
         if (st && st->_completionQueue) {
-            [st _dispatchCompletion:^{
+            nm_v2_dispatch_completion(st, _queue, ^{
                 [self _completeWithWaitCode:finalRc
                                fenceRetired:allRetired
                                 deviceState:st
@@ -30755,7 +30787,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                 tailCommitOk:tailCommitOk
                            tailDirectLeaseId:0ULL];
                 }
-            }];
+            });
         } else {
             [self _completeWithWaitCode:finalRc
                            fenceRetired:allRetired
@@ -30807,7 +30839,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 }
             }
             const BOOL armedDirectWait = canDirectWait;
-            [st _dispatchCompletion:^{
+            nm_v2_dispatch_completion(st, _queue, ^{
                 if (armedDirectWait) {
                     uint8_t expected = 1u;
                     if (!self->_directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
@@ -30833,7 +30865,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                 tailCommitOk:tailCommitOk
                            tailDirectLeaseId:0ULL];
                 }
-            }];
+            });
         } else {
             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
             const BOOL tailRetired = (wrc == NM_V2_OK);
@@ -30856,7 +30888,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         }
     } else if (hasAnyPresent && st && st->_completionQueue) {
-        [st _dispatchCompletion:^{
+        nm_v2_dispatch_completion(st, _queue, ^{
             [self _completeWithWaitCode:commitRc
                            fenceRetired:allSubmittedFencesRetired
                             deviceState:st
@@ -30873,7 +30905,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             tailCommitOk:tailCommitOk
                        tailDirectLeaseId:0ULL];
             }
-        }];
+        });
     } else {
         [self _completeWithWaitCode:commitRc
                        fenceRetired:allSubmittedFencesRetired
@@ -31586,7 +31618,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             (wsAsyncOk ||
              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
-        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        // Tiled transfers wait synchronously. Keep submission off the calling
+        // worker even when the inline threshold includes small blits.
+        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync && !_queue->_uploadCapacity;
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
@@ -44192,6 +44226,10 @@ static id<MTLComputePipelineState> nm_v2_get_p420_to_rgb_pso(id<MTLDevice> devOb
     }
 }
 
+static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
+                                         id<MTLComputePipelineState> pso, uint32_t matKey,
+                                         const NMV2YcbcrCscParams &params);
+
 static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
     if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
@@ -44225,8 +44263,19 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
         ? nm_v2_get_p420_to_rgb_pso(devObj, st)
         : nm_v2_get_ycbcr_to_rgb_pso(devObj, st);
     if (!pso) return;
-    id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:devObj];
-    if (!q) return;
+    nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso, matKey, params);
+}
+
+static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
+                                         id<MTLComputePipelineState> pso, uint32_t matKey,
+                                         const NMV2YcbcrCscParams &params) {
+    NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
+    const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
+    id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:tex->_device];
+    if (!q) {
+        nm_v2_oslog_err("YCbCr conversion failed to allocate the upload queue");
+        return;
+    }
 
     // Drain any prior WindowServer RT-executor submits so strict FIFO ring ordering is preserved
     // (Frame N-1 reads old rgbTex -> convert CB writes new rgbTex -> Frame N reads new rgbTex).
@@ -44241,10 +44290,10 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     }
 
     // Admission may wait for an earlier upload. Revalidate the cache after that wait.
-    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(q);
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
     if (!cb) return;
     NMV2_LOCK_RAW(st->_ycbcrLock) {
-        const uint32_t seedNow = IOSurfaceGetSeed(tex->_iosurface);
+        const uint32_t seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
         const uint64_t hashNow = nm_v2_ycbcr_sample_hash(tex);
         const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
         if (entry->_hasConverted.load(std::memory_order_acquire) &&
@@ -44257,9 +44306,12 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
             return;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!enc) return;
+        if (!enc) {
+            nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
+            return;
+        }
         [enc setComputePipelineState:pso];
-        if (isPacked10) {
+        if (tex->_ycbcrSourceTexPlane1) {
             NMV2P420CscParams p420{};
             memcpy(p420.rowR, params.rowR, sizeof(p420.rowR));
             memcpy(p420.rowG, params.rowG, sizeof(p420.rowG));
@@ -44284,9 +44336,16 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
         [enc dispatchThreadgroups:MTLSizeMake(gridW, gridH, 1u)
             threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
         [enc endEncoding];
-        // Submit synchronously to the kernel FIFO ring on the calling thread (ZERO GPU wait!)
-        // so the compute convert is guaranteed ahead of the caller's render pass in hardware order.
-        [cb->_queue _commitBuffer:cb preferInline:YES];
+        // Isolated queues submit on their own worker. Wait for submission only,
+        // so conversion enters the kernel FIFO before the caller's render pass.
+        const BOOL isolated = cb->_queue->_isolatedUpload;
+        [cb->_queue _commitBuffer:cb preferInline:!isolated];
+        if (isolated) [cb waitUntilScheduled];
+        NSError *error = cb.error;
+        if (error) {
+            nm_v2_oslog_err("YCbCr conversion failed: %s", error.localizedDescription.UTF8String);
+            return;
+        }
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
@@ -54193,6 +54252,33 @@ static Class nm_v2_metal_device_class(void) {
 @end
 
 #ifdef NM_V2_HOST_TEST
+extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [st _dispatchCompletion:^{
+        // A pending present makes direct fence waiting unavailable even when enabled.
+        st->_pendingDeferredPresents.fetch_add(1u, std::memory_order_acq_rel);
+        work();
+        st->_pendingDeferredPresents.fetch_sub(1u, std::memory_order_acq_rel);
+        dispatch_semaphore_signal(done);
+    }];
+    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+}
+
+extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                 id<MTLTexture> src, id<MTLTexture> dst) {
+    NMV2YcbcrRgbEntry *entry = [NMV2YcbcrRgbEntry new];
+    entry->_width = (uint32_t)dst.width;
+    entry->_height = (uint32_t)dst.height;
+    entry->_rgbTex = (NMV2Texture *)dst;
+    NMV2Texture *wrapper = [NMV2Texture new];
+    wrapper->_device = device;
+    wrapper->_ycbcrSourceTex = (NMV2Texture *)src;
+    wrapper->_ycbcrRgbEntry = entry;
+    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, nil, pso, 0u, {});
+    return entry->_hasConverted.load(std::memory_order_acquire);
+}
+
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
                                                           dispatch_semaphore_t waiting) {
     NMV2CommandQueue *q = (NMV2CommandQueue *)[nm_v2_state(device) _internalUploadQueueForDevice:device];

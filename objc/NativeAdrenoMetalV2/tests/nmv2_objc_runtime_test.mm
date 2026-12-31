@@ -114,6 +114,9 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
+extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                 id<MTLTexture> src, id<MTLTexture> dst);
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
                                                           dispatch_semaphore_t waiting);
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
@@ -541,6 +544,17 @@ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
 }
 
 static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
+    // A worker must honor the same public limit without waiting for its own uncommitted buffer.
+    assert(nm_v2_host_test_on_completion_executor(dev, ^{
+        id<MTLCommandQueue> limited = [dev newCommandQueueWithMaxCommandBufferCount:1];
+        id<MTLCommandBuffer> held = [limited commandBuffer];
+        assert(held != nil);
+        assert([limited commandBuffer] == nil);
+        assert([limited commandBufferWithUnretainedReferences] == nil);
+        assert([limited commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]] == nil);
+        assert(held.status == MTLCommandBufferStatusNotEnqueued);
+    }));
+
     __weak id<MTLCommandQueue> weakQueue;
     __weak id<MTLCommandBuffer> weakBuffer;
     @autoreleasepool {
@@ -604,6 +618,20 @@ static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
     assert([q commandBuffer] != nil);
     assert(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted);
     printf("PASS: P1-01 command queue abandonment, command buffer limit and enqueue order\n");
+}
+
+// Exercise conversion submission without requiring an IOSurface or an AIR compiler.
+static void submit_test_ycbcr_conversion(id<MTLDevice> dev) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+    assert(pso && src && dst);
+    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst));
 }
 
 static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
@@ -686,6 +714,31 @@ static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
     assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
     assert(nm_v2_host_test_upload_queue(dev, nil) == q);
     printf("PASS: P1-01 tiled uploads survive uncommitted saturation and readbacks wait for completion\n");
+
+    // The device completion executor itself is occupied until both synchronous calls return.
+    // Alternate opcodes so a skipped operation cannot match the previous frozen batch.
+    for (bool saturated : {true, false}) {
+        @autoreleasepool {
+            NSMutableArray *held = [NSMutableArray array];
+            if (saturated) {
+                for (int i = 0; i < 8; ++i) [held addObject:[q commandBuffer]];
+                assert([q commandBuffer] == nil);
+            }
+            assert(nm_v2_host_test_on_completion_executor(dev, ^{
+                float pixels[32 * 32] = {};
+                [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
+                assert(submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
+                [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
+                assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
+                if (saturated) {
+                    submit_test_ycbcr_conversion(dev);
+                    assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+                }
+            }));
+            assert(held.count == (saturated ? 8u : 0u));
+        }
+    }
+    printf("PASS: P1-01 reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
 }
 
 // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills

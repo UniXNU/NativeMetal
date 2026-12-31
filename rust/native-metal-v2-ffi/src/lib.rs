@@ -1971,7 +1971,8 @@ impl NmV2Device {
         };
         if overflow_all_dirty {
             // Cover every live BO once, including roots of deferred heap allocations.
-            // Views need cache ownership too, but never their own root metadata.
+            // Views need a possible clean too, but never their own root metadata.
+            // Overflow lost the write set, so no GPU ownership can be revoked.
             for tok in g.registry.live_tokens() {
                 if tok.id & VIEW_TOKEN_TAG == 0 {
                     dirty_root(tok.id, None);
@@ -1980,7 +1981,7 @@ impl NmV2Device {
                 {
                     continue;
                 }
-                g.cache.mark_cpu_written(tok);
+                g.cache.mark_possible_cpu_write(tok);
             }
             return;
         }
@@ -22174,6 +22175,76 @@ mod tests {
             d.drain_pending_cpu_writes(&mut g);
             assert_eq!(g.root_dirty_byte_range[&first.id], Some((32, 64)));
         });
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn cpu_write_overflow_preserves_gpu_invalidation_and_cpu_clean() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
+        let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
+        let d = unsafe { &*dev };
+        let unrelated = cpu_write_test_buffer(dev);
+        let view = cpu_write_test_view(dev, unrelated);
+        let written: Vec<_> = (0..=PENDING_CPU_WRITES_HIGH_WATER)
+            .map(|_| cpu_write_test_buffer(dev))
+            .collect();
+        let src = written[PENDING_CPU_WRITES_HIGH_WATER];
+        let dst = written[0];
+        {
+            let mut g = d.inner.lock().unwrap();
+            // The final write overflows the queue. Only src was actually CPU-written
+            // among these GPU-dirty tokens, but the drain can no longer tell which.
+            for tok in [unrelated, view, src] {
+                g.cache.mark_gpu_written(tok);
+            }
+            assert_eq!(d.enqueue_cpu_writes(written.iter().copied(), Some((8, 16))), NM_V2_OK);
+            assert!(d.pending.lock().unwrap().overflow_all_dirty);
+            d.drain_pending_cpu_writes(&mut g);
+            for tok in [unrelated, view, src] {
+                assert_eq!(g.cache.owner(tok), metal_plan::CacheOwner::GpuDirty);
+            }
+            assert_eq!(g.cache.owner(dst), metal_plan::CacheOwner::CpuDirty);
+            assert_eq!(g.root_cpu_write_gen[&src.id], 1);
+            assert_eq!(g.root_dirty_byte_range[&src.id], None);
+        }
+
+        let dirty = |t: NmResourceToken| {
+            nm_v2_resource_is_self_gpu_dirty(dev, t.id, t.generation, t.kind, t.flags)
+        };
+        assert_eq!((dirty(unrelated), dirty(view)), (1, 1));
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(dev, view.id, view.generation, view.kind, view.flags),
+            NM_V2_OK
+        );
+        assert_eq!((dirty(unrelated), dirty(view)), (0, 0));
+        {
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.telemetry.cache_invalidate_calls, 1);
+            assert_eq!(g.cache.owner(unrelated), metal_plan::CacheOwner::CpuDirty);
+        }
+
+        // Cleaning src for a GPU read must leave its independent CPU invalidation pending.
+        let mut batch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch, src.id, src.generation, src.kind, src.flags, 0,
+                dst.id, dst.generation, dst.kind, dst.flags, 0, 64,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        assert_eq!(dirty(src), 1);
+        {
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.telemetry.cache_clean_calls, 2);
+            assert!(!g.root_dirty_byte_range.contains_key(&src.id));
+            assert!(!g.root_dirty_byte_range.contains_key(&dst.id));
+        }
         nm_v2_device_destroy(dev);
     }
 

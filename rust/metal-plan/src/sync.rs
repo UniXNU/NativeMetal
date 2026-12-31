@@ -31,10 +31,18 @@ pub enum CacheAction {
     MakeCpuVisible(NmResourceToken),
 }
 
+// A lost CPU write record can require a clean without proving that the CPU
+// overwrote the GPU's data. In that case both directions need maintenance.
+#[derive(Debug, Default, Clone, Copy)]
+struct CacheState {
+    cpu_dirty: bool,
+    gpu_dirty: bool,
+}
+
 /// Obeys `NmVisibilityContract` supplied by the platform backend — never guesses coherence rules.
 #[derive(Debug, Default)]
 pub struct CacheOwnershipTracker {
-    owners: FxHashMap<u64, CacheOwner>,
+    states: FxHashMap<u64, CacheState>,
     /// Optional monotonic Bloom filter recording every `token.id` ever marked `GpuDirty`.
     gpu_dirty_filter: Option<Arc<AtomicBloom128K>>,
     /// Optional exact leaf mirror of currently-`GpuDirty` `token.id`s (updated only on
@@ -49,7 +57,7 @@ impl CacheOwnershipTracker {
         mirror: Arc<RwLock<FxHashSet<u64>>>,
     ) -> Self {
         Self {
-            owners: FxHashMap::default(),
+            states: FxHashMap::default(),
             gpu_dirty_filter: Some(filter),
             gpu_dirty_mirror: Some(mirror),
         }
@@ -74,30 +82,45 @@ impl CacheOwnershipTracker {
     }
 
     pub fn mark_cpu_written(&mut self, token: NmResourceToken) {
-        if self.owners.insert(token.id, CacheOwner::CpuDirty) == Some(CacheOwner::GpuDirty) {
+        let state = CacheState { cpu_dirty: true, gpu_dirty: false };
+        if self.states.insert(token.id, state).is_some_and(|old| old.gpu_dirty) {
             self.mirror_remove_dirty(token.id);
         }
     }
 
+    /// Request a conservative clean without revoking GPU ownership or its mirror.
+    pub fn mark_possible_cpu_write(&mut self, token: NmResourceToken) {
+        self.states.entry(token.id).or_default().cpu_dirty = true;
+    }
+
     pub fn mark_gpu_written(&mut self, token: NmResourceToken) {
-        if self.owners.get(&token.id) == Some(&CacheOwner::GpuDirty) {
+        let state = self.states.entry(token.id).or_default();
+        state.cpu_dirty = false;
+        if state.gpu_dirty {
             return;
         }
+        state.gpu_dirty = true;
         if let Some(ref f) = self.gpu_dirty_filter {
             f.insert(token.id);
         }
-        self.owners.insert(token.id, CacheOwner::GpuDirty);
         self.mirror_insert_dirty(token.id);
     }
 
     pub fn remove(&mut self, token: NmResourceToken) {
-        if self.owners.remove(&token.id) == Some(CacheOwner::GpuDirty) {
+        if self.states.remove(&token.id).is_some_and(|old| old.gpu_dirty) {
             self.mirror_remove_dirty(token.id);
         }
     }
 
     pub fn owner(&self, token: NmResourceToken) -> CacheOwner {
-        self.owners.get(&token.id).copied().unwrap_or(CacheOwner::Clean)
+        let state = self.states.get(&token.id).copied().unwrap_or_default();
+        if state.gpu_dirty {
+            CacheOwner::GpuDirty
+        } else if state.cpu_dirty {
+            CacheOwner::CpuDirty
+        } else {
+            CacheOwner::Clean
+        }
     }
 
     pub fn prepare_for_gpu(&mut self, desc: &NmResourceDescriptor, gpu_access: u32) -> CacheAction {
@@ -110,7 +133,7 @@ impl CacheOwnershipTracker {
         gpu_access: u32,
         is_verified_managed_nocopy: bool,
     ) -> CacheAction {
-        // Check cheap descriptor/flag early-outs BEFORE probing `self.owners` HashMap.
+        // Check cheap descriptor/flag early-outs BEFORE probing `self.states` HashMap.
         if is_verified_managed_nocopy {
             return CacheAction::None;
         }
@@ -121,7 +144,7 @@ impl CacheOwnershipTracker {
         if !needs_clean && (gpu_access & ACCESS_WRITE) == 0 {
             return CacheAction::None;
         }
-        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
+        let state = self.states.get(&desc.token.id).copied().unwrap_or_default();
 
         // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
         // textures) are CPU write-back cached and GPU non-cacheable on Adreno 740/750. Metal
@@ -139,9 +162,9 @@ impl CacheOwnershipTracker {
         let is_non_iosurface_host_import = needs_clean
             && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let action = if needs_clean
-            && (owner == CacheOwner::CpuDirty
+            && (state.cpu_dirty
                 || (is_non_iosurface_host_import
-                    && owner != CacheOwner::GpuDirty
+                    && !state.gpu_dirty
                     && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
         {
             CacheAction::MakeGpuVisible(desc.token)
@@ -150,38 +173,32 @@ impl CacheOwnershipTracker {
         };
 
         if (gpu_access & ACCESS_WRITE) != 0 {
-            if owner != CacheOwner::GpuDirty {
-                if let Some(ref f) = self.gpu_dirty_filter {
-                    f.insert(desc.token.id);
-                }
-                self.mirror_insert_dirty(desc.token.id);
-                self.owners.insert(desc.token.id, CacheOwner::GpuDirty);
+            if !state.gpu_dirty || state.cpu_dirty {
+                self.mark_gpu_written(desc.token);
             }
-        } else if matches!(action, CacheAction::MakeGpuVisible(_)) {
-            if owner == CacheOwner::GpuDirty {
-                self.mirror_remove_dirty(desc.token.id);
-            }
-            self.owners.insert(desc.token.id, CacheOwner::Clean);
+        } else if state.cpu_dirty {
+            self.states.insert(desc.token.id, CacheState { cpu_dirty: false, ..state });
         }
         action
     }
 
     pub fn prepare_for_cpu_read(&mut self, desc: &NmResourceDescriptor) -> CacheAction {
-        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
+        let Some(state) = self.states.get_mut(&desc.token.id) else {
+            return CacheAction::None;
+        };
+        if !state.gpu_dirty {
+            return CacheAction::None;
+        }
+        state.gpu_dirty = false;
+        self.mirror_remove_dirty(desc.token.id);
         let needs_inv = (desc.visibility.capability_flags
             & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
             != 0
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
 
-        if owner == CacheOwner::GpuDirty && needs_inv {
-            self.owners.insert(desc.token.id, CacheOwner::Clean);
-            self.mirror_remove_dirty(desc.token.id);
+        if needs_inv {
             CacheAction::MakeCpuVisible(desc.token)
         } else {
-            if owner == CacheOwner::GpuDirty {
-                self.owners.insert(desc.token.id, CacheOwner::Clean);
-                self.mirror_remove_dirty(desc.token.id);
-            }
             CacheAction::None
         }
     }
