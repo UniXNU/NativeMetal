@@ -1848,6 +1848,10 @@ struct NMV2IoSurfaceDestroy {
     }
 };
 
+@protocol NMV2FenceReaper
+- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle;
+@end
+
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
 // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
@@ -1859,6 +1863,7 @@ struct NMV2IoSurfaceDestroy {
     NmV2Device *_dev;
     std::vector<NMV2IoSurfaceDestroy> _deferredIoSurfaces; // protected by _lock
     std::vector<NMV2NoCopyDestroy> _deferredNoCopy; // protected by _lock
+    __weak id<NMV2FenceReaper> _fenceReaper;
     BOOL _destroyRetryScheduled;
 #ifdef NM_V2_HOST_TEST
     BOOL _testManualNoCopyRetry;
@@ -1874,6 +1879,7 @@ struct NMV2IoSurfaceDestroy {
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (void)_deferIoSurfaceDestroy:(const NMV2IoSurfaceDestroy &)item;
 - (void)_deferNoCopyDestroy:(const NMV2NoCopyDestroy &)item;
+- (void)_scheduleDestroyRetry;
 - (void)_reapDeferredIoSurfaces;
 - (void)_reapDeferredNoCopy;
 @end
@@ -1935,9 +1941,10 @@ struct NMV2IoSurfaceDestroy {
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NMV2BackendBox *box = weakBox;
         if (!box) return;
+        BOOL hasReceipts = NO;
         NMV2_LOCK(box) {
             box->_destroyRetryScheduled = NO;
-            if (box->_deferredIoSurfaces.empty() && box->_deferredNoCopy.empty()) return;
+            hasReceipts = !box->_deferredIoSurfaces.empty() || !box->_deferredNoCopy.empty();
 #ifdef NM_V2_HOST_TEST
             // Keep mock fences outstanding for explicit retirement and close tests.
             if (box->_testManualNoCopyRetry) return;
@@ -1945,9 +1952,12 @@ struct NMV2IoSurfaceDestroy {
         }
         // Without a status page, destroy_ex alone cannot advance an idle
         // timeline. Probe with zero timeout and still require each receipt.
-        (void)nm_v2_device_wait_idle(box->_dev, 0);
-        [box _reapDeferredIoSurfaces];
-        [box _reapDeferredNoCopy];
+        if (hasReceipts) {
+            (void)nm_v2_device_wait_idle(box->_dev, 0);
+            [box _reapDeferredIoSurfaces];
+            [box _reapDeferredNoCopy];
+        }
+        [box->_fenceReaper _reapTimedOutRetainedOnIdle:YES];
     });
 }
 - (void)_reapDeferredIoSurfaces {
@@ -4702,7 +4712,7 @@ struct NMV2YCbCrCscPipeline {
 
 static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated);
 
-@interface NMV2DeviceState : NSObject {
+@interface NMV2DeviceState : NSObject <NMV2FenceReaper> {
 @public
     NMV2Lock _lock;
     NMV2Lock _ioSurfaceTimerUnfairLock;
@@ -4734,7 +4744,10 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
-    NSMutableArray *_timedOutRetained;
+    // One snapshot per CB or faulted root group. Zero has no retirement proof
+    // and stays until teardown. The atomic skips polling on the normal path.
+    std::multimap<uint64_t, NSArray *> _timedOutRetained; // protected by _lock
+    std::atomic<uint64_t> _firstTimedOutFence;
     NSMutableArray<NMV2TransientBO *> *_transientBoPool;
     uint64_t _transientBoPoolBytes;
     uint64_t _transientBoPoolEpoch;
@@ -5114,7 +5127,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
                                                             outCommittedDirectWriteId:(uint64_t *)outCommittedDirectWriteId;
 - (void)_finishCommittedShadowWrites:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots
                committedDirectWriteId:(uint64_t)committedDirectWriteId;
-- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots;
+- (void)_quarantineObjects:(NSArray *)objects fence:(uint64_t)fence;
+- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots fence:(uint64_t)fence;
 - (BOOL)_acquireSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root outFaulted:(BOOL *)outFaulted;
 - (void)_releaseSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root;
 - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)entries
@@ -5138,6 +5152,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
 - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entries
                                  commitOk:(BOOL)commitOk
                              fenceRetired:(BOOL)fenceRetired
+                                    fence:(uint64_t)fence
                                  outError:(NSError **)outErr;
 - (void)_markDirectRootsCpuWrittenOverlappingRange:(const NMV2PhysRange &)range;
 - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV2ResourceInfo &)res owner:(NMV2Buffer *)owner;
@@ -5391,7 +5406,8 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
     _airCompilerLastUseNs = 0ULL;
     _airCompilerTeardownPending = NO;
 #endif
-    _timedOutRetained = [[NSMutableArray alloc] init];
+    _firstTimedOutFence.store(0, std::memory_order_relaxed);
+    _backendBox->_fenceReaper = self;
     _transientBoPool = [[NSMutableArray alloc] init];
     _transientBoPoolBytes = 0ULL;
     _transientBoPoolEpoch = 1ULL;
@@ -10421,7 +10437,53 @@ nmv2_ios_root_unlocked:
     [_shadowCond unlock];
 }
 
-- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots {
+- (void)_quarantineObjects:(NSArray *)objects fence:(uint64_t)fence {
+    if (!objects.count) return;
+    NSArray *snapshot = [objects copy];
+    NMV2_LOCK(self) {
+        _timedOutRetained.emplace(fence, snapshot);
+        const uint64_t first = _firstTimedOutFence.load(std::memory_order_relaxed);
+        if (fence && (!first || fence < first)) {
+            _firstTimedOutFence.store(fence, std::memory_order_release);
+        }
+    }
+    if (fence) [_backendBox _scheduleDestroyRetry];
+}
+
+- (void)_reapTimedOutRetainedOnIdle:(BOOL)idle {
+    const uint64_t first = _firstTimedOutFence.load(std::memory_order_acquire);
+    if (!first || !_dev) return;
+    // A later submission may still be busy. On an idle device without a
+    // status page, probe the oldest indexed fence without blocking on it.
+    if (idle) (void)nm_v2_wait_fence(_dev, first, 0);
+
+    // Rust tracks the exact generation of each submission on this device's
+    // fence timeline. A cache epoch bump or a failed poll proves nothing.
+    uint64_t submitted = 0, completed = 0;
+    if (
+#if NM_V2_HOST_TEST
+        !gNmV2TestFailFenceState.load(std::memory_order_acquire) &&
+#endif
+        nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK &&
+        completed >= first && completed <= submitted) {
+        // Move whole nodes, including their ARC ownership, before any
+        // destructor can reenter the device, a root condition or a queue.
+        decltype(_timedOutRetained) retired;
+        NMV2_LOCK(self) {
+            auto it = _timedOutRetained.upper_bound(0);
+            while (it != _timedOutRetained.end() && it->first <= completed) {
+                retired.insert(retired.end(), _timedOutRetained.extract(it++));
+            }
+            _firstTimedOutFence.store(it == _timedOutRetained.end() ? 0 : it->first,
+                                      std::memory_order_release);
+        }
+    }
+    if (idle && _firstTimedOutFence.load(std::memory_order_acquire)) {
+        [_backendBox _scheduleDestroyRetry];
+    }
+}
+
+- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots fence:(uint64_t)fence {
     if (!roots || roots.count == 0 || !_shadowCond) return;
     [_shadowCond lock];
     for (NMV2IoSurfaceShadowRoot *r in roots) {
@@ -10437,10 +10499,8 @@ nmv2_ios_root_unlocked:
     [_shadowCond broadcast];
     [_shadowCond unlock];
 
-    // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!
-    NMV2_LOCK(self) {
-        [_timedOutRetained addObjectsFromArray:roots];
-    }
+    // Retirement releases ownership only. A faulted root is never reusable.
+    [self _quarantineObjects:roots fence:fence];
 }
 
 - (BOOL)_acquireSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root outFaulted:(BOOL *)outFaulted {
@@ -11197,16 +11257,17 @@ nmv2_ios_root_unlocked:
 - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entries
                                  commitOk:(BOOL)commitOk
                              fenceRetired:(BOOL)fenceRetired
+                                    fence:(uint64_t)fence
                                  outError:(NSError **)outErr {
     if (!entries || entries.count == 0) return YES;
     if (!fenceRetired) {
-        // P0 #2 / P1 #12: Unretired GPU fence -> permanently fault & quarantine ALL shadow BOs
-        // touched by this batch (direct-access ranges are separately quarantined by `_endInFlightDirectLease:`)!
+        // Permanently fault the shadow BOs and hold them until this batch retires.
+        // Direct ranges are handled separately by `_endInFlightDirectLease:`.
         NSMutableArray<NMV2IoSurfaceShadowRoot *> *faultedRoots = [[NSMutableArray alloc] initWithCapacity:entries.count];
         for (NMV2ShadowSyncEntry *e in entries) {
             if (e && e->_root) [faultedRoots addObject:e->_root];
         }
-        [self _markShadowRootsFaulted:faultedRoots];
+        [self _markShadowRootsFaulted:faultedRoots fence:fence];
         if (outErr) *outErr = nm_make_error(NM_V2_ERR_TIMEOUT, @"unretired GPU fence faulted shadow IOSurface BO");
         return NO;
     }
@@ -11710,7 +11771,6 @@ nmv2_ios_root_unlocked:
     NSMutableArray<NMV2IoSurfaceRoot *> *toDestroy = nil;
     __attribute__((objc_precise_lifetime)) NSArray<NMV2IoSurfaceRoot *> *remainingLive = nil;
     __attribute__((objc_precise_lifetime)) NSArray<NMV2NoCopyImportRoot *> *remainingNoCopy = nil;
-    __attribute__((objc_precise_lifetime)) NSArray *droppedTimedOut = nil;
     [_ioSurfaceRootCond lock];
     _ioSurfaceCacheClosing = YES;
     _ioSurfaceCacheEpoch += 1ULL;
@@ -11774,12 +11834,10 @@ nmv2_ios_root_unlocked:
 
     // Drop snapshots outside the locks. A surviving resource can keep the
     // backend alive, so collect any available destroy receipts here too.
-    droppedTimedOut = _timedOutRetained;
-    _timedOutRetained = nil;
     remainingLive = nil;
     remainingNoCopy = nil;
     remainingShadow = nil;
-    droppedTimedOut = nil;
+    _timedOutRetained.clear();
     [_backendBox _reapDeferredIoSurfaces];
     [_backendBox _reapDeferredNoCopy];
 
@@ -27305,6 +27363,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && st->_dev) {
         (void)nm_v2_device_wait_idle(st->_dev, nm_v2_fence_wait_timeout_ns());
+        [st _reapTimedOutRetainedOnIdle:NO];
         [st->_backendBox _reapDeferredNoCopy];
     }
 }
@@ -27422,6 +27481,9 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 }
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
+    // Reclaim before taking queue ownership or registering shadow writes.
+    NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);
+    [commitSt _reapTimedOutRetainedOnIdle:NO];
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
@@ -27435,7 +27497,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
     BOOL runInline = NO;
-    NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);
     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
@@ -29752,6 +29813,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const BOOL wbOk = [shadowSt _finalizeShadowEntriesAfterRetire:tailShadowSyncs
                                                              commitOk:tailCommitOk
                                                          fenceRetired:fenceRetired
+                                                                fence:_fenceValue
                                                              outError:&wbErr];
         if (wrc == NM_V2_OK && tailCommitOk && fenceRetired && !wbOk) {
             wrc = wbErr ? (int32_t)wbErr.code : NM_V2_ERR_BACKEND;
@@ -30032,11 +30094,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [_queue _returnQueueOqScratchBo:oqToReturn];
     }
     oqToReturn = nil;
-    if (toQuarantine.count > 0 && recycleSt) {
-        NMV2_LOCK(recycleSt) {
-            [recycleSt->_timedOutRetained addObjectsFromArray:toQuarantine];
-        }
-    }
+    if (toQuarantine) [recycleSt _quarantineObjects:toQuarantine fence:_fenceValue];
     // `objc_precise_lifetime` guarantees ARC releases these snapshots strictly AFTER `@synchronized(self)`.
     toQuarantine = nil;
     droppedRetained = nil;
@@ -30087,6 +30145,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // happens strictly after `nm_v2_wait_fence == NM_V2_OK`; on 5s timeout/error, resources are
     // quarantined above and callers observe `MTLCommandBufferStatusError`).
     [self _markCompletionStatePublished];
+    [recycleSt _reapTimedOutRetainedOnIdle:NO];
     [_backendBox _reapDeferredNoCopy];
     BOOL deferUntilSchedFinishes = NO;
     dispatch_queue_t cbQ = nil;
@@ -30294,6 +30353,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     BOOL segRetired = YES;
                     int32_t segWaitRc = NM_V2_OK;
                     if (segFence != 0) {
+                        // A split wait can fail before the tail is submitted.
+                        // Keep the last actual submission even on that path.
+                        NMV2_LOCK(self) { _fenceValue = segFence; }
                         if (needSyncSegWait) {
                             segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());
                             if (segWaitRc != NM_V2_OK) {
@@ -30316,6 +30378,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         wbOk = [st _finalizeShadowEntriesAfterRetire:mergedSegSyncs
                                                             commitOk:(crc == NM_V2_OK)
                                                         fenceRetired:segRetired
+                                                               fence:segFence
                                                             outError:&wbErr];
                     }
                     if (crc != NM_V2_OK) {
@@ -30646,6 +30709,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _curBatchDeferredUboCopies = nil;
             _kernelEndTime = tSched;
             _gpuStartTime = tSched;
+            if (submittedFence) _fenceValue = submittedFence;
             if (commitRc != NM_V2_OK) {
                 _status = MTLCommandBufferStatusError;
                 _error = nm_make_error(commitRc,
@@ -30653,7 +30717,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                            ? @"command buffer cancelled before submit by display sleep"
                                            : @"nm_v2_batch_commit failed");
             } else {
-                _fenceValue = submittedFence;
                 _status = MTLCommandBufferStatusScheduled;
             }
         }
@@ -30863,6 +30926,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             const BOOL wbOk = [st _finalizeShadowEntriesAfterRetire:mergedTailShadowSyncs
                                                            commitOk:tailCommitOk
                                                        fenceRetired:allRetired
+                                                              fence:submittedFence
                                                            outError:&wbErr];
             if (finalRc == NM_V2_OK && tailCommitOk && allRetired && !wbOk) {
                 finalRc = wbErr ? (int32_t)wbErr.code : NM_V2_ERR_BACKEND;
@@ -31767,6 +31831,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         nm_v2_cpuprof_on_commit();
         return;
     }
+    [_deviceState _reapTimedOutRetainedOnIdle:NO];
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
     [self _registerCommittedShadowWritesIfNeeded];
@@ -54923,7 +54988,14 @@ extern "C" BOOL nm_v2_test_shadow_tokens(id<MTLTexture> texture, NmV2ResourceInf
 
 extern "C" void nm_v2_test_fault_shadow(id<MTLTexture> texture) {
     NMV2Texture *tex = (NMV2Texture *)texture;
-    [nm_v2_state(tex.device) _markShadowRootsFaulted:@[tex->_iosurfaceShadowRoot]];
+    [nm_v2_state(tex.device) _markShadowRootsFaulted:@[tex->_iosurfaceShadowRoot] fence:0];
+}
+
+extern "C" void nm_v2_test_fault_shadow_at_fence(id<MTLTexture> texture, uint64_t fence) {
+    NMV2ShadowSyncEntry *entry = [NMV2ShadowSyncEntry new];
+    entry->_root = ((NMV2Texture *)texture)->_iosurfaceShadowRoot;
+    [nm_v2_state(texture.device) _finalizeShadowEntriesAfterRetire:@[entry] commitOk:YES
+                                                     fenceRetired:NO fence:fence outError:nullptr];
 }
 
 // Hold a reservation or committed write past the wrapper's lifetime.
@@ -55392,12 +55464,18 @@ extern "C" uint64_t nm_v2_test_device_cache_epoch(id devObj) {
     [st->_ioSurfaceRootCond unlock];
     return e;
 }
-extern "C" BOOL nm_v2_test_has_timed_out_retained(id devObj) {
+extern "C" NSUInteger nm_v2_test_timed_out_retained_count(id devObj) {
     NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)devObj);
-    if (!st) return NO;
-    BOOL has = NO;
-    NMV2_LOCK(st) { has = (st->_timedOutRetained.count > 0); }
-    return has;
+    if (!st) return 0;
+    os_unfair_lock_assert_not_owner(&st->_lock.unfair);
+    NSUInteger count = 0;
+    NMV2_LOCK(st) {
+        for (const auto &entry : st->_timedOutRetained) count += entry.second.count;
+    }
+    return count;
+}
+extern "C" BOOL nm_v2_test_has_timed_out_retained(id devObj) {
+    return nm_v2_test_timed_out_retained_count(devObj) != 0;
 }
 extern "C" uint32_t nm_v2_test_lookup_ubwc_hint_companion(id devObj, IOSurfaceID surfId,
                                                            uint64_t base, uint64_t pinBytes) {

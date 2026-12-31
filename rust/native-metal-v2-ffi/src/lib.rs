@@ -584,6 +584,8 @@ struct DeviceInner {
     cache: CacheOwnershipTracker,
     last_submitted_fence: u64,
     last_completed_fence: u64,
+    #[cfg(feature = "host-mock")]
+    force_wait_timeout: bool,
     start_time: std::time::Instant,
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
@@ -2120,6 +2122,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             ),
             last_submitted_fence: 0,
             last_completed_fence: 0,
+            #[cfg(feature = "host-mock")]
+            force_wait_timeout: false,
             start_time: std::time::Instant::now(),
             telemetry: DeviceTelemetry::default(),
             view_to_root: metal_plan::FxHashMap::default(),
@@ -14591,6 +14595,10 @@ pub extern "C" fn nm_v2_wait_fence(
                 g.backend.address_space_generation(),
                 fence_value,
             );
+            #[cfg(feature = "host-mock")]
+            if g.force_wait_timeout {
+                return NM_V2_ERR_TIMEOUT;
+            }
             match g.backend.wait(fence, timeout_ns) {
                 Ok(true) => {}
                 Ok(false) => return NM_V2_ERR_TIMEOUT,
@@ -23990,6 +23998,19 @@ pub extern "C" fn nm_v2_test_ubwc_query_calls(dev: *mut NmV2Device) -> u64 {
         .lock()
         .map(|g| g.backend.transport().ubwc_query_calls)
         .unwrap_or(0)
+}
+
+/// Keep real mock submissions and their leases outstanding until waits are enabled again.
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_test_set_force_wait_timeout(dev: *mut NmV2Device, enabled: bool) {
+    if dev.is_null() {
+        return;
+    }
+    let d = unsafe { &*dev };
+    if let Ok(mut g) = d.inner.lock() {
+        g.force_wait_timeout = enabled;
+    }
 }
 
 #[cfg(any(test, feature = "host-mock"))]
