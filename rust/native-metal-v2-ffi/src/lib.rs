@@ -664,7 +664,7 @@ struct DeviceInner {
     /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
     prepare_scratch: metal_plan::PrepareScratch,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
-    clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
+    clean_roots_scratch: Vec<(NmResourceToken, bool)>, // (root, managed NoCopy)
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
@@ -692,9 +692,9 @@ struct BatchPools {
 const MAX_POOLED_PLANS: usize = 16;
 const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
-/// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
+/// High-water bound for deferred destroys before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
-/// Maximum distinct CPU-written tokens queued before a synchronous drain.
+/// Maximum distinct CPU-written tokens before a nonblocking drain or full invalidation.
 const PENDING_CPU_WRITES_HIGH_WATER: usize = 256;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
@@ -869,6 +869,17 @@ enum RootBoCheck {
 }
 
 impl DeviceInner {
+    fn finish_cpu_clean(&mut self, root_id: u64, cpu_gen: u32, managed: bool) {
+        // A drain may have merged a newer range while cache maintenance ran unlocked.
+        // Leave both the range and the invalidated clean generation intact in that case.
+        if self.root_cpu_write_gen.get(&root_id).copied().unwrap_or(0) == cpu_gen {
+            self.root_dirty_byte_range.remove(&root_id);
+            if managed {
+                self.root_cleaned_cpu_gen.insert(root_id, cpu_gen);
+            }
+        }
+    }
+
     #[inline]
     fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
         if (tok.id & VIEW_TOKEN_TAG) == 0 {
@@ -1451,6 +1462,22 @@ pub struct NmV2CachedRenderPipeline {
 /// `None` covers the whole BO and subsumes all narrower writes.
 type DirtyByteRange = Option<(u64, u64)>;
 
+struct PendingClean {
+    root_id: u64,
+    cpu_gen: u32,
+    managed: bool,
+    ptr: usize,
+    len: usize,
+}
+
+#[derive(Default)]
+struct PendingNotifications {
+    writes: metal_plan::FxHashMap<NmResourceToken, DirtyByteRange>,
+    overflow_all_dirty: bool,
+    // Keep queued tokens visible to writers until request_destroy has invalidated them.
+    destroys: Vec<NmResourceToken>,
+}
+
 fn merge_dirty_range<K: Eq + std::hash::Hash>(
     ranges: &mut metal_plan::FxHashMap<K, DirtyByteRange>,
     key: K,
@@ -1501,14 +1528,11 @@ pub struct NmV2Device {
     queue_id: u32,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
-    /// The common enqueue path takes only the leaf lock. Drain at commit, CPU read, destroy
-    /// or when a new token would exceed the high-water mark.
+    /// A single leaf lock orders write coalescing against deferred destruction. Never
+    /// acquire inner while holding it, even for a high-water drain.
+    pending: FastMutex<PendingNotifications>,
     has_pending_cpu_writes: std::sync::atomic::AtomicBool,
-    pending_cpu_writes: FastMutex<metal_plan::FxHashMap<NmResourceToken, DirtyByteRange>>,
-    /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
-    /// `nm_v2_resource_destroy` deferral when `inner` is contended by `submit` (e.g. idle pool trim).
     has_pending_destroys: std::sync::atomic::AtomicBool,
-    pending_destroys: Mutex<Vec<NmResourceToken>>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
     /// `nm_v2_resource_alloc_in_heap` / `make_aliasable` / `set_ubwc_explicit` / `set_sample_count`
     /// when `inner` is contended by `rt-submit` (eliminates `ws_main_thread` `__psynch_mutexwait`).
@@ -1783,19 +1807,15 @@ impl NmV2Device {
             return;
         }
         let toks = {
-            let Ok(mut pd) = self.pending_destroys.lock() else {
+            let Ok(pending) = self.pending.lock() else {
                 return;
             };
-            self.has_pending_destroys.store(false, Ordering::Release);
-            if pd.is_empty() {
-                return;
-            }
-            core::mem::take(&mut *pd)
+            pending.destroys.clone()
         };
         // Apply earlier writes while views still map to their roots, as in resource_destroy_impl.
         self.drain_pending_cpu_writes(g);
         let mut removed_mirror_views: Vec<u64> = Vec::new();
-        for tok in toks {
+        for &tok in &toks {
             let token_id = tok.id;
             let key = ex_root_key(tok);
             let is_view = g.is_view_token(token_id);
@@ -1856,6 +1876,12 @@ impl NmV2Device {
                 }
             }
         }
+        // Only the inner holder drains. Producers may have appended more destroys.
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.destroys.drain(..toks.len());
+            self.has_pending_destroys
+                .store(!pending.destroys.is_empty(), Ordering::Release);
+        }
         if !removed_mirror_views.is_empty() {
             if let Ok(mut m) = g.view_root_mirror.write() {
                 for id in removed_mirror_views {
@@ -1871,29 +1897,52 @@ impl NmV2Device {
         range: DirtyByteRange,
     ) -> i32 {
         let mut tokens = tokens.into_iter().peekable();
+        let mut contended = false;
         loop {
-            let Ok(mut pending) = self.pending_cpu_writes.lock() else {
+            let Ok(mut pending) = self.pending.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            if pending.overflow_all_dirty {
+                return NM_V2_OK;
+            }
             while let Some(&tok) = tokens.peek() {
-                if pending.len() >= PENDING_CPU_WRITES_HIGH_WATER && !pending.contains_key(&tok) {
+                // Earlier writes must still drain through the view, but a later one must
+                // neither widen their range nor trigger overflow on a full queue.
+                if pending.destroys.contains(&tok) {
+                    tokens.next();
+                    continue;
+                }
+                if pending.writes.len() >= PENDING_CPU_WRITES_HIGH_WATER
+                    && !pending.writes.contains_key(&tok)
+                {
+                    if contended {
+                        // The flag covers this entire batch and every write until the next
+                        // locked drain. No allocation proportional to the batch size.
+                        pending.overflow_all_dirty = true;
+                        pending.writes.clear();
+                        self.has_pending_cpu_writes.store(true, Ordering::Release);
+                        return NM_V2_OK;
+                    }
                     break;
                 }
-                merge_dirty_range(&mut pending, tok, range);
+                merge_dirty_range(&mut pending.writes, tok, range);
+                contended = false;
                 tokens.next();
             }
-            self.has_pending_cpu_writes
-                .store(!pending.is_empty(), Ordering::Release);
+            if !pending.writes.is_empty() {
+                self.has_pending_cpu_writes.store(true, Ordering::Release);
+            }
             drop(pending);
             if tokens.peek().is_none() {
                 return NM_V2_OK;
             }
-            // Never acquire inner under the leaf lock. Retry the unconsumed token after
-            // draining, rechecking the bound in case another writer filled the map.
-            let Ok(mut g) = self.inner.lock() else {
-                return NM_V2_ERR_FAULT;
-            };
-            self.drain_pending_cpu_writes(&mut g);
+            // didModifyRange: may hold its own leaf lock. Never wait for inner.
+            // Recheck the queue and the unconsumed token after dropping the leaf.
+            match self.inner.try_lock() {
+                Ok(mut g) => self.drain_pending_cpu_writes(&mut g),
+                Err(std::sync::TryLockError::WouldBlock) => contended = true,
+                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
+            }
         }
     }
 
@@ -1902,18 +1951,39 @@ impl NmV2Device {
             self.drain_pending_heap_ops(g);
             return;
         }
-        let toks = {
-            let Ok(mut pw) = self.pending_cpu_writes.lock() else {
+        let (toks, overflow_all_dirty) = {
+            let Ok(mut pending) = self.pending.lock() else {
                 return;
             };
             self.has_pending_cpu_writes.store(false, Ordering::Relaxed);
-            if pw.is_empty() {
-                return;
-            }
-            core::mem::take(&mut *pw)
+            (
+                core::mem::take(&mut pending.writes),
+                core::mem::take(&mut pending.overflow_all_dirty),
+            )
         };
         // Take the writes first so we see every heap registration that preceded them.
         self.drain_pending_heap_ops(g);
+        let mut dirty_root = |id, range| {
+            let entry = g.root_cpu_write_gen.entry(id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            g.root_cleaned_cpu_gen.remove(&id);
+            merge_dirty_range(&mut g.root_dirty_byte_range, id, range);
+        };
+        if overflow_all_dirty {
+            // Cover every live BO once, including roots of deferred heap allocations.
+            // Views need cache ownership too, but never their own root metadata.
+            for tok in g.registry.live_tokens() {
+                if tok.id & VIEW_TOKEN_TAG == 0 {
+                    dirty_root(tok.id, None);
+                } else if !g.view_to_root.get(&tok.id)
+                    .is_some_and(|&root| g.registry.get_live(root).is_ok())
+                {
+                    continue;
+                }
+                g.cache.mark_cpu_written(tok);
+            }
+            return;
+        }
         for (tok, range_opt) in toks {
             // A write can race destroy. Validate both tokens before touching ID-keyed state.
             let Ok(resource) = g.registry.get_live(tok) else {
@@ -1931,9 +2001,6 @@ impl NmV2Device {
                 root
             };
             let root_tok = root.descriptor.token;
-            let entry = g.root_cpu_write_gen.entry(root_tok.id).or_insert(0);
-            *entry = entry.wrapping_add(1);
-            g.root_cleaned_cpu_gen.remove(&root_tok.id);
             g.cache.mark_cpu_written(tok);
             if root_tok != tok {
                 g.cache.mark_cpu_written(root_tok);
@@ -1950,7 +2017,7 @@ impl NmV2Device {
                 let end = base.checked_add(end)?;
                 (end <= root_addr.size_bytes).then_some((start, end))
             });
-            merge_dirty_range(&mut g.root_dirty_byte_range, root_tok.id, incoming);
+            dirty_root(root_tok.id, incoming);
         }
     }
 }
@@ -2032,9 +2099,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
         has_pending_cpu_writes: std::sync::atomic::AtomicBool::new(false),
-        pending_cpu_writes: FastMutex::new(metal_plan::FxHashMap::default()),
+        pending: FastMutex::new(PendingNotifications {
+            destroys: Vec::with_capacity(64),
+            ..Default::default()
+        }),
         has_pending_destroys: std::sync::atomic::AtomicBool::new(false),
-        pending_destroys: Mutex::new(Vec::with_capacity(64)),
         has_pending_heap_ops: std::sync::atomic::AtomicBool::new(false),
         pending_heap_ops: FastMutex::new(Vec::with_capacity(128)),
         pools: std::sync::Arc::clone(&pools),
@@ -4369,12 +4438,12 @@ fn resource_destroy_impl(
                     }
                 }
                 let need_drain = {
-                    let Ok(mut pd) = d.pending_destroys.lock() else {
+                    let Ok(mut pending) = d.pending.lock() else {
                         return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
                     };
-                    pd.push(tok);
+                    pending.destroys.push(tok);
                     d.has_pending_destroys.store(true, Ordering::Release);
-                    pd.len() >= PENDING_DESTROYS_HIGH_WATER
+                    pending.destroys.len() >= PENDING_DESTROYS_HIGH_WATER
                 };
                 if need_drain {
                     let mut unlocked_frees = Vec::new();
@@ -12970,7 +13039,7 @@ fn batch_commit_impl(
             if let CacheAction::MakeGpuVisible(tok) = *action {
                 let root_tok = if has_views { g.root_bo_token(tok) } else { tok };
                 if !clean_roots.iter().any(|(r, _)| r.id == root_tok.id) {
-                    clean_roots.push((root_tok, None));
+                    clean_roots.push((root_tok, false));
                 }
             }
         }
@@ -13023,7 +13092,7 @@ fn batch_commit_impl(
                                 match root_action {
                                     Some(CacheAction::MakeGpuVisible(r)) => {
                                         if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
-                                            clean_roots.push((r, None));
+                                            clean_roots.push((r, false));
                                             extra_clean_calls = extra_clean_calls.saturating_add(1);
                                             extra_clean_bytes = extra_clean_bytes.saturating_add(
                                                 root_desc.map_or(0, |d| d.gpu_addr.size_bytes),
@@ -13065,7 +13134,7 @@ fn batch_commit_impl(
                                 if cleaned_gen != Some(cur_gen)
                                     && !clean_roots.iter().any(|(r, _)| r.id == root_tok.id)
                                 {
-                                    clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
+                                    clean_roots.push((root_tok, true));
                                 }
                             }
                         }
@@ -13077,7 +13146,7 @@ fn batch_commit_impl(
                         match root_action {
                             Some(CacheAction::MakeGpuVisible(r)) => {
                                 if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
-                                    clean_roots.push((r, None));
+                                    clean_roots.push((r, false));
                                     extra_clean_calls = extra_clean_calls.saturating_add(1);
                                     extra_clean_bytes = extra_clean_bytes.saturating_add(
                                         root_desc.map_or(0, |d| d.gpu_addr.size_bytes),
@@ -13110,11 +13179,11 @@ fn batch_commit_impl(
         let prof_clean_cnt = clean_roots.len();
         let mut prof_clean_bytes = 0u64;
         let mut prof_clean_top: Vec<(u64, u16, u64, u32, bool)> = Vec::new();
-        let mut pending_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, usize, usize)> =
-            Vec::with_capacity(clean_roots.len());
+        let mut pending_cleans = Vec::with_capacity(clean_roots.len());
         let mut clean_err: Option<(NmResourceToken, _)> = None;
-        for &(root_tok, managed_info) in &clean_roots {
-            let (off, req_len) = if let Some((_, _)) = managed_info {
+        for &(root_tok, managed) in &clean_roots {
+            let cpu_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
+            let (off, req_len) = if managed {
                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
                     Some(Some((s, e))) if e > s => (s, e - s),
                     _ => (0u64, u64::MAX),
@@ -13122,7 +13191,7 @@ fn batch_commit_impl(
             } else {
                 (0u64, u64::MAX)
             };
-            match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
+            let (ptr, len) = match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
                 Ok(Some((ptr, len))) => {
                     prof_clean_bytes = prof_clean_bytes.saturating_add(len as u64);
                     if prof_ts_va != 0 {
@@ -13136,19 +13205,24 @@ fn batch_commit_impl(
                             root_tok.kind,
                             len as u64,
                             coh,
-                            managed_info.is_some(),
+                            managed,
                         ));
                     }
-                    pending_cleans.push((root_tok, managed_info, ptr, len));
+                    (ptr, len)
                 }
-                Ok(None) => {
-                    pending_cleans.push((root_tok, managed_info, 0, 0));
-                }
+                Ok(None) => (0, 0),
                 Err(e) => {
                     clean_err = Some((root_tok, e));
                     break;
                 }
-            }
+            };
+            pending_cleans.push(PendingClean {
+                root_id: root_tok.id,
+                cpu_gen,
+                managed,
+                ptr,
+                len,
+            });
         }
         if clean_roots.capacity() <= 1024 {
             clean_roots.clear();
@@ -13165,10 +13239,10 @@ fn batch_commit_impl(
         // v493: Run ARM64 `dc cvac` strictly OUTSIDE `d.inner.lock()` on macOS tunnel submits
         // (Phase 1 already pinned every leased resource/root in `g.registry` and `_submit_ioctl_guard`
         // serializes submits), eliminating multi-ms `d.inner.lock()` stalls on WindowServer `newTex`/`newBuf`.
-        let has_real_cleans = pending_cleans.iter().any(|&(_, _, ptr, len)| ptr != 0 && len > 0);
+        let has_real_cleans = pending_cleans.iter().any(|c| c.ptr != 0 && c.len > 0);
         if pin_in_phase1 && has_real_cleans {
             drop(g);
-            for &(_, _, ptr, len) in &pending_cleans {
+            for &PendingClean { ptr, len, .. } in &pending_cleans {
                 if ptr != 0 && len > 0 {
                     backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
                 }
@@ -13184,19 +13258,18 @@ fn batch_commit_impl(
                 return NM_V2_ERR_BACKEND;
             }
         } else {
-            for &(_, _, ptr, len) in &pending_cleans {
+            for &PendingClean { ptr, len, .. } in &pending_cleans {
                 if ptr != 0 && len > 0 {
                     backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
                 }
             }
         }
-        for &(root_tok, managed_info, ptr, len) in &pending_cleans {
+        for PendingClean { root_id, cpu_gen, managed, ptr, len } in pending_cleans {
             if ptr != 0 && len > 0 {
                 g.backend.record_cpu_clean(len);
             }
-            g.root_dirty_byte_range.remove(&root_tok.id);
-            if let Some((cur_gen, _)) = managed_info {
-                g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
+            g.finish_cpu_clean(root_id, cpu_gen, managed);
+            if managed {
                 g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
                 g.telemetry.cache_clean_bytes =
                     g.telemetry.cache_clean_bytes.saturating_add(len as u64);
@@ -21930,21 +22003,34 @@ mod tests {
         nm_v2_device_destroy(dev);
     }
 
+    fn cpu_write_test_buffer(dev: *mut NmV2Device) -> NmResourceToken {
+        let kind = ResourceKind::Buffer as u16;
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+            NM_V2_OK
+        );
+        token_from_raw(buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags)
+    }
+
+    fn cpu_write_test_view(dev: *mut NmV2Device, root: NmResourceToken) -> NmResourceToken {
+        let mut info = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev, root.id, root.generation, root.kind, root.flags, root.kind,
+                512, 1024, 0, 1024, 1, 1024, &mut info,
+            ),
+            NM_V2_OK
+        );
+        token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags)
+    }
+
     #[test]
     fn pending_cpu_writes_coalesce_ranges_and_full_writes() {
         let mut dev = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
-        let kind = ResourceKind::Buffer as u16;
-        let alloc = || {
-            let mut buf = NmV2ResourceInfo::default();
-            assert_eq!(
-                nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
-                NM_V2_OK
-            );
-            token_from_raw(buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags)
-        };
-        let buf = alloc();
-        let other = alloc();
+        let buf = cpu_write_test_buffer(dev);
+        let other = cpu_write_test_buffer(dev);
         let mark_range = |t: NmResourceToken, off, len| {
             assert_eq!(
                 unsafe {
@@ -21962,7 +22048,7 @@ mod tests {
             mark_range(buf, 64, 96);
             mark_range(buf, 1024, 32);
         }
-        assert_eq!(d.pending_cpu_writes.lock().unwrap().len(), 1);
+        assert_eq!(d.pending.lock().unwrap().writes.len(), 1);
         d.drain_pending_cpu_writes(&mut g);
         assert_eq!(g.root_dirty_byte_range[&buf.id], Some((64, 1056)));
 
@@ -21974,7 +22060,7 @@ mod tests {
             );
         }
         mark_range(buf, 2048, 64);
-        assert_eq!(d.pending_cpu_writes.lock().unwrap().len(), 1);
+        assert_eq!(d.pending.lock().unwrap().writes.len(), 1);
         d.drain_pending_cpu_writes(&mut g);
         assert_eq!(g.root_dirty_byte_range[&buf.id], None);
 
@@ -22006,6 +22092,92 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_clean_preserves_newer_high_water_write() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let bufs: Vec<_> = (0..=PENDING_CPU_WRITES_HIGH_WATER)
+            .map(|_| cpu_write_test_buffer(dev))
+            .collect();
+        let d = unsafe { &*dev };
+        let root = bufs[0];
+        for managed in [true, false] {
+            let mut g = d.inner.lock().unwrap();
+            assert_eq!(d.enqueue_cpu_writes([root], Some((64, 128))), NM_V2_OK);
+            d.drain_pending_cpu_writes(&mut g);
+            let snapshot = g.root_cpu_write_gen[&root.id];
+            drop(g);
+
+            // The 257th token drains the second write before the first clean finishes.
+            assert_eq!(d.enqueue_cpu_writes(bufs.iter().copied(), Some((2048, 2112))), NM_V2_OK);
+            let mut g = d.inner.lock().unwrap();
+            assert_ne!(g.root_cpu_write_gen[&root.id], snapshot);
+            g.finish_cpu_clean(root.id, snapshot, managed);
+            assert!(!g.root_cleaned_cpu_gen.contains_key(&root.id));
+            assert_eq!(d.enqueue_cpu_writes([root], Some((512, 576))), NM_V2_OK);
+            d.drain_pending_cpu_writes(&mut g);
+            assert_eq!(g.root_dirty_byte_range[&root.id], Some((64, 2112)));
+            let current = g.root_cpu_write_gen[&root.id];
+            g.finish_cpu_clean(root.id, current, managed);
+            assert!(!g.root_dirty_byte_range.contains_key(&root.id));
+            assert_eq!(g.root_cleaned_cpu_gen.get(&root.id).copied(), managed.then_some(current));
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn contended_cpu_write_overflow_is_bounded_and_nonblocking() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let bufs: Vec<_> = (0..2 * PENDING_CPU_WRITES_HIGH_WATER + 1)
+            .map(|_| cpu_write_test_buffer(dev))
+            .collect();
+        let view = cpu_write_test_view(dev, bufs[0]);
+        let dead = cpu_write_test_buffer(dev);
+        assert_eq!(nm_v2_resource_destroy(dev, dead.id, dead.generation, dead.kind, dead.flags), NM_V2_OK);
+        let d = unsafe { &*dev };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut g = d.inner.lock().unwrap();
+            let first = bufs[0];
+            g.root_cleaned_cpu_gen.insert(first.id, 0);
+            let limit = PENDING_CPU_WRITES_HIGH_WATER;
+            assert_eq!(d.enqueue_cpu_writes(bufs[..limit].iter().copied(), Some((8, 16))), NM_V2_OK);
+            let capacity = d.pending.lock().unwrap().writes.capacity();
+            let rest = &bufs[limit..];
+            scope.spawn(move || {
+                let rc = d.enqueue_cpu_writes(rest.iter().copied(), Some((32, 64)));
+                let _ = tx.send(rc);
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(NM_V2_OK));
+            assert_eq!(d.enqueue_cpu_writes([view, dead], Some((128, 192))), NM_V2_OK);
+            {
+                let pending = d.pending.lock().unwrap();
+                assert!(pending.overflow_all_dirty);
+                assert!(pending.writes.is_empty());
+                assert!(pending.writes.capacity() <= capacity);
+            }
+            d.drain_pending_cpu_writes(&mut g);
+            assert!(!d.pending.lock().unwrap().overflow_all_dirty);
+            assert!(!d.has_pending_cpu_writes.load(Ordering::Acquire));
+            assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::CpuDirty);
+            assert_eq!(g.cache.owner(dead), metal_plan::CacheOwner::Clean);
+            assert_eq!(g.root_cpu_write_gen.len(), bufs.len());
+            assert_eq!(g.root_dirty_byte_range.len(), bufs.len());
+            for buf in &bufs {
+                assert_eq!(g.cache.owner(*buf), metal_plan::CacheOwner::CpuDirty);
+                assert_eq!(g.root_cpu_write_gen[&buf.id], 1);
+                assert_eq!(g.root_dirty_byte_range[&buf.id], None);
+                assert!(!g.root_cleaned_cpu_gen.contains_key(&buf.id));
+            }
+            g.finish_cpu_clean(first.id, 1, true);
+            assert_eq!(d.enqueue_cpu_writes([first], Some((32, 64))), NM_V2_OK);
+            d.drain_pending_cpu_writes(&mut g);
+            assert_eq!(g.root_dirty_byte_range[&first.id], Some((32, 64)));
+        });
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
     fn pending_cpu_writes_bound_large_batches_without_losing_tokens() {
         let mut dev = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
@@ -22026,15 +22198,15 @@ mod tests {
         let d = unsafe { &*dev };
         mark_batch(&vec![bufs[0]; 8192]);
         {
-            let pending = d.pending_cpu_writes.lock().unwrap();
+            let pending = &d.pending.lock().unwrap().writes;
             assert_eq!(pending.len(), 1);
             assert!(pending.capacity() <= PENDING_CPU_WRITES_HIGH_WATER);
         }
         mark_batch(&bufs);
-        assert!(d.pending_cpu_writes.lock().unwrap().len() <= PENDING_CPU_WRITES_HIGH_WATER);
+        assert!(d.pending.lock().unwrap().writes.len() <= PENDING_CPU_WRITES_HIGH_WATER);
         let mut g = d.inner.lock().unwrap();
         d.drain_pending_cpu_writes(&mut g);
-        assert_eq!(d.pending_cpu_writes.lock().unwrap().capacity(), 0);
+        assert_eq!(d.pending.lock().unwrap().writes.capacity(), 0);
         for buf in &bufs {
             assert_eq!(g.root_dirty_byte_range[&buf.token_id], None);
         }
@@ -22049,32 +22221,40 @@ mod tests {
     }
 
     #[test]
+    fn late_cpu_write_after_deferred_view_destroy_preserves_gpu_dirty_root() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let root = cpu_write_test_buffer(dev);
+        let view = cpu_write_test_view(dev, root);
+        let d = unsafe { &*dev };
+        let mut g = d.inner.lock().unwrap();
+        g.cache.mark_gpu_written(root);
+        assert_eq!(nm_v2_resource_destroy(dev, view.id, view.generation, view.kind, view.flags), NM_V2_OK);
+        assert_eq!(d.pending.lock().unwrap().destroys, [view]);
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(dev, view.id, view.generation, view.kind, view.flags),
+            NM_V2_OK
+        );
+        d.drain_pending_destroys(&mut g, false, None);
+        assert!(g.registry.get_live(view).is_err());
+        assert!(g.registry.get_live(root).is_ok());
+        assert_eq!(g.cache.owner(root), metal_plan::CacheOwner::GpuDirty);
+        assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::Clean);
+        assert!(g.root_cpu_write_gen.is_empty());
+        assert!(g.root_dirty_byte_range.is_empty());
+        assert!(!g.view_to_root.contains_key(&view.id));
+        assert!(d.pending.lock().unwrap().writes.is_empty());
+        drop(g);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
     fn deferred_destroy_cannot_resurrect_cpu_write_metadata() {
         let mut dev = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
-        let token = |r: NmV2ResourceInfo| {
-            token_from_raw(r.token_id, r.token_generation, r.token_kind, r.token_flags)
-        };
-        let mut buf = NmV2ResourceInfo::default();
-        let kind = ResourceKind::Buffer as u16;
-        assert_eq!(
-            nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
-            NM_V2_OK
-        );
-        let root = token(buf);
-        let make_view = || {
-            let mut info = NmV2ResourceInfo::default();
-            assert_eq!(
-                nm_v2_resource_create_view(
-                    dev, root.id, root.generation, root.kind, root.flags, kind,
-                    512, 1024, 0, 1024, 1, 1024, &mut info,
-                ),
-                NM_V2_OK
-            );
-            token(info)
-        };
-        let view = make_view();
-        let sibling = make_view();
+        let root = cpu_write_test_buffer(dev);
+        let view = cpu_write_test_view(dev, root);
+        let sibling = cpu_write_test_view(dev, root);
         let mark = |t: NmResourceToken| {
             assert_eq!(
                 nm_v2_resource_mark_cpu_written(dev, t.id, t.generation, t.kind, t.flags),
@@ -22104,7 +22284,8 @@ mod tests {
             NM_V2_OK
         );
         destroy(view);
-        assert_eq!(*d.pending_destroys.lock().unwrap(), [view]);
+        assert_eq!(d.pending.lock().unwrap().destroys, [view]);
+        mark(view); // This late full write must not widen the earlier valid range.
         d.drain_pending_destroys(&mut g, false, None);
         d.drain_pending_cpu_writes(&mut g);
         assert!(!g.root_cpu_write_gen.contains_key(&view.id));
@@ -22213,7 +22394,7 @@ mod tests {
             });
             handle.join().expect("worker must complete while d.inner is held");
             assert!(d.has_pending_destroys.load(Ordering::Acquire));
-            assert_eq!(d.pending_destroys.lock().unwrap().len(), 12);
+            assert_eq!(d.pending.lock().unwrap().destroys.len(), 12);
         }
 
         // 3. `nm_v2_device_memory_stats` drains `pending_destroys` atomically in one batch.
@@ -22223,7 +22404,7 @@ mod tests {
         {
             let d = unsafe { &*dev };
             assert!(!d.has_pending_destroys.load(Ordering::Acquire));
-            assert!(d.pending_destroys.lock().unwrap().is_empty());
+            assert!(d.pending.lock().unwrap().destroys.is_empty());
         }
 
         // 4. Commit a batch with a queued pending destroy, verify Phase 1/3 drains it,
