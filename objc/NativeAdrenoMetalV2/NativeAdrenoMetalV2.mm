@@ -5272,7 +5272,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 384u : 32u;
+    return nm_v2_is_window_server_proc() ? 384u : 64u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -5295,9 +5295,9 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
 // CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
 // producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 8-33ms later!
 // Other processes see the same with surfaces that come from a pool elsewhere: the camera hands cameracaptured each picture as a new
-// IOSurface object of the same few surfaces, and CoreImage makes a texture of every one. 250 ms spans the pool's next turn.
+// IOSurface object of the same few dozen surfaces, and CoreImage makes a texture of every one.
 static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
-    return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : (250ULL * 1000ULL * 1000ULL);
+    return 1000ULL * 1000ULL * 1000ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
