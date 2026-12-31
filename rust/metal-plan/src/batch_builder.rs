@@ -4618,14 +4618,14 @@ impl CommandPlan {
         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
         pending_concurrent_compute.clear();
         let flush_concurrent_compute =
-            |hazards: &mut HazardTracker, pending: &mut Vec<(NmResourceToken, u32)>| {
-                for (tok, acc) in pending.drain(..) {
+            |hazards: &mut HazardTracker, pending: &mut PendingConcurrentCompute| {
+                for (tok, acc) in pending.drain() {
                     hazards.push_access_only_view(registry, tok, stage_mask::COMPUTE, acc);
                 }
             };
         let emit_compute_barrier_or_defer = |hazards: &mut HazardTracker,
                                              commands: &mut Vec<NmCommandRecord>,
-                                             pending: &mut Vec<(NmResourceToken, u32)>,
+                                             pending: &mut PendingConcurrentCompute,
                                              concurrent: bool,
                                              pass_id: u32,
                                              unsplittable: bool,
@@ -4681,11 +4681,7 @@ impl CommandPlan {
                     });
                 }
             }
-            if let Some(existing) = pending.iter_mut().find(|(t, _)| *t == tok) {
-                existing.1 |= acc;
-            } else {
-                pending.push((tok, acc));
-            }
+            pending.record(tok, acc);
         };
         let mut ubwc_flags_initialized: Vec<u64> = Vec::new();
         let ensure_ubwc_flag_init =
@@ -9643,6 +9639,110 @@ fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
     (flags.get(pass_id as usize).copied().unwrap_or(0) & bit) != 0
 }
 
+#[derive(Debug, Default)]
+struct PendingConcurrentCompute {
+    ordered: Vec<(NmResourceToken, u32)>,
+    indices: crate::FxHashMap<NmResourceToken, usize>,
+}
+
+impl PendingConcurrentCompute {
+    // A short linear search avoids hashing the handful of resources common to small encoders.
+    // The index bounds lookup cost for long encoders while preserving the first-seen replay order.
+    const LINEAR_LIMIT: usize = 32;
+
+    fn record(&mut self, token: NmResourceToken, access: u32) {
+        if self.indices.is_empty() {
+            if let Some(existing) = self.ordered.iter_mut().find(|(t, _)| *t == token) {
+                existing.1 |= access;
+                return;
+            }
+            if self.ordered.len() == Self::LINEAR_LIMIT {
+                self.indices.extend(self.ordered.iter().enumerate().map(|(i, (t, _))| (*t, i)));
+                self.indices.insert(token, self.ordered.len());
+            }
+            self.ordered.push((token, access));
+        } else {
+            let index = *self.indices.entry(token).or_insert(self.ordered.len());
+            if index == self.ordered.len() {
+                self.ordered.push((token, access));
+            } else {
+                self.ordered[index].1 |= access;
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = (NmResourceToken, u32)> + '_ {
+        if !self.indices.is_empty() {
+            self.indices.clear();
+        }
+        self.ordered.drain(..)
+    }
+
+    fn clear(&mut self) {
+        self.ordered.clear();
+        if !self.indices.is_empty() {
+            self.indices.clear();
+        }
+    }
+
+    fn reset(&mut self) {
+        clear_and_cap(&mut self.ordered);
+        if self.indices.capacity() > 4096 {
+            self.indices = crate::FxHashMap::default();
+        } else if !self.indices.is_empty() {
+            self.indices.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_concurrent_compute_preserves_order_and_access_across_scopes() {
+    let token = |id, generation| NmResourceToken {
+        id,
+        generation,
+        kind: native_metal_schema::ResourceKind::Buffer as u16,
+        flags: 0,
+    };
+    let mut pending = PendingConcurrentCompute::default();
+    let limit = PendingConcurrentCompute::LINEAR_LIMIT as u64;
+    for id in 1..=limit {
+        pending.record(token(id, 1), ACCESS_READ);
+    }
+    pending.record(token(1, 1), ACCESS_WRITE);
+    assert!(pending.indices.is_empty());
+    pending.record(token(1, 2), ACCESS_WRITE);
+    pending.record(token(limit, 1), ACCESS_WRITE);
+    assert!(!pending.indices.is_empty());
+
+    let expected = (1..=limit)
+        .map(|id| {
+            let access = if id == 1 || id == limit {
+                ACCESS_READ | ACCESS_WRITE
+            } else {
+                ACCESS_READ
+            };
+            (token(id, 1), access)
+        })
+        .chain([(token(1, 2), ACCESS_WRITE)]);
+    assert!(pending.drain().eq(expected));
+    assert!(pending.is_empty());
+    assert!(pending.indices.is_empty());
+
+    pending.record(token(1, 1), ACCESS_READ);
+    assert!(pending.drain().eq([(token(1, 1), ACCESS_READ)]));
+    for id in 1..=limit + 1 {
+        pending.record(token(id, 1), ACCESS_READ);
+    }
+    pending.reset();
+    assert!(pending.is_empty());
+    assert!(pending.indices.is_empty());
+}
+
 /// Reusable scratch storage for `CommandPlan::prepare_inprocess_in_place_with_scratch` (R14-1A).
 /// Eliminates per-commit HashMap/BTreeMap/HazardTracker allocations across all processes.
 #[derive(Debug, Default)]
@@ -9657,7 +9757,7 @@ pub struct PrepareScratch {
     scan_targets: Vec<(u64, u64, u64)>,
     scan_seen_dm: Vec<(u64, u32, u32)>,
     scan_seen_gen: u32,
-    pending_concurrent_compute: Vec<(NmResourceToken, u32)>,
+    pending_concurrent_compute: PendingConcurrentCompute,
     pub resolved_meta: ResolvedBatchMeta,
     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
@@ -9705,7 +9805,7 @@ impl PrepareScratch {
         self.pass_stencil_read_only.clear();
         self.pass_stencil_read_only.resize(need_passes, false);
         clear_and_cap(&mut self.scan_targets);
-        clear_and_cap(&mut self.pending_concurrent_compute);
+        self.pending_concurrent_compute.reset();
         clear_and_cap(&mut self.hoist_att_domains);
         if !self.hoist_seen.is_empty() {
             self.hoist_seen.clear();
