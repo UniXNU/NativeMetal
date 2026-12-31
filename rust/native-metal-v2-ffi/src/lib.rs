@@ -4657,9 +4657,10 @@ fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
     let d = unsafe { &*dev };
     let mut last_waited: Option<u64> = None;
     let mut last_bytes: Option<u64> = None;
-    // Progress-bounded: keep reclaiming while a newer reclaimable fence exists or deferred bytes
-    // decrease. Cap iterations as a safety bound against pathological wait/progress loops.
-    for _ in 0..64 {
+    // Progress-bounded: keep reclaiming while a reclaimable fence exists and each wait either
+    // advances the target fence or reduces deferred bytes. Exit only on budget satisfaction,
+    // missing reclaimable fence, wait failure, or zero progress.
+    loop {
         let mut unlocked_frees = Vec::new();
         let (target_fence, cur_bytes) = {
             let Ok(mut g) = d.inner.lock() else {
@@ -13554,7 +13555,12 @@ fn batch_commit_impl(
                 let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                 g.finish_retired_tokens(freed);
             }
+            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
+            drop(g);
+            if over_budget {
+                reclaim_deferred_bo_free_budget(dev);
+            }
             return NM_V2_ERR_BACKEND;
         }
         // v493: Run ARM64 `dc cvac` strictly OUTSIDE `d.inner.lock()` on macOS tunnel submits
@@ -13575,7 +13581,12 @@ fn batch_commit_impl(
             if g.backend.address_space_generation() != as_gen {
                 let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                 g.finish_retired_tokens(freed);
+                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                 g.last_error = "address-space generation changed during unlocked dcache clean".to_string();
+                drop(g);
+                if over_budget {
+                    reclaim_deferred_bo_free_budget(dev);
+                }
                 return NM_V2_ERR_BACKEND;
             }
         } else {
@@ -13667,7 +13678,12 @@ fn batch_commit_impl(
         let prepared_submit = match prepared_submit {
             Ok(p) => p,
             Err(e) => {
+                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
+                drop(g);
+                if over_budget {
+                    reclaim_deferred_bo_free_budget(dev);
+                }
                 return NM_V2_ERR_PLAN;
             }
         };
@@ -13865,7 +13881,13 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                         }
-                        return record_submit_error(&mut g, &e);
+                        let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                        let err = record_submit_error(&mut g, &e);
+                        drop(g);
+                        if over_budget {
+                            reclaim_deferred_bo_free_budget(dev);
+                        }
+                        return err;
                     }
                 }
             } else {
