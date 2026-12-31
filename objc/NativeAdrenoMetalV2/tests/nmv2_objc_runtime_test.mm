@@ -1190,6 +1190,32 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     assert(mismatches == 0u);
     printf("PASS: library specialization cache hands out independent, complete clones\n");
 }
+static void test_function_descriptor_invalidates_reflection_on_rename(id<MTLDevice> dev) {
+    NSString *name = @"reflection_vs";
+    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[name], 6);
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, name, MTLFunctionTypeVertex);
+    Ivar funcs = class_getInstanceVariable(object_getClass(lib), "_functions");
+    object_setIvar(lib, funcs, @{name: fn});
+    Ivar vertex = class_getInstanceVariable(object_getClass(fn), "_cachedVertexAttributes");
+    Ivar stage = class_getInstanceVariable(object_getClass(fn), "_cachedStageInputAttributes");
+    NSArray *cached = @[@"cached reflection"];
+    object_setIvar(fn, vertex, cached);
+    object_setIvar(fn, stage, cached);
+
+    MTLFunctionDescriptor *desc = [[MTLFunctionDescriptor alloc] init];
+    desc.name = name;
+    desc.specializedName = name;
+    NSError *error = nil;
+    id<MTLFunction> same = [lib newFunctionWithDescriptor:desc error:&error];
+    assert(same && !error);
+    assert(object_getIvar(same, vertex) == cached && object_getIvar(same, stage) == cached);
+
+    desc.specializedName = @"reflection_alias";
+    id<MTLFunction> renamed = [lib newFunctionWithDescriptor:desc error:&error];
+    assert(renamed && !error && [renamed.name isEqualToString:desc.specializedName]);
+    assert(!object_getIvar(renamed, vertex) && !object_getIvar(renamed, stage));
+}
+
 static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
     if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
@@ -8649,6 +8675,7 @@ int main() {
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+        NMV2_RUN_TEST(test_function_descriptor_invalidates_reflection_on_rename, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
