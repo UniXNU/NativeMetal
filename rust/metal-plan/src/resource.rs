@@ -1278,6 +1278,15 @@ impl ResourceRegistry {
         })
     }
 
+    /// Iterate the current address space without allocating a snapshot of the registry.
+    pub fn live_tokens(&self) -> impl Iterator<Item = NmResourceToken> + '_ {
+        self.resources.values().filter_map(|res| {
+            (res.state == ResourceLifecycleState::Live
+                && res.descriptor.gpu_addr.address_space_generation == self.address_space_generation)
+                .then_some(res.descriptor.token)
+        })
+    }
+
     #[inline]
     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
         let res = self
