@@ -114,6 +114,7 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" void nm_v2_host_test_with_inline_submit_hook(dispatch_block_t hook, dispatch_block_t work);
 extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
 extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> readTexture, id<MTLTexture> src,
                                                               dispatch_block_t work);
@@ -806,14 +807,16 @@ static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {
     // Use a real direct import even on hosts where IOSurfaceCreate is unavailable.
     // The same plane blocks reservation. Another plane of the same buffer can
     // block the whole-root cache clean required after a shadow writeback.
-    for (bool samePlane : {true, false}) {
+    enum class ShadowCase { SamePlane, OtherPlane, LateInline };
+    for (auto mode : {ShadowCase::SamePlane, ShadowCase::OtherPlane, ShadowCase::LateInline}) {
         void *bytes = nullptr;
         assert(posix_memalign(&bytes, 16384, 2 * planeBytes) == 0);
         memset(bytes, 0, 2 * planeBytes);
         id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:bytes length:2 * planeBytes options:MTLResourceStorageModeShared
                                              deallocator:^(void *p, NSUInteger) { free(p); }];
         id<MTLTexture> y = [buf newTextureWithDescriptor:td offset:0 bytesPerRow:w];
-        id<MTLTexture> prior = samePlane ? y : [buf newTextureWithDescriptor:td offset:planeBytes bytesPerRow:w];
+        id<MTLTexture> prior = mode == ShadowCase::OtherPlane
+            ? [buf newTextureWithDescriptor:td offset:planeBytes bytesPerRow:w] : y;
         id<MTLCommandBuffer> read = [q commandBuffer];
         id<MTLCommandBuffer> caller = [q commandBuffer];
         id<MTLSharedEvent> event = [dev newSharedEvent];
@@ -831,8 +834,36 @@ static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {
             [read commit];
             [read waitUntilScheduled];
             assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+            // Pause a normal conversion after its final inline overlap check.
+            // Its reservation will need the read lease owned by this executor.
+            const bool late = mode == ShadowCase::LateInline;
+            auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+            dispatch_semaphore_t checked = dispatch_semaphore_create(0);
+            dispatch_semaphore_t installed = dispatch_semaphore_create(0);
+            dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
+            if (late) {
+                id<MTLTexture> otherDst = [dev newTextureWithDescriptor:rgb];
+                assert(otherDst);
+                NSThread *submitter = [[NSThread alloc] initWithBlock:^{
+                    @autoreleasepool {
+                        nm_v2_host_test_with_inline_submit_hook(^{
+                            dispatch_semaphore_signal(checked);
+                            assert(dispatch_semaphore_wait(installed, deadline()) == 0);
+                        }, ^{
+                            assert(nm_v2_host_test_ycbcr_conversion(dev, pso, y, otherDst, nil));
+                        });
+                    }
+                    dispatch_semaphore_signal(submitted);
+                }];
+                // Match the host executor's stack for unoptimized Rust batch submission.
+                submitter.stackSize = 2u << 20;
+                [submitter start];
+                assert(dispatch_semaphore_wait(checked, deadline()) == 0);
+            }
             assert(nm_v2_host_test_with_shadow_over_direct_read(prior, y, ^{
+                if (late) dispatch_semaphore_signal(installed);
                 assert(nm_v2_host_test_ycbcr_conversion(dev, pso, y, dst, caller));
+                if (late) assert(dispatch_semaphore_wait(submitted, deadline()) == 0);
             }));
             assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
         }));
@@ -840,6 +871,7 @@ static void test_command_queue_ycbcr_shadow(id<MTLDevice> dev) {
         assert(read.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
     }
     printf("PASS: P1-01 reentrant YCbCr conversion with a direct read and overlapping IOSurface shadow\n");
+    printf("PASS: P1-01 reentrant YCbCr conversion with a shadow installed during inline commit\n");
 }
 
 // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills

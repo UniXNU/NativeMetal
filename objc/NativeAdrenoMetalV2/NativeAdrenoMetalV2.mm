@@ -14072,6 +14072,9 @@ static thread_local const void *tNMV2ActiveSubmitQueue = nullptr;
 static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
 static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
 static thread_local const void *tNMV2ActiveCompletedCB = nullptr;
+#ifdef NM_V2_HOST_TEST
+static thread_local const void *tNMV2TestBeforeInlineSubmit = nullptr;
+#endif
 
 struct NMV2ThreadPtrScope {
     const void **slot;
@@ -27546,6 +27549,11 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                 [_queueCond unlock];
                 break;
             }
+#ifdef NM_V2_HOST_TEST
+            if (item == cb && tNMV2TestBeforeInlineSubmit) {
+                ((__bridge dispatch_block_t)tNMV2TestBeforeInlineSubmit)();
+            }
+#endif
             if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
             [item _executeCommitOnSubmitQueue];
             [_queueCond lock];
@@ -44326,6 +44334,27 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso, matKey, params);
 }
 
+// A submitter may already be asleep on a lease whose completion is queued
+// behind us. Enable fence retirement before taking the cache lock, and drop
+// the registration on every exit, including a cache hit after admission.
+struct NMV2ReentrantConversionWaiter {
+    NMV2DeviceState *st;
+    explicit NMV2ReentrantConversionWaiter(NMV2DeviceState *state) : st(state) {
+        if (!st) return;
+        [st->_shadowCond lock];
+        if (++st->_reentrantConversionWaiters == 1u) [st->_shadowCond broadcast];
+        [st->_shadowCond unlock];
+    }
+    ~NMV2ReentrantConversionWaiter() {
+        if (!st) return;
+        [st->_shadowCond lock];
+        --st->_reentrantConversionWaiters;
+        [st->_shadowCond unlock];
+    }
+    NMV2ReentrantConversionWaiter(const NMV2ReentrantConversionWaiter &) = delete;
+    NMV2ReentrantConversionWaiter &operator=(const NMV2ReentrantConversionWaiter &) = delete;
+};
+
 static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
                                          id<MTLComputePipelineState> pso, uint32_t matKey,
                                          const NMV2YcbcrCscParams &params) {
@@ -44352,24 +44381,31 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         }
     }
 
-    // Admission may wait for an earlier upload. Revalidate the cache after that wait.
-    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
-    if (!cb) return;
+    NMV2CommandBuffer *cb;
     uint32_t seedNow;
     uint64_t hashNow;
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
-        seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
-        hashNow = nm_v2_ycbcr_sample_hash(tex);
-        const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
-        if (entry->_hasConverted.load(std::memory_order_acquire) &&
-            !forcedNow &&
-            entry->_lastSeed.load(std::memory_order_relaxed) == seedNow &&
-            hashNow != 0ULL &&
-            entry->_lastSampleHash.load(std::memory_order_relaxed) == hashNow &&
-            entry->_lastMatrixKey.load(std::memory_order_relaxed) == matKey) {
-            if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
-            return;
+    // A local pool lets an unused buffer return its slot via dealloc on early exit.
+    @autoreleasepool {
+        cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
+        if (!cb) return;
+        NMV2ReentrantConversionWaiter waiter(onCompletion ? st : nil);
+
+        // Admission may wait for an earlier upload. Revalidate after that wait.
+        NMV2_LOCK_RAW(st->_ycbcrLock) {
+            seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
+            hashNow = nm_v2_ycbcr_sample_hash(tex);
+            const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
+            if (entry->_hasConverted.load(std::memory_order_acquire) &&
+                !forcedNow &&
+                entry->_lastSeed.load(std::memory_order_relaxed) == seedNow &&
+                hashNow != 0ULL &&
+                entry->_lastSampleHash.load(std::memory_order_relaxed) == hashNow &&
+                entry->_lastMatrixKey.load(std::memory_order_relaxed) == matKey) {
+                if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
+                return;
+            }
         }
+
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) {
             nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
@@ -44401,25 +44437,12 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         [enc dispatchThreadgroups:MTLSizeMake(gridW, gridH, 1u)
             threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
         [enc endEncoding];
+
+        // A new shadow can block even an inline commit after its last overlap
+        // check. Keep the cache lock free through both commit and submission.
         const BOOL isolated = cb->_queue->_isolatedUpload;
         [cb->_queue _commitBuffer:cb preferInline:!isolated];
-    }
-
-    // Inline submission can fall back to a worker. Leave the lock available for
-    // reentrant conversions while waiting for either queue to submit to the kernel.
-    if (!cb->_submitDoneAtomic.load(std::memory_order_acquire)) {
-        if (onCompletion) {
-            // The isolated worker may already be asleep on a direct lease.
-            [st->_shadowCond lock];
-            if (++st->_reentrantConversionWaiters == 1u) [st->_shadowCond broadcast];
-            [st->_shadowCond unlock];
-        }
-        [cb waitUntilScheduled];
-        if (onCompletion) {
-            [st->_shadowCond lock];
-            --st->_reentrantConversionWaiters;
-            [st->_shadowCond unlock];
-        }
+        if (!cb->_submitDoneAtomic.load(std::memory_order_acquire)) [cb waitUntilScheduled];
     }
     NSError *error = cb.error;
     if (error) {
@@ -54337,6 +54360,11 @@ static Class nm_v2_metal_device_class(void) {
 @end
 
 #ifdef NM_V2_HOST_TEST
+extern "C" void nm_v2_host_test_with_inline_submit_hook(dispatch_block_t hook, dispatch_block_t work) {
+    NMV2ThreadPtrScope scope(&tNMV2TestBeforeInlineSubmit, (__bridge const void *)hook);
+    work();
+}
+
 extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work) {
     NMV2DeviceState *st = nm_v2_state(device);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
