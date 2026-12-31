@@ -2308,15 +2308,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
         self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
+        let iova_rng = Some((prep.iova, prep.aligned_sz));
         let mapped = match outcome.result {
             Ok(m) => m,
             Err(e) => {
+                // P1-06: self.iova_alloc is never reset across address_space_generation bumps,
+                // so the reserved (prep.iova, prep.aligned_sz) range MUST always be reclaimed
+                // (or quarantined with iova_rng until BO_FREE succeeds) even if generation changed.
                 if let Some((handle, rem_tok, rem_ptr)) = outcome.failed_cleanup {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
-                        Some((prep.iova, prep.aligned_sz))
-                    } else {
-                        None
-                    };
                     self.cleanup_or_quarantine_alloc_bo(
                         prep.req.kind,
                         handle,
@@ -2324,7 +2323,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         if !rem_ptr.is_null() { Some(rem_ptr) } else { None },
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2336,7 +2335,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 mapped.handle,
                 if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
                 if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
-                None,
+                iova_rng,
             );
             return Err(XnuAdrenoError::InvalidArgument(
                 "address_space_generation changed during unlocked BO alloc",
@@ -2522,15 +2521,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
         self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
+        let iova_rng = Some((prep.iova, prep.aligned_sz));
         let mapped = match outcome.result {
             Ok(m) => m,
             Err(e) => {
+                // P1-06: Always reclaim (or quarantine until BO_FREE succeeds) the reserved IOVA
+                // range even if address_space_generation changed while unlocked.
                 if let Some(handle) = outcome.failed_cleanup_handle {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
-                        Some((prep.iova, prep.aligned_sz))
-                    } else {
-                        None
-                    };
                     self.cleanup_or_quarantine_alloc_bo(
                         prep.req.kind,
                         handle,
@@ -2538,7 +2535,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         Some(prep.host_addr as *mut u8),
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2550,7 +2547,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 mapped.handle,
                 None,
                 Some(prep.host_addr as *mut u8),
-                None,
+                iova_rng,
             );
             return Err(XnuAdrenoError::InvalidArgument(
                 "address_space_generation changed during unlocked host import",
@@ -9063,6 +9060,161 @@ mod tests {
         assert_eq!(b.transport().unmap_cpu_view_calls, 2);
         assert_eq!(b.transport().live_bo_count(), 0);
         assert!(b.bos.is_empty());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+    }
+
+    #[test]
+    fn test_p1_06_iova_reclaimed_across_address_space_generation_bump() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let initial_free = b.iova_alloc.free_bytes();
+        let owned_req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 8192,
+            height: 1,
+            stride_bytes: 8192,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+
+        // Case 1: Owned alloc Err (no failed_cleanup) after generation bump -> IOVA immediately freed.
+        let prep1 = b.prepare_owned_alloc(&owned_req).unwrap();
+        assert!(b.iova_alloc.free_bytes() < initial_free);
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep1,
+                PreparedOwnedBoAllocOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_ALLOC, status: -1 }),
+                    failed_cleanup: None,
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 2: Owned alloc Ok(mapped) after generation bump, with BO_FREE failing then succeeding on retry.
+        let prep2 = b.prepare_owned_alloc(&owned_req).unwrap();
+        let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
+        let alloc_req = NativeAdrenoAbiBoAlloc { bytes: prep2.aligned_sz, align_log2: 12, contiguous: 0 };
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep))
+            .unwrap();
+        let handle2 = alloc_rep.handle;
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep2,
+                PreparedOwnedBoAllocOutcome {
+                    result: Ok(PreparedOwnedBoAllocMapped {
+                        handle: handle2,
+                        cpu_ptr: core::ptr::null_mut(),
+                        cpu_token: 0,
+                        mapped_iova: 0,
+                    }),
+                    failed_cleanup: None,
+                },
+            )
+            .is_err());
+        let q_tok = b.take_last_failed_rollback_token().expect("failed rollback must mint quarantine token");
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must stay quarantined while BO_FREE fails");
+        b.transport_mut().unwrap().fail_method = None;
+        b.free_bo(q_tok).unwrap();
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 3: Owned alloc Err with failed_cleanup after generation bump -> cleans handle and frees IOVA.
+        let prep3 = b.prepare_owned_alloc(&owned_req).unwrap();
+        let mut alloc_rep3 = NativeAdrenoAbiBoAllocReply::default();
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep3))
+            .unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep3,
+                PreparedOwnedBoAllocOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_MAP, status: -1 }),
+                    failed_cleanup: Some((alloc_rep3.handle, 0, core::ptr::null_mut())),
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 4: Host import Err & Ok(mapped) after generation bump -> IOVA always reclaimed.
+        let host_pages = vec![0u8; 8192];
+        let host_addr = ((host_pages.as_ptr() as usize + 4095) & !4095) as u64;
+        let import_req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::NonCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: Some(host_addr),
+        };
+        let prep_i1 = b.prepare_host_import(&import_req).unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_host_import(
+                prep_i1,
+                PreparedHostImportOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_IMPORT, status: -1 }),
+                    failed_cleanup_handle: None,
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        let prep_i2 = b.prepare_host_import(&import_req).unwrap();
+        let mut alloc_rep4 = NativeAdrenoAbiBoAllocReply::default();
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep4))
+            .unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_host_import(
+                prep_i2,
+                PreparedHostImportOutcome {
+                    result: Ok(PreparedHostImportMapped {
+                        handle: alloc_rep4.handle,
+                        mapped_iova: 0,
+                        mapped_permissions: 3,
+                        effective_rw_coherent_import: false,
+                        effective_uncached_import: false,
+                    }),
+                    failed_cleanup_handle: None,
+                },
+            )
+            .is_err());
         assert_eq!(b.iova_alloc.free_bytes(), initial_free);
         assert_eq!(b.iova_alloc.free_interval_count(), 1);
     }
