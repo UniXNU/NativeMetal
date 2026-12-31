@@ -2880,20 +2880,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .ok_or(XnuAdrenoError::InvalidBoHandle)?;
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
-        if let Some(tok) = cpu_token {
-            if let Some(ptr) = cpu_ptr {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+        if let Some(tok) = cpu_token.filter(|&t| t != 0) {
+            if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
+                self.transport.unmap_cpu_view(tok, ptr)?;
+                if let Some(bo) = self.bos.get_mut(&token.id) {
+                    bo.cpu_ptr = None;
+                }
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
-                .transport
-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+            self.transport
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
             if let Some(bo) = self.bos.get_mut(&token.id) {
-                bo.cpu_ptr = None;
                 bo.cpu_token = None;
             }
         }
@@ -8999,5 +9000,70 @@ mod tests {
         assert_eq!(leg_entry.comp_gen, 0);
         assert!(leg_entry.ready);
     }
-}
 
+    #[test]
+    fn test_free_bo_staged_cpu_unmap_retry() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let initial_free = b.iova_alloc.free_bytes();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let desc = b.allocate_or_import(&req).unwrap();
+        let tok = desc.token;
+        assert!(b.iova_alloc.free_bytes() < initial_free);
+        assert_eq!(b.transport().live_cpu_token_count(), 1);
+        assert_eq!(b.transport().live_bo_count(), 1);
+
+        // Stage 1: unmap_cpu_view failure keeps both cpu_ptr and cpu_token intact, skips BO_CPU_UNMAP and BO_FREE.
+        b.transport_mut().unwrap().fail_unmap_cpu_view = true;
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 1);
+        assert_eq!(b.transport().live_cpu_token_count(), 1, "BO_CPU_UNMAP must not run when unmap_cpu_view fails");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE must not run when unmap_cpu_view fails");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_ptr.is_some());
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_some());
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must stay quarantined");
+
+        // Stage 2: unmap_cpu_view succeeds (clears cpu_ptr), then BO_CPU_UNMAP fails (keeps cpu_token, skips BO_FREE).
+        b.transport_mut().unwrap().fail_unmap_cpu_view = false;
+        b.transport_mut().unwrap().fail_method = Some(method::BO_CPU_UNMAP);
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2);
+        assert_eq!(b.transport().live_cpu_token_count(), 1, "CPU token must remain registered until BO_CPU_UNMAP succeeds");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE must not run when BO_CPU_UNMAP fails");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_ptr.is_none(), "cpu_ptr must be cleared after unmap_cpu_view succeeds");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_some(), "cpu_token must remain for BO_CPU_UNMAP retry");
+
+        // Stage 3: BO_CPU_UNMAP retry succeeds (does NOT re-call unmap_cpu_view), then BO_FREE fails.
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2, "must not double-call unmap_cpu_view");
+        assert_eq!(b.transport().live_cpu_token_count(), 0, "BO_CPU_UNMAP retry must release kernel CPU token");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE failure must retain BO handle");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_none(), "cpu_token must be cleared after BO_CPU_UNMAP succeeds");
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must remain quarantined until BO_FREE succeeds");
+
+        // Stage 4: Final retry runs only BO_FREE and reclaims IOVA.
+        b.transport_mut().unwrap().fail_method = None;
+        b.free_bo(tok).unwrap();
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2);
+        assert_eq!(b.transport().live_bo_count(), 0);
+        assert!(b.bos.is_empty());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+    }
+}

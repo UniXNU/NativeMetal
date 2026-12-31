@@ -796,6 +796,8 @@ pub struct MockXnuTransport {
     /// Optional status returned as `IoKitError` from `SUBMIT` / `SUBMIT_MANIFEST` / `SUBMIT_MANIFEST_FLEX`.
     pub force_submit_status: Option<i32>,
     pub fail_map_cpu_view: bool,
+    pub fail_unmap_cpu_view: bool,
+    pub unmap_cpu_view_calls: u32,
     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
     /// overlapping host addresses with different `permissions & WRITE` (RO coherent vs RW non-coherent).
@@ -890,6 +892,8 @@ impl Default for MockXnuTransport {
             closed: false,
             force_submit_status: None,
             fail_map_cpu_view: false,
+            fail_unmap_cpu_view: false,
+            unmap_cpu_view_calls: 0,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
             last_mapped_writeback: None,
@@ -2382,6 +2386,13 @@ unsafe impl XnuAdrenoTransport for MockXnuTransport {
     fn unmap_cpu_view(&mut self, _token: u32, _addr: *mut u8) -> Result<(), XnuAdrenoError> {
         if self.is_closed() {
             return Err(XnuAdrenoError::ConnectionClosed);
+        }
+        self.unmap_cpu_view_calls += 1;
+        if self.fail_unmap_cpu_view {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_CPU_UNMAP,
+                status: -536_870_212,
+            });
         }
         Ok(())
     }
