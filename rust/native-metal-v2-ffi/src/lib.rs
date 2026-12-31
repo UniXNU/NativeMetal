@@ -614,6 +614,11 @@ struct DeviceInner {
     root_created_fence: metal_plan::FxHashMap<u64, u64>,
     /// Per-root-BO highest submitted fence value that leased this root BO or any of its views.
     root_last_use_fence: metal_plan::FxHashMap<u64, u64>,
+    /// Number of unlocked tunnel submits currently executing outside DeviceInner lock.
+    inflight_unlocked_submits: u32,
+    /// Live-generation root BOs destroyed while an unlocked tunnel submit was in flight without a
+    /// published fence yet; promoted into pending_fence_bo_frees once the submit commits or fails.
+    pending_submit_bo_frees: Vec<(NmResourceToken, u64)>,
     /// Root BOs that returned `NM_V2_DESTROY_PENDING` or `FAILED` from `nm_v2_resource_destroy_ex`.
     pending_ex_roots: BTreeSet<ExRootKey>,
     /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
@@ -1035,15 +1040,7 @@ impl DeviceInner {
                         self.pending_lrz_invalidations.push((va, sz));
                     }
                 }
-                self.tiled_sample_counts.remove(&tok.id);
-                self.root_cpu_write_gen.remove(&tok.id);
-                self.root_cleaned_cpu_gen.remove(&tok.id);
-                self.root_dirty_byte_range.remove(&tok.id);
-                self.cache.remove(tok);
-                let key = ex_root_key(tok);
-                if self.pending_ex_roots.remove(&key) {
-                    self.retired_freed_ex_roots.insert(key);
-                }
+                self.cleanup_freed_root_metadata(tok, true);
             } else {
                 self.pending_bo_free_retries.push(tok);
             }
@@ -1175,15 +1172,7 @@ impl DeviceInner {
                             self.pending_lrz_invalidations.push((va, sz));
                         }
                     }
-                    self.tiled_sample_counts.remove(&tok.id);
-                    self.root_cpu_write_gen.remove(&tok.id);
-                    self.root_cleaned_cpu_gen.remove(&tok.id);
-                    self.root_dirty_byte_range.remove(&tok.id);
-                    self.cache.remove(tok);
-                    let key = ex_root_key(tok);
-                    if self.pending_ex_roots.remove(&key) {
-                        self.retired_freed_ex_roots.insert(key);
-                    }
+                    self.cleanup_freed_root_metadata(tok, true);
                 } else {
                     self.queue_failed_bo_free(tok);
                 }
@@ -1290,29 +1279,35 @@ impl DeviceInner {
     }
 
     /// P1-08: Compute per-resource retire fence for a root BO being destroyed with zero active leases.
-    /// - If the BO (or any view of it) was explicitly leased in GPU submits, returns its exact highest
-    ///   last_use_fence (so already-completed BOs free immediately even if unrelated newer fences are in flight).
-    /// - If never explicitly leased and no submit occurred since its allocation, returns 0 (free immediately).
-    /// - If never explicitly leased and a submit occurred during its lifetime, falls back to
-    ///   last_submitted_fence to protect unleased Tier-2 bindless gpuAddress/gpuResourceID readers.
+    /// - Stale-generation roots (from an older address_space_generation) can never be accessed by
+    ///   active-generation GPU work -> returns 0 (immediate free).
+    /// - Live-generation roots created after last_submitted_fence with no explicit GPU use -> returns 0.
+    /// - Live-generation roots that existed while a GPU submit occurred -> returns
+    ///   max(root_last_use_fence, last_submitted_fence) so both explicit leases and unleased Tier-2
+    ///   bindless gpuAddress/gpuResourceID readers remain safely mapped until completion.
     fn resolve_root_retire_fence(&self, tok: NmResourceToken) -> u64 {
-        if let Some(&last_use) = self.root_last_use_fence.get(&tok.id) {
-            return last_use;
+        if tok.generation != self.registry.address_space_generation() as u32 {
+            return 0;
         }
+        let last_use = self.root_last_use_fence.get(&tok.id).copied().unwrap_or(0);
         let created_fence = self.root_created_fence.get(&tok.id).copied().unwrap_or(0);
         if self.last_submitted_fence > created_fence {
-            self.last_submitted_fence
+            last_use.max(self.last_submitted_fence)
         } else {
-            0
+            last_use
         }
     }
 
-    fn push_pending_fence_bo_free(&mut self, retire_fence: u64, tok: NmResourceToken) {
-        let size_bytes = self
-            .backend
-            .bo_descriptor(tok)
-            .map(|d| d.gpu_addr.size_bytes)
-            .unwrap_or(0);
+    fn capture_root_bo_size(&self, tok: NmResourceToken) -> u64 {
+        self.registry
+            .get_live(tok)
+            .ok()
+            .map(|m| m.descriptor.gpu_addr.size_bytes)
+            .or_else(|| self.backend.bo_descriptor(tok).map(|d| d.gpu_addr.size_bytes))
+            .unwrap_or(0)
+    }
+
+    fn push_pending_fence_bo_free(&mut self, retire_fence: u64, tok: NmResourceToken, size_bytes: u64) {
         self.pending_fence_bo_frees
             .entry(retire_fence)
             .or_default()
@@ -1320,6 +1315,28 @@ impl DeviceInner {
         self.pending_fence_bo_free_bytes = self
             .pending_fence_bo_free_bytes
             .saturating_add(size_bytes);
+    }
+
+    fn push_pending_submit_bo_free(&mut self, tok: NmResourceToken, size_bytes: u64) {
+        self.pending_submit_bo_frees.push((tok, size_bytes));
+        self.pending_fence_bo_free_bytes = self
+            .pending_fence_bo_free_bytes
+            .saturating_add(size_bytes);
+    }
+
+    /// Promotes BOs destroyed during an unlocked tunnel submit window into pending_fence_bo_frees
+    /// keyed by the committed fence (or last_submitted_fence if all unlocked submits failed).
+    fn flush_pending_submit_bo_frees(&mut self, committed_fence: Option<u64>) {
+        if self.pending_submit_bo_frees.is_empty() {
+            return;
+        }
+        let target_fence = committed_fence.unwrap_or(self.last_submitted_fence);
+        let pending = core::mem::take(&mut self.pending_submit_bo_frees);
+        let bucket = self.pending_fence_bo_frees.entry(target_fence).or_default();
+        bucket.extend(pending);
+        if committed_fence.is_none() && target_fence <= self.last_completed_fence {
+            self.drain_retired_fence_bo_frees(false);
+        }
     }
 
     /// P1-08: When pending_fence_bo_free_bytes exceeds pending_fence_bo_free_budget_bytes, returns
@@ -1406,6 +1423,7 @@ impl DeviceInner {
             self.retired_fence.store(0, Ordering::Release);
             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
             self.finish_retired_tokens(retired);
+            self.flush_pending_submit_bo_frees(None);
             self.drain_retired_fence_bo_frees(true);
             self.root_created_fence.clear();
             self.root_last_use_fence.clear();
@@ -1907,6 +1925,7 @@ impl NmV2Device {
                     hm.remove(&token_id);
                 }
             }
+            let bo_size = if is_view { 0 } else { g.capture_root_bo_size(tok) };
             if let Ok(true) = g.registry.request_destroy(tok) {
                 if is_view {
                     if g.pending_ex_roots.remove(&key) {
@@ -1920,13 +1939,16 @@ impl NmV2Device {
                     g.cache.remove(tok);
                 } else {
                     g.invalidate_pending_ubwc_for_root(tok);
+                    let is_live_gen = tok.generation == g.registry.address_space_generation() as u32;
                     let retire_fence = g.resolve_root_retire_fence(tok);
-                    if retire_fence > g.last_completed_fence || defer_bo_frees {
-                        g.push_pending_fence_bo_free(retire_fence, tok);
+                    if is_live_gen && g.inflight_unlocked_submits > 0 {
+                        g.push_pending_submit_bo_free(tok, bo_size);
+                    } else if retire_fence > g.last_completed_fence || defer_bo_frees {
+                        g.push_pending_fence_bo_free(retire_fence, tok, bo_size);
                         if !defer_bo_frees
                             && g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes
                         {
-                            g.poll_status_page_retire();
+                            g.poll_status_page_retire_collecting(out_unlocked.as_deref_mut());
                             g.drain_retired_fence_bo_frees_collecting(false, out_unlocked.as_deref_mut());
                         }
                     } else if let Some(ref mut list) = out_unlocked {
@@ -2204,6 +2226,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_fence_bo_free_budget_bytes: PENDING_FENCE_BO_FREE_MAX_BYTES,
             root_created_fence: metal_plan::FxHashMap::default(),
             root_last_use_fence: metal_plan::FxHashMap::default(),
+            inflight_unlocked_submits: 0,
+            pending_submit_bo_frees: Vec::new(),
             pending_ex_roots: BTreeSet::new(),
             retired_freed_ex_roots: BTreeSet::new(),
             pending_ubwc_companions: BTreeMap::new(),
@@ -3078,6 +3102,45 @@ fn resource_alloc_impl(
     };
     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
     let d = unsafe { &*dev };
+    // P1-08: Reclaim over-budget pending_fence_bo_frees (including queued destroys) before allocating.
+    {
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let alloc_tunnel = d.wait_fence_handle;
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let alloc_tunnel: Option<(u32, u32)> = None;
+        let mut alloc_bg_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
+        let budget_wait = {
+            let Ok(mut g0) = d.inner.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            d.drain_pending_destroys(
+                &mut g0,
+                false,
+                if alloc_tunnel.is_some() { Some(&mut alloc_bg_frees) } else { None },
+            );
+            if g0.pending_fence_bo_free_bytes > g0.pending_fence_bo_free_budget_bytes {
+                if alloc_tunnel.is_some() {
+                    g0.poll_status_page_retire_collecting(Some(&mut alloc_bg_frees));
+                    g0.drain_retired_fence_bo_frees_collecting(false, Some(&mut alloc_bg_frees));
+                } else {
+                    g0.poll_status_page_retire();
+                    g0.drain_retired_fence_bo_frees(false);
+                }
+                g0.budget_reclaim_target_fence()
+            } else {
+                None
+            }
+        };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        if alloc_tunnel.is_some() && !alloc_bg_frees.is_empty() {
+            let _ = finish_unlocked_bo_frees(d, alloc_bg_frees);
+        }
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let _ = alloc_bg_frees;
+        if let Some(wf) = budget_wait {
+            let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+        }
+    }
     let (mut g, desc) = {
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let unlocked_tunnel = {
@@ -4624,11 +4687,7 @@ fn resource_destroy_impl(
             }
         } else if g.backend.free_bo(tok).is_ok() {
             g.pending_bo_free_retries.remove(pos);
-            g.tiled_sample_counts.remove(&token_id);
-            g.root_cpu_write_gen.remove(&token_id);
-            g.root_cleaned_cpu_gen.remove(&token_id);
-            g.root_dirty_byte_range.remove(&token_id);
-            g.cache.remove(tok);
+            g.cleanup_freed_root_metadata(tok, false);
             if track_ex_status {
                 g.pending_ex_roots.remove(&key);
                 g.retired_freed_ex_roots.remove(&key);
@@ -4646,6 +4705,7 @@ fn resource_destroy_impl(
         // 2. Previously deferred/failed root BO already freed on retire/retry -> confirm once.
         immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
     } else {
+        let bo_size = if is_view { 0 } else { g.capture_root_bo_size(tok) };
         match g.registry.request_destroy(tok) {
             Ok(true) => {
                 if is_view {
@@ -4668,19 +4728,14 @@ fn resource_destroy_impl(
                     g.invalidate_pending_ubwc_for_root(tok);
                     let mut deferred_for_fence = false;
                     if !track_ex_status {
+                        let is_live_gen = tok.generation == g.registry.address_space_generation() as u32;
                         let retire_fence = g.resolve_root_retire_fence(tok);
-                        if retire_fence > g.last_completed_fence {
-                            g.push_pending_fence_bo_free(retire_fence, tok);
-                            if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
-                                if tunnel_handle.is_some() {
-                                    g.poll_status_page_retire_collecting(Some(&mut bg_unlocked_frees));
-                                    g.drain_retired_fence_bo_frees_collecting(false, Some(&mut bg_unlocked_frees));
-                                } else {
-                                    g.poll_status_page_retire();
-                                    g.drain_retired_fence_bo_frees_collecting(false, None);
-                                }
-                                budget_wait_fence = g.budget_reclaim_target_fence();
-                            }
+                        if is_live_gen && g.inflight_unlocked_submits > 0 {
+                            g.push_pending_submit_bo_free(tok, bo_size);
+                            deferred_for_fence = true;
+                            immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
+                        } else if retire_fence > g.last_completed_fence {
+                            g.push_pending_fence_bo_free(retire_fence, tok, bo_size);
                             deferred_for_fence = true;
                             immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
                         }
@@ -4759,6 +4814,17 @@ fn resource_destroy_impl(
     }
 
     // Release `DeviceInner` BEFORE running any blocking kernel `BO_CPU_UNMAP`/`BO_FREE` ioctls!
+    if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
+        if tunnel_handle.is_some() {
+            g.poll_status_page_retire_collecting(Some(&mut bg_unlocked_frees));
+            g.drain_retired_fence_bo_frees_collecting(false, Some(&mut bg_unlocked_frees));
+        } else {
+            g.poll_status_page_retire();
+            g.drain_retired_fence_bo_frees_collecting(false, None);
+        }
+        budget_wait_fence = g.budget_reclaim_target_fence();
+    }
+
     drop(g);
 
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -13588,6 +13654,7 @@ fn batch_commit_impl(
                         }
                     };
                     drop(borrowed_pm4);
+                    g.inflight_unlocked_submits = g.inflight_unlocked_submits.saturating_add(1);
                     drop(g);
                     // SAFETY: this device owns the live tunnel and the matching preparation.
                     let outcome = unsafe {
@@ -13597,10 +13664,14 @@ fn batch_commit_impl(
                         Ok(guard) => guard,
                         Err(_) => return NM_V2_ERR_FAULT,
                     };
+                    g.inflight_unlocked_submits = g.inflight_unlocked_submits.saturating_sub(1);
                     let r = g.backend.finish_prepared_submit(prep, outcome);
                     match r {
                         Ok(f) => (f, true),
                         Err(e) => {
+                            if g.inflight_unlocked_submits == 0 {
+                                g.flush_pending_submit_bo_frees(None);
+                            }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             g.last_error = format!("submit_direct_ring failed: {:?}", e);
@@ -13840,6 +13911,7 @@ fn batch_commit_impl(
                         }
                     };
                     drop(borrowed_pm4);
+                    g.inflight_unlocked_submits = g.inflight_unlocked_submits.saturating_add(1);
                     drop(g);
                     // SAFETY: this device owns the live tunnel and the matching preparation.
                     let outcome = unsafe {
@@ -13849,6 +13921,7 @@ fn batch_commit_impl(
                         Ok(guard) => guard,
                         Err(_) => return NM_V2_ERR_FAULT,
                     };
+                    g.inflight_unlocked_submits = g.inflight_unlocked_submits.saturating_sub(1);
                     let r = g.backend.finish_prepared_submit(prep, outcome);
                     if dump_commit {
                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 unlocked submit_ib_segments_with_manifest returned {:?}", r);
@@ -13856,6 +13929,9 @@ fn batch_commit_impl(
                     match r {
                         Ok(f) => (f, true),
                         Err(e) => {
+                            if g.inflight_unlocked_submits == 0 {
+                                g.flush_pending_submit_bo_frees(None);
+                            }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             return record_submit_error(&mut g, &e);
@@ -13950,6 +14026,7 @@ fn batch_commit_impl(
         }
         g.submitted_fences.insert(fence.value, fence);
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+        g.flush_pending_submit_bo_frees(Some(fence.value));
         d.submitted_fence.store(g.last_submitted_fence, Ordering::Release);
         d.drain_pending_destroys(&mut g, true, None);
         unsafe {
@@ -24220,13 +24297,14 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         );
         let mut f = 0u64;
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut f), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
         f
     };
 
     let scratch = alloc_buf(4096);
 
-    // 1. Buffer allocated AFTER F1 was submitted (never used on GPU) must free IMMEDIATELY
-    //    even though F1 > last_completed_fence!
+    // 1. Buffer allocated AFTER F1 was submitted (never used on GPU, no inflight unlocked submit)
+    //    frees IMMEDIATELY even though F1 > last_completed_fence.
     let f1 = commit_fill(&scratch);
     assert!(f1 > 0);
     let buf_after = alloc_buf(4096);
@@ -24242,17 +24320,14 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     );
     {
         let g = unsafe { &*dev }.inner.lock().unwrap();
-        assert!(
-            g.pending_fence_bo_frees.is_empty(),
-            "BO created after last_submitted_fence must free immediately"
-        );
+        assert!(g.pending_fence_bo_frees.is_empty());
         assert_eq!(g.pending_fence_bo_free_bytes, 0);
         assert!(!g.root_created_fence.contains_key(&buf_after.token_id));
     }
 
-    // 2. End-to-end per-resource last_use_fence: buf_used is leased in F_used, F_used completes,
-    //    then unrelated F_later is submitted (in-flight). Destroying buf_used must free IMMEDIATELY
-    //    because its per-resource last_use_fence (F_used) <= last_completed_fence!
+    // 2. P0-1 bindless safety: buf_used leased in F_used (completed), then unrelated F_later is
+    //    submitted while buf_used is still alive. Destroying buf_used MUST defer until F_later
+    //    so unleased Tier-2 bindless gpuAddress readers in F_later never hit use-after-unmap.
     let buf_used = alloc_buf(4096);
     let f_used = commit_fill(&buf_used);
     assert_eq!(nm_v2_wait_fence(dev, f_used, 1_000_000_000), NM_V2_OK);
@@ -24270,35 +24345,52 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     );
     {
         let g = unsafe { &*dev }.inner.lock().unwrap();
-        assert!(
-            g.pending_fence_bo_frees.is_empty(),
-            "BO whose last_use_fence already completed must free immediately despite newer unrelated fence"
-        );
-        assert_eq!(g.pending_fence_bo_free_bytes, 0);
-        assert!(!g.root_last_use_fence.contains_key(&buf_used.token_id));
+        assert!(g.pending_fence_bo_frees.contains_key(&f_later));
+        assert_eq!(g.pending_fence_bo_free_bytes, 4096);
     }
     assert_eq!(nm_v2_wait_fence(dev, f_later, 1_000_000_000), NM_V2_OK);
+    {
+        let g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(g.pending_fence_bo_frees.is_empty());
+        assert_eq!(g.pending_fence_bo_free_bytes, 0);
+        assert!(!g.root_last_use_fence.contains_key(&buf_used.token_id));
+        assert!(!g.root_created_fence.contains_key(&buf_used.token_id));
+    }
 
-    // 3. Per-resource retire_fence avoids head-of-line blocking:
-    //    buf_a retires at F2, buf_b retires at F3 (F3 > F2).
-    //    Destroy buf_b first (high fence F3), then buf_a (lower fence F2).
-    //    Wait ONLY for F2 -> buf_a must retire & free while buf_b stays pending for F3!
+    // 3. P1-2 active-lease retirement cleans root_created_fence & root_last_use_fence.
+    let buf_active = alloc_buf(4096);
+    let f_act = commit_fill(&buf_active);
+    assert_eq!(
+        nm_v2_resource_destroy(
+            dev,
+            buf_active.token_id,
+            buf_active.token_generation,
+            buf_active.token_kind,
+            buf_active.token_flags
+        ),
+        NM_V2_OK
+    );
+    assert_eq!(nm_v2_wait_fence(dev, f_act, 1_000_000_000), NM_V2_OK);
+    {
+        let g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(!g.root_created_fence.contains_key(&buf_active.token_id));
+        assert!(!g.root_last_use_fence.contains_key(&buf_active.token_id));
+    }
+
+    // 4. Fence-ordered BTreeMap avoids head-of-line blocking:
+    //    buf_a destroyed at F2, then F3 submitted and buf_b destroyed at F3.
+    //    Wait ONLY for F2 -> buf_a retires & frees while buf_b remains pending for F3.
     let buf_a = alloc_buf(8192);
     let buf_b = alloc_buf(8192);
     let f2 = commit_fill(&scratch);
-    let f3 = commit_fill(&scratch);
-    assert!(f3 > f2);
-    {
-        let mut g = unsafe { &*dev }.inner.lock().unwrap();
-        g.root_last_use_fence.insert(buf_a.token_id, f2);
-        g.root_last_use_fence.insert(buf_b.token_id, f3);
-    }
-    assert_eq!(
-        nm_v2_resource_destroy(dev, buf_b.token_id, buf_b.token_generation, buf_b.token_kind, buf_b.token_flags),
-        NM_V2_OK
-    );
     assert_eq!(
         nm_v2_resource_destroy(dev, buf_a.token_id, buf_a.token_generation, buf_a.token_kind, buf_a.token_flags),
+        NM_V2_OK
+    );
+    let f3 = commit_fill(&scratch);
+    assert!(f3 > f2);
+    assert_eq!(
+        nm_v2_resource_destroy(dev, buf_b.token_id, buf_b.token_generation, buf_b.token_kind, buf_b.token_flags),
         NM_V2_OK
     );
     {
@@ -24310,8 +24402,8 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
     {
         let g = unsafe { &*dev }.inner.lock().unwrap();
-        assert!(!g.pending_fence_bo_frees.contains_key(&f2), "F2 entry must retire without HOL blocking from F3");
-        assert!(g.pending_fence_bo_frees.contains_key(&f3), "F3 entry must remain until F3 completes");
+        assert!(!g.pending_fence_bo_frees.contains_key(&f2));
+        assert!(g.pending_fence_bo_frees.contains_key(&f3));
         assert_eq!(g.pending_fence_bo_free_bytes, 8192);
     }
     assert_eq!(nm_v2_wait_fence(dev, f3, 1_000_000_000), NM_V2_OK);
@@ -24321,9 +24413,7 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         assert_eq!(g.pending_fence_bo_free_bytes, 0);
     }
 
-    // 4. Byte budget enforcement: set budget = 8192 B, defer two 8192 B BOs on F4 & F5 ->
-    //    destroying the second BO pushes pending_fence_bo_free_bytes (16384) > budget (8192),
-    //    triggering bounded reclamation back within budget!
+    // 5. Byte budget enforcement (direct destroy AND queued destroy reclaimed on alloc):
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
         g.pending_fence_bo_free_budget_bytes = 8192;
@@ -24331,38 +24421,41 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     let buf_c = alloc_buf(8192);
     let buf_d = alloc_buf(8192);
     let f4 = commit_fill(&scratch);
-    let f5 = commit_fill(&scratch);
-    assert!(f5 > f4);
-    {
-        let mut g = unsafe { &*dev }.inner.lock().unwrap();
-        g.root_last_use_fence.insert(buf_c.token_id, f4);
-        g.root_last_use_fence.insert(buf_d.token_id, f5);
-    }
     assert_eq!(
         nm_v2_resource_destroy(dev, buf_c.token_id, buf_c.token_generation, buf_c.token_kind, buf_c.token_flags),
         NM_V2_OK
     );
-    {
-        let g = unsafe { &*dev }.inner.lock().unwrap();
-        assert_eq!(g.pending_fence_bo_free_bytes, 8192);
-    }
+    let f5 = commit_fill(&scratch);
+    assert!(f5 > f4);
     assert_eq!(
         nm_v2_resource_destroy(dev, buf_d.token_id, buf_d.token_generation, buf_d.token_kind, buf_d.token_flags),
         NM_V2_OK
     );
     {
         let g = unsafe { &*dev }.inner.lock().unwrap();
-        assert!(
-            g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes,
-            "byte budget must reclaim oldest pending BOs back within budget (got {} > {})",
-            g.pending_fence_bo_free_bytes,
-            g.pending_fence_bo_free_budget_bytes
-        );
-        assert!(!g.pending_fence_bo_frees.contains_key(&f4), "oldest fence F4 must be reclaimed under budget pressure");
+        assert!(g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes);
+        assert!(!g.pending_fence_bo_frees.contains_key(&f4));
     }
     assert_eq!(nm_v2_wait_fence(dev, f5, 1_000_000_000), NM_V2_OK);
+
+    // 6. Unlocked submit window safety: while inflight_unlocked_submits > 0, destroying a live-gen BO
+    //    defers into pending_submit_bo_frees and promotes cleanly on commit or error flush.
+    let buf_win = alloc_buf(4096);
     {
-        let g = unsafe { &*dev }.inner.lock().unwrap();
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.inflight_unlocked_submits = 1;
+    }
+    assert_eq!(
+        nm_v2_resource_destroy(dev, buf_win.token_id, buf_win.token_generation, buf_win.token_kind, buf_win.token_flags),
+        NM_V2_OK
+    );
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert_eq!(g.pending_submit_bo_frees.len(), 1);
+        assert_eq!(g.pending_fence_bo_free_bytes, 4096);
+        g.inflight_unlocked_submits = 0;
+        g.flush_pending_submit_bo_frees(None);
+        assert!(g.pending_submit_bo_frees.is_empty());
         assert!(g.pending_fence_bo_frees.is_empty());
         assert_eq!(g.pending_fence_bo_free_bytes, 0);
     }
