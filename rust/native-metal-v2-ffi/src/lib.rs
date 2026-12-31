@@ -1770,6 +1770,8 @@ impl NmV2Device {
             }
             core::mem::take(&mut *pd)
         };
+        // Apply earlier writes while views still map to their roots, as in resource_destroy_impl.
+        self.drain_pending_cpu_writes(g);
         let mut removed_mirror_views: Vec<u64> = Vec::new();
         for tok in toks {
             let token_id = tok.id;
@@ -1840,9 +1842,10 @@ impl NmV2Device {
             }
         }
     }
+
     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
-        self.drain_pending_heap_ops(g);
         if !self.has_pending_cpu_writes.load(Ordering::Acquire) {
+            self.drain_pending_heap_ops(g);
             return;
         }
         let toks = {
@@ -1855,8 +1858,25 @@ impl NmV2Device {
             }
             core::mem::take(&mut *pw)
         };
+        // Take the writes first so we see every heap registration that preceded them.
+        self.drain_pending_heap_ops(g);
         for (tok, range_opt) in toks {
-            let root_tok = g.root_bo_token(tok);
+            // A write can race destroy. Validate both tokens before touching ID-keyed state.
+            let Ok(resource) = g.registry.get_live(tok) else {
+                continue;
+            };
+            let root = if tok.id & VIEW_TOKEN_TAG == 0 {
+                resource
+            } else {
+                let Some(&root_tok) = g.view_to_root.get(&tok.id) else {
+                    continue;
+                };
+                let Ok(root) = g.registry.get_live(root_tok) else {
+                    continue;
+                };
+                root
+            };
+            let root_tok = root.descriptor.token;
             let entry = g.root_cpu_write_gen.entry(root_tok.id).or_insert(0);
             *entry = entry.wrapping_add(1);
             g.root_cleaned_cpu_gen.remove(&root_tok.id);
@@ -1865,43 +1885,19 @@ impl NmV2Device {
                 g.cache.mark_cpu_written(root_tok);
             }
             // R16-1: Merge root-relative dirty byte interval (`None` = full BO dirty).
-            let incoming: Option<(u64, u64)> = match range_opt {
-                None => None,
-                Some((off, len)) => {
-                    if len == 0 {
-                        Some((0, 0))
-                    } else if let Ok(root_meta) = g.registry.get_live(root_tok) {
-                        let root_va = root_meta.descriptor.gpu_addr.va;
-                        let root_sz = root_meta.descriptor.gpu_addr.size_bytes;
-                        let view_bounds = if root_tok == tok {
-                            Some((0u64, root_sz))
-                        } else {
-                            g.registry.get_live(tok).ok().and_then(|vm| {
-                                let base = vm.descriptor.gpu_addr.va.checked_sub(root_va)?;
-                                Some((base, vm.descriptor.gpu_addr.size_bytes))
-                            })
-                        };
-                        match view_bounds.and_then(|(base, view_sz)| {
-                            let view_end = off.checked_add(len)?;
-                            if view_end > view_sz {
-                                return None;
-                            }
-                            let root_start = base.checked_add(off)?;
-                            let root_end = root_start.checked_add(len)?;
-                            if root_end <= root_sz {
-                                Some((root_start, root_end))
-                            } else {
-                                None
-                            }
-                        }) {
-                            Some((s, e)) => Some((s, e)),
-                            None => None,
-                        }
-                    } else {
-                        None
-                    }
+            let incoming = range_opt.and_then(|(off, len)| {
+                if len == 0 {
+                    return Some((0, 0));
                 }
-            };
+                let addr = resource.descriptor.gpu_addr;
+                let root_addr = root.descriptor.gpu_addr;
+                if off.checked_add(len)? > addr.size_bytes {
+                    return None;
+                }
+                let start = addr.va.checked_sub(root_addr.va)?.checked_add(off)?;
+                let end = start.checked_add(len)?;
+                (end <= root_addr.size_bytes).then_some((start, end))
+            });
             match (g.root_dirty_byte_range.get(&root_tok.id).copied(), incoming) {
                 (Some(None), _) | (_, None) => {
                     g.root_dirty_byte_range.insert(root_tok.id, None);
@@ -21917,6 +21913,92 @@ mod tests {
             nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
             NM_V2_OK
         );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn deferred_destroy_cannot_resurrect_cpu_write_metadata() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let token = |r: NmV2ResourceInfo| {
+            token_from_raw(r.token_id, r.token_generation, r.token_kind, r.token_flags)
+        };
+        let mut buf = NmV2ResourceInfo::default();
+        let kind = ResourceKind::Buffer as u16;
+        assert_eq!(
+            nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+            NM_V2_OK
+        );
+        let root = token(buf);
+        let make_view = || {
+            let mut info = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_create_view(
+                    dev, root.id, root.generation, root.kind, root.flags, kind,
+                    512, 1024, 0, 1024, 1, 1024, &mut info,
+                ),
+                NM_V2_OK
+            );
+            token(info)
+        };
+        let view = make_view();
+        let sibling = make_view();
+        let mark = |t: NmResourceToken| {
+            assert_eq!(
+                nm_v2_resource_mark_cpu_written(dev, t.id, t.generation, t.kind, t.flags),
+                NM_V2_OK
+            );
+        };
+        let destroy = |t: NmResourceToken| {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, t.id, t.generation, t.kind, t.flags),
+                NM_V2_OK
+            );
+        };
+
+        // Holding inner forces destroy down the contended try_lock path.
+        let d = unsafe { &*dev };
+        let mut g = d.inner.lock().unwrap();
+        mark(NmResourceToken {
+            generation: view.generation.wrapping_add(1),
+            ..view
+        });
+        assert_eq!(
+            unsafe {
+                nm_v2_resource_mark_cpu_written_range(
+                    dev, view.id, view.generation, view.kind, view.flags, 64, 128,
+                )
+            },
+            NM_V2_OK
+        );
+        destroy(view);
+        assert_eq!(*d.pending_destroys.lock().unwrap(), [view]);
+        d.drain_pending_destroys(&mut g, false, None);
+        d.drain_pending_cpu_writes(&mut g);
+        assert!(!g.root_cpu_write_gen.contains_key(&view.id));
+        assert!(!g.root_dirty_byte_range.contains_key(&view.id));
+        assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::Clean);
+        // Only the valid write survives on the live root, at its root-relative offset.
+        assert_eq!(g.root_cpu_write_gen[&root.id], 1);
+        assert_eq!(g.root_dirty_byte_range[&root.id], Some((576, 704)));
+
+        mark(root);
+        destroy(root);
+        d.drain_pending_destroys(&mut g, false, None);
+        assert!(g.registry.get_live(root).is_err());
+        assert!(g.registry.get_live(sibling).is_ok());
+        // Late notifications include a still-registered view whose root is gone.
+        for tok in [view, root, sibling] {
+            mark(tok);
+        }
+        d.drain_pending_cpu_writes(&mut g);
+        assert!(g.root_cpu_write_gen.is_empty());
+        assert!(g.root_dirty_byte_range.is_empty());
+        for tok in [view, root, sibling] {
+            assert_eq!(g.cache.owner(tok), metal_plan::CacheOwner::Clean);
+        }
+        drop(g);
+        destroy(sibling);
         nm_v2_device_destroy(dev);
     }
 
