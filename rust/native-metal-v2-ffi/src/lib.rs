@@ -4771,11 +4771,21 @@ fn resource_destroy_impl(
     let mut immediate_ret: Option<(i32, u32)> = None;
     let mut budget_wait_fence: Option<u64> = None;
 
+    // 0. If an unlocked tunnel free for this root BO is already in flight, preserve PENDING status
+    //    without dispatching a duplicate retry or falling through to registry lookup.
+    if !is_view && g.inflight_unlocked_bo_frees.contains(&key) {
+        if track_ex_status {
+            g.pending_ex_roots.insert(key);
+            immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_PENDING));
+        } else {
+            immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
+        }
     // 1. If a previous kernel BO_FREE failed for this exact token, retry `free_bo()` directly.
-    if let Some(pos) = g.pending_bo_free_retries.iter().position(|t| *t == tok) {
+    } else if let Some(pos) = g.pending_bo_free_retries.iter().position(|t| *t == tok) {
         g.note_lrz_bo_freed(tok);
         if tunnel_handle.is_some() {
             if let Ok(prep) = g.backend.prepare_free_bo(tok) {
+                g.pending_bo_free_retries.remove(pos);
                 g.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                 target_prep = Some((prep, Some(pos)));
             } else {
@@ -12045,8 +12055,24 @@ fn batch_commit_impl(
             };
             if empty_poll_ok {
                 d.drain_pending_destroys(&mut g, true, None);
+                let mut commit_unlocked_frees = Vec::new();
+                let mut commit_budget_wait_fence = None;
+                if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
+                    if d.has_unlocked_free_tunnel() {
+                        g.poll_status_page_retire_collecting(Some(&mut commit_unlocked_frees));
+                        g.drain_retired_fence_bo_frees_collecting(false, Some(&mut commit_unlocked_frees));
+                    } else {
+                        g.poll_status_page_retire();
+                        g.drain_retired_fence_bo_frees_collecting(false, None);
+                    }
+                    commit_budget_wait_fence = g.budget_reclaim_target_fence();
+                }
                 let reused_fence = g.last_submitted_fence;
                 drop(g);
+                let _ = d.run_unlocked_bo_frees(commit_unlocked_frees);
+                if let Some(wf) = commit_budget_wait_fence {
+                    let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+                }
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
                 }
@@ -14209,10 +14235,26 @@ fn batch_commit_impl(
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
         }
+        let mut commit_unlocked_frees = Vec::new();
+        let mut commit_budget_wait_fence = None;
+        if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
+            if d.has_unlocked_free_tunnel() {
+                g.poll_status_page_retire_collecting(Some(&mut commit_unlocked_frees));
+                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut commit_unlocked_frees));
+            } else {
+                g.poll_status_page_retire();
+                g.drain_retired_fence_bo_frees_collecting(false, None);
+            }
+            commit_budget_wait_fence = g.budget_reclaim_target_fence();
+        }
+        drop(g);
+        let _ = d.run_unlocked_bo_frees(commit_unlocked_frees);
+        if let Some(wf) = commit_budget_wait_fence {
+            let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+        }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
-                drop(g);
                 let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
                 if let Ok(mut g2) = d.inner.lock() {
                     let _ = g2.backend.make_cpu_visible(ptok);
@@ -24654,10 +24696,51 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         NM_V2_OK
     );
     assert_eq!(status_ex, NM_V2_DESTROY_PENDING);
+    // Also verify P1-1: even if a token appears in pending_bo_free_retries while inflight,
+    // inflight check runs first and returns PENDING without retrying.
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.pending_bo_free_retries.push(ex_tok);
+    }
+    status_ex = 0;
+    assert_eq!(
+        nm_v2_resource_destroy_ex(dev, buf_ex.token_id, buf_ex.token_generation, buf_ex.token_kind, buf_ex.token_flags, &mut status_ex),
+        NM_V2_OK
+    );
+    assert_eq!(status_ex, NM_V2_DESTROY_PENDING);
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.pending_bo_free_retries.retain(|t| *t != ex_tok);
         g.inflight_unlocked_bo_frees.remove(&ex_root_key(ex_tok));
         g.pending_ex_roots.remove(&ex_root_key(ex_tok));
+    }
+
+    // 6d. P1-2: Over-budget BO deferred into pending_submit_bo_frees during an unlocked submit is
+    //     promoted on commit and immediately reclaimed by commit's post-submit budget wait.
+    let buf_over = alloc_buf(16 * 1024);
+    let over_gen = {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.pending_fence_bo_free_budget_bytes = 8 * 1024;
+        g.begin_unlocked_submit()
+    };
+    assert_eq!(
+        nm_v2_resource_destroy(dev, buf_over.token_id, buf_over.token_generation, buf_over.token_kind, buf_over.token_flags),
+        NM_V2_OK
+    );
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert_eq!(g.pending_fence_bo_free_bytes, 16 * 1024);
+        assert!(g.end_unlocked_submit(over_gen));
+    }
+    let _f_reclaim = commit_fill(&scratch);
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(
+            g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes,
+            "commit must reclaim over-budget pending_submit_bo_frees (left={})",
+            g.pending_fence_bo_free_bytes
+        );
+        g.pending_fence_bo_free_budget_bytes = 64 * 1024 * 1024;
     }
 
     // 7. Unlocked submit window safety + cross-generation isolation (P1-2):
