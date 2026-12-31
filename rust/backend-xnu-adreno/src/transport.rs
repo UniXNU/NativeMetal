@@ -61,6 +61,12 @@ pub unsafe trait XnuAdrenoTransport: Send {
     /// A failed close must never turn into success merely because the handle is gone.
     fn close_connection(&mut self) -> Result<(), i32>;
 
+    /// The owning connection for unlocked IOKit operations, valid until close.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn direct_tunnel(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
     /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
     fn call_tunnel(
@@ -247,7 +253,10 @@ pub mod iokit {
         Ok((addr as *mut u8, size as usize))
     }
 
-    pub(crate) fn unmap_cpu_view_raw(
+    /// # Safety
+    /// The caller must exclusively own this live connection's token and CPU view
+    /// and exclude all readers until unmapping completes.
+    pub(crate) unsafe fn unmap_cpu_view_raw(
         connect: IoConnect,
         token: u32,
         addr: *mut u8,
@@ -408,10 +417,6 @@ pub mod iokit {
             })
         }
 
-        pub const fn raw_connect(&self) -> IoConnect {
-            self.connect
-        }
-
         /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
         /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
@@ -534,6 +539,10 @@ pub mod iokit {
                 KERN_SUCCESS => Ok(()),
                 status => Err(status),
             }
+        }
+
+        fn direct_tunnel(&self) -> Option<(u32, u32)> {
+            self.wait_fence_handle()
         }
 
         fn supports_submit(&self) -> bool {

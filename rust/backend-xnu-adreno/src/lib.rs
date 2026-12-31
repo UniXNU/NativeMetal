@@ -13,6 +13,7 @@ pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
@@ -528,8 +529,16 @@ struct PreparedSegRange {
     patch_end: usize,
 }
 
+// A connection name, queue ID or generation can be reused. Outstanding
+// preparations keep this identity unique across backend moves and drops.
+struct BackendOwner {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    tunnel: Option<(u32, u32)>,
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
+    owner: Arc<BackendOwner>,
     params: NativeAdrenoAbiParams,
     dev_info: NativeAdrenoAbiDeviceInfo,
     queue_id: u64,
@@ -717,6 +726,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
         Ok(Self {
+            owner: Arc::new(BackendOwner {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                tunnel: transport.direct_tunnel(),
+            }),
             transport,
             params,
             dev_info,
@@ -1831,6 +1844,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         };
         self.pm4_ring_submit_pinned = true;
         Ok(PreparedKernelSubmit {
+            owner: Arc::clone(&self.owner),
             sub,
             resolved_imports,
             imports_all_valid,
@@ -2272,6 +2286,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && !(private_noncoh && req.visibility.cpu_access_mask == 0 && aligned_sz >= 65536);
         let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
         Ok(PreparedOwnedBoAlloc {
+            owner: Arc::clone(&self.owner),
             req: *req,
             iova,
             aligned_sz,
@@ -2291,7 +2306,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         prep: PreparedOwnedBoAlloc,
         outcome: PreparedOwnedBoAllocOutcome,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
-        self.ensure_open()?;
+        self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
         let mapped = match outcome.result {
             Ok(m) => m,
@@ -2483,13 +2498,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
                 || (is_iosurface_import && self.import_rw_coherent_supported()));
         Ok(PreparedHostImport {
+            owner: Arc::clone(&self.owner),
             req: *req,
             host_addr,
             iova,
             aligned_sz,
             align,
             as_generation: self.address_space_generation,
-            owned_is_coherent: self.owned_is_coherent(),
             want_gpu_ro,
             want_rw_coherent_import,
             import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
@@ -2505,7 +2520,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         prep: PreparedHostImport,
         outcome: PreparedHostImportOutcome,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
-        self.ensure_open()?;
+        self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
         let mapped = match outcome.result {
             Ok(m) => m,
@@ -3212,6 +3227,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.send_scanout_meta(ios_handle, bytes, text)
     }
 
+    fn check_owner(&self, owner: &Arc<BackendOwner>) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
+        if !Arc::ptr_eq(&self.owner, owner) {
+            return Err(XnuAdrenoError::InvalidArgument("foreign prepared operation"));
+        }
+        Ok(())
+    }
+
     /// Step 1 of unlocked kernel BO free: extracts BO kernel handle & CPU mapping state under
     /// `DeviceInner` while keeping `(iova, size_bytes)` reserved in `iova_alloc` until kernel
     /// `BO_FREE` confirms success in `finish_free_bo`.
@@ -3225,6 +3248,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         {
             self.quarantined_raw_bos.remove(&token.id);
             return Ok(PreparedBoFree {
+                owner: Arc::clone(&self.owner),
                 token,
                 handle: q.handle,
                 cpu_token: if q.cpu_token != 0 { Some(q.cpu_token) } else { None },
@@ -3245,6 +3269,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.refresh_imported_inline();
         }
         Ok(PreparedBoFree {
+            owner: Arc::clone(&self.owner),
             token,
             handle,
             cpu_token,
@@ -3255,12 +3280,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     /// Step 3 of unlocked kernel BO free: releases the reserved IOVA range on success, or
     /// quarantines the raw kernel handle (preserving remaining CPU unmap state) for retry.
-    pub fn finish_free_bo(
-        &mut self,
-        prep: PreparedBoFree,
-        outcome: PreparedBoFreeOutcome,
-    ) -> Result<(), XnuAdrenoError> {
-        self.ensure_open()?;
+    pub fn finish_free_bo(&mut self, outcome: PreparedBoFreeOutcome) -> Result<(), XnuAdrenoError> {
+        let prep = outcome.prep;
+        self.check_owner(&prep.owner)?;
         if outcome.result.is_ok() {
             if let Some((va, sz)) = prep.iova_range {
                 self.iova_alloc.free(va, sz);
@@ -3273,8 +3295,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     token: prep.token,
                     handle: prep.handle,
                     iova_range: prep.iova_range,
-                    cpu_token: outcome.rem_cpu_token,
-                    cpu_ptr: outcome.rem_cpu_ptr,
+                    cpu_token: prep.cpu_token.unwrap_or(0),
+                    cpu_ptr: prep.cpu_ptr.unwrap_or_default(),
                     tracked: true,
                 },
             );
@@ -4753,6 +4775,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             0
         };
         Ok(PreparedKernelSubmit {
+            owner: Arc::clone(&self.owner),
             sub,
             resolved_imports,
             imports_all_valid,
@@ -4773,7 +4796,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         mut prep: PreparedKernelSubmit,
         outcome: RawSubmitOutcome,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
-        self.ensure_open()?;
+        self.check_owner(&prep.owner)?;
         self.pm4_ring_submit_pinned = false;
         prep.resolved_imports.clear();
         if prep.resolved_imports.capacity() <= 256 {
@@ -4840,33 +4863,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
 /// Prepared owned-BO allocation payload handed across the unlocked kernel alloc/map window.
 pub struct PreparedOwnedBoAlloc {
-    pub req: ResourceAllocRequest,
-    pub iova: u64,
-    pub aligned_sz: u64,
-    pub align: u64,
-    pub as_generation: u64,
-    pub owned_is_coherent: bool,
-    pub is_ubwc: bool,
-    pub no_cpu_map: bool,
-    pub ubwc_flag_bytes: usize,
+    owner: Arc<BackendOwner>,
+    req: ResourceAllocRequest,
+    iova: u64,
+    aligned_sz: u64,
+    align: u64,
+    as_generation: u64,
+    owned_is_coherent: bool,
+    is_ubwc: bool,
+    no_cpu_map: bool,
+    ubwc_flag_bytes: usize,
 }
 
 unsafe impl Send for PreparedOwnedBoAlloc {}
 
 /// Mapped kernel BO handles returned on success by `execute_prepared_owned_alloc_tunnel_raw`.
 pub struct PreparedOwnedBoAllocMapped {
-    pub handle: u64,
-    pub cpu_ptr: *mut u8,
-    pub cpu_token: u32,
-    pub mapped_iova: u64,
+    handle: u64,
+    cpu_ptr: *mut u8,
+    cpu_token: u32,
+    mapped_iova: u64,
 }
 
 unsafe impl Send for PreparedOwnedBoAllocMapped {}
 
 /// Result of Step 2 (`execute_prepared_owned_alloc_tunnel_raw`) returned to `finish_prepared_owned_alloc`.
 pub struct PreparedOwnedBoAllocOutcome {
-    pub result: Result<PreparedOwnedBoAllocMapped, XnuAdrenoError>,
-    pub failed_cleanup: Option<(u64, u32, *mut u8)>,
+    result: Result<PreparedOwnedBoAllocMapped, XnuAdrenoError>,
+    failed_cleanup: Option<(u64, u32, *mut u8)>,
 }
 
 unsafe impl Send for PreparedOwnedBoAllocOutcome {}
@@ -4874,8 +4898,13 @@ unsafe impl Send for PreparedOwnedBoAllocOutcome {}
 /// Step 2 of unlocked owned-BO allocation (macOS Tunnel mode): executes `BO_ALLOC`, `BO_CPU_MAP`,
 /// `IOConnectMapMemory64`, UBWC 4.0 flag-plane init (0xFF), and `BO_MAP` directly on `(connect, selector)`
 /// WITHOUT holding `DeviceInner`, preventing 1-14 ms streaming-thread lock stalls on GPU submit threads.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_owned_alloc_tunnel_raw(
+pub unsafe fn execute_prepared_owned_alloc_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedOwnedBoAlloc,
@@ -4885,7 +4914,8 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
         let mut rem_ptr = cpu_ptr;
         if rem_tok != 0 {
             if !rem_ptr.is_null() {
-                if crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr).is_err() {
+                // SAFETY: this allocation has not yet published its new CPU view.
+                if unsafe { crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr) }.is_err() {
                     return Some((handle, rem_tok, rem_ptr));
                 }
                 rem_ptr = core::ptr::null_mut();
@@ -5039,35 +5069,35 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
 
 /// Prepared state for Step 2 of unlocked host/IOSurface import (`BO_IMPORT` + `BO_MAP` outside `DeviceInner`).
 pub struct PreparedHostImport {
-    pub req: ResourceAllocRequest,
-    pub host_addr: u64,
-    pub iova: u64,
-    pub aligned_sz: u64,
-    pub align: u64,
-    pub as_generation: u64,
-    pub owned_is_coherent: bool,
-    pub want_gpu_ro: bool,
-    pub want_rw_coherent_import: bool,
-    pub import_uncached_probe: bool,
-    pub base_vis_flags: u32,
-    pub import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
+    owner: Arc<BackendOwner>,
+    req: ResourceAllocRequest,
+    host_addr: u64,
+    iova: u64,
+    aligned_sz: u64,
+    align: u64,
+    as_generation: u64,
+    want_gpu_ro: bool,
+    want_rw_coherent_import: bool,
+    import_uncached_probe: bool,
+    base_vis_flags: u32,
+    import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
 }
 
 unsafe impl Send for PreparedHostImport {}
 
 pub struct PreparedHostImportMapped {
-    pub handle: u64,
-    pub mapped_iova: u64,
-    pub mapped_permissions: u32,
-    pub effective_rw_coherent_import: bool,
-    pub effective_uncached_import: bool,
+    handle: u64,
+    mapped_iova: u64,
+    mapped_permissions: u32,
+    effective_rw_coherent_import: bool,
+    effective_uncached_import: bool,
 }
 
 unsafe impl Send for PreparedHostImportMapped {}
 
 pub struct PreparedHostImportOutcome {
-    pub result: Result<PreparedHostImportMapped, XnuAdrenoError>,
-    pub failed_cleanup_handle: Option<u64>,
+    result: Result<PreparedHostImportMapped, XnuAdrenoError>,
+    failed_cleanup_handle: Option<u64>,
 }
 
 unsafe impl Send for PreparedHostImportOutcome {}
@@ -5076,8 +5106,13 @@ unsafe impl Send for PreparedHostImportOutcome {}
 /// (with RO->RW and REQUIRE_UNCACHED fallbacks), and `SET_METADATA` (UBW4) directly on
 /// `(connect, selector)` WITHOUT holding `DeviceInner`, preventing WindowServer IOSurface imports
 /// from blocking `rt-submit` and `nm_v2_resource_alloc_in_heap` on `d.inner.lock()`.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_host_import_tunnel_raw(
+pub unsafe fn execute_prepared_host_import_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedHostImport,
@@ -5323,73 +5358,60 @@ pub fn execute_prepared_host_import_tunnel_raw(
 
 /// Prepared kernel BO free payload handed across the unlocked `BO_CPU_UNMAP`/`BO_FREE` window.
 pub struct PreparedBoFree {
-    pub token: NmResourceToken,
-    pub handle: u64,
-    pub cpu_token: Option<u32>,
-    pub cpu_ptr: Option<*mut u8>,
-    pub iova_range: Option<(u64, u64)>,
+    owner: Arc<BackendOwner>,
+    token: NmResourceToken,
+    handle: u64,
+    cpu_token: Option<u32>,
+    cpu_ptr: Option<*mut u8>,
+    iova_range: Option<(u64, u64)>,
 }
 
 unsafe impl Send for PreparedBoFree {}
 
 /// Result of Step 2 (`execute_prepared_free_bo_tunnel_raw`) returned to `finish_free_bo`.
 pub struct PreparedBoFreeOutcome {
-    pub result: Result<(), XnuAdrenoError>,
-    pub rem_cpu_token: u32,
-    pub rem_cpu_ptr: *mut u8,
+    prep: PreparedBoFree,
+    result: Result<(), XnuAdrenoError>,
 }
 
-unsafe impl Send for PreparedBoFreeOutcome {}
+impl PreparedBoFreeOutcome {
+    pub fn token(&self) -> NmResourceToken {
+        self.prep.token
+    }
+}
 
 /// Step 2 of unlocked kernel BO free (macOS Tunnel mode): executes `IOConnectUnmapMemory64`,
 /// `BO_CPU_UNMAP`, and `BO_FREE` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+///
+/// # Safety
+/// The caller must keep the originating connection open until completion.
+/// This operation must exclusively own the detached BO and mapping, with
+/// all CPU readers and GPU uses retired.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_free_bo_tunnel_raw(
-    connect: u32,
-    selector: u32,
-    prep: &PreparedBoFree,
-) -> PreparedBoFreeOutcome {
-    let mut rem_tok = prep.cpu_token.unwrap_or(0);
-    let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
-    if rem_tok != 0 {
-        if !rem_ptr.is_null() {
-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
-            rem_ptr = core::ptr::null_mut();
+pub unsafe fn execute_prepared_free_bo_tunnel_raw(mut prep: PreparedBoFree) -> PreparedBoFreeOutcome {
+    use crate::transport::iokit::{call_tunnel_raw, unmap_cpu_view_raw};
+
+    let result = (|| {
+        let (connect, selector) = prep.owner.tunnel.ok_or(XnuAdrenoError::ConnectionClosed)?;
+        if let Some(token) = prep.cpu_token.filter(|&t| t != 0) {
+            if let Some(ptr) = prep.cpu_ptr.filter(|p| !p.is_null()) {
+                // SAFETY: preparation removed this mapping from the owning backend.
+                unsafe { unmap_cpu_view_raw(connect, token, ptr)? };
+                prep.cpu_ptr = None;
+            }
+            let req = NativeAdrenoAbiBoCpuUnmap { handle: prep.handle, token, reserved: 0 };
+            call_tunnel_raw(connect, selector, method::BO_CPU_UNMAP, as_bytes(&req), &mut [])?;
+            prep.cpu_token = None;
         }
-        let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-            handle: prep.handle,
-            token: rem_tok,
-            reserved: 0,
-        };
-        let _ = crate::transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::BO_CPU_UNMAP,
-            as_bytes(&unmap_req),
-            &mut [],
-        );
-        rem_tok = 0;
-    }
-    let free_req = NativeAdrenoAbiBoFree {
-        handle: prep.handle,
-    };
-    let result = crate::transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::BO_FREE,
-        as_bytes(&free_req),
-        &mut [],
-    )
-    .map(|_| ());
-    PreparedBoFreeOutcome {
-        result,
-        rem_cpu_token: rem_tok,
-        rem_cpu_ptr: rem_ptr,
-    }
+        let req = NativeAdrenoAbiBoFree { handle: prep.handle };
+        call_tunnel_raw(connect, selector, method::BO_FREE, as_bytes(&req), &mut []).map(|_| ())
+    })();
+    PreparedBoFreeOutcome { prep, result }
 }
 
 /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
 pub struct PreparedKernelSubmit {
+    owner: Arc<BackendOwner>,
     sub: NativeAdrenoAbiSubmit,
     resolved_imports: Vec<(u64, u32, bool, u64)>,
     imports_all_valid: bool,
@@ -5404,18 +5426,23 @@ pub struct PreparedKernelSubmit {
 
 /// Result of Step 2 (`execute_prepared_submit_tunnel_raw`) returned to `finish_prepared_submit`.
 pub struct RawSubmitOutcome {
-    pub res: Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError>,
-    pub disable_manifest_flex: bool,
-    pub disable_manifest: bool,
-    pub disable_scoped: bool,
-    pub manifest_flex_used: bool,
-    pub manifest_used: bool,
+    res: Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError>,
+    disable_manifest_flex: bool,
+    disable_manifest: bool,
+    disable_scoped: bool,
+    manifest_flex_used: bool,
+    manifest_used: bool,
 }
 
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
 /// `SUBMIT_MANIFEST` / `SUBMIT` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_submit_tunnel_raw(
+pub unsafe fn execute_prepared_submit_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedKernelSubmit,
@@ -5769,6 +5796,14 @@ pub struct MockControls<'a> {
 }
 
 impl XnuAdrenoBackend<crate::transport::MockXnuTransport> {
+    /// Simulate a failed free before the mock transport has consumed the mapping.
+    pub fn mock_failed_free(&mut self, prep: PreparedBoFree) -> Result<(), XnuAdrenoError> {
+        self.finish_free_bo(PreparedBoFreeOutcome {
+            prep,
+            result: Err(XnuAdrenoError::IoKitError { method: method::BO_FREE, status: -1 }),
+        })
+    }
+
     pub fn mock_controls(&mut self) -> Result<MockControls<'_>, XnuAdrenoError> {
         self.ensure_open()?;
         let tr = &mut self.transport;
@@ -6603,6 +6638,37 @@ mod tests {
             assert_eq!(tr.unmap_cpu_view(1, core::ptr::null_mut()), Err(XnuAdrenoError::ConnectionClosed));
             assert!(tr.map_status_page().is_none());
         }
+    }
+
+    #[test]
+    fn prepared_free_cannot_quarantine_another_backends_mapping() {
+        let mut a = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let token = a.allocate_or_import(&req).unwrap().token;
+        assert_eq!(token, b.allocate_or_import(&req).unwrap().token);
+        b.write_bo(token, 0, &[42]).unwrap();
+        let prep = a.prepare_free_bo(token).unwrap();
+        assert!(a.read_bo(token, 0, 1).is_err());
+        assert!(matches!(b.mock_failed_free(prep), Err(XnuAdrenoError::InvalidArgument(_))));
+        assert!(!b.has_quarantined_raw_bos());
+        assert_eq!(b.read_bo(token, 0, 1).unwrap(), [42]);
     }
 
     #[test]
@@ -8881,19 +8947,7 @@ mod tests {
         // Tracked finish_free_bo quarantine entry is NOT stolen by generic retry_quarantined_raw_bos,
         // and frees cleanly through explicit free_bo(tok).
         let prep_c2 = b.prepare_free_bo(c2_q).unwrap();
-        assert!(b
-            .finish_free_bo(
-                prep_c2,
-                PreparedBoFreeOutcome {
-                    rem_cpu_token: 0,
-                    rem_cpu_ptr: core::ptr::null_mut(),
-                    result: Err(XnuAdrenoError::IoKitError {
-                        method: method::BO_FREE,
-                        status: -1,
-                    }),
-                },
-            )
-            .is_err());
+        assert!(b.mock_failed_free(prep_c2).is_err());
         assert!(b.has_quarantined_raw_bos());
         b.retry_quarantined_raw_bos();
         assert!(b.has_quarantined_raw_bos());

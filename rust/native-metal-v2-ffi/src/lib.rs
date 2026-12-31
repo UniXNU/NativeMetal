@@ -1702,9 +1702,7 @@ impl NmV2Device {
     ) -> bool {
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if !preps.is_empty() {
-            if let Some((connect, selector)) = self.wait_fence_handle {
-                return finish_unlocked_bo_frees(self, connect, selector, preps);
-            }
+            return finish_unlocked_bo_frees(self, preps);
         }
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = preps;
@@ -2225,11 +2223,15 @@ pub extern "C" fn nm_v2_device_create(
     })
 }
 
-/// Requires exclusive ownership. Success consumes the device. On close
-/// failure keep it isolated, with only a checked close retry permitted.
-/// The return value preserves the transport's kernel status.
+/// Success consumes the device. Failure preserves the transport's close status.
+///
+/// # Safety
+/// A non-null `dev` must be a live device returned by `nm_v2_device_create`.
+/// The caller must have exclusive ownership, with no concurrent operations or
+/// readers (including unlocked status-page reads). Invalidate all aliases before
+/// calling. After failure keep the device isolated for a checked close retry only.
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_device_destroy_checked(dev: *mut NmV2Device) -> i32 {
+pub unsafe extern "C" fn nm_v2_device_destroy_checked(dev: *mut NmV2Device) -> i32 {
     guard_ffi(|| {
         if dev.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -2258,9 +2260,12 @@ pub extern "C" fn nm_v2_device_destroy_checked(dev: *mut NmV2Device) -> i32 {
     })
 }
 
+/// # Safety
+/// As for [`nm_v2_device_destroy_checked`], the caller must exclusively own
+/// the live device or pass null. No concurrent readers or subsequent uses are allowed.
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
-    let _ = nm_v2_device_destroy_checked(dev);
+pub unsafe extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+    let _ = unsafe { nm_v2_device_destroy_checked(dev) };
 }
 
 /// Copies the most recent FFI diagnostic detail string for `dev` into `buf` (NUL-terminated).
@@ -3049,9 +3054,10 @@ fn resource_alloc_impl(
                 };
                 match prep_res {
                     Ok(prep) => {
-                        let outcome = backend_xnu_adreno::execute_prepared_owned_alloc_tunnel_raw(
-                            connect, selector, &prep,
-                        );
+                        // SAFETY: this device owns the live tunnel and the matching preparation.
+                        let outcome = unsafe {
+                            backend_xnu_adreno::execute_prepared_owned_alloc_tunnel_raw(connect, selector, &prep)
+                        };
                         let Ok(mut g1) = d.inner.lock() else {
                             return NM_V2_ERR_FAULT;
                         };
@@ -3090,9 +3096,10 @@ fn resource_alloc_impl(
                 };
                 match prep_res {
                     Ok(prep) => {
-                        let outcome = backend_xnu_adreno::execute_prepared_host_import_tunnel_raw(
-                            connect, selector, &prep,
-                        );
+                        // SAFETY: this device owns the live tunnel and the matching preparation.
+                        let outcome = unsafe {
+                            backend_xnu_adreno::execute_prepared_host_import_tunnel_raw(connect, selector, &prep)
+                        };
                         let Ok(mut g1) = d.inner.lock() else {
                             return NM_V2_ERR_FAULT;
                         };
@@ -4414,8 +4421,6 @@ pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 fn finish_unlocked_bo_frees(
     d: &NmV2Device,
-    connect: u32,
-    selector: u32,
     preps: Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
 ) -> bool {
     if preps.is_empty() {
@@ -4423,15 +4428,17 @@ fn finish_unlocked_bo_frees(
     }
     let mut results = Vec::with_capacity(preps.len());
     for (prep, mark_ex) in preps {
-        let outcome =
-            backend_xnu_adreno::execute_prepared_free_bo_tunnel_raw(connect, selector, &prep);
-        results.push((prep, outcome, mark_ex));
+        // SAFETY: d owns this tunnel. Retirement detached each BO under d.inner.
+        let outcome = unsafe {
+            backend_xnu_adreno::execute_prepared_free_bo_tunnel_raw(prep)
+        };
+        results.push((outcome, mark_ex));
     }
     let mut any_failed = false;
     if let Ok(mut g) = d.inner.lock() {
-        for (prep, outcome, mark_ex) in results {
-            let tok = prep.token;
-            if g.backend.finish_free_bo(prep, outcome).is_ok() {
+        for (outcome, mark_ex) in results {
+            let tok = outcome.token();
+            if g.backend.finish_free_bo(outcome).is_ok() {
                 g.cleanup_freed_root_metadata(tok, mark_ex);
             } else {
                 g.queue_failed_bo_free(tok);
@@ -4686,17 +4693,19 @@ fn resource_destroy_impl(
     drop(g);
 
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-    if let Some((connect, selector)) = tunnel_handle {
+    if tunnel_handle.is_some() {
         if !bg_unlocked_frees.is_empty() {
-            let _ = finish_unlocked_bo_frees(d, connect, selector, bg_unlocked_frees);
+            let _ = finish_unlocked_bo_frees(d, bg_unlocked_frees);
         }
         if let Some((prep, retry_pos)) = target_prep {
-            let outcome =
-                backend_xnu_adreno::execute_prepared_free_bo_tunnel_raw(connect, selector, &prep);
+            // SAFETY: the registry released the last use and d owns the matching tunnel.
+            let outcome = unsafe {
+                backend_xnu_adreno::execute_prepared_free_bo_tunnel_raw(prep)
+            };
             let Ok(mut g2) = d.inner.lock() else {
                 return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
             };
-            if g2.backend.finish_free_bo(prep, outcome).is_ok() {
+            if g2.backend.finish_free_bo(outcome).is_ok() {
                 if let Some(_) = retry_pos {
                     if let Some(p) = g2.pending_bo_free_retries.iter().position(|t| *t == tok) {
                         g2.pending_bo_free_retries.remove(p);
@@ -13508,9 +13517,10 @@ fn batch_commit_impl(
                     };
                     drop(borrowed_pm4);
                     drop(g);
-                    let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
-                        connect, selector, &prep,
-                    );
+                    // SAFETY: this device owns the live tunnel and the matching preparation.
+                    let outcome = unsafe {
+                        backend_xnu_adreno::execute_prepared_submit_tunnel_raw(connect, selector, &prep)
+                    };
                     g = match d.inner.lock() {
                         Ok(guard) => guard,
                         Err(_) => return NM_V2_ERR_FAULT,
@@ -13759,9 +13769,10 @@ fn batch_commit_impl(
                     };
                     drop(borrowed_pm4);
                     drop(g);
-                    let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
-                        connect, selector, &prep,
-                    );
+                    // SAFETY: this device owns the live tunnel and the matching preparation.
+                    let outcome = unsafe {
+                        backend_xnu_adreno::execute_prepared_submit_tunnel_raw(connect, selector, &prep)
+                    };
                     g = match d.inner.lock() {
                         Ok(guard) => guard,
                         Err(_) => return NM_V2_ERR_FAULT,
@@ -14523,14 +14534,14 @@ pub extern "C" fn nm_v2_wait_fence(
                     g.sync_registry_generation();
                     d.retired_fence.store(0, Ordering::Release);
                     drop(g);
-                    let _ = finish_unlocked_bo_frees(d, connect, selector, unlocked_frees);
+                    let _ = finish_unlocked_bo_frees(d, unlocked_frees);
                     return NM_V2_ERR_FAULT;
                 }
                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
                 drop(g);
-                let _ = finish_unlocked_bo_frees(d, connect, selector, unlocked_frees);
+                let _ = finish_unlocked_bo_frees(d, unlocked_frees);
                 return NM_V2_OK;
             }
             // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,
@@ -14896,7 +14907,7 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
         nm_v2_batch_destroy(batch);
         assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15082,7 +15093,7 @@ mod tests {
             NM_V2_OK
         );
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15190,7 +15201,7 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15380,7 +15391,7 @@ mod tests {
         );
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15533,7 +15544,7 @@ mod tests {
         }
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15712,7 +15723,7 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -15865,7 +15876,7 @@ mod tests {
         );
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16143,7 +16154,7 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16182,7 +16193,7 @@ mod tests {
                 );
             }
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16211,7 +16222,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16421,7 +16432,7 @@ mod tests {
         assert_eq!(snap.gmem_pass_count, 0);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16497,7 +16508,7 @@ mod tests {
         assert_eq!(snap.gmem_fused_pass_count, 0);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16618,7 +16629,7 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16644,7 +16655,7 @@ mod tests {
         );
         assert_eq!(tex.stride_bytes, 1024);
         assert!(tex.size_bytes >= 256 * 1024);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -16757,8 +16768,8 @@ mod tests {
         assert_eq!(nm_v2_wait_fence(dev_a, fence, 1_000_000), NM_V2_OK);
 
         nm_v2_batch_destroy(batch_a);
-        nm_v2_device_destroy(dev_b);
-        nm_v2_device_destroy(dev_a);
+        unsafe { nm_v2_device_destroy(dev_b) };
+        unsafe { nm_v2_device_destroy(dev_a) };
     }
 
     #[test]
@@ -16964,7 +16975,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -17164,7 +17175,7 @@ mod tests {
             nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -17503,7 +17514,7 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, v1.token_id, v1.token_generation, v1.token_kind, v1.token_flags);
         let _ = nm_v2_resource_destroy(dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags);
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -17713,7 +17724,7 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, ro_fb.token_id, ro_fb.token_generation, ro_fb.token_kind, ro_fb.token_flags);
         let _ = nm_v2_resource_destroy(dev, rw_root.token_id, rw_root.token_generation, rw_root.token_kind, rw_root.token_flags);
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -17981,7 +17992,7 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, ssbo.token_id, ssbo.token_generation, ssbo.token_kind, ssbo.token_flags);
         let _ = nm_v2_resource_destroy(dev, data_arena.token_id, data_arena.token_generation, data_arena.token_kind, data_arena.token_flags);
         let _ = nm_v2_resource_destroy(dev, desc_arena.token_id, desc_arena.token_generation, desc_arena.token_kind, desc_arena.token_flags);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -18382,7 +18393,7 @@ mod tests {
         assert_eq!(g_status, NM_V2_DESTROY_FREED);
 
         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -18654,7 +18665,7 @@ mod tests {
                 r.token_flags,
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -18906,7 +18917,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -19168,7 +19179,7 @@ mod tests {
             ),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -19490,7 +19501,7 @@ mod tests {
         assert_eq!(nm_v2_resource_destroy(dev, color1x.token_id, color1x.token_generation, color1x.token_kind, color1x.token_flags), NM_V2_OK);
         assert_eq!(nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags), NM_V2_OK);
         assert_eq!(nm_v2_resource_destroy(dev, slab.token_id, slab.token_generation, slab.token_kind, slab.token_flags), NM_V2_OK);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -19881,7 +19892,7 @@ mod tests {
         for r in [idx_bo, ubo_bo, vb_bo, pool_bo, sds_bo, fs, vs, rt] {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -20017,7 +20028,7 @@ mod tests {
         assert_eq!(pool_len(dev), 1);
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
         assert_eq!(pool_len(dev), 0);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -20435,7 +20446,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -20541,7 +20552,7 @@ mod tests {
         );
 
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -20643,7 +20654,7 @@ mod tests {
             assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
         }
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -20862,7 +20873,7 @@ mod tests {
             bytes
         };
         assert_eq!(record(false),record(true));
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -21303,7 +21314,7 @@ mod tests {
             assert!(!g.root_cleaned_cpu_gen.contains_key(&res_managed.token_id));
         }
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -21510,7 +21521,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -21689,7 +21700,7 @@ mod tests {
         for r in [fs, vs, rt] {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -21771,7 +21782,7 @@ mod tests {
         for r in [fs, vs, rt] {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -21862,7 +21873,7 @@ mod tests {
             assert!(g.vsc_bo.is_none(), "unpinned VSC BO must release on purge_pools");
         }
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22025,7 +22036,7 @@ mod tests {
             nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     fn cpu_write_test_buffer(dev: *mut NmV2Device) -> NmResourceToken {
@@ -22113,7 +22124,7 @@ mod tests {
             nm_v2_resource_destroy(dev, other.id, other.generation, other.kind, other.flags),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22146,7 +22157,7 @@ mod tests {
             assert!(!g.root_dirty_byte_range.contains_key(&root.id));
             assert_eq!(g.root_cleaned_cpu_gen.get(&root.id).copied(), managed.then_some(current));
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22199,7 +22210,7 @@ mod tests {
             d.drain_pending_cpu_writes(&mut g);
             assert_eq!(g.root_dirty_byte_range[&first.id], Some((32, 64)));
         });
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22269,7 +22280,7 @@ mod tests {
             assert!(!g.root_dirty_byte_range.contains_key(&src.id));
             assert!(!g.root_dirty_byte_range.contains_key(&dst.id));
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22312,7 +22323,7 @@ mod tests {
                 NM_V2_OK
             );
         }
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22340,7 +22351,7 @@ mod tests {
         assert!(!g.view_to_root.contains_key(&view.id));
         assert!(d.pending.lock().unwrap().writes.is_empty());
         drop(g);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22407,7 +22418,7 @@ mod tests {
         }
         drop(g);
         destroy(sibling);
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22586,7 +22597,7 @@ mod tests {
             nm_v2_resource_destroy(dev, live_buf.token_id, live_buf.token_generation, live_buf.token_kind, live_buf.token_flags),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22659,7 +22670,7 @@ mod tests {
         assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
         assert_eq!(snap.submit_count, 2);
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22867,7 +22878,7 @@ mod tests {
             NM_V2_ERR_UNSUPPORTED
         );
 
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
     }
 
     #[test]
@@ -22906,7 +22917,7 @@ mod tests {
             assert_eq!(g.backend.transport().manifest_submit_calls, 0);
         }
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev_flex);
+        unsafe { nm_v2_device_destroy(dev_flex) };
 
         // 2) Method 19 (manifest) + flag 512 + kIOReturnAborted -> NM_V2_ERR_DISPLAY_CANCELLED (-12)
         let dev_m19 = mk_dev(
@@ -22926,7 +22937,7 @@ mod tests {
             assert_eq!(g.backend.transport().manifest_submit_calls, 0);
         }
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev_m19);
+        unsafe { nm_v2_device_destroy(dev_m19) };
 
         // 3) Missing flag 512 -> NM_V2_ERR_BACKEND (-2)
         let dev_no_flag = mk_dev(
@@ -22938,7 +22949,7 @@ mod tests {
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev_no_flag, batch, &mut fence), NM_V2_ERR_BACKEND);
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev_no_flag);
+        unsafe { nm_v2_device_destroy(dev_no_flag) };
 
         // 4) kIOReturnTimeout with flag 512 -> NM_V2_ERR_BACKEND (-2)
         let dev_to = mk_dev(
@@ -22952,7 +22963,7 @@ mod tests {
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev_to, batch, &mut fence), NM_V2_ERR_BACKEND);
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev_to);
+        unsafe { nm_v2_device_destroy(dev_to) };
 
         // 5) Method 5 (no manifest flags) + flag 512 + kIOReturnAborted -> NM_V2_ERR_BACKEND (-2)
         let dev_m5 = mk_dev(
@@ -22964,7 +22975,7 @@ mod tests {
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev_m5, batch, &mut fence), NM_V2_ERR_BACKEND);
         nm_v2_batch_destroy(batch);
-        nm_v2_device_destroy(dev_m5);
+        unsafe { nm_v2_device_destroy(dev_m5) };
     }
 
     #[test]
@@ -23438,20 +23449,7 @@ mod tests {
             let mut g = unsafe { &*dev }.inner.lock().unwrap();
             assert_eq!(g.registry.request_destroy(tracked_tok), Ok(true));
             let prep = g.backend.prepare_free_bo(tracked_tok).unwrap();
-            assert!(g
-                .backend
-                .finish_free_bo(
-                    prep,
-                    backend_xnu_adreno::PreparedBoFreeOutcome {
-                        rem_cpu_token: 0,
-                        rem_cpu_ptr: core::ptr::null_mut(),
-                        result: Err(backend_xnu_adreno::XnuAdrenoError::IoKitError {
-                            method: backend_xnu_adreno::abi::method::BO_FREE,
-                            status: -1,
-                        }),
-                    },
-                )
-                .is_err());
+            assert!(g.backend.mock_failed_free(prep).is_err());
             g.queue_failed_bo_free(tracked_tok);
             g.pending_ex_roots.insert(ex_root_key(tracked_tok));
             g.backend.retry_quarantined_raw_bos();
@@ -23783,7 +23781,7 @@ mod tests {
             ),
             NM_V2_OK
         );
-        nm_v2_device_destroy(dev);
+        unsafe { nm_v2_device_destroy(dev) };
 
         // M1: Fault bumping address_space_generation between pending and commit (before registry sync)
         // rejects UBWR/UBWP/UBWQ with NM_V2_ERR_FAULT while allowing cleanup-only UBWI/UBW0.
@@ -23859,7 +23857,7 @@ mod tests {
             let g = unsafe { &*dev_m1 }.inner.lock().unwrap();
             assert!(g.backend.transport().ubwc_companions.is_empty());
         }
-        nm_v2_device_destroy(dev_m1);
+        unsafe { nm_v2_device_destroy(dev_m1) };
 
         // Legacy kernel (flag 4096 absent) reports 0 and returns NM_V2_ERR_UNSUPPORTED.
         let dev_leg = device_create_with_backend(
@@ -23874,7 +23872,7 @@ mod tests {
             nm_v2_query_ubwc_companion_address(dev_leg, align4k(anchor_pages.as_ptr()), 1, 1, 0, 0, 4096, 256, 64, 8192),
             NM_V2_ERR_UNSUPPORTED
         );
-        nm_v2_device_destroy(dev_leg);
+        unsafe { nm_v2_device_destroy(dev_leg) };
     }
 }
 
@@ -24021,6 +24019,18 @@ pub extern "C" fn nm_v2_test_ubwc_query_calls(dev: *mut NmV2Device) -> u64 {
 
 #[cfg(feature = "host-mock")]
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_test_fail_bo_free(dev: *mut NmV2Device, enabled: bool) {
+    if let Some(d) = unsafe { dev.as_ref() } {
+        if let Ok(mut g) = d.inner.lock() {
+            if let Ok(controls) = g.backend.mock_controls() {
+                *controls.fail_method = enabled.then_some(backend_xnu_adreno::abi::method::BO_FREE);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_test_set_close_failures(dev: *mut NmV2Device, failures: u32) {
     if let Some(d) = unsafe { dev.as_ref() } {
         if let Ok(mut g) = d.inner.lock() {
@@ -24037,14 +24047,14 @@ fn checked_close_invalidates_cached_status_page_before_retry() {
     mock.close_failures = 1;
     let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
     assert!(unsafe { &*dev }.peek_status_page().is_some());
-    assert_ne!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
+    assert_ne!(unsafe { nm_v2_device_destroy_checked(dev) }, NM_V2_OK);
     let device = unsafe { &*dev };
     assert!(device.peek_status_page().is_none());
     let inner = device.inner.lock().unwrap();
     assert!(inner.backend.status_page_raw_ptr().is_none());
     assert!(!inner.backend.status_page_active());
     drop(inner);
-    assert_eq!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
+    assert_eq!(unsafe { nm_v2_device_destroy_checked(dev) }, NM_V2_OK);
 }
 
 #[cfg(all(test, feature = "host-mock"))]
@@ -24062,14 +24072,14 @@ fn checked_close_preserves_failure_until_transport_confirms_shutdown() {
     );
     nm_v2_test_set_close_failures(dev, u32::MAX);
     for _ in 0..2 {
-        assert_eq!(nm_v2_device_destroy_checked(dev), -536_870_212);
+        assert_eq!(unsafe { nm_v2_device_destroy_checked(dev) }, -536_870_212);
         let device = unsafe { &*dev };
         let inner = device.inner.lock().unwrap();
         assert!(inner.backend.transport().live_bo_count() > 0);
     }
     nm_v2_test_set_close_failures(dev, 1);
-    assert_eq!(nm_v2_device_destroy_checked(dev), -536_870_212);
-    assert_eq!(nm_v2_device_destroy_checked(dev), NM_V2_OK);
+    assert_eq!(unsafe { nm_v2_device_destroy_checked(dev) }, -536_870_212);
+    assert_eq!(unsafe { nm_v2_device_destroy_checked(dev) }, NM_V2_OK);
 }
 
 /// Keep real mock submissions and their leases outstanding until waits are enabled again.
