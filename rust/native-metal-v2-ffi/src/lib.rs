@@ -3187,41 +3187,21 @@ fn resource_alloc_impl(
     let d = unsafe { &*dev };
     // P1-08: Reclaim over-budget pending_fence_bo_frees (including queued destroys) before allocating.
     {
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let alloc_tunnel = d.wait_fence_handle;
-        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
-        let alloc_tunnel: Option<(u32, u32)> = None;
         let mut alloc_bg_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
-        let budget_wait = {
+        let over_budget = {
             let Ok(mut g0) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
             d.drain_pending_destroys(
                 &mut g0,
                 false,
-                if alloc_tunnel.is_some() { Some(&mut alloc_bg_frees) } else { None },
+                if d.has_unlocked_free_tunnel() { Some(&mut alloc_bg_frees) } else { None },
             );
-            if g0.pending_fence_bo_free_bytes > g0.pending_fence_bo_free_budget_bytes {
-                if alloc_tunnel.is_some() {
-                    g0.poll_status_page_retire_collecting(Some(&mut alloc_bg_frees));
-                    g0.drain_retired_fence_bo_frees_collecting(false, Some(&mut alloc_bg_frees));
-                } else {
-                    g0.poll_status_page_retire();
-                    g0.drain_retired_fence_bo_frees(false);
-                }
-                g0.budget_reclaim_target_fence()
-            } else {
-                None
-            }
+            g0.pending_fence_bo_free_bytes > g0.pending_fence_bo_free_budget_bytes
         };
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        if alloc_tunnel.is_some() && !alloc_bg_frees.is_empty() {
-            let _ = finish_unlocked_bo_frees(d, alloc_bg_frees);
-        }
-        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
-        let _ = alloc_bg_frees;
-        if let Some(wf) = budget_wait {
-            let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+        let _ = d.run_unlocked_bo_frees(alloc_bg_frees);
+        if over_budget {
+            reclaim_deferred_bo_free_budget(dev);
         }
     }
     let (mut g, desc) = {
@@ -4664,6 +4644,50 @@ fn finish_unlocked_bo_frees(
     any_failed
 }
 
+/// P1-08: Reclaims deferred fence BO frees outside DeviceInner lock until pending_fence_bo_free_bytes
+/// is within pending_fence_bo_free_budget_bytes or no further reclaimable fence makes progress.
+/// Re-evaluates after each wait so newly deferred bytes from active-lease retirement are also bounded.
+fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
+    let d = unsafe { &*dev };
+    let mut last_waited: Option<u64> = None;
+    for _ in 0..8 {
+        let mut unlocked_frees = Vec::new();
+        let target_fence = {
+            let Ok(mut g) = d.inner.lock() else {
+                return;
+            };
+            if g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes {
+                return;
+            }
+            if d.has_unlocked_free_tunnel() {
+                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
+                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
+            } else {
+                g.poll_status_page_retire();
+                g.drain_retired_fence_bo_frees_collecting(false, None);
+            }
+            if g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes {
+                None
+            } else {
+                g.budget_reclaim_target_fence()
+            }
+        };
+        if !unlocked_frees.is_empty() {
+            let _ = d.run_unlocked_bo_frees(unlocked_frees);
+        }
+        let Some(wf) = target_fence else {
+            return;
+        };
+        if last_waited == Some(wf) {
+            return;
+        }
+        last_waited = Some(wf);
+        if nm_v2_wait_fence(dev, wf, 2_000_000_000) != NM_V2_OK {
+            return;
+        }
+    }
+}
+
 fn resource_destroy_impl(
     dev: *mut NmV2Device,
     token_id: u64,
@@ -4696,7 +4720,7 @@ fn resource_destroy_impl(
                 };
                 if need_drain {
                     let mut unlocked_frees = Vec::new();
-                    let mut budget_wait_fence = None;
+                    let mut over_budget = false;
                     if let Ok(mut g) = d.inner.lock() {
                         d.drain_pending_destroys(
                             &mut g,
@@ -4707,20 +4731,11 @@ fn resource_destroy_impl(
                                 None
                             },
                         );
-                        if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
-                            if d.has_unlocked_free_tunnel() {
-                                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
-                                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
-                            } else {
-                                g.poll_status_page_retire();
-                                g.drain_retired_fence_bo_frees_collecting(false, None);
-                            }
-                            budget_wait_fence = g.budget_reclaim_target_fence();
-                        }
+                        over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                     }
                     let _ = d.run_unlocked_bo_frees(unlocked_frees);
-                    if let Some(wf) = budget_wait_fence {
-                        let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+                    if over_budget {
+                        reclaim_deferred_bo_free_budget(dev);
                     }
                 }
                 return (NM_V2_OK, NM_V2_DESTROY_FREED);
@@ -4769,7 +4784,7 @@ fn resource_destroy_impl(
 
     let mut target_prep: Option<(backend_xnu_adreno::PreparedBoFree, Option<usize>)> = None;
     let mut immediate_ret: Option<(i32, u32)> = None;
-    let mut budget_wait_fence: Option<u64> = None;
+    let mut over_budget = false;
 
     // 0. If an unlocked tunnel free for this root BO is already in flight, preserve PENDING status
     //    without dispatching a duplicate retry or falling through to registry lookup.
@@ -4945,7 +4960,7 @@ fn resource_destroy_impl(
             g.poll_status_page_retire();
             g.drain_retired_fence_bo_frees_collecting(false, None);
         }
-        budget_wait_fence = g.budget_reclaim_target_fence();
+        over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
     }
 
     drop(g);
@@ -4991,8 +5006,8 @@ fn resource_destroy_impl(
     #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
     let _ = (bg_unlocked_frees, target_prep);
 
-    if let Some(wf) = budget_wait_fence {
-        let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+    if over_budget {
+        reclaim_deferred_bo_free_budget(dev);
     }
     immediate_ret.unwrap_or((NM_V2_ERR_PLAN, NM_V2_DESTROY_FAILED))
 }
@@ -12055,23 +12070,11 @@ fn batch_commit_impl(
             };
             if empty_poll_ok {
                 d.drain_pending_destroys(&mut g, true, None);
-                let mut commit_unlocked_frees = Vec::new();
-                let mut commit_budget_wait_fence = None;
-                if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
-                    if d.has_unlocked_free_tunnel() {
-                        g.poll_status_page_retire_collecting(Some(&mut commit_unlocked_frees));
-                        g.drain_retired_fence_bo_frees_collecting(false, Some(&mut commit_unlocked_frees));
-                    } else {
-                        g.poll_status_page_retire();
-                        g.drain_retired_fence_bo_frees_collecting(false, None);
-                    }
-                    commit_budget_wait_fence = g.budget_reclaim_target_fence();
-                }
+                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                 let reused_fence = g.last_submitted_fence;
                 drop(g);
-                let _ = d.run_unlocked_bo_frees(commit_unlocked_frees);
-                if let Some(wf) = commit_budget_wait_fence {
-                    let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+                if over_budget {
+                    reclaim_deferred_bo_free_budget(dev);
                 }
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -13752,8 +13755,12 @@ fn batch_commit_impl(
             direct_ring_pin.abort_locked(&mut g);
             lrz_commit_pin.disarm_locked(&mut g);
             vsc_commit_pin.disarm_locked(&mut g);
+            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
             drop(borrowed_pm4);
             drop(g);
+            if over_budget {
+                reclaim_deferred_bo_free_budget(dev);
+            }
             elided_leases.clear();
             if let Ok(mut bp) = d.pools.lock() {
                 if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
@@ -14235,22 +14242,10 @@ fn batch_commit_impl(
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
         }
-        let mut commit_unlocked_frees = Vec::new();
-        let mut commit_budget_wait_fence = None;
-        if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
-            if d.has_unlocked_free_tunnel() {
-                g.poll_status_page_retire_collecting(Some(&mut commit_unlocked_frees));
-                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut commit_unlocked_frees));
-            } else {
-                g.poll_status_page_retire();
-                g.drain_retired_fence_bo_frees_collecting(false, None);
-            }
-            commit_budget_wait_fence = g.budget_reclaim_target_fence();
-        }
+        let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
         drop(g);
-        let _ = d.run_unlocked_bo_frees(commit_unlocked_frees);
-        if let Some(wf) = commit_budget_wait_fence {
-            let _ = nm_v2_wait_fence(dev, wf, 2_000_000_000);
+        if over_budget {
+            reclaim_deferred_bo_free_budget(dev);
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
@@ -24738,6 +24733,59 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         assert!(
             g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes,
             "commit must reclaim over-budget pending_submit_bo_frees (left={})",
+            g.pending_fence_bo_free_bytes
+        );
+        // 6e. Cascading reclamation: retiring F1 releases 8 KiB but active-lease retirement
+        //     defers a 16 KiB BO onto F2; reclaim_deferred_bo_free_budget must re-evaluate and
+        //     wait F2 so deferred bytes end within the 8 KiB budget.
+        g.pending_fence_bo_free_budget_bytes = 8 * 1024;
+    }
+    let buf_f1_leased = alloc_buf(16 * 1024);
+    let buf_f1_bindless = alloc_buf(8 * 1024);
+    let _f_c1 = commit_fill(&buf_f1_leased);
+    let _f_c2 = commit_fill(&scratch);
+    // Destroy leased 16 KiB BO (returns PENDING on F_c1; when F_c1 retires it defers 16 KiB to F_c2)
+    let mut st_c = 0u32;
+    assert_eq!(
+        nm_v2_resource_destroy_ex(
+            dev,
+            buf_f1_leased.token_id,
+            buf_f1_leased.token_generation,
+            buf_f1_leased.token_kind,
+            buf_f1_leased.token_flags,
+            &mut st_c,
+        ),
+        NM_V2_OK
+    );
+    assert_eq!(st_c, NM_V2_DESTROY_PENDING);
+    // Destroy 8 KiB BO (defers onto F_c2) + another 8 KiB BO to exceed the 8 KiB budget and trigger cascading reclaim
+    let buf_f1_trigger = alloc_buf(8 * 1024);
+    let _f_c3 = commit_fill(&scratch);
+    assert_eq!(
+        nm_v2_resource_destroy(
+            dev,
+            buf_f1_bindless.token_id,
+            buf_f1_bindless.token_generation,
+            buf_f1_bindless.token_kind,
+            buf_f1_bindless.token_flags,
+        ),
+        NM_V2_OK
+    );
+    assert_eq!(
+        nm_v2_resource_destroy(
+            dev,
+            buf_f1_trigger.token_id,
+            buf_f1_trigger.token_generation,
+            buf_f1_trigger.token_kind,
+            buf_f1_trigger.token_flags,
+        ),
+        NM_V2_OK
+    );
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(
+            g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes,
+            "cascading reclamation must bring deferred bytes within budget (left={})",
             g.pending_fence_bo_free_bytes
         );
         g.pending_fence_bo_free_budget_bytes = 64 * 1024 * 1024;
