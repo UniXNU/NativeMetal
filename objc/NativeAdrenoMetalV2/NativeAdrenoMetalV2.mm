@@ -14216,6 +14216,33 @@ static id<MTLCommandBuffer> nm_v2_upload_command_buffer(NMV2DeviceState *st, id<
     return cb;
 }
 
+// An isolated queue still needs direct leases whose retirement may be queued
+// behind this completion worker. Wake blocked submitters and let them retire
+// just the blocking fence until the synchronous transfer can make progress.
+struct NMV2ReentrantConversionWaiter {
+    NMV2DeviceState *st;
+    explicit NMV2ReentrantConversionWaiter(NMV2DeviceState *state) : st(state) {
+        if (!st) return;
+        [st->_shadowCond lock];
+        if (++st->_reentrantConversionWaiters == 1u) [st->_shadowCond broadcast];
+        [st->_shadowCond unlock];
+    }
+    ~NMV2ReentrantConversionWaiter() {
+        if (!st) return;
+        [st->_shadowCond lock];
+        --st->_reentrantConversionWaiters;
+        [st->_shadowCond unlock];
+    }
+    NMV2ReentrantConversionWaiter(const NMV2ReentrantConversionWaiter &) = delete;
+    NMV2ReentrantConversionWaiter &operator=(const NMV2ReentrantConversionWaiter &) = delete;
+};
+
+static void nm_v2_commit_tiled_transfer(NMV2DeviceState *st, id<MTLCommandBuffer> cb) {
+    NMV2ReentrantConversionWaiter waiter(st && nm_v2_on_completion_executor(st) ? st : nil);
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
 static inline void nm_v2_dispatch_completion(NMV2DeviceState *st, NMV2CommandQueue *q, dispatch_block_t block) {
     // The caller may be waiting on the device completion executor. This private
     // queue has no client handlers, so its own serial callback queue is free.
@@ -18639,8 +18666,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
            destinationOrigin:region.origin
                      options:MTLBlitOptionNone];
         [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        nm_v2_commit_tiled_transfer(st, cb);
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
             nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
                             (unsigned long)cb.status,
@@ -18955,8 +18981,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      destinationBytesPerImage:(NSUInteger)stageSliceBytes
                       options:MTLBlitOptionNone];
         [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        nm_v2_commit_tiled_transfer(st, cb);
         if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
             const uint8_t *srcBytes = (const uint8_t *)stage.contents;
             uint8_t *dstBytes = (uint8_t *)pixelBytes;
@@ -44031,6 +44056,7 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
     NMV2Texture *_rgbTex; // Owned LINEAR RGBA8Unorm / RGBA16Float texture (ShaderRead|ShaderWrite)
     std::pair<uint64_t, uint64_t> _lastSubmission; // Fence and queue sequence, protected by _ycbcrLock
     uint64_t _invalidationGeneration; // Protected by _ycbcrLock
+    uint32_t _pendingConversions; // From sampling through publication, protected by _ycbcrLock
     std::atomic<uint32_t> _lastSeed;
     std::atomic<uint32_t> _lastMatrixKey;
     std::atomic<uint64_t> _lastSampleHash;
@@ -44039,6 +44065,8 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
     std::atomic<bool> _hasConverted;
 #ifdef NM_V2_HOST_TEST
     CFStringRef _testMatrix; // CFSTR metadata for wrappers without an IOSurface
+    uint64_t _testSampleHash;
+    void (^_testBeforePublish)(NMV2CommandBuffer *);
 #endif
 }
 @end
@@ -44061,6 +44089,9 @@ static void nm_v2_invalidate_ycbcr_rgb_entry(NMV2DeviceState *st, NMV2YcbcrRgbEn
 // every newly decoded frame with ~0 CPU cost and 0.00 ms GPU cost on static wallpapers.
 static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
     if (!tex) return 0ULL;
+#ifdef NM_V2_HOST_TEST
+    if (!tex->_iosurface && tex->_ycbcrRgbEntry) return ((NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry)->_testSampleHash;
+#endif
     NMV2Texture *src = tex->_ycbcrSourceTex;
     if (!src || !src->_iosurfaceRoot) return 0ULL;
     const uint64_t pageBase = src->_iosurfaceRoot->_pageAlignedBase;
@@ -44308,66 +44339,41 @@ static id<MTLComputePipelineState> nm_v2_get_p420_to_rgb_pso(id<MTLDevice> devOb
     }
 }
 
-static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
-                                         id<MTLComputePipelineState> pso);
-
-static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
-    if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
-    NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
-    const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
-    const bool converted = entry->_hasConverted.load(std::memory_order_acquire);
-    const bool forced = entry->_forceRefresh.load(std::memory_order_acquire);
-    if (__builtin_expect(converted && !forced, 1)) {
-        const bool sameCb = cbSeq != 0ULL && entry->_lastRefreshCbSeq.load(std::memory_order_relaxed) == cbSeq;
-        bool sameContent = sameCb;
-        if (!sameCb && entry->_lastSeed.load(std::memory_order_relaxed) == IOSurfaceGetSeed(tex->_iosurface)) {
-            const uint64_t curHash = nm_v2_ycbcr_sample_hash(tex);
-            sameContent = curHash != 0ULL && entry->_lastSampleHash.load(std::memory_order_relaxed) == curHash;
-        }
-        // Matrix metadata can change without changing the sampled luma.
-        if (sameContent && entry->_lastMatrixKey.load(std::memory_order_relaxed) ==
-                           nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, nullptr)) {
-            if (!sameCb && cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
-            return;
-        }
-    }
-    id<MTLDevice> devObj = tex->_device;
-    NMV2DeviceState *st = nm_v2_state(devObj);
-    if (!devObj || !st) return;
-
-    const BOOL isPacked10 = (tex->_ycbcrSourceTexPlane1 != nil);
-    id<MTLComputePipelineState> pso = isPacked10
-        ? nm_v2_get_p420_to_rgb_pso(devObj, st)
-        : nm_v2_get_ycbcr_to_rgb_pso(devObj, st);
-    if (!pso) return;
-    nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso);
+// A previous sample can still overwrite rgbTex after a newer key was published.
+// Check this under the same lock as the key, including on same-CB hits.
+static bool nm_v2_ycbcr_can_reuse_locked(NMV2YcbcrRgbEntry *entry) {
+    return entry->_pendingConversions == 0 && entry->_hasConverted.load(std::memory_order_acquire) &&
+           !entry->_forceRefresh.load(std::memory_order_acquire);
 }
-
-// A submitter may already be asleep on a lease whose completion is queued
-// behind us. Enable fence retirement before taking the cache lock, and drop
-// the registration on every exit, including a cache hit after admission.
-struct NMV2ReentrantConversionWaiter {
-    NMV2DeviceState *st;
-    explicit NMV2ReentrantConversionWaiter(NMV2DeviceState *state) : st(state) {
-        if (!st) return;
-        [st->_shadowCond lock];
-        if (++st->_reentrantConversionWaiters == 1u) [st->_shadowCond broadcast];
-        [st->_shadowCond unlock];
-    }
-    ~NMV2ReentrantConversionWaiter() {
-        if (!st) return;
-        [st->_shadowCond lock];
-        --st->_reentrantConversionWaiters;
-        [st->_shadowCond unlock];
-    }
-    NMV2ReentrantConversionWaiter(const NMV2ReentrantConversionWaiter &) = delete;
-    NMV2ReentrantConversionWaiter &operator=(const NMV2ReentrantConversionWaiter &) = delete;
-};
 
 static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
                                          id<MTLComputePipelineState> pso) {
     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
     const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
+    const BOOL onCompletion = nm_v2_on_completion_executor(st);
+    NMV2ReentrantConversionWaiter waiter(onCompletion ? st : nil);
+    NMV2_LOCK_RAW(st->_ycbcrLock) {
+        if (nm_v2_ycbcr_can_reuse_locked(entry)) {
+            const bool sameCb = cbSeq != 0ULL && entry->_lastRefreshCbSeq.load(std::memory_order_relaxed) == cbSeq;
+            bool sameContent = sameCb;
+            if (!sameCb && entry->_lastSeed.load(std::memory_order_relaxed) ==
+                           (tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u)) {
+                const uint64_t curHash = nm_v2_ycbcr_sample_hash(tex);
+                sameContent = curHash != 0ULL && entry->_lastSampleHash.load(std::memory_order_relaxed) == curHash;
+            }
+            // Matrix metadata can change without changing the sampled luma.
+            if (sameContent && entry->_lastMatrixKey.load(std::memory_order_relaxed) ==
+                               nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, nullptr)) {
+                if (!sameCb && cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    if (!pso) {
+        pso = tex->_ycbcrSourceTexPlane1 ? nm_v2_get_p420_to_rgb_pso(tex->_device, st)
+                                        : nm_v2_get_ycbcr_to_rgb_pso(tex->_device, st);
+        if (!pso) return;
+    }
     id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:tex->_device];
     if (!q) {
         nm_v2_oslog_err("YCbCr conversion failed to allocate the upload queue");
@@ -44376,7 +44382,6 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
 
     // Drain prior readers before overwriting rgbTex. On the completion executor a
     // reader may need a signal queued behind us, so go straight to an isolated upload.
-    const BOOL onCompletion = nm_v2_on_completion_executor(st);
     if (!onCompletion) {
         NMV2CommandQueue *callerQueue = callerCb ? callerCb->_queue : nil;
         if (!callerQueue) {
@@ -44399,7 +44404,6 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
     @autoreleasepool {
         cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
         if (!cb) return;
-        NMV2ReentrantConversionWaiter waiter(onCompletion ? st : nil);
 
         // Admission can span a recycle. Sample the coefficients and generation together.
         NMV2_LOCK_RAW(st->_ycbcrLock) {
@@ -44407,9 +44411,7 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
             matKey = nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, entry, &params);
             seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
             hashNow = nm_v2_ycbcr_sample_hash(tex);
-            const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
-            if (entry->_hasConverted.load(std::memory_order_acquire) &&
-                !forcedNow &&
+            if (nm_v2_ycbcr_can_reuse_locked(entry) &&
                 entry->_lastSeed.load(std::memory_order_relaxed) == seedNow &&
                 hashNow != 0ULL &&
                 entry->_lastSampleHash.load(std::memory_order_relaxed) == hashNow &&
@@ -44417,10 +44419,12 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
                 if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
                 return;
             }
+            ++entry->_pendingConversions;
         }
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) {
+            NMV2_LOCK_RAW(st->_ycbcrLock) { --entry->_pendingConversions; }
             nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
             return;
         }
@@ -44460,9 +44464,17 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
     NSError *error = cb.error;
     if (error) {
         nm_v2_oslog_err("YCbCr conversion failed: %s", error.localizedDescription.UTF8String);
-        return;
     }
+#ifdef NM_V2_HOST_TEST
+    if (entry->_testBeforePublish) {
+        auto hook = entry->_testBeforePublish;
+        entry->_testBeforePublish = nil;
+        hook(cb);
+    }
+#endif
     NMV2_LOCK_RAW(st->_ycbcrLock) {
+        --entry->_pendingConversions;
+        if (error) return;
         // Waiters can resume out of order. Coalesced buffers share a fence.
         const auto submission = std::make_pair(cb->_fenceValue, cb->_submitSeq);
         if (submission < entry->_lastSubmission) return;
@@ -44477,10 +44489,16 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
-        if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
+        entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
         entry->_forceRefresh.store(false, std::memory_order_release);
         entry->_hasConverted.store(true, std::memory_order_release);
     }
+}
+
+static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
+    if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
+    NMV2DeviceState *st = nm_v2_state(tex->_device);
+    if (st) nm_v2_submit_ycbcr_conversion(st, tex, callerCb, nil);
 }
 
 static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> devObj,
@@ -54395,8 +54413,15 @@ extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dis
     return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
 }
 
-// Model a late writable IOSurface alias. The conversion reads the direct
-// texture, so only the shadow's range and reservation state are needed.
+// Give a shared UBWC allocation the direct range of a simulated IOSurface import.
+extern "C" void nm_v2_host_test_set_direct_range(id<MTLTexture> texture) {
+    NMV2Texture *tex = (NMV2Texture *)texture;
+    tex->_physRange = nm_v2_make_phys_range(0u, (uint64_t)(uintptr_t)(__bridge void *)texture,
+                                             (uint64_t)(uintptr_t)tex->_res.cpu_ptr, 0ULL, tex->_res.size_bytes);
+}
+
+// Model a late writable IOSurface alias. Direct accesses only need the
+// shadow's range and reservation state.
 extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> readTexture, id<MTLTexture> src,
                                                               dispatch_block_t work) {
     NMV2DeviceState *st = nm_v2_state(src.device);
@@ -54426,9 +54451,9 @@ extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> read
     work();
     [st _releaseShadowRoot:root];
 
-    // Do not accept a conversion that simply bypassed the outstanding lease.
+    // Require retirement of the blocking lease and balanced waiter registration.
     [st->_shadowCond lock];
-    const BOOL retired = !root->_directNeedsCpuClean &&
+    const BOOL retired = !st->_reentrantConversionWaiters && !root->_directNeedsCpuClean &&
         std::none_of(st->_inFlightDirectLeases.begin(), st->_inFlightDirectLeases.end(),
                      [readId](const NMV2InFlightDirectLease &lease) { return lease.leaseId == readId; });
     [st->_shadowCond unlock];
@@ -54479,6 +54504,38 @@ extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLC
 
     nm_v2_submit_ycbcr_conversion(st, wrapper, nil, pso);
     return !entry->_forceRefresh.load() && entry->_lastMatrixKey.load() == 0x10u;
+}
+
+extern "C" BOOL nm_v2_host_test_ycbcr_publication(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                  id<MTLTexture> src, id<MTLTexture> dst) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    NMV2Texture *wrapper = nm_v2_host_test_ycbcr_wrapper(device, src, dst);
+    NMV2YcbcrRgbEntry *entry = wrapper->_ycbcrRgbEntry;
+    NMV2CommandBuffer *caller = (NMV2CommandBuffer *)[[device newCommandQueue] commandBuffer];
+    if (!caller) return NO;
+    entry->_testMatrix = CFSTR("ITU_R_709_2");
+    entry->_testSampleHash = 1ULL;
+    dispatch_block_t refresh = ^{ nm_v2_submit_ycbcr_conversion(st, wrapper, caller, pso); };
+    __block bool repaired = false;
+    void (^beforePublish)(NMV2CommandBuffer *) = ^(NMV2CommandBuffer *older) {
+        const auto stale = std::make_pair(older->_fenceValue, older->_submitSeq);
+        if (older.error || entry->_lastSubmission >= stale || !entry->_hasConverted.load() ||
+            entry->_forceRefresh.load() || entry->_lastMatrixKey.load() != 0x20u) return;
+        // Both the same-CB shortcut and the post-admission hash would match.
+        nm_v2_host_test_with_inline_submit_hook(nil, refresh);
+        repaired = entry->_lastSubmission > stale;
+    };
+    nm_v2_host_test_with_inline_submit_hook(^{
+        // Reenter on an isolated queue and publish the new matrix first.
+        entry->_testMatrix = CFSTR("ITU_R_2020");
+        nm_v2_invalidate_ycbcr_rgb_entry(st, entry);
+        refresh();
+        entry->_testBeforePublish = beforePublish;
+    }, refresh);
+    if (!repaired || entry->_forceRefresh.load() || entry->_lastMatrixKey.load() != 0x20u) return NO;
+    const auto latest = entry->_lastSubmission;
+    refresh();
+    return entry->_lastSubmission == latest;
 }
 
 extern "C" BOOL nm_v2_host_test_ycbcr_matrix(id<MTLDevice> device, id<MTLComputePipelineState> pso,

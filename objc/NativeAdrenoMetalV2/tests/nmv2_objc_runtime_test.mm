@@ -116,6 +116,7 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" void nm_v2_host_test_with_inline_submit_hook(dispatch_block_t hook, dispatch_block_t work);
 extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
+extern "C" void nm_v2_host_test_set_direct_range(id<MTLTexture> texture);
 extern "C" BOOL nm_v2_host_test_with_shadow_over_direct_read(id<MTLTexture> readTexture, id<MTLTexture> src,
                                                               dispatch_block_t work);
 extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
@@ -123,6 +124,8 @@ extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLCom
                                                  id<MTLCommandBuffer> caller);
 extern "C" BOOL nm_v2_host_test_ycbcr_invalidation(id<MTLDevice> device, id<MTLComputePipelineState> pso,
                                                    id<MTLTexture> src, id<MTLTexture> dst);
+extern "C" BOOL nm_v2_host_test_ycbcr_publication(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                  id<MTLTexture> src, id<MTLTexture> dst);
 extern "C" BOOL nm_v2_host_test_ycbcr_matrix(id<MTLDevice> device, id<MTLComputePipelineState> pso,
                                              id<MTLTexture> src, id<MTLTexture> dst,
                                              void (^duringAdmission)(dispatch_block_t submit, dispatch_block_t recycle));
@@ -793,6 +796,45 @@ static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
     printf("PASS: P1-01 reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
 }
 
+static void test_command_queue_ubwc_shadow(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    const uint32_t chip = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    (void)nm_v2_host_test_set_chip_id(dev, chip);
+    assert(tex && nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_UBWC_4);
+    nm_v2_host_test_set_direct_range(tex);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> dst = [dev newBufferWithLength:256 * 256 * 4 options:MTLResourceStorageModeShared];
+    const MTLRegion region = MTLRegionMake2D(0, 0, 256, 256);
+    for (bool upload : {true, false}) {
+        id<MTLCommandBuffer> read = [q commandBuffer];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        id<MTLBlitCommandEncoder> blit = [read blitCommandEncoder];
+        assert(dst && read && event && blit);
+        [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:region.origin sourceSize:region.size
+                     toBuffer:dst destinationOffset:0 destinationBytesPerRow:1024 destinationBytesPerImage:dst.length];
+        [blit endEncoding];
+        [read encodeSignalEvent:event value:1];
+        assert(nm_v2_host_test_on_completion_executor(dev, ^{
+            [read commit];
+            [read waitUntilScheduled];
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+            assert(nm_v2_host_test_with_shadow_over_direct_read(tex, tex, ^{
+                std::vector<uint32_t> pixels(256 * 256);
+                if (upload) [tex replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:1024];
+                else [tex getBytes:pixels.data() bytesPerRow:1024 fromRegion:region mipmapLevel:0];
+            }));
+            assert(read.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+        }));
+        [read waitUntilCompleted];
+        assert(read.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
+    }
+    printf("PASS: P1-01 reentrant UBWC upload and readback retire a direct read under a late shadow\n");
+}
+
 static void test_command_queue_ycbcr_invalidation(id<MTLDevice> dev) {
     id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr_invalidation", MTLFunctionTypeKernel);
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
@@ -805,6 +847,8 @@ static void test_command_queue_ycbcr_invalidation(id<MTLDevice> dev) {
     assert(pso && src && dst);
     assert(nm_v2_host_test_ycbcr_invalidation(dev, pso, src, dst));
     printf("PASS: YCbCr wrapper invalidation survives an in-flight conversion until the next refresh\n");
+    assert(nm_v2_host_test_ycbcr_publication(dev, pso, src, dst));
+    printf("PASS: YCbCr cache rejects hits between a stale RGB submission and its publication\n");
 
     assert(nm_v2_host_test_ycbcr_matrix(dev, pso, src, dst, ^(dispatch_block_t submit, dispatch_block_t recycle) {
         // Hold every upload slot until the conversion is waiting for admission.
@@ -9025,6 +9069,7 @@ int main() {
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
+        NMV2_RUN_TEST(test_command_queue_ubwc_shadow, dev);
         NMV2_RUN_TEST(test_command_queue_ycbcr_invalidation, dev);
         NMV2_RUN_TEST(test_command_queue_ycbcr_shadow, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
