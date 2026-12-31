@@ -4173,7 +4173,9 @@ impl CommandPlan {
         let pass_flags = &mut scratch.pass_flags;
         let pass_draw_counts = &mut scratch.pass_draw_counts;
         let mut render_pass_count: u32 = 0;
-        {
+        // Only begin_render_pass allocates pass IDs. Reset and merge preserve the sentinel,
+        // including for plans containing compute dispatches, copies, and explicit barriers.
+        if self.next_pass_id != 1 {
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
             let mut scan_color_fb = false;
