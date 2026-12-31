@@ -622,9 +622,6 @@ struct DeviceInner {
     /// Root BO tokens whose unlocked tunnel free has been prepared (prepare_free_bo) and not yet
     /// completed by finish_free_bo; prevents concurrent destroy_ex polls from losing PENDING status.
     inflight_unlocked_bo_frees: BTreeSet<ExRootKey>,
-    /// Prepared unlocked BO frees collected while DeviceInner was held (alloc retry drains); flushed
-    /// outside the lock by flush_queued_unlocked_prepared_frees / reclaim_deferred_bo_free_budget.
-    queued_unlocked_prepared_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
     /// Root BOs that returned `NM_V2_DESTROY_PENDING` or `FAILED` from `nm_v2_resource_destroy_ex`.
     pending_ex_roots: BTreeSet<ExRootKey>,
     /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
@@ -2313,7 +2310,6 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             inflight_unlocked_submits: BTreeMap::new(),
             pending_submit_bo_frees: BTreeMap::new(),
             inflight_unlocked_bo_frees: BTreeSet::new(),
-            queued_unlocked_prepared_frees: Vec::new(),
             pending_ex_roots: BTreeSet::new(),
             retired_freed_ex_roots: BTreeSet::new(),
             pending_ubwc_companions: BTreeMap::new(),
@@ -3237,13 +3233,11 @@ fn resource_alloc_impl(
                     match g0.backend.prepare_owned_alloc(&req) {
                         Ok(p) => Ok(p),
                         Err(backend_xnu_adreno::XnuAdrenoError::VaSpaceExhausted) => {
+                            let mut uf = Vec::new();
                             if d.has_unlocked_free_tunnel() {
-                                let mut uf = Vec::new();
                                 d.drain_pending_destroys(&mut g0, false, Some(&mut uf));
                                 g0.poll_status_page_retire_collecting(Some(&mut uf));
                                 g0.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                                g0.queued_unlocked_prepared_frees.append(&mut uf);
-                                // Do not call retry_pending_bo_frees under lock when a tunnel exists.
                             } else {
                                 d.drain_pending_destroys(&mut g0, false, None);
                                 g0.poll_status_page_retire();
@@ -3253,7 +3247,7 @@ fn resource_alloc_impl(
                             g0.backend.purge_ib_pool();
                             g0.backend.retry_quarantined_raw_bos();
                             drop(g0);
-                            flush_queued_unlocked_prepared_frees(d);
+                            let _ = d.run_unlocked_bo_frees(uf);
                             reclaim_deferred_bo_free_budget(dev);
                             g0 = match d.inner.lock() {
                                 Ok(guard) => guard,
@@ -3296,13 +3290,11 @@ fn resource_alloc_impl(
                     match g0.backend.prepare_host_import(&req) {
                         Ok(p) => Ok(p),
                         Err(backend_xnu_adreno::XnuAdrenoError::VaSpaceExhausted) => {
+                            let mut uf = Vec::new();
                             if d.has_unlocked_free_tunnel() {
-                                let mut uf = Vec::new();
                                 d.drain_pending_destroys(&mut g0, false, Some(&mut uf));
                                 g0.poll_status_page_retire_collecting(Some(&mut uf));
                                 g0.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                                g0.queued_unlocked_prepared_frees.append(&mut uf);
-                                // Do not call retry_pending_bo_frees under lock when a tunnel exists.
                             } else {
                                 d.drain_pending_destroys(&mut g0, false, None);
                                 g0.poll_status_page_retire();
@@ -3312,7 +3304,7 @@ fn resource_alloc_impl(
                             g0.backend.purge_ib_pool();
                             g0.backend.retry_quarantined_raw_bos();
                             drop(g0);
-                            flush_queued_unlocked_prepared_frees(d);
+                            let _ = d.run_unlocked_bo_frees(uf);
                             reclaim_deferred_bo_free_budget(dev);
                             g0 = match d.inner.lock() {
                                 Ok(guard) => guard,
@@ -3393,12 +3385,11 @@ fn resource_alloc_impl(
                         }
                     );
                     let res = if is_retryable {
+                        let mut uf = Vec::new();
                         if d.has_unlocked_free_tunnel() {
-                            let mut uf = Vec::new();
                             d.drain_pending_destroys(&mut g1, false, Some(&mut uf));
                             g1.poll_status_page_retire_collecting(Some(&mut uf));
                             g1.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                            g1.queued_unlocked_prepared_frees.append(&mut uf);
                         } else {
                             d.drain_pending_destroys(&mut g1, false, None);
                             g1.poll_status_page_retire();
@@ -3408,7 +3399,7 @@ fn resource_alloc_impl(
                         g1.backend.purge_ib_pool();
                         g1.backend.retry_quarantined_raw_bos();
                         drop(g1);
-                        flush_queued_unlocked_prepared_frees(d);
+                        let _ = d.run_unlocked_bo_frees(uf);
                         reclaim_deferred_bo_free_budget(dev);
                         g1 = match d.inner.lock() {
                             Ok(guard) => guard,
@@ -3451,12 +3442,11 @@ fn resource_alloc_impl(
                     }
                     // 0-trap reclaim: drain deferred destroys, retire GPU-completed fences, free PendingDestroy
                     // BOs, purge IB pool, and retry quarantined frees before giving up or blocking.
+                    let mut uf = Vec::new();
                     if d.has_unlocked_free_tunnel() {
-                        let mut uf = Vec::new();
                         d.drain_pending_destroys(&mut g, false, Some(&mut uf));
                         g.poll_status_page_retire_collecting(Some(&mut uf));
                         g.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                        g.queued_unlocked_prepared_frees.append(&mut uf);
                     } else {
                         d.drain_pending_destroys(&mut g, false, None);
                         g.poll_status_page_retire();
@@ -3466,7 +3456,7 @@ fn resource_alloc_impl(
                     g.backend.purge_ib_pool();
                     g.backend.retry_quarantined_raw_bos();
                     drop(g);
-                    flush_queued_unlocked_prepared_frees(d);
+                    let _ = d.run_unlocked_bo_frees(uf);
                     reclaim_deferred_bo_free_budget(dev);
                     g = match d.inner.lock() {
                         Ok(guard) => guard,
@@ -3537,14 +3527,12 @@ fn resource_alloc_impl(
                 // are unwired/unmapped before retrying allocation.
                 let drain_fence = g.last_submitted_fence;
                 drop(g);
-                flush_queued_unlocked_prepared_frees(d);
                 let wrc = nm_v2_wait_fence(dev, drain_fence, 2_000_000_000);
                 if wrc == NM_V2_ERR_FAULT {
                     reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_FAULT;
                 }
                 let Ok(mut g2) = d.inner.lock() else {
-                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_FAULT;
                 };
                 if wrc != NM_V2_OK {
@@ -3553,15 +3541,13 @@ fn resource_alloc_impl(
                         wrc, drain_fence
                     );
                     drop(g2);
-                    flush_queued_unlocked_prepared_frees(d);
                     reclaim_deferred_bo_free_budget(dev);
                     return wrc;
                 }
+                let mut uf = Vec::new();
                 if d.has_unlocked_free_tunnel() {
-                    let mut uf = Vec::new();
                     g2.poll_status_page_retire_collecting(Some(&mut uf));
                     g2.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                    g2.queued_unlocked_prepared_frees.append(&mut uf);
                 } else {
                     g2.poll_status_page_retire();
                     g2.drain_retired_fence_bo_frees(false);
@@ -3570,7 +3556,7 @@ fn resource_alloc_impl(
                 g2.backend.purge_ib_pool();
                 g2.backend.retry_quarantined_raw_bos();
                 drop(g2);
-                flush_queued_unlocked_prepared_frees(d);
+                let _ = d.run_unlocked_bo_frees(uf);
                 reclaim_deferred_bo_free_budget(dev);
                 let Ok(mut g2) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
@@ -3608,12 +3594,11 @@ fn resource_alloc_impl(
     let reg_res = match g.registry.register_resource(desc, None, None) {
         Ok(tok) => Ok(tok),
         Err(metal_plan::ResourceError::QuotaExceeded(_)) => {
+            let mut uf = Vec::new();
             if d.has_unlocked_free_tunnel() {
-                let mut uf = Vec::new();
                 d.drain_pending_destroys(&mut g, false, Some(&mut uf));
                 g.poll_status_page_retire_collecting(Some(&mut uf));
                 g.drain_retired_fence_bo_frees_collecting(false, Some(&mut uf));
-                g.queued_unlocked_prepared_frees.append(&mut uf);
             } else {
                 d.drain_pending_destroys(&mut g, false, None);
                 g.poll_status_page_retire();
@@ -3621,7 +3606,7 @@ fn resource_alloc_impl(
                 g.retry_pending_bo_frees();
             }
             drop(g);
-            flush_queued_unlocked_prepared_frees(d);
+            let _ = d.run_unlocked_bo_frees(uf);
             reclaim_deferred_bo_free_budget(dev);
             g = match d.inner.lock() {
                 Ok(guard) => guard,
@@ -3715,10 +3700,8 @@ fn resource_alloc_impl(
         };
     }
     // Retry drains during allocation can introduce deferred frees after the initial budget check.
-    let needs_reclaim = g.pending_fence_bo_free_bytes > 0
-        || !g.queued_unlocked_prepared_frees.is_empty();
+    let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
     drop(g);
-    flush_queued_unlocked_prepared_frees(d);
     if needs_reclaim {
         reclaim_deferred_bo_free_budget(dev);
     }
@@ -4769,24 +4752,11 @@ fn finish_unlocked_bo_frees(
     any_failed
 }
 
-fn flush_queued_unlocked_prepared_frees(d: &NmV2Device) {
-    let preps = {
-        let Ok(mut g) = d.inner.lock() else {
-            return;
-        };
-        core::mem::take(&mut g.queued_unlocked_prepared_frees)
-    };
-    if !preps.is_empty() {
-        let _ = d.run_unlocked_bo_frees(preps);
-    }
-}
-
 /// P1-08: Reclaims deferred fence BO frees outside DeviceInner lock until pending_fence_bo_free_bytes
 /// is within pending_fence_bo_free_budget_bytes or no further reclaimable fence makes progress.
 /// Re-evaluates after each wait so newly deferred bytes from active-lease retirement are also bounded.
 fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
     let d = unsafe { &*dev };
-    flush_queued_unlocked_prepared_frees(d);
     let mut last_waited: Option<u64> = None;
     let mut last_bytes: Option<u64> = None;
     // Progress-bounded: keep reclaiming while a reclaimable fence exists and each wait either
@@ -12257,7 +12227,6 @@ fn batch_commit_impl(
                     };
                     let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                     drop(g);
-                    flush_queued_unlocked_prepared_frees(d);
                     if needs_reclaim {
                         reclaim_deferred_bo_free_budget(dev);
                     }
@@ -12393,7 +12362,6 @@ fn batch_commit_impl(
                         };
                         let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                         drop(g);
-                        flush_queued_unlocked_prepared_frees(d);
                         if needs_reclaim {
                             reclaim_deferred_bo_free_budget(dev);
                         }
@@ -14043,7 +14011,6 @@ fn batch_commit_impl(
                         let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                         let err = record_submit_error(&mut g, &e);
                         drop(g);
-                        flush_queued_unlocked_prepared_frees(d);
                         if needs_reclaim {
                             reclaim_deferred_bo_free_budget(dev);
                         }
@@ -14323,7 +14290,6 @@ fn batch_commit_impl(
                             let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                             let err = record_submit_error(&mut g, &e);
                             drop(g);
-                            flush_queued_unlocked_prepared_frees(d);
                             if needs_reclaim {
                                 reclaim_deferred_bo_free_budget(dev);
                             }
@@ -14349,7 +14315,6 @@ fn batch_commit_impl(
                     let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                     let err = record_submit_error(&mut g, &e);
                     drop(g);
-                    flush_queued_unlocked_prepared_frees(d);
                     if needs_reclaim {
                         reclaim_deferred_bo_free_budget(dev);
                     }
