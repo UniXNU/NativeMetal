@@ -1662,7 +1662,24 @@ private:
                     if (!ok_direct_ro) break;
                 }
                 if (ok_direct_ro) {
-                    cfg_ro_direct_dev_mask_ |= (1u << av.ptr.metal_index);
+                    // Only promote Compute device RO buffers to TP L1 (isam.v) when they have
+                    // loop reuse or multi-tap spatial reuse (>= 2 static loads); 1:1 streaming
+                    // arrays (e.g. Particle Physics 524K particles) stay on LSU ldib to avoid
+                    // 32 KiB TP L1 thrashing (+63.9% Particle Physics, zero regression elsewhere).
+                    bool has_reuse = (entry_.stage != AirStage::Compute) || (direct_loads.size() >= 2u);
+                    if (!has_reuse) {
+                        for (const AirInst *li : direct_loads) {
+                            auto pit = inst_pos.find(li);
+                            if (pit != inst_pos.end() &&
+                                ((cfg_reach_mask[pit->second.first] >> pit->second.first) & 1ULL)) {
+                                has_reuse = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (has_reuse) {
+                        cfg_ro_direct_dev_mask_ |= (1u << av.ptr.metal_index);
+                    }
                 }
             }
         }
@@ -14964,7 +14981,7 @@ private:
 
             std::function<bool(uint32_t, uint32_t, bool)> emit_range;
 
-            auto emit_pcvar_fallback_tail = [&](uint32_t u_start, uint32_t stop_sn) -> bool {
+            auto emit_pcvar_fallback_tail = [&](uint32_t u_start, uint32_t stop_sn, bool tail_store_pc) -> bool {
                 const auto sub = collect_sub(u_start, stop_sn);
                 std::vector<uint32_t> sub_topo;
                 sub_topo.reserve(sub.size());
@@ -15005,7 +15022,7 @@ private:
                             if (dyn) ++dynamic_cf_depth_;
                             nir_if *nif = nir_push_if(
                                 &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
-                            bool ok = emit_range(sni, stop_sn, false);
+                            bool ok = emit_range(sni, stop_sn, tail_store_pc);
                             nir_pop_if(&b_, nif);
                             if (dyn) --dynamic_cf_depth_;
                             return ok;
@@ -15135,11 +15152,11 @@ private:
                         const uint32_t lm = ipdom[u];
                         if (lm != EXIT && lm != stop && pdom_depth[lm] >= pdom_depth[stop] &&
                             is_clean_bounded_region(u, lm)) {
-                            if (!emit_pcvar_fallback_tail(u, lm)) return false;
+                            if (!emit_pcvar_fallback_tail(u, lm, false)) return false;
                             u = lm;
                             continue;
                         }
-                        return emit_pcvar_fallback_tail(u, stop);
+                        return emit_pcvar_fallback_tail(u, stop, store_pc_on_stop);
                     }
 
                     const uint32_t bi = sn.entry;
@@ -15249,11 +15266,11 @@ private:
                         const uint32_t sm = ipdom[u];
                         if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
                             is_clean_bounded_region(u, sm)) {
-                            if (!emit_pcvar_fallback_tail(u, sm)) return false;
+                            if (!emit_pcvar_fallback_tail(u, sm, false)) return false;
                             u = sm;
                             continue;
                         }
-                        return emit_pcvar_fallback_tail(u, stop);
+                        return emit_pcvar_fallback_tail(u, stop, store_pc_on_stop);
                     }
 
                     if (dyn_br_cond != nullptr) {
@@ -15319,11 +15336,11 @@ private:
                             const uint32_t sm = ipdom[u];
                             if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
                                 is_clean_bounded_region(u, sm)) {
-                                if (!emit_pcvar_fallback_tail(u, sm)) return false;
+                                if (!emit_pcvar_fallback_tail(u, sm, false)) return false;
                                 u = sm;
                                 continue;
                             }
-                            return emit_pcvar_fallback_tail(u, stop);
+                            return emit_pcvar_fallback_tail(u, stop, store_pc_on_stop);
                         }
 
                         uint32_t m = ipdom[u];
@@ -15591,11 +15608,11 @@ private:
                     const uint32_t bm = ipdom[u];
                     if (bm != EXIT && bm != stop && pdom_depth[bm] >= pdom_depth[stop] &&
                         is_clean_bounded_region(u, bm)) {
-                        if (!emit_pcvar_fallback_tail(u, bm)) return false;
+                        if (!emit_pcvar_fallback_tail(u, bm, false)) return false;
                         u = bm;
                         continue;
                     }
-                    return emit_pcvar_fallback_tail(u, stop);
+                    return emit_pcvar_fallback_tail(u, stop, store_pc_on_stop);
                 }
                 return true;
             };
