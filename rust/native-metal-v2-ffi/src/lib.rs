@@ -619,6 +619,9 @@ struct DeviceInner {
     /// Per-address_space_generation root BOs destroyed while an unlocked tunnel submit was in flight;
     /// promoted into pending_fence_bo_frees once that generation's submit commits or fails.
     pending_submit_bo_frees: BTreeMap<u32, Vec<(NmResourceToken, u64)>>,
+    /// Root BO tokens whose unlocked tunnel free has been prepared (prepare_free_bo) and not yet
+    /// completed by finish_free_bo; prevents concurrent destroy_ex polls from losing PENDING status.
+    inflight_unlocked_bo_frees: BTreeSet<ExRootKey>,
     /// Root BOs that returned `NM_V2_DESTROY_PENDING` or `FAILED` from `nm_v2_resource_destroy_ex`.
     pending_ex_roots: BTreeSet<ExRootKey>,
     /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
@@ -1104,6 +1107,7 @@ impl DeviceInner {
                 for tok in retries {
                     self.note_lrz_bo_freed(tok);
                     if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                        self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                         out.push((prep, true));
                     } else if self.backend.bo_descriptor(tok).is_some() {
                         self.pending_bo_free_retries.push(tok);
@@ -1163,6 +1167,7 @@ impl DeviceInner {
                 } else if let Some(ref mut out) = unlocked_frees {
                     self.note_lrz_bo_freed(tok);
                     if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                        self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                         out.push((prep, true));
                     } else {
                         self.queue_failed_bo_free(tok);
@@ -1442,6 +1447,7 @@ impl DeviceInner {
                     self.note_lrz_bo_freed(tok);
                     if let Some(ref mut out) = unlocked_frees {
                         if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                            self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                             out.push((prep, true));
                         } else {
                             self.queue_failed_bo_free(tok);
@@ -1461,9 +1467,11 @@ impl DeviceInner {
     }
 
     fn is_root_deferred_for_fence_or_submit(&self, tok: NmResourceToken) -> bool {
-        self.pending_fence_bo_frees
-            .values()
-            .any(|entries| entries.iter().any(|(t, _)| *t == tok))
+        self.inflight_unlocked_bo_frees.contains(&ex_root_key(tok))
+            || self
+                .pending_fence_bo_frees
+                .values()
+                .any(|entries| entries.iter().any(|(t, _)| *t == tok))
             || self
                 .pending_submit_bo_frees
                 .values()
@@ -2028,8 +2036,8 @@ impl NmV2Device {
                     } else if let Some(ref mut list) = out_unlocked {
                         g.note_lrz_bo_freed(tok);
                         if let Ok(prep) = g.backend.prepare_free_bo(tok) {
-                            list.push((prep, false));
-                            g.cleanup_freed_root_metadata(tok, true);
+                            g.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
+                            list.push((prep, true));
                         } else {
                             g.queue_failed_bo_free(tok);
                         }
@@ -2302,6 +2310,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             root_last_use_fence: metal_plan::FxHashMap::default(),
             inflight_unlocked_submits: BTreeMap::new(),
             pending_submit_bo_frees: BTreeMap::new(),
+            inflight_unlocked_bo_frees: BTreeSet::new(),
             pending_ex_roots: BTreeSet::new(),
             retired_freed_ex_roots: BTreeSet::new(),
             pending_ubwc_companions: BTreeMap::new(),
@@ -4643,6 +4652,7 @@ fn finish_unlocked_bo_frees(
     if let Ok(mut g) = d.inner.lock() {
         for (outcome, mark_ex) in results {
             let tok = outcome.token();
+            g.inflight_unlocked_bo_frees.remove(&ex_root_key(tok));
             if g.backend.finish_free_bo(outcome).is_ok() {
                 g.cleanup_freed_root_metadata(tok, mark_ex);
             } else {
@@ -4698,6 +4708,13 @@ fn resource_destroy_impl(
                             },
                         );
                         if g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes {
+                            if d.has_unlocked_free_tunnel() {
+                                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
+                                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
+                            } else {
+                                g.poll_status_page_retire();
+                                g.drain_retired_fence_bo_frees_collecting(false, None);
+                            }
                             budget_wait_fence = g.budget_reclaim_target_fence();
                         }
                     }
@@ -4759,6 +4776,7 @@ fn resource_destroy_impl(
         g.note_lrz_bo_freed(tok);
         if tunnel_handle.is_some() {
             if let Ok(prep) = g.backend.prepare_free_bo(tok) {
+                g.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                 target_prep = Some((prep, Some(pos)));
             } else {
                 if track_ex_status {
@@ -4830,6 +4848,7 @@ fn resource_destroy_impl(
                         g.note_lrz_bo_freed(tok);
                         if tunnel_handle.is_some() {
                             if let Ok(prep) = g.backend.prepare_free_bo(tok) {
+                                g.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
                                 target_prep = Some((prep, None));
                             } else {
                                 g.queue_failed_bo_free(tok);
@@ -4875,7 +4894,8 @@ fn resource_destroy_impl(
                     g.note_lrz_bo_freed(tok);
                     if tunnel_handle.is_some() {
                         if let Ok(prep) = g.backend.prepare_free_bo(tok) {
-                            target_prep = Some((prep, None));
+                            g.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
+                                target_prep = Some((prep, None));
                         } else {
                             g.queue_failed_bo_free(tok);
                             if track_ex_status {
@@ -4933,6 +4953,7 @@ fn resource_destroy_impl(
             let Ok(mut g2) = d.inner.lock() else {
                 return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
             };
+            g2.inflight_unlocked_bo_frees.remove(&ex_root_key(tok));
             if g2.backend.finish_free_bo(outcome).is_ok() {
                 if let Some(_) = retry_pos {
                     if let Some(p) = g2.pending_bo_free_retries.iter().position(|t| *t == tok) {
@@ -24620,6 +24641,24 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         NM_V2_OK
     );
     assert_eq!(status_ex, NM_V2_DESTROY_FREED);
+
+    // 6c. While a root BO has an in-flight unlocked tunnel free (prepared but not yet finished),
+    //     polling destroy_ex must report PENDING rather than NM_V2_ERR_PLAN or double-freeing.
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.inflight_unlocked_bo_frees.insert(ex_root_key(ex_tok));
+    }
+    status_ex = 0;
+    assert_eq!(
+        nm_v2_resource_destroy_ex(dev, buf_ex.token_id, buf_ex.token_generation, buf_ex.token_kind, buf_ex.token_flags, &mut status_ex),
+        NM_V2_OK
+    );
+    assert_eq!(status_ex, NM_V2_DESTROY_PENDING);
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.inflight_unlocked_bo_frees.remove(&ex_root_key(ex_tok));
+        g.pending_ex_roots.remove(&ex_root_key(ex_tok));
+    }
 
     // 7. Unlocked submit window safety + cross-generation isolation (P1-2):
     let buf_win = alloc_buf(4096);
