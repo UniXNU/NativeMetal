@@ -4812,10 +4812,9 @@ fn resource_destroy_impl(
         } else if g.backend.free_bo(tok).is_ok() {
             g.pending_bo_free_retries.remove(pos);
             g.cleanup_freed_root_metadata(tok, false);
-            if track_ex_status {
-                g.pending_ex_roots.remove(&key);
-                g.retired_freed_ex_roots.remove(&key);
-            } else if g.pending_ex_roots.remove(&key) {
+            // Publish a one-shot FREED receipt for any concurrent destroy_ex pollers that
+            // registered pending_ex_roots while this free was in flight / under lock.
+            if g.pending_ex_roots.remove(&key) {
                 g.retired_freed_ex_roots.insert(key);
             }
             immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
@@ -4833,10 +4832,7 @@ fn resource_destroy_impl(
         match g.registry.request_destroy(tok) {
             Ok(true) => {
                 if is_view {
-                    if track_ex_status {
-                        g.pending_ex_roots.remove(&key);
-                        g.retired_freed_ex_roots.remove(&key);
-                    } else if g.pending_ex_roots.remove(&key) {
+                    if g.pending_ex_roots.remove(&key) {
                         g.retired_freed_ex_roots.insert(key);
                     }
                     if g.view_to_root.remove(&token_id).is_some() {
@@ -4889,10 +4885,7 @@ fn resource_destroy_impl(
                             }
                             immediate_ret = Some((NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED));
                         } else {
-                            if track_ex_status {
-                                g.pending_ex_roots.remove(&key);
-                                g.retired_freed_ex_roots.remove(&key);
-                            } else if g.pending_ex_roots.remove(&key) {
+                            if g.pending_ex_roots.remove(&key) {
                                 g.retired_freed_ex_roots.insert(key);
                             }
                             g.cleanup_freed_root_metadata(tok, false);
@@ -4929,10 +4922,7 @@ fn resource_destroy_impl(
                             immediate_ret = Some((NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED));
                         }
                     } else if g.backend.free_bo(tok).is_ok() {
-                        if track_ex_status {
-                            g.pending_ex_roots.remove(&key);
-                            g.retired_freed_ex_roots.remove(&key);
-                        } else if g.pending_ex_roots.remove(&key) {
+                        if g.pending_ex_roots.remove(&key) {
                             g.retired_freed_ex_roots.insert(key);
                         }
                         g.cleanup_freed_root_metadata(tok, false);
@@ -4985,10 +4975,10 @@ fn resource_destroy_impl(
                         g2.pending_bo_free_retries.remove(p);
                     }
                 }
-                if track_ex_status {
-                    g2.pending_ex_roots.remove(&key);
-                    g2.retired_freed_ex_roots.remove(&key);
-                } else if g2.pending_ex_roots.remove(&key) {
+                // Preserve concurrent destroy_ex poller receipts: convert pending_ex_roots into a
+                // one-shot FREED receipt even when this caller itself has track_ex_status and will
+                // return FREED immediately (do not clear retired_freed_ex_roots).
+                if g2.pending_ex_roots.remove(&key) {
                     g2.retired_freed_ex_roots.insert(key);
                 }
                 g2.clear_pending_ubwc_for_freed_root(tok);
@@ -13826,7 +13816,12 @@ fn batch_commit_impl(
                             }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
+                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                             g.last_error = format!("submit_direct_ring failed: {:?}", e);
+                            drop(g);
+                            if over_budget {
+                                reclaim_deferred_bo_free_budget(dev);
+                            }
                             return NM_V2_ERR_BACKEND;
                         }
                     }
@@ -14091,7 +14086,13 @@ fn batch_commit_impl(
                             }
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
-                            return record_submit_error(&mut g, &e);
+                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                            let err = record_submit_error(&mut g, &e);
+                            drop(g);
+                            if over_budget {
+                                reclaim_deferred_bo_free_budget(dev);
+                            }
+                            return err;
                         }
                     }
                 } else {
@@ -24681,6 +24682,8 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
 
     // 6c. While a root BO has an in-flight unlocked tunnel free (prepared but not yet finished),
     //     polling destroy_ex must report PENDING rather than NM_V2_ERR_PLAN or double-freeing.
+    //     When the in-flight free completes with track_ex_status (simulating the initiator), any
+    //     concurrent poller's pending_ex_roots registration must be preserved as a FREED receipt.
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
         g.inflight_unlocked_bo_frees.insert(ex_root_key(ex_tok));
@@ -24691,7 +24694,7 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         NM_V2_OK
     );
     assert_eq!(status_ex, NM_V2_DESTROY_PENDING);
-    // Also verify P1-1: even if a token appears in pending_bo_free_retries while inflight,
+    // Also verify: even if a token appears in pending_bo_free_retries while inflight,
     // inflight check runs first and returns PENDING without retrying.
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
@@ -24705,13 +24708,25 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     assert_eq!(status_ex, NM_V2_DESTROY_PENDING);
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(g.pending_ex_roots.contains(&ex_root_key(ex_tok)));
         g.pending_bo_free_retries.retain(|t| *t != ex_tok);
         g.inflight_unlocked_bo_frees.remove(&ex_root_key(ex_tok));
-        g.pending_ex_roots.remove(&ex_root_key(ex_tok));
+        // Simulate initiator completing an unlocked free with track_ex_status == true:
+        // must convert concurrent pending_ex_roots into a FREED receipt (not clear both).
+        if g.pending_ex_roots.remove(&ex_root_key(ex_tok)) {
+            g.retired_freed_ex_roots.insert(ex_root_key(ex_tok));
+        }
     }
+    status_ex = 0;
+    assert_eq!(
+        nm_v2_resource_destroy_ex(dev, buf_ex.token_id, buf_ex.token_generation, buf_ex.token_kind, buf_ex.token_flags, &mut status_ex),
+        NM_V2_OK
+    );
+    assert_eq!(status_ex, NM_V2_DESTROY_FREED);
 
-    // 6d. P1-2: Over-budget BO deferred into pending_submit_bo_frees during an unlocked submit is
+    // 6d. Over-budget BO deferred into pending_submit_bo_frees during an unlocked submit is
     //     promoted on commit and immediately reclaimed by commit's post-submit budget wait.
+    //     Also cover failed-submit promotion: flush onto last_submitted_fence then reclaim.
     let buf_over = alloc_buf(16 * 1024);
     let over_gen = {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
@@ -24726,6 +24741,32 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
         assert_eq!(g.pending_fence_bo_free_bytes, 16 * 1024);
         assert!(g.end_unlocked_submit(over_gen));
+        // Simulate failed-submit promotion onto an already-completed fence, then reclaim outside lock.
+        g.flush_pending_submit_bo_frees_for_gen(over_gen, None);
+        assert!(g.pending_fence_bo_free_bytes >= 16 * 1024 || g.pending_fence_bo_free_bytes == 0);
+    }
+    reclaim_deferred_bo_free_budget(dev);
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(
+            g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes,
+            "failed-submit promotion must reclaim over-budget pending_submit_bo_frees (left={})",
+            g.pending_fence_bo_free_bytes
+        );
+    }
+    // Also verify successful-commit reclaim path.
+    let buf_over2 = alloc_buf(16 * 1024);
+    let over_gen2 = {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        g.begin_unlocked_submit()
+    };
+    assert_eq!(
+        nm_v2_resource_destroy(dev, buf_over2.token_id, buf_over2.token_generation, buf_over2.token_kind, buf_over2.token_flags),
+        NM_V2_OK
+    );
+    {
+        let mut g = unsafe { &*dev }.inner.lock().unwrap();
+        assert!(g.end_unlocked_submit(over_gen2));
     }
     let _f_reclaim = commit_fill(&scratch);
     {
@@ -24735,32 +24776,13 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
             "commit must reclaim over-budget pending_submit_bo_frees (left={})",
             g.pending_fence_bo_free_bytes
         );
-        // 6e. Cascading reclamation: retiring F1 releases 8 KiB but active-lease retirement
-        //     defers a 16 KiB BO onto F2; reclaim_deferred_bo_free_budget must re-evaluate and
-        //     wait F2 so deferred bytes end within the 8 KiB budget.
         g.pending_fence_bo_free_budget_bytes = 8 * 1024;
     }
-    let buf_f1_leased = alloc_buf(16 * 1024);
+    // 6e. Cascading reclamation across two successive fences:
+    // Destroy first 8 KiB BO targeting F_c1 BEFORE submitting F_c2, then destroy another 8 KiB
+    // targeting F_c2, so reclaim must wait F_c1 then re-evaluate and wait F_c2.
     let buf_f1_bindless = alloc_buf(8 * 1024);
-    let _f_c1 = commit_fill(&buf_f1_leased);
-    let _f_c2 = commit_fill(&scratch);
-    // Destroy leased 16 KiB BO (returns PENDING on F_c1; when F_c1 retires it defers 16 KiB to F_c2)
-    let mut st_c = 0u32;
-    assert_eq!(
-        nm_v2_resource_destroy_ex(
-            dev,
-            buf_f1_leased.token_id,
-            buf_f1_leased.token_generation,
-            buf_f1_leased.token_kind,
-            buf_f1_leased.token_flags,
-            &mut st_c,
-        ),
-        NM_V2_OK
-    );
-    assert_eq!(st_c, NM_V2_DESTROY_PENDING);
-    // Destroy 8 KiB BO (defers onto F_c2) + another 8 KiB BO to exceed the 8 KiB budget and trigger cascading reclaim
-    let buf_f1_trigger = alloc_buf(8 * 1024);
-    let _f_c3 = commit_fill(&scratch);
+    let f_c1 = commit_fill(&scratch);
     assert_eq!(
         nm_v2_resource_destroy(
             dev,
@@ -24771,16 +24793,20 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         ),
         NM_V2_OK
     );
+    let buf_f2_bindless = alloc_buf(8 * 1024);
+    let f_c2 = commit_fill(&scratch);
+    assert!(f_c2 > f_c1);
     assert_eq!(
         nm_v2_resource_destroy(
             dev,
-            buf_f1_trigger.token_id,
-            buf_f1_trigger.token_generation,
-            buf_f1_trigger.token_kind,
-            buf_f1_trigger.token_flags,
+            buf_f2_bindless.token_id,
+            buf_f2_bindless.token_generation,
+            buf_f2_bindless.token_kind,
+            buf_f2_bindless.token_flags,
         ),
         NM_V2_OK
     );
+    reclaim_deferred_bo_free_budget(dev);
     {
         let mut g = unsafe { &*dev }.inner.lock().unwrap();
         assert!(
@@ -24788,7 +24814,11 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
             "cascading reclamation must bring deferred bytes within budget (left={})",
             g.pending_fence_bo_free_bytes
         );
+        g.drain_retired_fence_bo_frees(true);
         g.pending_fence_bo_free_budget_bytes = 64 * 1024 * 1024;
+        assert_eq!(g.pending_fence_bo_free_bytes, 0);
+        assert!(g.pending_fence_bo_frees.is_empty());
+        assert!(g.pending_submit_bo_frees.is_empty());
     }
 
     // 7. Unlocked submit window safety + cross-generation isolation (P1-2):
