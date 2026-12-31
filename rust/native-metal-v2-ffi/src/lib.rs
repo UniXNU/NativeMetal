@@ -1382,9 +1382,8 @@ impl DeviceInner {
         };
         let bucket = self.pending_fence_bo_frees.entry(target_fence).or_default();
         bucket.extend(pending);
-        if target_fence <= self.last_completed_fence {
-            self.drain_retired_fence_bo_frees(false);
-        }
+        // Intentionally do not drain under DeviceInner. Callers reclaim outside the lock via
+        // reclaim_deferred_bo_free_budget so free_bo never blocks the submit critical section.
     }
 
     /// Moves any pending-submit BO frees belonging to stale generations (< current gen) into
@@ -3499,6 +3498,8 @@ fn resource_alloc_impl(
                             e2, req.kind, req.layout, req.pixel_format, req.width, req.height,
                             req.stride_bytes, req.size_bytes, host_import_addr != 0
                         );
+                        drop(g2);
+                        reclaim_deferred_bo_free_budget(dev);
                         return NM_V2_ERR_BACKEND;
                     }
                 }
@@ -3542,6 +3543,8 @@ fn resource_alloc_impl(
                 };
             }
         }
+        drop(g);
+        reclaim_deferred_bo_free_budget(dev);
         return NM_V2_ERR_PLAN;
     }
     let created_fence = g.last_submitted_fence;
@@ -4666,9 +4669,8 @@ fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
             let Ok(mut g) = d.inner.lock() else {
                 return;
             };
-            if g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes {
-                return;
-            }
+            // Always drain already-retired buckets (incl. fence 0) via collecting when a tunnel
+            // is available, so free_bo never runs under a long-held DeviceInner critical section.
             if d.has_unlocked_free_tunnel() {
                 g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
                 g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
@@ -4685,6 +4687,10 @@ fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
         };
         if !unlocked_frees.is_empty() {
             let _ = d.run_unlocked_bo_frees(unlocked_frees);
+        }
+        // Under budget (after draining retired buckets): done.
+        if target_fence.is_none() {
+            return;
         }
         let Some(wf) = target_fence else {
             return;
@@ -12072,13 +12078,12 @@ fn batch_commit_impl(
             };
             if empty_poll_ok {
                 d.drain_pending_destroys(&mut g, true, None);
-                // defer_bo_frees=true can park already-completed retire fences (incl. fence 0);
-                // drain them now so destroy_ex cannot stay PENDING on an idle device.
-                g.drain_retired_fence_bo_frees(false);
-                let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+                let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
                 let reused_fence = g.last_submitted_fence;
                 drop(g);
-                if over_budget {
+                // reclaim drains already-retired buckets outside the long-held lock, then waits
+                // only while still over budget.
+                if needs_reclaim {
                     reclaim_deferred_bo_free_budget(dev);
                 }
                 if let Some(s) = opt_scratch.take() {
@@ -12184,6 +12189,7 @@ fn batch_commit_impl(
                                 None => format!("prepare_inprocess failed: {:?}", e),
                             };
                             drop(g);
+                            reclaim_deferred_bo_free_budget(dev);
                             if let Some(s) = opt_scratch.take() {
                                 d.checkin_prepare_scratch(s);
                             }
@@ -12888,6 +12894,7 @@ fn batch_commit_impl(
                                 None => format!("prepare_inprocess failed: {:?}", e),
                             };
                             drop(g);
+                            reclaim_deferred_bo_free_budget(dev);
                             d.checkin_plan(taken_plan);
                             return NM_V2_ERR_PLAN;
                         }
@@ -12902,6 +12909,7 @@ fn batch_commit_impl(
                             None => format!("prepare_inprocess failed: {:?}", e),
                         };
                     }
+                    reclaim_deferred_bo_free_budget(dev);
                     d.checkin_plan(taken_plan);
                     return NM_V2_ERR_PLAN;
                 }
@@ -12975,6 +12983,9 @@ fn batch_commit_impl(
                         g.finish_retired_tokens(freed);
                     }
                     g.last_error = format!("serialize_inprocess failed: {:?}", e);
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
+                    return NM_V2_ERR_PLAN;
                 }
                 return NM_V2_ERR_PLAN;
             }
@@ -13199,6 +13210,8 @@ fn batch_commit_impl(
                         fb.telemetry.gmem_pass_count,
                         fb.telemetry.sysmem_pass_count
                     );
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
                 }
                 d.checkin_prepared_vecs(rv);
                 return NM_V2_ERR_EMIT;
@@ -13286,6 +13299,7 @@ fn batch_commit_impl(
                             g.finish_retired_tokens(freed);
                         }
                     }
+                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_FAULT;
                 }
             }
@@ -13775,11 +13789,10 @@ fn batch_commit_impl(
             direct_ring_pin.abort_locked(&mut g);
             lrz_commit_pin.disarm_locked(&mut g);
             vsc_commit_pin.disarm_locked(&mut g);
-            g.drain_retired_fence_bo_frees(false);
-            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+            let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
             drop(borrowed_pm4);
             drop(g);
-            if over_budget {
+            if needs_reclaim {
                 reclaim_deferred_bo_free_budget(dev);
             }
             elided_leases.clear();
@@ -13911,6 +13924,8 @@ fn batch_commit_impl(
                         "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
                         sc, wc, i2w, i2p
                     );
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_EMIT;
                 }
                 let all_words = if seg_res.word_count == 0 {
@@ -13953,6 +13968,8 @@ fn batch_commit_impl(
                         "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
                         sc, wc, i2w, i2p
                     );
+                    drop(g);
+                    reclaim_deferred_bo_free_budget(dev);
                     return NM_V2_ERR_EMIT;
                 };
                 let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
