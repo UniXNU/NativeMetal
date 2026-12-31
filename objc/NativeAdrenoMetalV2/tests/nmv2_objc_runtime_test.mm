@@ -8222,7 +8222,8 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
         nm_v2_test_reset_dpu_ubwc_mode_cache();
     }
 
-    // E. Expired idle publisher root is evicted by _pinReadyUbwcCompanionRootForAnchorId: (never pinned).
+    // E. An idle publisher survives expiry while the anchor is still externally owned.
+    // After the owner releases it, the lookup evicts the expired root.
     {
         IOSurfaceRef sExp = makeGlobalSurf();
         IOSurfaceID sidExp = IOSurfaceGetID(sExp);
@@ -8247,8 +8248,11 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
         }
         nm_v2_test_force_expire_idle_iosurface_roots(dev);
         assert(nm_v2_test_pin_ready_ubwc_companion(
-            dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == NO);
+            dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == YES);
         CFRelease(sExp);
+        nm_v2_test_force_expire_idle_iosurface_roots(dev);
+        assert(nm_v2_test_pin_ready_ubwc_companion(
+            dev, sidExp, cidExp, NM_FMT_BGRA8_UNORM, 512u, 512u, layExp.pixel_pitch, layExp.total_bo_bytes, NO) == NO);
     }
 
     // F. Non-global IOSurfaceGetID == 0 and parallel render encoder replay skip promotion cleanly.
