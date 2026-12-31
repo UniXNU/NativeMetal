@@ -38,6 +38,8 @@ extern "C" void nm_v2_test_clear_ubwc_meta_events(NmV2Device *dev);
 extern "C" void nm_v2_test_reset_ubwc_companions(NmV2Device *dev);
 extern "C" void nm_v2_test_ubwc_companion_state(NmV2Device *dev, int32_t *out_found, int32_t *out_ready, uint64_t *out_gen);
 extern "C" NmV2Device *nm_v2_test_device_ffi(id devObj);
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 extern "C" uint64_t nm_v2_test_device_cache_epoch(id devObj);
 extern "C" BOOL nm_v2_test_has_timed_out_retained(id devObj);
 extern "C" uint32_t nm_v2_test_lookup_ubwc_hint_companion(id devObj, IOSurfaceID surfId, uint64_t base, uint64_t pinBytes);
@@ -2531,6 +2533,36 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
 
     // Blits on BC7 32x16 (8x4 blocks, 128 B per block row, 512 B in all).
     id<MTLCommandQueue> q = [dev newCommandQueue];
+    // MockXnuTransport records the batch without executing the A740 blit packets.
+    const auto checkByteBlits = [dev](id<MTLBuffer> up, id<MTLBuffer> down, NSUInteger off,
+                                       uint64_t pitch, uint64_t bytes, uint32_t rows) {
+        std::vector<uint8_t> batch(65536);
+        size_t len = 0;
+        uint64_t generation = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(nm_v2_test_device_ffi(dev), batch.data(),
+                                                      batch.size(), &len, &generation) == NM_V2_OK);
+        assert(len >= sizeof(NmCommandBatchHeader));
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
+        assert(hdr->commands_offset <= len);
+        assert(hdr->command_count <= (len - hdr->commands_offset) / sizeof(NmCommandRecord));
+        const auto *cmd = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
+        uint32_t uploads = 0, downloads = 0;
+        for (uint32_t i = 0; i < hdr->command_count; ++i) {
+            if (cmd[i].opcode != NM_CMD_BLIT_COPY_BUFFER) continue;
+            const auto *args = cmd[i].inline_args;
+            if (args[0] == up.gpuAddress + off + uploads * pitch && uploads < rows) {
+                assert(downloads == 0 && args[2] == bytes);
+                ++uploads;
+            } else if (args[1] == down.gpuAddress + off + downloads * pitch && downloads < rows) {
+                assert(uploads == rows && args[2] == bytes);
+                ++downloads;
+            }
+        }
+        assert(uploads == rows && downloads == rows);
+        uint32_t words[4096], count = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, words, 4096, &count));
+        assert(count > 16u);
+    };
     MTLTextureDescriptor *bt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
                                                                                  width:32 height:16 mipmapped:NO];
     bt.storageMode = MTLStorageModeShared;
@@ -2557,7 +2589,7 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
     }
     {
-        // Offset 1: deferred CPU copies in block rows, plus a block-aligned sub-rect texture copy.
+        // Offset 1: byte-addressed GPU copies, plus a block-aligned sub-rect texture copy.
         id<MTLBuffer> up = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         id<MTLBuffer> down = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         uint8_t *upPtr = (uint8_t *)up.contents + 1;
@@ -2578,18 +2610,12 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);
-        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).
-        uint8_t sub[64 * 2] = {};
-        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];
-        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);
-        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);
+        checkByteBlits(up, down, 1, 512, 512, 1);
     }
 
     // Blits whose size is not whole blocks: 10x6 at (8, 4) covers blocks (2,1)..(4,2), 3x2 blocks of 16 B.
-    // Offset 0 with 64-byte rows takes the GPU path: host runs encode but do not execute PM4, so only its
-    // acceptance is checked here (it used to fail the command buffer); its data is checked on the tablet.
-    // Offset 1 takes the deferred CPU path, whose data is checked here.
+    // Both offsets use the GPU. The odd offset requires one byte-addressed blit per block row
+    // for each buffer transfer, in addition to the texture-to-texture blit.
     for (NSUInteger off : {(NSUInteger)0u, (NSUInteger)1u}) {
         id<MTLTexture> tC = [dev newTextureWithDescriptor:bt];
         id<MTLTexture> tD = [dev newTextureWithDescriptor:bt];
@@ -2616,14 +2642,7 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        if (off == 0) continue;
-        const uint8_t *downPtr = (const uint8_t *)down.contents + off;
-        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);
-        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};
-        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];
-        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];
-        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);
-        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);
+        if (off != 0) checkByteBlits(up, down, off, 64, 48, 2);
     }
 
     // Heap size query and heap placement agree for a BC7 texture.
@@ -5012,9 +5031,6 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
     assert(iv != nullptr);
     memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
 }
-
-extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
-    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 
 static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
     @autoreleasepool {
