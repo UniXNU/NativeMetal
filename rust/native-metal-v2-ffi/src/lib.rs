@@ -618,7 +618,7 @@ struct DeviceInner {
     root_cleaned_cpu_gen: metal_plan::FxHashMap<u64, u32>,
     /// R16-1: Pending dirty byte range on a root BO for range-scoped Managed NoCopy `dc cvac`
     /// (`None` = full BO dirty; `Some((start, end))` = union of `didModifyRange:` intervals).
-    root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
+    root_dirty_byte_range: metal_plan::FxHashMap<u64, DirtyByteRange>,
     /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
     managed_roots_phase3: metal_plan::FxHashSet<u64>,
     /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
@@ -694,6 +694,8 @@ const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
+/// Maximum distinct CPU-written tokens queued before a synchronous drain.
+const PENDING_CPU_WRITES_HIGH_WATER: usize = 256;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
@@ -1445,6 +1447,26 @@ pub struct NmV2CachedRenderPipeline {
     inner: Arc<metal_plan::PrebuiltRenderPipeline>,
 }
 
+/// Half-open byte interval, relative to the token on enqueue and to the root on drain.
+/// `None` covers the whole BO and subsumes all narrower writes.
+type DirtyByteRange = Option<(u64, u64)>;
+
+fn merge_dirty_range<K: Eq + std::hash::Hash>(
+    ranges: &mut metal_plan::FxHashMap<K, DirtyByteRange>,
+    key: K,
+    incoming: DirtyByteRange,
+) {
+    ranges
+        .entry(key)
+        .and_modify(|range| {
+            *range = match (*range, incoming) {
+                (Some((s, e)), Some((start, end))) => Some((s.min(start), e.max(end))),
+                _ => None,
+            };
+        })
+        .or_insert(incoming);
+}
+
 pub struct NmV2Device {
     device_id: u64,
     chip_id: u32,
@@ -1479,10 +1501,10 @@ pub struct NmV2Device {
     queue_id: u32,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
-    /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
-    /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
+    /// The common enqueue path takes only the leaf lock. Drain at commit, CPU read, destroy
+    /// or when a new token would exceed the high-water mark.
     has_pending_cpu_writes: std::sync::atomic::AtomicBool,
-    pending_cpu_writes: FastMutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
+    pending_cpu_writes: FastMutex<metal_plan::FxHashMap<NmResourceToken, DirtyByteRange>>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
     /// `nm_v2_resource_destroy` deferral when `inner` is contended by `submit` (e.g. idle pool trim).
     has_pending_destroys: std::sync::atomic::AtomicBool,
@@ -1843,6 +1865,38 @@ impl NmV2Device {
         }
     }
 
+    fn enqueue_cpu_writes(
+        &self,
+        tokens: impl IntoIterator<Item = NmResourceToken>,
+        range: DirtyByteRange,
+    ) -> i32 {
+        let mut tokens = tokens.into_iter().peekable();
+        loop {
+            let Ok(mut pending) = self.pending_cpu_writes.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            while let Some(&tok) = tokens.peek() {
+                if pending.len() >= PENDING_CPU_WRITES_HIGH_WATER && !pending.contains_key(&tok) {
+                    break;
+                }
+                merge_dirty_range(&mut pending, tok, range);
+                tokens.next();
+            }
+            self.has_pending_cpu_writes
+                .store(!pending.is_empty(), Ordering::Release);
+            drop(pending);
+            if tokens.peek().is_none() {
+                return NM_V2_OK;
+            }
+            // Never acquire inner under the leaf lock. Retry the unconsumed token after
+            // draining, rechecking the bound in case another writer filled the map.
+            let Ok(mut g) = self.inner.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            self.drain_pending_cpu_writes(&mut g);
+        }
+    }
+
     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
         if !self.has_pending_cpu_writes.load(Ordering::Acquire) {
             self.drain_pending_heap_ops(g);
@@ -1885,35 +1939,18 @@ impl NmV2Device {
                 g.cache.mark_cpu_written(root_tok);
             }
             // R16-1: Merge root-relative dirty byte interval (`None` = full BO dirty).
-            let incoming = range_opt.and_then(|(off, len)| {
-                if len == 0 {
-                    return Some((0, 0));
-                }
+            let incoming = range_opt.and_then(|(start, end)| {
                 let addr = resource.descriptor.gpu_addr;
                 let root_addr = root.descriptor.gpu_addr;
-                if off.checked_add(len)? > addr.size_bytes {
+                if end > addr.size_bytes {
                     return None;
                 }
-                let start = addr.va.checked_sub(root_addr.va)?.checked_add(off)?;
-                let end = start.checked_add(len)?;
+                let base = addr.va.checked_sub(root_addr.va)?;
+                let start = base.checked_add(start)?;
+                let end = base.checked_add(end)?;
                 (end <= root_addr.size_bytes).then_some((start, end))
             });
-            match (g.root_dirty_byte_range.get(&root_tok.id).copied(), incoming) {
-                (Some(None), _) | (_, None) => {
-                    g.root_dirty_byte_range.insert(root_tok.id, None);
-                }
-                (None, Some((s, e))) => {
-                    if e > s {
-                        g.root_dirty_byte_range.insert(root_tok.id, Some((s, e)));
-                    }
-                }
-                (Some(Some((s1, e1))), Some((s2, e2))) => {
-                    if e2 > s2 {
-                        g.root_dirty_byte_range
-                            .insert(root_tok.id, Some((s1.min(s2), e1.max(e2))));
-                    }
-                }
-            }
+            merge_dirty_range(&mut g.root_dirty_byte_range, root_tok.id, incoming);
         }
     }
 }
@@ -1995,7 +2032,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
         has_pending_cpu_writes: std::sync::atomic::AtomicBool::new(false),
-        pending_cpu_writes: FastMutex::new(Vec::with_capacity(64)),
+        pending_cpu_writes: FastMutex::new(metal_plan::FxHashMap::default()),
         has_pending_destroys: std::sync::atomic::AtomicBool::new(false),
         pending_destroys: Mutex::new(Vec::with_capacity(64)),
         has_pending_heap_ops: std::sync::atomic::AtomicBool::new(false),
@@ -5583,13 +5620,8 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
-        pw.push((tok, None));
-        d.has_pending_cpu_writes.store(true, Ordering::Release);
-        NM_V2_OK
+        d.enqueue_cpu_writes([tok], None)
     })
 }
 
@@ -5613,28 +5645,11 @@ pub unsafe extern "C" fn nm_v2_resources_mark_cpu_written_batch(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
         let slice = unsafe { std::slice::from_raw_parts(infos, count) };
-        pw.reserve(count);
-        let mut pushed = false;
-        for info in slice {
-            if info.token_id != 0 {
-                let tok = token_from_raw(
-                    info.token_id,
-                    info.token_generation,
-                    info.token_kind,
-                    info.token_flags,
-                );
-                pw.push((tok, None));
-                pushed = true;
-            }
-        }
-        if pushed {
-            d.has_pending_cpu_writes.store(true, Ordering::Release);
-        }
-        NM_V2_OK
+        let tokens = slice.iter().filter(|info| info.token_id != 0).map(|info| {
+            token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags)
+        });
+        d.enqueue_cpu_writes(tokens, None)
     })
 }
 
@@ -5659,13 +5674,12 @@ pub unsafe extern "C" fn nm_v2_resource_mark_cpu_written_range(
             return NM_V2_OK;
         }
         let d = unsafe { &*dev };
-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
-        pw.push((tok, Some((byte_offset, byte_len))));
-        d.has_pending_cpu_writes.store(true, Ordering::Release);
-        NM_V2_OK
+        // An overflowing end conservatively dirties the whole BO, as does an OOB range at drain.
+        let range = byte_offset
+            .checked_add(byte_len)
+            .map(|end| (byte_offset, end));
+        d.enqueue_cpu_writes([tok], range)
     })
 }
 
@@ -21913,6 +21927,124 @@ mod tests {
             nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
             NM_V2_OK
         );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn pending_cpu_writes_coalesce_ranges_and_full_writes() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let kind = ResourceKind::Buffer as u16;
+        let alloc = || {
+            let mut buf = NmV2ResourceInfo::default();
+            assert_eq!(
+                nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+                NM_V2_OK
+            );
+            token_from_raw(buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags)
+        };
+        let buf = alloc();
+        let other = alloc();
+        let mark_range = |t: NmResourceToken, off, len| {
+            assert_eq!(
+                unsafe {
+                    nm_v2_resource_mark_cpu_written_range(
+                        dev, t.id, t.generation, t.kind, t.flags, off, len,
+                    )
+                },
+                NM_V2_OK
+            );
+        };
+        let d = unsafe { &*dev };
+        let mut g = d.inner.lock().unwrap();
+        for _ in 0..4096 {
+            mark_range(buf, 128, 128);
+            mark_range(buf, 64, 96);
+            mark_range(buf, 1024, 32);
+        }
+        assert_eq!(d.pending_cpu_writes.lock().unwrap().len(), 1);
+        d.drain_pending_cpu_writes(&mut g);
+        assert_eq!(g.root_dirty_byte_range[&buf.id], Some((64, 1056)));
+
+        mark_range(buf, 16, 32);
+        for _ in 0..4096 {
+            assert_eq!(
+                nm_v2_resource_mark_cpu_written(dev, buf.id, buf.generation, buf.kind, buf.flags),
+                NM_V2_OK
+            );
+        }
+        mark_range(buf, 2048, 64);
+        assert_eq!(d.pending_cpu_writes.lock().unwrap().len(), 1);
+        d.drain_pending_cpu_writes(&mut g);
+        assert_eq!(g.root_dirty_byte_range[&buf.id], None);
+
+        // Holding inner forces a deferred destroy between writes to different tokens.
+        mark_range(buf, 0, 32);
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf.id, buf.generation, buf.kind, buf.flags),
+            NM_V2_OK
+        );
+        mark_range(other, 64, 32);
+        mark_range(other, u64::MAX, 0);
+        d.drain_pending_destroys(&mut g, false, None);
+        mark_range(buf, 32, 32);
+        d.drain_pending_cpu_writes(&mut g);
+        assert!(!g.root_cpu_write_gen.contains_key(&buf.id));
+        assert!(!g.root_dirty_byte_range.contains_key(&buf.id));
+        assert_eq!(g.cache.owner(buf), metal_plan::CacheOwner::Clean);
+        assert_eq!(g.root_dirty_byte_range[&other.id], Some((64, 96)));
+
+        mark_range(other, u64::MAX, 1);
+        d.drain_pending_cpu_writes(&mut g);
+        assert_eq!(g.root_dirty_byte_range[&other.id], None);
+        drop(g);
+        assert_eq!(
+            nm_v2_resource_destroy(dev, other.id, other.generation, other.kind, other.flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn pending_cpu_writes_bound_large_batches_without_losing_tokens() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let kind = ResourceKind::Buffer as u16;
+        let mut bufs = vec![NmV2ResourceInfo::default(); 2 * PENDING_CPU_WRITES_HIGH_WATER + 1];
+        for buf in &mut bufs {
+            assert_eq!(
+                nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, buf),
+                NM_V2_OK
+            );
+        }
+        let mark_batch = |infos: &[NmV2ResourceInfo]| {
+            assert_eq!(
+                unsafe { nm_v2_resources_mark_cpu_written_batch(dev, infos.as_ptr(), infos.len()) },
+                NM_V2_OK
+            );
+        };
+        let d = unsafe { &*dev };
+        mark_batch(&vec![bufs[0]; 8192]);
+        {
+            let pending = d.pending_cpu_writes.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(pending.capacity() <= PENDING_CPU_WRITES_HIGH_WATER);
+        }
+        mark_batch(&bufs);
+        assert!(d.pending_cpu_writes.lock().unwrap().len() <= PENDING_CPU_WRITES_HIGH_WATER);
+        let mut g = d.inner.lock().unwrap();
+        d.drain_pending_cpu_writes(&mut g);
+        assert_eq!(d.pending_cpu_writes.lock().unwrap().capacity(), 0);
+        for buf in &bufs {
+            assert_eq!(g.root_dirty_byte_range[&buf.token_id], None);
+        }
+        drop(g);
+        for buf in bufs {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, kind, buf.token_flags),
+                NM_V2_OK
+            );
+        }
         nm_v2_device_destroy(dev);
     }
 
