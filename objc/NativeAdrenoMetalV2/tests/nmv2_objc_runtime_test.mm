@@ -177,6 +177,7 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
                                                              const NmAirInspectedReflection *refl);
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+extern "C" void nm_v2_host_test_pending_destroys(int n);
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,
                                                      BOOL *outIsShadow,
@@ -5596,6 +5597,58 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+// Chrome gives up its GPU process when a plane of a decoded video frame gets no texture. The previous import of the frame can
+// answer PENDING several times after the GPU went idle, because other threads submit and free at the same time.
+static void test_iosurface_plane_import_waits_for_pending_destroy(id<MTLDevice> dev) {
+    const NSUInteger w = 256, h = 64;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @((uint32_t)'420v'),
+        (id)kIOSurfacePlaneInfo: @[
+            @{(id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h), (id)kIOSurfacePlaneBytesPerElement: @1,
+              (id)kIOSurfacePlaneBytesPerRow: @(w), (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(w * h)},
+            @{(id)kIOSurfacePlaneWidth: @(w / 2), (id)kIOSurfacePlaneHeight: @(h / 2), (id)kIOSurfacePlaneBytesPerElement: @2,
+              (id)kIOSurfacePlaneBytesPerRow: @(w), (id)kIOSurfacePlaneOffset: @(w * h), (id)kIOSurfacePlaneSize: @(w * h / 2)},
+        ],
+        (id)kIOSurfaceAllocSize: @(w * h * 3 / 2),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    auto plane = [&](NSUInteger p) -> id<MTLTexture> {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm
+                                         width:p ? w / 2 : w height:p ? h / 2 : h mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        d.storageMode = MTLStorageModeManaged;
+        return [dev newTextureWithDescriptor:d iosurface:surf plane:p];
+    };
+    for (int pending : {1, 5, 24}) {
+        @autoreleasepool {
+            id<MTLTexture> y = plane(0), uv = plane(1);
+            assert(y && uv);
+            nm_v2_host_test_pending_destroys(pending);
+        }
+        @autoreleasepool {
+            id<MTLTexture> y = plane(0), uv = plane(1);
+            assert(y && uv);
+        }
+        nm_v2_host_test_pending_destroys(0);
+    }
+    // A destroy that never finishes still ends in an error instead of blocking the caller.
+    @autoreleasepool {
+        id<MTLTexture> y = plane(0), uv = plane(1);
+        assert(y && uv);
+        nm_v2_host_test_pending_destroys(INT_MAX);
+    }
+    @autoreleasepool {
+        const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        assert(plane(0) == nil);
+        assert(CFAbsoluteTimeGetCurrent() - start < 5.0);
+        nm_v2_host_test_pending_destroys(0);
+        assert(plane(0) != nil);
+    }
+    CFRelease(surf);
+}
+
 // Regression test for WindowServer AirPlay virtual display SIGABRT:
 // When a 64B-aligned IOSurface is first imported with strict RO usage (ShaderRead = 0x1, mapped
 // coherent WB-IS in the process VM) and while that RO texture is still active a second caller
@@ -8689,6 +8742,7 @@ int main() {
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+        NMV2_RUN_TEST(test_iosurface_plane_import_waits_for_pending_destroy, dev);
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
