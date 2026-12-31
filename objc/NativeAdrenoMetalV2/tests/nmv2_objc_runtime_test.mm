@@ -116,9 +116,11 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
 extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
-                                                 id<MTLTexture> src, id<MTLTexture> dst);
+                                                 id<MTLTexture> src, id<MTLTexture> dst,
+                                                 id<MTLCommandBuffer> caller);
 extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
                                                           dispatch_semaphore_t waiting);
+extern "C" BOOL nm_v2_host_test_wait_for_pending_submissions(id<MTLCommandQueue> queue, uint32_t count);
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
@@ -621,7 +623,7 @@ static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
 }
 
 // Exercise conversion submission without requiring an IOSurface or an AIR compiler.
-static void submit_test_ycbcr_conversion(id<MTLDevice> dev) {
+static void submit_test_ycbcr_conversion(id<MTLDevice> dev, id<MTLCommandBuffer> caller) {
     id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr", MTLFunctionTypeKernel);
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -631,7 +633,7 @@ static void submit_test_ycbcr_conversion(id<MTLDevice> dev) {
     id<MTLTexture> src = [dev newTextureWithDescriptor:td];
     id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
     assert(pso && src && dst);
-    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst));
+    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst, caller));
 }
 
 static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
@@ -715,7 +717,31 @@ static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
     assert(nm_v2_host_test_upload_queue(dev, nil) == q);
     printf("PASS: P1-01 tiled uploads survive uncommitted saturation and readbacks wait for completion\n");
 
-    // The device completion executor itself is occupied until both synchronous calls return.
+    // Force the shared upload queue to defer inline submission behind an event wait.
+    id<MTLCommandBuffer> ahead = [q commandBuffer];
+    [ahead encodeWaitForEvent:gate value:2];
+    [ahead commit];
+    assert(ahead.status == MTLCommandBufferStatusCommitted);
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            submit_test_ycbcr_conversion(dev, nil);
+            assert(gate.signaledValue == 2 && submitted(NM_CMD_DISPATCH_COMPUTE));
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(nm_v2_host_test_wait_for_pending_submissions(q, 2));
+    // A shared submission waiting for this signal must leave the cache lock available.
+    assert(nm_v2_host_test_on_completion_executor(dev, ^{
+        submit_test_ycbcr_conversion(dev, nil);
+        assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+        assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+        gate.signaledValue = 2;
+    }));
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    [ahead waitUntilCompleted];
+    assert(ahead.status == MTLCommandBufferStatusCompleted);
+
+    // The device completion executor itself is occupied until the block returns.
     // Alternate opcodes so a skipped operation cannot match the previous frozen batch.
     for (bool saturated : {true, false}) {
         @autoreleasepool {
@@ -724,17 +750,35 @@ static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
                 for (int i = 0; i < 8; ++i) [held addObject:[q commandBuffer]];
                 assert([q commandBuffer] == nil);
             }
+            id<MTLCommandQueue> callerQueue = [dev newCommandQueue];
+            id<MTLCommandBuffer> signal = [callerQueue commandBuffer];
+            id<MTLCommandBuffer> pending = [callerQueue commandBuffer];
+            id<MTLCommandBuffer> caller = [callerQueue commandBuffer];
+            id<MTLSharedEvent> event = [dev newSharedEvent];
+            assert(signal && pending && caller && event);
+            [signal encodeSignalEvent:event value:1];
+            [pending encodeWaitForEvent:event value:1];
             assert(nm_v2_host_test_on_completion_executor(dev, ^{
                 float pixels[32 * 32] = {};
                 [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
                 assert(submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
                 [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
                 assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
-                if (saturated) {
-                    submit_test_ycbcr_conversion(dev);
-                    assert(submitted(NM_CMD_DISPATCH_COMPUTE));
-                }
+                // Only the completion queued behind this block can release the caller's FIFO.
+                [signal commit];
+                [signal waitUntilScheduled];
+                assert(signal.status == MTLCommandBufferStatusScheduled && event.signaledValue == 0);
+                [pending commit];
+                assert(pending.status == MTLCommandBufferStatusCommitted);
+                const uint64_t start = nmv2_now_ns();
+                submit_test_ycbcr_conversion(dev, caller);
+                assert(nmv2_now_ns() - start < 500 * NSEC_PER_MSEC);
+                assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+                assert(event.signaledValue == 0 && pending.status == MTLCommandBufferStatusCommitted);
             }));
+            [pending waitUntilCompleted];
+            assert(signal.status == MTLCommandBufferStatusCompleted && event.signaledValue == 1);
+            assert(pending.status == MTLCommandBufferStatusCompleted && pending.error == nil);
             assert(held.count == (saturated ? 8u : 0u));
         }
     }

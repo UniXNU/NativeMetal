@@ -14171,10 +14171,14 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     return q;
 }
 
+static BOOL nm_v2_on_completion_executor(NMV2DeviceState *st) {
+    return dispatch_get_specific(&kNMV2DeviceCompletionQueueKey) == (__bridge void *)st ||
+        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread());
+}
+
 static BOOL nm_v2_on_upload_worker(NMV2DeviceState *st, NMV2CommandQueue *q) {
     return tNMV2ActiveSubmitQueue == (__bridge const void *)q || [q _isOnSubmitQueue] ||
-        dispatch_get_specific(&kNMV2DeviceCompletionQueueKey) == (__bridge void *)st ||
-        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread());
+        nm_v2_on_completion_executor(st);
 }
 
 static id<MTLCommandBuffer> nm_v2_upload_command_buffer(NMV2DeviceState *st, id<MTLCommandQueue> q) {
@@ -43962,6 +43966,7 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
     uint16_t _ycbcrFmt;
     uint32_t _eotfMode;
     NMV2Texture *_rgbTex; // Owned LINEAR RGBA8Unorm / RGBA16Float texture (ShaderRead|ShaderWrite)
+    std::pair<uint64_t, uint64_t> _lastSubmission; // Fence and queue sequence, protected by _ycbcrLock
     std::atomic<uint32_t> _lastSeed;
     std::atomic<uint32_t> _lastMatrixKey;
     std::atomic<uint64_t> _lastSampleHash;
@@ -44277,24 +44282,28 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         return;
     }
 
-    // Drain any prior WindowServer RT-executor submits so strict FIFO ring ordering is preserved
-    // (Frame N-1 reads old rgbTex -> convert CB writes new rgbTex -> Frame N reads new rgbTex).
-    NMV2CommandQueue *callerQueue = callerCb ? callerCb->_queue : nil;
-    if (!callerQueue) {
-        NMV2_LOCK_RAW(st->_lastRtQueueLock) {
-            callerQueue = (NMV2CommandQueue *)st->_lastRtRenderQueue;
+    // Drain prior readers before overwriting rgbTex. On the completion executor a
+    // reader may need a signal queued behind us, so go straight to an isolated upload.
+    if (!nm_v2_on_completion_executor(st)) {
+        NMV2CommandQueue *callerQueue = callerCb ? callerCb->_queue : nil;
+        if (!callerQueue) {
+            NMV2_LOCK_RAW(st->_lastRtQueueLock) {
+                callerQueue = (NMV2CommandQueue *)st->_lastRtRenderQueue;
+            }
         }
-    }
-    if (callerQueue && (id<MTLCommandQueue>)callerQueue != q) {
-        [callerQueue _waitForPendingSubmissions];
+        if (callerQueue && (id<MTLCommandQueue>)callerQueue != q) {
+            [callerQueue _waitForPendingSubmissions];
+        }
     }
 
     // Admission may wait for an earlier upload. Revalidate the cache after that wait.
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
     if (!cb) return;
+    uint32_t seedNow;
+    uint64_t hashNow;
     NMV2_LOCK_RAW(st->_ycbcrLock) {
-        const uint32_t seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
-        const uint64_t hashNow = nm_v2_ycbcr_sample_hash(tex);
+        seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
+        hashNow = nm_v2_ycbcr_sample_hash(tex);
         const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
         if (entry->_hasConverted.load(std::memory_order_acquire) &&
             !forcedNow &&
@@ -44336,16 +44345,23 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
         [enc dispatchThreadgroups:MTLSizeMake(gridW, gridH, 1u)
             threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
         [enc endEncoding];
-        // Isolated queues submit on their own worker. Wait for submission only,
-        // so conversion enters the kernel FIFO before the caller's render pass.
         const BOOL isolated = cb->_queue->_isolatedUpload;
         [cb->_queue _commitBuffer:cb preferInline:!isolated];
-        if (isolated) [cb waitUntilScheduled];
-        NSError *error = cb.error;
-        if (error) {
-            nm_v2_oslog_err("YCbCr conversion failed: %s", error.localizedDescription.UTF8String);
-            return;
-        }
+    }
+
+    // Inline submission can fall back to a worker. Leave the lock available for
+    // reentrant conversions while waiting for either queue to submit to the kernel.
+    if (!cb->_submitDoneAtomic.load(std::memory_order_acquire)) [cb waitUntilScheduled];
+    NSError *error = cb.error;
+    if (error) {
+        nm_v2_oslog_err("YCbCr conversion failed: %s", error.localizedDescription.UTF8String);
+        return;
+    }
+    NMV2_LOCK_RAW(st->_ycbcrLock) {
+        // Waiters can resume out of order. Coalesced buffers share a fence.
+        const auto submission = std::make_pair(cb->_fenceValue, cb->_submitSeq);
+        if (submission < entry->_lastSubmission) return;
+        entry->_lastSubmission = submission;
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
@@ -54266,7 +54282,8 @@ extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dis
 }
 
 extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
-                                                 id<MTLTexture> src, id<MTLTexture> dst) {
+                                                 id<MTLTexture> src, id<MTLTexture> dst,
+                                                 id<MTLCommandBuffer> caller) {
     NMV2YcbcrRgbEntry *entry = [NMV2YcbcrRgbEntry new];
     entry->_width = (uint32_t)dst.width;
     entry->_height = (uint32_t)dst.height;
@@ -54275,7 +54292,7 @@ extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLCom
     wrapper->_device = device;
     wrapper->_ycbcrSourceTex = (NMV2Texture *)src;
     wrapper->_ycbcrRgbEntry = entry;
-    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, nil, pso, 0u, {});
+    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, (NMV2CommandBuffer *)caller, pso, 0u, {});
     return entry->_hasConverted.load(std::memory_order_acquire);
 }
 
@@ -54287,6 +54304,20 @@ extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device
     q->_testUploadWait = waiting;
     [q->_uploadCapacity unlock];
     return q;
+}
+
+extern "C" BOOL nm_v2_host_test_wait_for_pending_submissions(id<MTLCommandQueue> queue, uint32_t count) {
+    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+    [q->_queueCond lock];
+    ++q->_queueCondWaiters;
+    while (q->_pendingSubmitCount < count) {
+        if (![q->_queueCond waitUntilDate:deadline]) break;
+    }
+    --q->_queueCondWaiters;
+    const BOOL ready = q->_pendingSubmitCount >= count;
+    [q->_queueCond unlock];
+    return ready;
 }
 
 // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
