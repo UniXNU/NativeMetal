@@ -14055,6 +14055,17 @@ struct NMV2ThreadPtrScope {
 @class NMV2CommandQueue;
 static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb);
 
+// A stable position in enqueue order, even after ARC clears the weak reference.
+// Once committed, _inFlightCommitted owns the buffer through submission.
+@interface NMV2EnqueueSlot : NSObject {
+@public
+    __weak NMV2CommandBuffer *_buffer;
+    BOOL _committed;
+}
+@end
+@implementation NMV2EnqueueSlot
+@end
+
 @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
 @public
     NMV2Lock _lock;
@@ -14073,7 +14084,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     __weak CAMetalLayer *_pacedLayer;
     uint64_t _paceLastHeavy, _paceLastPresent;
     uint32_t _paceBurst, _paceRemaining;
-    NSMutableArray<NMV2CommandBuffer *> *_enqueuedOrder; // D2-P0.3: preserves strict Metal enqueue() order
+    NSMutableArray<NMV2EnqueueSlot *> *_enqueuedOrder;   // Pending positions in strict Metal enqueue order
     NSMutableArray<NMV2CommandBuffer *> *_readyToSubmit; // Strict FIFO ready prefix awaiting single submitter
     NSMutableSet<NMV2CommandBuffer *> *_inFlightCommitted; // Committed CBs whose submit has not yet finished
     NMV2CommandBuffer *_currentExecutingCB;              // Single CB currently inside _executeCommitOnSubmitQueue
@@ -14086,6 +14097,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
     NSUInteger _maxCommandBufferCount;
+    std::atomic<NSUInteger> _activeCommandBufferCount;   // Created but not yet completed or abandoned
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
     pid_t _responsiblePid;
@@ -14461,7 +14473,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _tailCommitWriteBloom[8];
     BOOL _hasCpuBlitInFlight;
     std::atomic<bool> _hasScheduledHandlerAtomic;
-    BOOL _enqueuedInQueue;
+    NMV2EnqueueSlot *_enqueueSlot; // Non-nil only while in _enqueuedOrder, protected by _queueCond
     BOOL _committedFlag;
     BOOL _queuedForSubmit;
     BOOL _waitFlagAtCommit;
@@ -21924,10 +21936,11 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                 }
             }
             if (!reachedSelf) {
-                for (NMV2CommandBuffer *other in q->_enqueuedOrder) {
-                    if (!other) continue;
-                    if (other == cmdBuf) break;
-                    [candidates addObject:other];
+                for (NMV2EnqueueSlot *slot in q->_enqueuedOrder) {
+                    if (slot == cmdBuf->_enqueueSlot) break;
+                    // Keep every successful weak load alive past the queue unlock.
+                    NMV2CommandBuffer *other = slot->_buffer;
+                    if (other) [candidates addObject:other];
                 }
             }
         }
@@ -21957,7 +21970,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                 for (NMV2CommandBuffer *w in writers) {
                     const BOOL stillPending = (q->_currentExecutingCB == w) ||
                                               [q->_readyToSubmit containsObject:w] ||
-                                              [q->_enqueuedOrder containsObject:w];
+                                              w->_enqueueSlot != nil;
                     if (stillPending) {
                         allDone = NO;
                         if (!w->_committedFlag || !w->_queuedForSubmit) {
@@ -27208,6 +27221,40 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+// Caller holds _queueCond for all changes to enqueue order and the ready FIFO.
+- (void)_reserveEnqueueSlotLocked:(NMV2CommandBuffer *)cb {
+    cb->_enqueueSlot = [[NMV2EnqueueSlot alloc] init];
+    cb->_enqueueSlot->_buffer = cb;
+    [_enqueuedOrder addObject:cb->_enqueueSlot];
+}
+- (void)_appendReadyBufferLocked:(NMV2CommandBuffer *)cb {
+    cb->_queuedForSubmit = YES;
+    cb->_submitSeq = ++_issuedSubmitSeq;
+    [_readyToSubmit addObject:cb];
+    _pendingSubmitCount += 1u;
+    if (cb->_waitFlagAtCommit) _pendingEventWaitSubmitCount += 1u;
+}
+- (void)_promoteCommittedPrefixLocked {
+    while (_enqueuedOrder.count > 0) {
+        NMV2EnqueueSlot *slot = _enqueuedOrder[0];
+        // Loading an uncommitted buffer here could drop its last reference under _queueCond.
+        if (!slot->_committed) break;
+        NMV2CommandBuffer *head = slot->_buffer;
+        head->_enqueueSlot = nil;
+        [_enqueuedOrder removeObjectAtIndex:0];
+        [self _appendReadyBufferLocked:head];
+    }
+}
+- (void)_abandonEnqueueSlot:(NMV2EnqueueSlot *)slot {
+    [_queueCond lock];
+    [_enqueuedOrder removeObjectIdenticalTo:slot];
+    [self _promoteCommittedPrefixLocked];
+    if (!_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
+        [self _scheduleSubmitDrainLocked];
+    }
+    if (_queueCondWaiters > 0u) [_queueCond broadcast];
+    [_queueCond unlock];
+}
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
     [cb _emitPendingGpuRotPresents];
@@ -27262,10 +27309,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
 
     [_queueCond lock];
-    if (!cb->_enqueuedInQueue) {
-        cb->_enqueuedInQueue = YES;
-        [_enqueuedOrder addObject:cb];
-    }
     BOOL newlyCommitted = NO;
     if (!cb->_committedFlag) {
         NMV2_LOCK(cb) {
@@ -27319,24 +27362,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         cb->_committedFlag = YES;
         newlyCommitted = YES;
         [_inFlightCommitted addObject:cb];
-    }
-
-    // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
-    // in strict Metal enqueue order while holding `_queueCond`.
-    BOOL movedAnyToReady = NO;
-    while (_enqueuedOrder.count > 0) {
-        NMV2CommandBuffer *head = _enqueuedOrder[0];
-        if (!head->_committedFlag) break;
-        [_enqueuedOrder removeObjectAtIndex:0];
-        if (!head->_queuedForSubmit) {
-            head->_queuedForSubmit = YES;
-            head->_submitSeq = ++_issuedSubmitSeq;
-            [_readyToSubmit addObject:head];
-            _pendingSubmitCount += 1u;
-            if (head->_waitFlagAtCommit) {
-                _pendingEventWaitSubmitCount += 1u;
-            }
-            movedAnyToReady = YES;
+        if (_enqueuedOrder.count == 0) {
+            // Implicit enqueue with no blocked predecessors needs no slot.
+            [self _appendReadyBufferLocked:cb];
+        } else {
+            if (!cb->_enqueueSlot) [self _reserveEnqueueSlotLocked:cb];
+            cb->_enqueueSlot->_committed = YES;
+            [self _promoteCommittedPrefixLocked];
         }
     }
 
@@ -27376,7 +27408,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
         [self _scheduleSubmitDrainLocked];
     }
-    if (movedAnyToReady) {
+    if (newlyCommitted && cb->_queuedForSubmit) {
         // Wake any waiter on `_queueCond` (e.g. `finish` or `commitQueue` waiting for a blocked CB).
         if (_queueCondWaiters > 0u) [_queueCond broadcast];
     }
@@ -27604,6 +27636,11 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
 - (id<MTLCommandBuffer>)commandBuffer {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
+    // Waiting here could block the only thread able to commit or release a buffer.
+    NSUInteger active = _activeCommandBufferCount.load(std::memory_order_relaxed);
+    do {
+        if (_maxCommandBufferCount > 0 && active >= _maxCommandBufferCount) return nil;
+    } while (!_activeCommandBufferCount.compare_exchange_weak(active, active + 1, std::memory_order_relaxed));
     if (__builtin_expect(_rtSubmitExecutor != nullptr, 0)) {
         const uintptr_t selfPtr = (uintptr_t)(__bridge const void *)self;
         const uintptr_t uploadPtr = (uintptr_t)(__bridge const void *)st->_internalUploadQueue;
@@ -27616,6 +27653,10 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
         }
     }
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    if (!cb) {
+        _activeCommandBufferCount.fetch_sub(1, std::memory_order_relaxed);
+        return nil;
+    }
     cb->_device = _device;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
@@ -27988,10 +28029,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
                 _status = MTLCommandBufferStatusEnqueued;
             }
         }
-        if (!_enqueuedInQueue) {
-            _enqueuedInQueue = YES;
-            [q->_enqueuedOrder addObject:self];
-        }
+        if (!_committedFlag && !_enqueueSlot) [q _reserveEnqueueSlotLocked:self];
         [q->_queueCond unlock];
     } else {
         NMV2_LOCK(self) {
@@ -29531,6 +29569,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
         _completing = YES;
+        // Return capacity exactly once, before publishing completion or invoking handlers.
+        if (_queue) _queue->_activeCommandBufferCount.fetch_sub(1, std::memory_order_relaxed);
         _gpuEndTime = nowSec;
         if (!_linearAnchorRefs.empty()) {
             NMV2LinearUseLease *ll = [[NMV2LinearUseLease alloc] init];
@@ -31634,7 +31674,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         // Check again if another thread finished submitting `self` (or `self` is still behind
         // an uncommitted predecessor in `_enqueuedOrder`, waiting for another thread to commit).
         const BOOL stillTracked = (q->_currentExecutingCB == self) ||
-                                  [q->_enqueuedOrder containsObject:self] ||
+                                  _enqueueSlot != nil ||
                                   [q->_inFlightCommitted containsObject:self];
         if (!stillTracked) {
             [q->_queueCond unlock];
@@ -32505,9 +32545,7 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 hasQueuePred = YES;
             }
             if (!hasQueuePred) {
-                for (NMV2CommandBuffer *qcb in callerQ->_enqueuedOrder) {
-                    if (qcb && qcb != callerCb) { hasQueuePred = YES; break; }
-                }
+                hasQueuePred = callerQ->_enqueuedOrder.count > (callerCb->_enqueueSlot ? 1u : 0u);
             }
             if (!hasQueuePred) {
                 for (NMV2CommandBuffer *qcb in callerQ->_readyToSubmit) {
@@ -34277,6 +34315,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     return enc;
 }
 - (void)dealloc {
+    if (_queue && !_completing) {
+        // Also covers a failed batch allocation after admission.
+        _queue->_activeCommandBufferCount.fetch_sub(1, std::memory_order_relaxed);
+        if (_enqueueSlot) [_queue _abandonEnqueueSlot:_enqueueSlot];
+    }
     [self _releaseEncodedLinearTexUses];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);

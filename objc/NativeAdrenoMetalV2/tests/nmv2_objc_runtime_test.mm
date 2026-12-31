@@ -536,6 +536,72 @@ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
     printf("PASS: host device, shared buffer and empty command buffer\n");
 }
 
+static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
+    __weak id<MTLCommandQueue> weakQueue;
+    __weak id<MTLCommandBuffer> weakBuffer;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        weakQueue = q;
+        weakBuffer = cb;
+        [cb enqueue];
+    }
+    assert(weakBuffer == nil && weakQueue == nil);
+
+    // Drop the committed follower first. Only releasing the head can start submission.
+    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:2];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        id<MTLCommandBuffer> head = [q commandBuffer];
+        weakBuffer = head;
+        [head enqueue];
+        @autoreleasepool {
+            id<MTLCommandBuffer> unused = [q commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]];
+            assert([q commandBuffer] == nil);
+            assert(unused != nil && unused.status == MTLCommandBufferStatusNotEnqueued);
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> follower = [q commandBuffer];
+            assert(follower != nil);
+            [follower enqueue];
+            [follower addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                dispatch_semaphore_signal(done);
+            }];
+            [follower commit];
+            assert(follower.status == MTLCommandBufferStatusCommitted);
+        }
+        assert([q commandBuffer] == nil);
+        assert(head.status == MTLCommandBufferStatusEnqueued);
+    }
+    assert(weakBuffer == nil);
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+
+    // Both slots are available again. Reverse commit order must preserve enqueue order.
+    id<MTLCommandBuffer> first = [q commandBuffer];
+    id<MTLCommandBuffer> second = [q commandBuffer];
+    assert(first != nil && second != nil && [q commandBufferWithUnretainedReferences] == nil);
+    [first enqueue];
+    [second enqueue];
+    __block int completed = 0;
+    [first addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 0);
+        ++completed;
+    }];
+    [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 1);
+        dispatch_semaphore_signal(done);
+    }];
+    [second commit];
+    assert(second.status == MTLCommandBufferStatusCommitted);
+    [first commit];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert([q commandBuffer] != nil);
+    assert(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted);
+    printf("PASS: P1-01 command queue abandonment, command buffer limit and enqueue order\n");
+}
+
 // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills
 // (IconRendering / iconservicesagent call them directly); they must agree with NMV2DeviceMethods.
 static void test_base_limits_table(id<MTLDevice> dev) {
@@ -8633,6 +8699,7 @@ int main() {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
