@@ -3597,6 +3597,12 @@ fn resource_alloc_impl(
             stride_bytes: desc.stride_bytes,
         };
     }
+    // Retry drains during allocation can introduce deferred frees after the initial budget check.
+    let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
+    drop(g);
+    if over_budget {
+        reclaim_deferred_bo_free_budget(dev);
+    }
     NM_V2_OK
 }
 
@@ -4650,9 +4656,12 @@ fn finish_unlocked_bo_frees(
 fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
     let d = unsafe { &*dev };
     let mut last_waited: Option<u64> = None;
-    for _ in 0..8 {
+    let mut last_bytes: Option<u64> = None;
+    // Progress-bounded: keep reclaiming while a newer reclaimable fence exists or deferred bytes
+    // decrease. Cap iterations as a safety bound against pathological wait/progress loops.
+    for _ in 0..64 {
         let mut unlocked_frees = Vec::new();
-        let target_fence = {
+        let (target_fence, cur_bytes) = {
             let Ok(mut g) = d.inner.lock() else {
                 return;
             };
@@ -4666,10 +4675,11 @@ fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
                 g.poll_status_page_retire();
                 g.drain_retired_fence_bo_frees_collecting(false, None);
             }
-            if g.pending_fence_bo_free_bytes <= g.pending_fence_bo_free_budget_bytes {
-                None
+            let cur_bytes = g.pending_fence_bo_free_bytes;
+            if cur_bytes <= g.pending_fence_bo_free_budget_bytes {
+                (None, cur_bytes)
             } else {
-                g.budget_reclaim_target_fence()
+                (g.budget_reclaim_target_fence(), cur_bytes)
             }
         };
         if !unlocked_frees.is_empty() {
@@ -4678,10 +4688,11 @@ fn reclaim_deferred_bo_free_budget(dev: *mut NmV2Device) {
         let Some(wf) = target_fence else {
             return;
         };
-        if last_waited == Some(wf) {
+        if last_waited == Some(wf) && last_bytes == Some(cur_bytes) {
             return;
         }
         last_waited = Some(wf);
+        last_bytes = Some(cur_bytes);
         if nm_v2_wait_fence(dev, wf, 2_000_000_000) != NM_V2_OK {
             return;
         }
@@ -12060,6 +12071,9 @@ fn batch_commit_impl(
             };
             if empty_poll_ok {
                 d.drain_pending_destroys(&mut g, true, None);
+                // defer_bo_frees=true can park already-completed retire fences (incl. fence 0);
+                // drain them now so destroy_ex cannot stay PENDING on an idle device.
+                g.drain_retired_fence_bo_frees(false);
                 let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                 let reused_fence = g.last_submitted_fence;
                 drop(g);
@@ -13745,6 +13759,7 @@ fn batch_commit_impl(
             direct_ring_pin.abort_locked(&mut g);
             lrz_commit_pin.disarm_locked(&mut g);
             vsc_commit_pin.disarm_locked(&mut g);
+            g.drain_retired_fence_bo_frees(false);
             let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
             drop(borrowed_pm4);
             drop(g);
@@ -13786,7 +13801,12 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             drop(borrowed_pm4);
+                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                             g.last_error = format!("prepare_submit_direct_ring failed: {:?}", e);
+                            drop(g);
+                            if over_budget {
+                                reclaim_deferred_bo_free_budget(dev);
+                            }
                             return NM_V2_ERR_BACKEND;
                         }
                     };
@@ -14053,7 +14073,12 @@ fn batch_commit_impl(
                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
                             g.finish_retired_tokens(freed);
                             drop(borrowed_pm4);
+                            let over_budget = g.pending_fence_bo_free_bytes > g.pending_fence_bo_free_budget_bytes;
                             g.last_error = format!("prepare_submit_ibs failed: {:?}", e);
+                            drop(g);
+                            if over_budget {
+                                reclaim_deferred_bo_free_budget(dev);
+                            }
                             return NM_V2_ERR_BACKEND;
                         }
                     };
