@@ -632,6 +632,7 @@ pub struct CommandPlan {
     pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     /// Pass-scoped hardware occlusion query targets (`(pass_id, buffer, result_type)`).
     /// Empty on batches without `visibilityResultBuffer` (zero overhead on the fast path).
+    // Both metadata vectors are appended in ascending pass ID order.
     pass_visibility: Vec<(u32, NmResourceToken, VisibilityResultType)>,
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
@@ -1537,7 +1538,7 @@ impl CommandPlan {
             return Err(EmitStatus::InvalidArgument.into());
         }
         let pid = self.active_pass_id;
-        if self.pass_visibility.iter().any(|&(p, _, _)| p == pid) {
+        if self.pass_visibility.last().is_some_and(|&(p, _, _)| p == pid) {
             return Err(EmitStatus::InvalidArgument.into());
         }
         let vis_acc = match result_type {
@@ -1676,7 +1677,8 @@ impl CommandPlan {
             return Err(EmitStatus::UnsupportedFeature.into());
         }
         let active_pid = self.active_pass_id;
-        let has_sep_stencil = pass_separate_stencil_for(&self.pass_separate_stencil, active_pid).is_some();
+        let separate_stencil = pass_metadata_index(&self.pass_separate_stencil, active_pid, |entry| entry.0);
+        let has_sep_stencil = separate_stencil.is_some();
         let rp = self.active_pass_desc_mut()?;
         if let Some(ds) = rp.depth_stencil_attachment {
             let s_load = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -1698,13 +1700,8 @@ impl CommandPlan {
                     0
                 };
         }
-        if has_sep_stencil {
-            for &mut (pid, ref mut st) in &mut self.pass_separate_stencil {
-                if pid == active_pid {
-                    st.store_action = store_action;
-                    break;
-                }
-            }
+        if let Some(idx) = separate_stencil {
+            self.pass_separate_stencil[idx].1.store_action = store_action;
         }
         Ok(())
     }
@@ -11211,17 +11208,21 @@ fn estimate_fused_gmem_ib_budget(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+fn pass_metadata_index<T>(entries: &[T], pass_id: u32, id: impl Fn(&T) -> u32) -> Option<usize> {
+    if entries.len() <= 8 {
+        entries.iter().position(|entry| id(entry) == pass_id)
+    } else {
+        entries.binary_search_by_key(&pass_id, id).ok()
+    }
+}
+
+#[inline]
 fn pass_visibility_for(
     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
     pass_id: u32,
 ) -> Option<(NmResourceToken, VisibilityResultType)> {
-    if pass_visibility.is_empty() {
-        return None;
-    }
-    pass_visibility
-        .iter()
-        .find(|&&(pid, _, _)| pid == pass_id)
-        .map(|&(_, tok, ty)| (tok, ty))
+    pass_metadata_index(pass_visibility, pass_id, |entry| entry.0)
+        .map(|idx| (pass_visibility[idx].1, pass_visibility[idx].2))
 }
 
 #[inline]
@@ -11229,13 +11230,8 @@ fn pass_separate_stencil_for(
     pass_separate_stencil: &[(u32, RenderPassAttachment)],
     pass_id: u32,
 ) -> Option<RenderPassAttachment> {
-    if pass_separate_stencil.is_empty() {
-        return None;
-    }
-    pass_separate_stencil
-        .iter()
-        .find(|&&(pid, _)| pid == pass_id)
-        .map(|&(_, att)| att)
+    pass_metadata_index(pass_separate_stencil, pass_id, |entry| entry.0)
+        .map(|idx| pass_separate_stencil[idx].1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12879,6 +12875,51 @@ mod occlusion_query_tests {
             )
         };
         (cmds, relocs)
+    }
+
+    #[test]
+    fn merged_render_pass_metadata_remains_sorted_and_sparse() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let depth = reg_rt(&mut reg, 1);
+        let stencil = reg_rt(&mut reg, 2);
+        let vis = reg_rt(&mut reg, 3);
+        let attachment = |texture| RenderPassAttachment {
+            texture,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::DontCare,
+            clear_value: [0; 4],
+        };
+        let backend = BackendKind::XnuAdreno;
+        let mut head = CommandPlan::new(1, backend, 0, 0);
+        for batch_id in 2..6 {
+            let mut tail = CommandPlan::new(batch_id, backend, 0, 0);
+            for pass in 0..12 {
+                tail.begin_render_pass_from_parts_full(
+                    &[], Some(attachment(depth)),
+                    (pass % 2 == 0).then(|| attachment(stencil)),
+                    16, 16, 1, RenderMode::Gmem, 0, 0, false, 0, None,
+                ).unwrap();
+                tail.set_stencil_store_action(StoreAction::Store).unwrap();
+                if pass % 3 != 0 {
+                    tail.set_active_pass_visibility_result(vis, VisibilityResultType::Reset).unwrap();
+                    assert!(tail.set_active_pass_visibility_result(vis, VisibilityResultType::Accumulate).is_err());
+                }
+                tail.end_render_pass().unwrap();
+            }
+            head.append_from(&mut tail).unwrap();
+        }
+        assert_eq!(head.pass_count(), 48);
+        for id in 1..=48 {
+            let stencil_entry = pass_separate_stencil_for(&head.pass_separate_stencil, id);
+            assert_eq!(stencil_entry.map(|entry| entry.store_action), (id % 2 == 1).then_some(StoreAction::Store));
+            assert_eq!(pass_visibility_for(&head.pass_visibility, id), ((id - 1) % 3 != 0).then_some((vis, VisibilityResultType::Reset)));
+        }
+        assert!(pass_separate_stencil_for(&head.pass_separate_stencil, 0).is_none());
+        assert!(pass_visibility_for(&head.pass_visibility, 49).is_none());
+        head.reset_for_reuse(99, backend, 0, 0);
+        assert!(head.pass_separate_stencil.is_empty());
+        assert!(head.pass_visibility.is_empty());
     }
 
     #[test]
