@@ -1125,6 +1125,16 @@ static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) 
     printf("PASS: preloaded and compile-option libraries are linked like MTLLinkedFunctions\n");
 }
 
+extern "C" BOOL nm_v2_host_test_sampler_bias(id<MTLDevice>);
+static void test_sampler_descriptor_bias(id<MTLDevice> dev) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        assert(nm_v2_host_test_sampler_bias(dev));
+        printf("PASS: sampler descriptor LOD bias and clamp clones\n");
+    } else {
+        printf("SKIP: sampler descriptor LOD bias needs macOS 26 or iOS 26\n");
+    }
+}
+
 // A library hands out compiled specializations from an in-memory cache keyed by (function name, constant
 // values): each call gets its own clone, so a caller's label / specializedName never reaches the cached
 // compile or other callers, and the clone carries every compiled field of the original.
@@ -8648,6 +8658,7 @@ int main() {
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+        NMV2_RUN_TEST(test_sampler_descriptor_bias, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
