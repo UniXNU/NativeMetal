@@ -23521,7 +23521,8 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
                                                       uint32_t clampedUboSpec,
                                                       const uint32_t *uboSpecSlots,
                                                       const uint32_t *uboSpecOffsets,
-                                                      const uint32_t *uboSpecValues);
+                                                      const uint32_t *uboSpecValues,
+                                                      const uint8_t *airCacheKeyBytes = nullptr);
 
 // Shared NmAirCompileRequest builder used by both nm_v2_compile_air_function_ex and
 // nmba_compute_stage_key so binary-archive stage keys cannot drift from live compilation.
@@ -23937,9 +23938,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             return NO;
         }
 
+#if NM_V2_HAS_AIR_CACHE
+        const uint8_t *airCacheKeyPtr = haveKey ? cacheKey.bytes : nullptr;
+#else
+        const uint8_t *airCacheKeyPtr = nullptr;
+#endif
         nm_v2_populate_function_from_air_compiled(
             fn, compiled, localFcHash, effectiveCV, req.flags,
-            clampedUboSpec, uboSpecSlots, uboSpecOffsets, uboSpecValues);
+            clampedUboSpec, uboSpecSlots, uboSpecOffsets, uboSpecValues,
+            airCacheKeyPtr);
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
             !hasLocalOverride && !binningPass && globalAddrBufferMask == 0u &&
             uboSpecCount == 0u && (!forceFsDescSet1 || fn->_functionType == MTLFunctionTypeFragment) &&
@@ -23967,7 +23974,8 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
                                                       uint32_t clampedUboSpec,
                                                       const uint32_t *uboSpecSlots,
                                                       const uint32_t *uboSpecOffsets,
-                                                      const uint32_t *uboSpecValues) {
+                                                      const uint32_t *uboSpecValues,
+                                                      const uint8_t *airCacheKeyBytes) {
     NMV2_LOCK(fn) {
         if (fn->_hasAirCompiled) {
             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
@@ -23977,13 +23985,15 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
         fn->_airCompiled = compiled;
         memcpy(fn->_fcHash, localFcHash, 32);
 #if NM_V2_HAS_AIR_CACHE
-        if (haveKey) {
-            memcpy(fn->_airCacheKey, cacheKey.bytes, 32);
+        if (airCacheKeyBytes) {
+            memcpy(fn->_airCacheKey, airCacheKeyBytes, 32);
             fn->_hasAirCacheKey = YES;
         } else {
             memset(fn->_airCacheKey, 0, 32);
             fn->_hasAirCacheKey = NO;
         }
+#else
+        (void)airCacheKeyBytes;
 #endif
 
         const NmAirReflection &r = compiled.reflection;
@@ -28270,7 +28280,7 @@ static NMV2Function *nmba_decode_compiled_stage(NMV2Function *templateFn,
         }
         nm_v2_populate_function_from_air_compiled(
             outFn, decoded, localFcHash, templateFn->_constantValuesSnapshot, compileFlags,
-            0u, nullptr, nullptr, nullptr);
+            0u, nullptr, nullptr, nullptr, ck.bytes);
         return outFn;
 #else
         (void)compileFlags;
