@@ -21,7 +21,7 @@ a pass on an Apple GPU only validates the probe's reference behavior.
 
 The candidate preserves AIR float/half input classification in reflection and
 sets VFD FLOAT for integer storage consumed by floating-point inputs. Integer
-shader inputs keep the original VFD mode. Shader cache format 13 / AIR C ABI 7
+shader inputs keep the original VFD mode. Shader cache format 14 / AIR C ABI 7
 prevent old entries from supplying reflection without this classification.
 `NM_TRACE_VERTEX_CONVERSION=1` enables a bounded pipeline-creation diagnostic
 showing the Metal attribute, format, packed destination and float-input flag.

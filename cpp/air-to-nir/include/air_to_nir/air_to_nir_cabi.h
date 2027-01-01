@@ -90,7 +90,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
 };
@@ -330,7 +330,7 @@ typedef struct NmAirFuncConstInfo {
     uint32_t type;          /* NmAirFuncConstType */
     uint32_t required;      /* 1 if required */
     uint32_t specialized;   /* 1 if value was supplied */
-    char     name[64];
+    char     name[256];
 } NmAirFuncConstInfo;
 
 typedef struct NmAirUboRange {
@@ -626,6 +626,27 @@ void        nm_air_shader_free(NmAirCompiledShader *shader);
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link);
+
+/* YCbCr->RGB matrix selection matching Mesa 85fda3b36405 src/util/u_ycbcr.h. */
+typedef enum NmAirYCbCrMatrix {
+    NM_AIR_YCBCR_BT601  = 0,
+    NM_AIR_YCBCR_BT709  = 1,
+    NM_AIR_YCBCR_BT2020 = 2,
+} NmAirYCbCrMatrix;
+
+/* Build and compile a pure-GPU Turnip-standard YCbCr (2-plane NV12/P010) -> BGRA8Unorm
+ * compute CSC shader directly via nir_builder + ir3_compile_shader_nir (zero AIR/MTLCompiler).
+ * Bindless desc_set=0 layout:
+ *   slot 0: 2-plane FMT6_R8_G8B8_2PLANE_420_UNORM or FMT6_P010 texture (fd6_view.cc swiz {Z,X,Y,W})
+ *   slot 1: linear CLAMP_TO_EDGE sampler (chroma_linear=1)
+ *   slot 2: destination BGRA8Unorm SSBO (FMT6_16_UINT)
+ *   slot 3: params UBO { uint32_t width, height, dst_stride_bytes, 0 }
+ * Dispatch grid: ceil(width / 8) x ceil(height / 8) x 1, local_size: 8 x 8 x 1. */
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader);
 
 #ifdef __cplusplus
 }
