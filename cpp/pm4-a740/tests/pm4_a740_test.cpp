@@ -2573,6 +2573,13 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    // Test the production heuristic above and explicitly request both GMEM and
+    // SYSMEM for this capture. A740 normally demotes this 1x tiled pass.
+    nm_pm4_a740_result_free(&res);
+    res = {};
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
         assert(nm_pm4_a740_write_rd(&res, 0x0000000115000000ULL, rd_ubwc_path) == NM_EMIT_OK);
     }
@@ -8722,10 +8729,15 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         // An inter-draw framebuffer barrier cannot order overlapping primitives
         // within a draw. Keep the fast path for one full-screen triangle.
         auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
-                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true, bool sysmem = false) {
             auto variant = cmds;
             auto resources = ress;
             auto payload = pl;
+            if (sysmem) {
+                auto direct = rp;
+                direct.render_mode = NM_RENDER_MODE_SYSMEM;
+                memcpy(payload.data() + variant[0].payload_offset, &direct, sizeof(direct));
+            }
             if (!fetch) {
                 auto ordinary = pso;
                 ordinary.fs_flags = 0;
@@ -8774,6 +8786,18 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
         assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
+        // A linear SYSMEM target has no UBWC metadata to trigger implicit ordering.
+        auto direct_order = [&](uint32_t chip, uint32_t count, uint32_t instances,
+                                uint32_t op = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+            return fetch_order(chip, NM_PRIM_TRIANGLE_LIST, count, instances, op, fetch, true);
+        };
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 1) == 0u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 2) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
+        assert(direct_order(NM_ADRENO750_CHIP_ID, 6, 1) == 0u);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
@@ -11318,9 +11342,10 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(ops[n - 2u].first == CP_WAIT_FOR_IDLE);
             assert(ops[n - 1u].first == CP_WAIT_FOR_ME);
         } else {
-            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI.
-            assert(ops.size() >= 10u);
-            const size_t n = ops.size();
+            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI -> CP_WAIT_FOR_ME.
+            assert(ops.size() >= 11u);
+            assert(ops.back().first == CP_WAIT_FOR_ME);
+            const size_t n = ops.size() - 1u;
             assert(ops[n - 10u].first == CP_EVENT_WRITE7 && ops[n - 10u].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
             assert(ops[n - 9u].first == CP_EVENT_WRITE7 && ops[n - 9u].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
             assert(ops[n - 8u].first == CP_EVENT_WRITE7 && ops[n - 8u].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
@@ -17461,6 +17486,34 @@ int main(int argc, char **argv) {
             return n;
         };
         const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+
+        // Force real writeback even with the optional texture shortcut enabled.
+        auto check_me_wait = [&](uint32_t dst, uint32_t hints, bool expect_wait) {
+            nm::pm4::IbWriter w;
+            w.reset_scratch(NM_ADRENO740_CHIP_ID);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE, dst, hints) == NM_EMIT_OK);
+            const auto &words = w.scratch_words();
+            assert(count_ev7_bs(words, CACHE_CLEAN) + count_ev7_bs(words, CACHE_FLUSH7) == 1);
+            assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == unsigned(expect_wait));
+            if (expect_wait) {
+                assert(((words.back() >> 16) & 127u) == CP_WAIT_FOR_ME);
+                assert(((words[words.size() - 2] >> 16) & 127u) == CP_WAIT_FOR_IDLE);
+            } else {
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_TOP_OF_PIPE, 64u) == NM_EMIT_OK);
+                assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == 1);
+            }
+        };
+        check_me_wait(NM_STAGE_COMPUTE, 0, false);
+        check_me_wait(NM_STAGE_FRAGMENT, 0, false);
+        check_me_wait(NM_STAGE_COMPUTE, 64, true);
+        check_me_wait(NM_STAGE_COMPUTE | NM_STAGE_TOP_OF_PIPE, 0, true);
+        check_me_wait(NM_STAGE_TOP_OF_PIPE, 64, true);
+        check_me_wait(NM_STAGE_ALL_COMMANDS, 0, true);
+        check_me_wait(0, 0, true);
 
         const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         const bool a740_cs_tex_disabled_bs =
