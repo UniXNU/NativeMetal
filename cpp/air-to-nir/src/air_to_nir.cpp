@@ -8783,58 +8783,51 @@ private:
             out.ssa = nir_fmul_imm(&b_, nir_flog2(&b_, a0()), 0.3010299956639812);
             return true;
         }
+        auto try_const_int_pow = [&](nir_def *x, nir_def *y) -> nir_def * {
+            const uint32_t bs = x->bit_size;
+            if ((bs != 16 && bs != 32) || y->bit_size != bs ||
+                nir_def_instr(y)->type != nir_instr_type_load_const) {
+                return nullptr;
+            }
+            nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
+            const double yv = nir_const_value_as_float(lc->value[0], bs);
+            if (!std::isfinite(yv) || yv < 2.0 || yv > 128.0 || yv != std::floor(yv)) {
+                return nullptr;
+            }
+            for (unsigned c = 1; c < y->num_components; ++c) {
+                if (nir_const_value_as_float(lc->value[c], bs) != yv) return nullptr;
+            }
+            const uint32_t n = static_cast<uint32_t>(yv);
+            const uint32_t muls = (31u - static_cast<uint32_t>(__builtin_clz(n))) +
+                                  static_cast<uint32_t>(__builtin_popcount(n)) - 1u;
+            if (muls > 7u) return nullptr;
+            nir_def *base = x;
+            nir_def *acc = nullptr;
+            uint32_t rem = n;
+            while (rem > 0u) {
+                if (rem & 1u) acc = acc ? nir_fmul(&b_, acc, base) : base;
+                rem >>= 1u;
+                if (rem > 0u) base = nir_fmul(&b_, base, base);
+            }
+            return acc;
+        };
         if ((starts_with(op, "air.powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
+            if (nir_def *fast_p = try_const_int_pow(a0(), a1())) {
+                out.ssa = fast_p;
+                return true;
+            }
             out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, a0())));
             return true;
         }
         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
             nir_def *x = a0(), *y = a1();
             const uint32_t bs = x->bit_size;
-            // Exact direct multiplication for small constant integer exponents (2,3,4,5,6,8):
+            // Exact direct multiplication via binary exponentiation for constant integer
+            // exponents in [2..128] with <= 7 muls (e.g. 2..8, 16, 32, 36, 48, 64, 128):
             // preserves exact IEEE sign for negative bases without fabs/flt/bcsel guards or EFU.
-            if ((bs == 16 || bs == 32) && y->bit_size == bs &&
-                nir_def_instr(y)->type == nir_instr_type_load_const) {
-                nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
-                const double yv = nir_const_value_as_float(lc->value[0], bs);
-                bool all_same = true;
-                for (unsigned c = 1; c < y->num_components; ++c) {
-                    if (nir_const_value_as_float(lc->value[c], bs) != yv) {
-                        all_same = false;
-                        break;
-                    }
-                }
-                if (all_same) {
-                    if (yv == 2.0) {
-                        out.ssa = nir_fmul(&b_, x, x);
-                        return true;
-                    }
-                    if (yv == 3.0) {
-                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, x, x), x);
-                        return true;
-                    }
-                    if (yv == 4.0) {
-                        nir_def *x2 = nir_fmul(&b_, x, x);
-                        out.ssa = nir_fmul(&b_, x2, x2);
-                        return true;
-                    }
-                    if (yv == 5.0) {
-                        nir_def *x2 = nir_fmul(&b_, x, x);
-                        nir_def *x4 = nir_fmul(&b_, x2, x2);
-                        out.ssa = nir_fmul(&b_, x4, x);
-                        return true;
-                    }
-                    if (yv == 6.0) {
-                        nir_def *x2 = nir_fmul(&b_, x, x);
-                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, x2, x2), x2);
-                        return true;
-                    }
-                    if (yv == 8.0) {
-                        nir_def *x2 = nir_fmul(&b_, x, x);
-                        nir_def *x4 = nir_fmul(&b_, x2, x2);
-                        out.ssa = nir_fmul(&b_, x4, x4);
-                        return true;
-                    }
-                }
+            if (nir_def *fast_p = try_const_int_pow(x, y)) {
+                out.ssa = fast_p;
+                return true;
             }
             nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
             nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
@@ -9147,11 +9140,8 @@ private:
             return true;
         }
         // Inverse trig: air.atan.* / air.atan2.* / air.asin.* / air.acos.* (covers fast_* variants)
-        auto build_atan = [&](nir_def *x) -> nir_def * {
-            const uint32_t bs = x->bit_size;
-            nir_def *ax = nir_fabs(&b_, x);
-            nir_def *gt1 = nir_flt(&b_, nir_imm_floatN_t(&b_, 1.0, bs), ax);
-            nir_def *t = nir_bcsel(&b_, gt1, nir_frcp(&b_, ax), ax);
+        auto build_atan_unit = [&](nir_def *t) -> nir_def * {
+            const uint32_t bs = t->bit_size;
             nir_def *t2 = nir_fmul(&b_, t, t);
             // Abramowitz-Stegun minimax polynomial for atan(t) on [0, 1]
             nir_def *p = nir_fmad(&b_, t2, nir_imm_floatN_t(&b_, -0.013480470, bs), nir_imm_floatN_t(&b_, 0.057477314, bs));
@@ -9159,7 +9149,14 @@ private:
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.195635925, bs));
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, -0.332994597, bs));
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.999995630, bs));
-            nir_def *r = nir_fmul(&b_, t, p);
+            return nir_fmul(&b_, t, p);
+        };
+        auto build_atan = [&](nir_def *x) -> nir_def * {
+            const uint32_t bs = x->bit_size;
+            nir_def *ax = nir_fabs(&b_, x);
+            nir_def *gt1 = nir_flt(&b_, nir_imm_floatN_t(&b_, 1.0, bs), ax);
+            nir_def *t = nir_bcsel(&b_, gt1, nir_frcp(&b_, ax), ax);
+            nir_def *r = build_atan_unit(t);
             r = nir_bcsel(&b_, gt1, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), r), r);
             return nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
         };
@@ -9180,8 +9177,10 @@ private:
             nir_def *mx = nir_fmax(&b_, ax, ay);
             nir_def *mx_zero = nir_feq(&b_, mx, zero);
             nir_def *safe_mx = nir_bcsel(&b_, mx_zero, nir_imm_floatN_t(&b_, 1.0, bs), mx);
+            // ratio = min(|x|,|y|) / max(|x|,|y|) is guaranteed in [0, 1], so evaluate
+            // build_atan_unit directly without a dead SFU frcp(ratio) or range-reduction guards.
             nir_def *ratio = nir_bcsel(&b_, mx_zero, zero, nir_fdiv(&b_, mn, safe_mx));
-            nir_def *r = build_atan(ratio);
+            nir_def *r = build_atan_unit(ratio);
             r = nir_bcsel(&b_, nir_flt(&b_, ax, ay), nir_fsub(&b_, hpi, r), r);
             r = nir_bcsel(&b_, nir_flt(&b_, x, zero), nir_fsub(&b_, pi, r), r);
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, y, zero), nir_fneg(&b_, r), r);
@@ -9190,17 +9189,17 @@ private:
         if (starts_with(op, "air.asin.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = build_atan(nir_fdiv(&b_, x, denom));
+            nir_def *inv_denom = nir_frsq(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
+                                                        nir_imm_floatN_t(&b_, 1e-20, bs)));
+            out.ssa = build_atan(nir_fmul(&b_, x, inv_denom));
             return true;
         }
         if (starts_with(op, "air.acos.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), build_atan(nir_fdiv(&b_, x, denom)));
+            nir_def *inv_denom = nir_frsq(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
+                                                        nir_imm_floatN_t(&b_, 1e-20, bs)));
+            out.ssa = nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), build_atan(nir_fmul(&b_, x, inv_denom)));
             return true;
         }
         // Complete WebGL / WebGPU (ANGLE-Metal & Dawn-Metal) SIMD / Subgroup & Quad operations:
