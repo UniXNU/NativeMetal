@@ -800,6 +800,62 @@ static void test_dynamic_attribute_stride_advertised(id<MTLDevice> dev) {
     printf("PASS: dynamic attribute stride advertised\n");
 }
 
+#if defined(__MAC_13_0) || defined(__IPHONE_16_0)
+static void test_metal3_local_io(id<MTLDevice> dev) {
+    NSError *err = nil;
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    const uint8_t bytes[] = {9,8,7,6,5,4};
+    assert([[NSData dataWithBytes:bytes length:sizeof(bytes)] writeToURL:url atomically:YES]);
+    auto desc = [MTLIOCommandQueueDescriptor new];
+    desc.type = MTLIOCommandQueueTypeSerial;
+    auto q = [dev newIOCommandQueueWithDescriptor:desc error:&err];
+    auto h = [dev newIOFileHandleWithURL:url error:&err];
+    assert(q && h && !err);
+    auto malformed = [dev newIOFileHandleWithURL:url compressionMethod:MTLIOCompressionMethodLZFSE error:&err];
+    assert(malformed && !err);
+    assert([[NSFileManager defaultManager] removeItemAtURL:url error:&err]);
+    auto dst = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(dst);
+    auto first = [q commandBuffer], second = [q commandBuffer];
+    [first enqueue];
+    [second loadBuffer:dst offset:16 size:3 sourceHandle:h sourceHandleOffset:2];
+    [second copyStatusToBuffer:dst offset:0];
+    auto sem = dispatch_semaphore_create(0);
+    [second addCompletedHandler:^(id<MTLIOCommandBuffer> b) {
+        assert(b.status == MTLIOStatusComplete);
+        dispatch_semaphore_signal(sem);
+    }];
+    [second commit];
+    [first tryCancel];
+    [first waitUntilCompleted];
+    assert(first.status == MTLIOStatusCancelled);
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL*NSEC_PER_SEC)) == 0);
+    assert(*(uint32_t *)dst.contents == MTLIOStatusComplete);
+    assert(!memcmp((uint8_t *)dst.contents + 16, bytes + 2, 3));
+    for (NSUInteger i = 0; i < 2; ++i) {
+        auto bad = [q commandBuffer];
+        [bad loadBuffer:dst offset:i ? 255 : 0 size:2 sourceHandle:h sourceHandleOffset:i ? 0 : 5];
+        [bad commit];
+        [bad waitUntilCompleted];
+        assert(bad.status == MTLIOStatusError && bad.error);
+    }
+    auto invalid = [q commandBuffer];
+    uint8_t byte = 0;
+    [invalid loadBytes:&byte size:1 sourceHandle:malformed sourceHandleOffset:0];
+    [invalid commit];
+    [invalid waitUntilCompleted];
+    assert(invalid.status == MTLIOStatusError && invalid.error);
+    auto event = [dev newSharedEvent];
+    auto blocked = [q commandBuffer];
+    [blocked waitForEvent:event value:1];
+    [blocked commit];
+    [blocked tryCancel];
+    [blocked waitUntilCompleted];
+    assert(blocked.status == MTLIOStatusCancelled);
+    printf("PASS: Metal 3 local reads, completion, cancellation and invalid ranges\n");
+}
+#endif
+
 // Apple's driver accepts any pointer / length for -newBufferWithBytesNoCopy: (unaligned malloc blocks,
 // lengths that are not page multiples). The page-rounded import must expose exactly the caller's bytes and
 // return the caller's pointer/length to the deallocator.
@@ -9020,6 +9076,9 @@ int main() {
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
+#if defined(__MAC_13_0) || defined(__IPHONE_16_0)
+        NMV2_RUN_TEST(test_metal3_local_io, dev);
+#endif
         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
