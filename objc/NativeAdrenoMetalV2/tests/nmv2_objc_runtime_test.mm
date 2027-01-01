@@ -114,6 +114,13 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 #endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
+extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
+                                                 id<MTLTexture> src, id<MTLTexture> dst);
+extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
+                                                          dispatch_semaphore_t waiting);
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
@@ -536,6 +543,204 @@ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
     printf("PASS: host device, shared buffer and empty command buffer\n");
 }
 
+static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
+    // A worker must honor the same public limit without waiting for its own uncommitted buffer.
+    assert(nm_v2_host_test_on_completion_executor(dev, ^{
+        id<MTLCommandQueue> limited = [dev newCommandQueueWithMaxCommandBufferCount:1];
+        id<MTLCommandBuffer> held = [limited commandBuffer];
+        assert(held != nil);
+        assert([limited commandBuffer] == nil);
+        assert([limited commandBufferWithUnretainedReferences] == nil);
+        assert([limited commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]] == nil);
+        assert(held.status == MTLCommandBufferStatusNotEnqueued);
+    }));
+
+    __weak id<MTLCommandQueue> weakQueue;
+    __weak id<MTLCommandBuffer> weakBuffer;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        weakQueue = q;
+        weakBuffer = cb;
+        [cb enqueue];
+    }
+    assert(weakBuffer == nil && weakQueue == nil);
+
+    // Drop the committed follower first. Only releasing the head can start submission.
+    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:2];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        id<MTLCommandBuffer> head = [q commandBuffer];
+        weakBuffer = head;
+        [head enqueue];
+        @autoreleasepool {
+            id<MTLCommandBuffer> unused = [q commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]];
+            assert([q commandBuffer] == nil);
+            assert(unused != nil && unused.status == MTLCommandBufferStatusNotEnqueued);
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> follower = [q commandBuffer];
+            assert(follower != nil);
+            [follower enqueue];
+            [follower addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                dispatch_semaphore_signal(done);
+            }];
+            [follower commit];
+            assert(follower.status == MTLCommandBufferStatusCommitted);
+        }
+        assert([q commandBuffer] == nil);
+        assert(head.status == MTLCommandBufferStatusEnqueued);
+    }
+    assert(weakBuffer == nil);
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+
+    // Both slots are available again. Reverse commit order must preserve enqueue order.
+    id<MTLCommandBuffer> first = [q commandBuffer];
+    id<MTLCommandBuffer> second = [q commandBuffer];
+    assert(first != nil && second != nil && [q commandBufferWithUnretainedReferences] == nil);
+    [first enqueue];
+    [second enqueue];
+    __block int completed = 0;
+    [first addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 0);
+        ++completed;
+    }];
+    [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 1);
+        dispatch_semaphore_signal(done);
+    }];
+    [second commit];
+    assert(second.status == MTLCommandBufferStatusCommitted);
+    [first commit];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert([q commandBuffer] != nil);
+    assert(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted);
+    printf("PASS: command queue abandonment, command buffer limit and enqueue order\n");
+}
+
+// Exercise conversion submission without requiring an IOSurface or an AIR compiler.
+static void submit_test_ycbcr_conversion(id<MTLDevice> dev) {
+    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr", MTLFunctionTypeKernel);
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+    assert(pso && src && dst);
+    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst));
+}
+
+static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
+    dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    id<MTLCommandQueue> q = nm_v2_host_test_upload_queue(dev, waiting);
+    assert(q != nil);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                 width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex && nm_v2_host_test_texture_layout(tex) != NM_LAYOUT_LINEAR);
+    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
+    const MTLRegion region = MTLRegionMake2D(0, 0, 32, 32);
+    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
+    // The mock transport records commands without executing the GPU copy.
+    auto submitted = [ffi](uint32_t opcode) {
+        std::vector<uint8_t> bytes(262144);
+        size_t len = 0;
+        uint64_t gen = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(ffi, bytes.data(), bytes.size(), &len, &gen) == NM_V2_OK);
+        assert(len >= sizeof(NmCommandBatchHeader));
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
+        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
+        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
+        for (uint32_t i = 0; i < hdr->command_count; ++i) {
+            if (cmds[i].opcode == opcode) return true;
+        }
+        return false;
+    };
+
+    // Bound the test even if a single producer blocks on its own uncommitted buffers.
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            NSMutableArray<id<MTLCommandBuffer>> *held = [NSMutableArray array];
+            for (int i = 0; i < 8; ++i) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                assert(cb != nil);
+                [held addObject:cb];
+            }
+            assert([q commandBuffer] == nil);
+            float pixels[32 * 32] = {};
+            [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
+            assert([q commandBuffer] == nil);
+            assert(held.count == 8 && submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    assert(dispatch_semaphore_wait(waiting, DISPATCH_TIME_NOW) != 0);
+
+    // Stall the FIFO at an event until a real tiled readback is waiting for capacity.
+    id<MTLSharedEvent> gate = [dev newSharedEvent];
+    assert(gate != nil);
+    NSMutableArray<id<MTLCommandBuffer>> *committed = [NSMutableArray array];
+    for (int i = 0; i < 8; ++i) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        if (i == 0) [cb encodeWaitForEvent:gate value:1];
+        [cb commit];
+        [committed addObject:cb];
+    }
+    dispatch_async(worker, ^{
+        @autoreleasepool {
+            float pixels[32 * 32] = {};
+            [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
+        }
+        dispatch_semaphore_signal(done);
+    });
+    assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
+    assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
+    gate.signaledValue = 1;
+    assert(dispatch_semaphore_wait(done, deadline()) == 0);
+    for (id<MTLCommandBuffer> cb in committed) {
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
+    assert(nm_v2_host_test_upload_queue(dev, nil) == q);
+    printf("PASS: tiled uploads survive uncommitted saturation and readbacks wait for completion\n");
+
+    // The device completion executor itself is occupied until both synchronous calls return.
+    // Alternate opcodes so a skipped operation cannot match the previous frozen batch.
+    for (bool saturated : {true, false}) {
+        @autoreleasepool {
+            NSMutableArray *held = [NSMutableArray array];
+            if (saturated) {
+                for (int i = 0; i < 8; ++i) [held addObject:[q commandBuffer]];
+                assert([q commandBuffer] == nil);
+            }
+            assert(nm_v2_host_test_on_completion_executor(dev, ^{
+                float pixels[32 * 32] = {};
+                [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
+                assert(submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
+                [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
+                assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
+                if (saturated) {
+                    submit_test_ycbcr_conversion(dev);
+                    assert(submitted(NM_CMD_DISPATCH_COMPUTE));
+                }
+            }));
+            assert(held.count == (saturated ? 8u : 0u));
+        }
+    }
+    printf("PASS: reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
+}
+
 // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills
 // (IconRendering / iconservicesagent call them directly); they must agree with NMV2DeviceMethods.
 static void test_base_limits_table(id<MTLDevice> dev) {
@@ -870,6 +1075,7 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
                                                                                    width:96
                                                                                   height:40
                                                                                mipmapped:NO];
+#if __has_feature(objc_exceptions)
     sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     sd.storageMode = MTLStorageModePrivate;
     id<MTLTexture> tex = nil;
@@ -879,6 +1085,11 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
         fprintf(stderr, "newSharedTextureWithDescriptor: raised %s\n", e.reason.UTF8String);
         std::abort();
     }
+#else
+    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    sd.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [dev newSharedTextureWithDescriptor:sd];
+#endif
     assert(tex != nil && [(id)tex isKindOfClass:objc_getClass("NMV2Texture")]);
     assert(tex.isShareable && tex.width == 96 && tex.height == 40 && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
     assert(tex.iosurface != nullptr && IOSurfaceGetBytesPerRow(tex.iosurface) >= 96u * 4u);
@@ -8647,6 +8858,8 @@ int main() {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+        NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
+        NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
