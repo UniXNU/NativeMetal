@@ -25559,6 +25559,12 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_stitchReturnType = src->_stitchReturnType;
         fn->_airReflectionArguments = src->_airReflectionArguments;
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+#if NM_V2_HAS_AIR_COMPILER
+        if (src->_binningVariant) {
+            fn->_binningVariant = src->_binningVariant;
+            fn->_binningVariantAttempted = YES;
+        }
+#endif
     }
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
