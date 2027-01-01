@@ -63,6 +63,15 @@ enum ModuleCode : uint32_t {
     MOD_SOURCE_FILENAME = 16,
 };
 
+// Decode LLVM bitcode alignment encoding (0 = unspecified, k > 0 = 2^(k-1)).
+// LLVM 15+ allows MaxAlignmentExponent=32 (align_enc=33); cap at 2^29 so uint32_t
+// shifts never overflow and signed NIR align_mul stays positive.
+static inline uint32_t decode_bitcode_alignment(uint32_t align_enc) {
+    if (align_enc == 0u) return 0u;
+    const uint32_t exp = align_enc - 1u;
+    return (exp >= 29u) ? (1u << 29) : (1u << exp);
+}
+
 enum ConstantsCode : uint32_t {
     CST_SETTYPE = 1,
     CST_NULL = 2,
@@ -1397,7 +1406,7 @@ private:
                         inst.kind = InstKind::Alloca;
                         inst.type_id = ptr_tid;
                         inst.aux_type_id = alloc_tid;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.operands = {size_val};
                         return emit_inst(std::move(inst), true, false);
                     }
@@ -1419,7 +1428,7 @@ private:
                         AirInst inst;
                         inst.kind = InstKind::Load;
                         inst.type_id = res_tid;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.is_volatile = is_vol;
                         inst.operands = {ptr};
                         return emit_inst(std::move(inst), true, false);
@@ -1436,7 +1445,7 @@ private:
                         AirInst inst;
                         inst.kind = InstKind::Store;
                         inst.type_id = 0;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.is_volatile = is_vol;
                         inst.operands = {ptr, val};
                         return emit_inst(std::move(inst), false, false);
@@ -1837,7 +1846,7 @@ private:
                         gv.addr_space = addr_space;
                         gv.is_const = is_const;
                         gv.init_val_id = init_id;
-                        gv.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        gv.alignment = decode_bitcode_alignment(align_enc);
                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
                             gv.section = mod_.sections[sec_idx - 1];
                         }
