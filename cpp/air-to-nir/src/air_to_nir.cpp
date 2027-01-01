@@ -7055,7 +7055,25 @@ private:
 
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
-            if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
+            auto coerce_write_ssa = [&](const AirVal &av) -> nir_def * {
+                if (av.ssa) return av.ssa;
+                if (av.is_agg && !av.agg.empty()) {
+                    nir_def *lanes[4] = {};
+                    uint32_t cnt = 0;
+                    for (const auto &el : av.agg) {
+                        if (!el.ssa) continue;
+                        for (uint32_t c = 0; c < el.ssa->num_components && cnt < 4u; ++c) {
+                            lanes[cnt++] = (el.ssa->num_components == 1u) ? el.ssa : nir_channel(&b_, el.ssa, c);
+                        }
+                    }
+                    if (cnt == 1u) return lanes[0];
+                    if (cnt > 1u) return nir_vec(&b_, lanes, cnt);
+                }
+                return nullptr;
+            };
+            nir_def *arg1_ssa = args.size() >= 2 ? coerce_write_ssa(args[1]) : nullptr;
+            nir_def *arg2_ssa = args.size() >= 3 ? coerce_write_ssa(args[2]) : nullptr;
+            if (args.size() < 3 || !arg1_ssa || !arg2_ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
             }
             // Metal write_texture args:
@@ -7065,16 +7083,16 @@ private:
             //   2d_ms     : (tex, coord[, array_idx], color, sample_idx)
             const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             const bool is_cube_write = (dim == GLSL_SAMPLER_DIM_CUBE);
-            nir_def *coord = args[1].ssa;
+            nir_def *coord = arg1_ssa;
             nir_def *color = nullptr;
             nir_def *lod = nir_imm_int(&b_, 0);
             nir_def *sample_idx = nir_imm_int(&b_, 0);
             size_t color_arg_idx = 2u;
             if (is_cube_write && is_array && args.size() >= 5 &&
-                args[2].ssa && args[3].ssa && args[4].ssa && args[2].ssa->num_components == 1) {
+                arg2_ssa && args[3].ssa && args[4].ssa && arg2_ssa->num_components == 1) {
                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
-                nir_def *face = as_u32(args[2].ssa);
+                nir_def *face = as_u32(arg2_ssa);
                 nir_def *slice = as_u32(args[3].ssa);
                 nir_def *layer = nir_iadd(&b_, face, nir_imul_imm(&b_, slice, 6));
                 nir_def *lanes[4] = {cx, cy, layer, nir_imm_int(&b_, 0)};
@@ -7083,21 +7101,21 @@ private:
                 color = args[4].ssa;
                 if (args.size() >= 6 && args[5].ssa) lod = as_u32(args[5].ssa);
             } else if (is_cube_write && !is_array && args.size() >= 4 &&
-                       args[2].ssa && args[3].ssa && args[2].ssa->num_components == 1) {
+                       arg2_ssa && args[3].ssa && arg2_ssa->num_components == 1) {
                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
-                nir_def *face = as_u32(args[2].ssa);
+                nir_def *face = as_u32(arg2_ssa);
                 nir_def *lanes[4] = {cx, cy, face, nir_imm_int(&b_, 0)};
                 coord = nir_vec(&b_, lanes, 4);
                 color_arg_idx = 3u;
                 color = args[3].ssa;
                 if (args.size() >= 5 && args[4].ssa) lod = as_u32(args[4].ssa);
-            } else if (is_array && args.size() >= 4 && args[2].ssa && args[3].ssa) {
+            } else if (is_array && args.size() >= 4 && arg2_ssa && args[3].ssa) {
                 nir_def *lanes[4];
                 for (uint32_t i = 0; i < ccomps - 1; ++i) {
                     lanes[i] = as_u32(nir_channel(&b_, coord, std::min<uint32_t>(i, coord->num_components - 1u)));
                 }
-                lanes[ccomps - 1] = as_u32(args[2].ssa);
+                lanes[ccomps - 1] = as_u32(arg2_ssa);
                 coord = nir_vec(&b_, lanes, ccomps);
                 color_arg_idx = 3u;
                 color = args[3].ssa;
@@ -7108,7 +7126,7 @@ private:
             } else {
                 coord = resize_vec(as_u32(coord), 4);
                 color_arg_idx = 2u;
-                color = args[2].ssa;
+                color = arg2_ssa;
                 if (args.size() >= 4 && args[3].ssa) {
                     if (is_ms_write) sample_idx = as_u32(args[3].ssa);
                     else lod = as_u32(args[3].ssa);
@@ -10829,7 +10847,23 @@ private:
                 AirVal v1 = get_val(fn, vals, inst.operands[0]);
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
                 if (!v1.ssa && !(v1.is_agg && !v1.agg.empty())) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                    if (v2.ssa) {
+                        v1.ssa = nir_undef(&b_, v2.ssa->num_components, v2.ssa->bit_size);
+                    } else if (v2.is_agg && !v2.agg.empty()) {
+                        v1.is_agg = true;
+                        v1.agg.reserve(v2.agg.size());
+                        for (const auto &el : v2.agg) {
+                            AirVal uv;
+                            uv.type_id = el.type_id;
+                            uv.ssa = el.ssa ? nir_undef(&b_, el.ssa->num_components, el.ssa->bit_size) : nir_undef(&b_, 1, 32);
+                            v1.agg.push_back(std::move(uv));
+                        }
+                    } else {
+                        uint32_t unc = 4, ubs = 32;
+                        bool ufp = false;
+                        get_vec_info(inst.type_id, unc, ubs, ufp);
+                        v1.ssa = nir_undef(&b_, std::max<uint32_t>(1u, std::min<uint32_t>(unc, 4u)), ubs);
+                    }
                 }
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 const uint32_t n1 = v1.is_agg ? static_cast<uint32_t>(v1.agg.size()) : v1.ssa->num_components;

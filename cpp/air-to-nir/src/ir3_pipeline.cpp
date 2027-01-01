@@ -6991,8 +6991,19 @@ bool nm_licm_feeds_inv_efu(nir_def *def, uint32_t pred_idx, uint32_t last_idx, u
 }
 
 bool nm_licm_filter_common(nir_instr *instr, nir_loop *loop, bool dominates_exit, NmLicmMode mode) {
-    // v304/v307: Restrict LICM strictly to pure ALU/EFU instructions (zero load_ubo/load_ssbo/tex
-    // hoisting across loop headers).
+    // Allow hoisting dominating static-offset UBO loads from constant descriptors (read-only,
+    // bounds-checked by hardware) so uniform trig/math ops (e.g. ANGLE-Metal u_t in raymarch loops)
+    // become loop-invariant and lift into the shader preamble. Never hoist SSBO/global/tex loads.
+    if (instr->type == nir_instr_type_intrinsic) {
+        if (!dominates_exit) return false;
+        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+        if (intr->intrinsic == nir_intrinsic_load_ubo ||
+            intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
+            uint32_t slot = 0u;
+            return extract_const_ssbo_slot(intr->src[0], slot) && nir_src_is_const(intr->src[1]);
+        }
+        return false;
+    }
     if (instr->type != nir_instr_type_alu) return false;
     nir_alu_instr *alu = nir_instr_as_alu(instr);
     if (!dominates_exit) {
