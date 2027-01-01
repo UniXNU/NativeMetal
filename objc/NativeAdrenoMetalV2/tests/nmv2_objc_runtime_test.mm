@@ -3125,9 +3125,18 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
 
-    // 2. Working set cap is bounded <= 5.5 GiB (PR #69 ceiling).
+    // 2. Working set cap is bounded <= 12 GiB on 24+ GiB macOS desktops (nm_v2_is_xlarge_uma_macos,
+    //    >= 20 GiB usable RAM) and <= 5.5 GiB otherwise.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 5632ULL * 1024ULL * 1024ULL);
+#if TARGET_OS_OSX
+    const uint64_t wsCeiling =
+        ([NSProcessInfo processInfo].physicalMemory >= 20ULL * 1024ULL * 1024ULL * 1024ULL)
+            ? (12288ULL * 1024ULL * 1024ULL)
+            : (5632ULL * 1024ULL * 1024ULL);
+#else
+    const uint64_t wsCeiling = 5632ULL * 1024ULL * 1024ULL;
+#endif
+    assert(ws > 0ULL && ws <= wsCeiling);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
