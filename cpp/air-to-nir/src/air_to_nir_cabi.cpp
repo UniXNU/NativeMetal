@@ -154,7 +154,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -614,9 +614,17 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+        // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+        // with pre-merge disk caches.
+        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
+        if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
+        if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
+        if (env_off("NM_IR3_HOIST_MUL")) tag += "-nohoistmul";
+        if (env_off("NM_IR3_SIMPLIFY_CONST_MUL")) tag += "-nosimpcmul";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
@@ -2697,6 +2705,87 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (!lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        maybe_log_fc_harvest(req, arc, target_fn);
+    }
+
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
+                                NmAirCompiledShader *dst) {
+    if (!src || !dst) return NM_AIR_ERR_INVALID_ARGUMENT;
+    if (src == dst) return NM_AIR_OK;
+    std::memset(dst, 0, sizeof(*dst));
+
+    auto dup_raw_array = [](const void *ptr, size_t elem_size, size_t count, bool &oom) -> void * {
+        if (!ptr || count == 0) return nullptr;
+        void *p = std::malloc(elem_size * count);
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        std::memcpy(p, ptr, elem_size * count);
+        return p;
+    };
+    auto dup_cstr = [](const char *s, size_t len, bool &oom) -> char * {
+        if (!s) return nullptr;
+        const size_t n = (len > 0) ? len : std::strlen(s);
+        char *p = static_cast<char *>(std::malloc(n + 1));
+        if (!p) {
+            oom = true;
+            return nullptr;
+        }
+        if (n > 0) std::memcpy(p, s, n);
+        p[n] = '\0';
+        return p;
+    };
+
+    bool oom = false;
+    if (src->ir3_bytes && src->ir3_byte_count > 0) {
+        dst->ir3_bytes = static_cast<uint8_t *>(dup_raw_array(src->ir3_bytes, 1, src->ir3_byte_count, oom));
+        dst->ir3_byte_count = dst->ir3_bytes ? src->ir3_byte_count : 0;
+    }
+    if (src->disasm_utf8) {
+        dst->disasm_utf8 = dup_cstr(src->disasm_utf8, src->disasm_bytes, oom);
+        dst->disasm_bytes = dst->disasm_utf8 ? src->disasm_bytes : 0;
+    }
+    if (src->nir_utf8) {
+        dst->nir_utf8 = dup_cstr(src->nir_utf8, src->nir_bytes, oom);
+        dst->nir_bytes = dst->nir_utf8 ? src->nir_bytes : 0;
+    }
+    if (src->error_detail_utf8) {
+        dst->error_detail_utf8 = dup_cstr(src->error_detail_utf8, 0, oom);
+    }
+
+    dst->reflection = src->reflection;
+    dst->reflection.bindings = nullptr;
+    dst->reflection.inputs = nullptr;
+    dst->reflection.outputs = nullptr;
+    dst->reflection.func_constants = nullptr;
+    dst->reflection.ubo_ranges = nullptr;
+    dst->reflection.inline_samplers = nullptr;
+    dst->reflection.imm_words = nullptr;
+
+    dst->reflection.bindings = static_cast<NmAirBinding *>(
+        dup_raw_array(src->reflection.bindings, sizeof(NmAirBinding), src->reflection.binding_count, oom));
+    dst->reflection.inputs = static_cast<NmAirIoSlot *>(
+        dup_raw_array(src->reflection.inputs, sizeof(NmAirIoSlot), src->reflection.input_count, oom));
+    dst->reflection.outputs = static_cast<NmAirIoSlot *>(
+        dup_raw_array(src->reflection.outputs, sizeof(NmAirIoSlot), src->reflection.output_count, oom));
+    dst->reflection.func_constants = static_cast<NmAirFuncConstInfo *>(
+        dup_raw_array(src->reflection.func_constants, sizeof(NmAirFuncConstInfo), src->reflection.func_constant_count, oom));
+    dst->reflection.ubo_ranges = static_cast<NmAirUboRange *>(
+        dup_raw_array(src->reflection.ubo_ranges, sizeof(NmAirUboRange), src->reflection.ubo_range_count, oom));
+    dst->reflection.inline_samplers = static_cast<NmAirInlineSamplerInfo *>(
+        dup_raw_array(src->reflection.inline_samplers, sizeof(NmAirInlineSamplerInfo), src->reflection.inline_sampler_count, oom));
+    dst->reflection.imm_words = static_cast<uint32_t *>(
+        dup_raw_array(src->reflection.imm_words, sizeof(uint32_t), src->reflection.imm_word_count, oom));
+
+    if (oom) {
+        nm_air_shader_free(dst);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
     return NM_AIR_OK;
 }
 
@@ -2934,6 +3023,44 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             static_cast<uint32_t>(vars[i].regid) | (static_cast<uint32_t>(vars[i].compmask & 0xFu) << 8);
         out_link->vs_out_reg[i / 2u] |= (half_word << ((i & 1u) * 16u));
         out_link->vs_vpc_dst[i / 4u] |= (static_cast<uint32_t>(vars[i].loc) << ((i & 3u) * 8u));
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
+        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+    if (res.status != NM_AIR_OK) {
+        out_shader->error_detail_utf8 = dup_string(res.error_detail);
+        return res.status;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+    if (!out_shader->ir3_bytes) {
+        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+    out_shader->ir3_byte_count = res.ir3_bytes.size();
+
+    bool oom = false;
+    out_shader->reflection = res.reflection;
+    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    if (oom) {
+        nm_air_shader_free(out_shader);
+        out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
 }
