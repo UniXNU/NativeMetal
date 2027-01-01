@@ -2442,7 +2442,19 @@ struct NMV2MTL4PendingWait {
         NMV2CommandBuffer *recorded = (NMV2CommandBuffer *)ncb->_underlyingCB;
         // No queue has enqueued this recording yet. Transfer it before
         // attaching waits, taking the residency snapshot or committing.
-        recorded->_queue = (NMV2CommandQueue *)_underlyingQueue;
+        NMV2CommandQueue *destination = (NMV2CommandQueue *)_underlyingQueue;
+        if (recorded->_queue != destination) {
+            // Admission belongs to the queue that retires this recording.
+            // Reserve before releasing so a full queue leaves it retryable.
+            NSUInteger active = destination->_activeCommandBufferCount.load(std::memory_order_relaxed);
+            const NSUInteger limit = destination->_maxCommandBufferCount;
+            while ((!limit || active < limit) &&
+                   !destination->_activeCommandBufferCount.compare_exchange_weak(
+                       active, active + 1, std::memory_order_relaxed)) {}
+            if (limit && active >= limit) continue;
+            [recorded->_queue _releaseCommandBufferSlot:NO];
+            recorded->_queue = destination;
+        }
         ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);
