@@ -49410,6 +49410,17 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
     return sDir;
 }
 
+static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
+    static NSString *sWritableDir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *writable = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
+                                                           nullptr, YES, nullptr);
+        sWritableDir = [writable copy];
+    });
+    return sWritableDir;
+}
+
 static NSString *nm_v2_msl_modules_cache_dir(void) {
     static NSString *sDir = nil;
     static dispatch_once_t once;
@@ -49804,14 +49815,45 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         // parallel workers do not collide on LLVM LockFileManager polling for monolithic_metal.pcm.
         static std::atomic<bool> sPcmReady{false};
         static std::mutex sPcmInitLock;
+        static std::mutex sRoModMissLock;
+        static std::unordered_set<std::string> sRoModMissKeys;
+        NSString *roModDir = nm_v2_msl_modules_cache_dir();
+        NSString *rwModDir = nm_v2_msl_writable_modules_cache_dir();
+        const std::string keyStr = cacheKeyArgs.UTF8String ?: "";
+        bool knownRoMiss = false;
+        if (!keyStr.empty() && roModDir.length > 0 && rwModDir.length > 0 &&
+            ![roModDir isEqualToString:rwModDir]) {
+            std::lock_guard<std::mutex> g(sRoModMissLock);
+            knownRoMiss = (sRoModMissKeys.find(keyStr) != sRoModMissKeys.end());
+        }
+        auto buildMslReq = [&](const char *optStrIn) -> std::vector<uint8_t> {
+            const uint64_t optBytes = (uint64_t)strlen(optStrIn) + 1ULL;
+            std::vector<uint8_t> r((size_t)(16ULL + sourceBytes + optBytes), 0u);
+            memcpy(r.data(), &sourceBytes, 8);
+            memcpy(r.data() + 8, &optBytes, 8);
+            memcpy(r.data() + 16, srcUtf8.bytes, srcUtf8.length);
+            memcpy(r.data() + 16 + sourceBytes, optStrIn, (size_t)optBytes);
+            return r;
+        };
+        auto buildWritableOptStr = [&]() -> NSString * {
+            if (rwModDir.length == 0 || cacheKeyArgs.length == 0) return nil;
+            return [NSString stringWithFormat:@"%@ %@",
+                    cacheKeyArgs,
+                    nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:rwModDir])];
+        };
         NSData *metallib = nil;
-        if (!sPcmReady.load(std::memory_order_acquire)) {
-            NSString *modDir = nm_v2_msl_modules_cache_dir();
-            if (modDir.length == 0) {
+        if (knownRoMiss) {
+            NSString *rwOpt = buildWritableOptStr();
+            if (rwOpt.length > 0) {
+                std::vector<uint8_t> rwReq = buildMslReq(rwOpt.UTF8String ?: "");
+                metallib = nm_v2_mtlcompiler_codegen(13u, rwReq, &warnings, &failure);
+            }
+        } else if (!sPcmReady.load(std::memory_order_acquire)) {
+            if (roModDir.length == 0) {
                 sPcmReady.store(true, std::memory_order_release);
                 metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
             } else {
-                NSString *tsPath = [modDir stringByAppendingPathComponent:@"modules.timestamp"];
+                NSString *tsPath = [roModDir stringByAppendingPathComponent:@"modules.timestamp"];
                 if (access(tsPath.fileSystemRepresentation, R_OK) == 0) {
                     sPcmReady.store(true, std::memory_order_release);
                     metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
@@ -49828,6 +49870,43 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
             }
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+        }
+        // If Clang failed while using a read-only shared -fmodules-cache-path (e.g. WebKit ANGLE
+        // or WebGPU language/macro/preserve-invariance combos whose PCM hash is not in the RO cache),
+        // retry with a process-writable -fmodules-cache-path first so the PCM is built ONCE and
+        // reused across all subsequent shaders; only fall back to uncached compile if that fails too.
+        if ((!metallib || metallib.length < 4u) && !knownRoMiss &&
+            rwModDir.length > 0 && roModDir.length > 0 && ![roModDir isEqualToString:rwModDir]) {
+            NSString *rwOpt = buildWritableOptStr();
+            if (rwOpt.length > 0) {
+                std::vector<uint8_t> rwReq = buildMslReq(rwOpt.UTF8String ?: "");
+                NSString *rwWarn = nil;
+                NSString *rwFail = nil;
+                std::unique_lock<std::mutex> pcmGuard(sPcmInitLock);
+                NSData *rwMtlb = nm_v2_mtlcompiler_codegen(13u, rwReq, &rwWarn, &rwFail);
+                pcmGuard.unlock();
+                if (rwMtlb && rwMtlb.length >= 4u) {
+                    metallib = rwMtlb;
+                    warnings = rwWarn;
+                    failure = nil;
+                    if (!keyStr.empty()) {
+                        std::lock_guard<std::mutex> g(sRoModMissLock);
+                        if (sRoModMissKeys.size() < 256u) sRoModMissKeys.insert(keyStr);
+                    }
+                }
+            }
+        }
+        if ((!metallib || metallib.length < 4u) &&
+            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
+            std::vector<uint8_t> fbReq = buildMslReq(cacheKeyArgs.UTF8String ?: "");
+            NSString *fbWarn = nil;
+            NSString *fbFail = nil;
+            NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
+            if (fbMtlb && fbMtlb.length >= 4u) {
+                metallib = fbMtlb;
+                warnings = fbWarn;
+                failure = nil;
+            }
         }
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
