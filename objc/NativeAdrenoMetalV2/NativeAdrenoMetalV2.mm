@@ -2882,7 +2882,7 @@ struct NMV2SampleArgs {
     pid_t pid;
 };
 
-static inline uintptr_t nm_v2_strip_pac(uintptr_t ptr) noexcept {
+[[maybe_unused]] static inline uintptr_t nm_v2_strip_pac(uintptr_t ptr) noexcept {
 #if defined(__arm64__)
     // Pure bitmask strip (zero `xpaci` instructions, 47-bit macOS user VA).
     return ptr & 0x0000007fffffffffULL;
@@ -49490,7 +49490,7 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
     return sDir;
 }
 
-static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
+[[maybe_unused]] static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
     static NSString *sWritableDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
