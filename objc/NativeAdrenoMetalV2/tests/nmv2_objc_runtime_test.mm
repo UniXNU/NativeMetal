@@ -7699,13 +7699,16 @@ static void test_queue_residency() {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
         // Pause between the batch edit and the retain until the second
-        // implicit commit is waiting for the owner of the first snapshot.
+        // concurrent commit is waiting for the owner of the first snapshot.
         nm_v2_test_gate_residency(cb, ^{
             dispatch_semaphore_signal(applied);
             assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
         }, waiting);
         NSThread *submitter = [[NSThread alloc] initWithBlock:^{
-            @autoreleasepool { [cb waitUntilScheduled]; }
+            @autoreleasepool {
+                [cb commit];
+                [cb waitUntilScheduled];
+            }
             dispatch_semaphore_signal(done);
         }];
         submitter.stackSize = 2u << 20;
@@ -7714,6 +7717,7 @@ static void test_queue_residency() {
         [set removeAllAllocations];
         [set addAllocation:replacement];
         [set commit];
+        [cb commit];
         [cb waitUntilCompleted];
         assert(dispatch_semaphore_wait(done, deadline()) == 0);
         assert(cb.error.code == NM_V2_ERR_TIMEOUT && heap && replacement);
