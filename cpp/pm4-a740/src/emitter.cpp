@@ -1714,7 +1714,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint64_t oq_offset = 0ULL;
         int32_t oq_slot_idx = -1;
         bool oq_hw_open = false;
-        bool pass_has_ubwc_color = false;
+        bool pass_needs_fetch_order = false;
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
         bool cur_pipe_reads_fb = false;
@@ -2933,12 +2933,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 if (!record_only && !pstate.binning_only) {
-                    // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
-                    // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
-                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
-                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
+                    // A barrier between draws cannot order fragments from one draw.
+                    // Apply the pass overlap guard only while a fetch pipeline is bound.
                     const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_needs_fetch_order);
                     if (want_flush != pstate.single_prim_flush_active) {
                         const auto fb_prim_mode =
                             dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
@@ -8035,7 +8033,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             break;
                         }
                     }
-                    cur_pass_state.pass_has_ubwc_color = pass_has_ubwc_color;
+                    // A740 also needs FLUSH_PER_OVERLAP for overlapping framebuffer
+                    // reads on linear surfaces, including passes demoted from GMEM.
+                    cur_pass_state.pass_needs_fetch_order = pass_has_ubwc_color ||
+                        (writer.chip_id() == NM_ADRENO740_CHIP_ID && facts.fb_overlap);
                     cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
                     cur_pass_state.single_prim_flush_active = raster_order_feedback;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
