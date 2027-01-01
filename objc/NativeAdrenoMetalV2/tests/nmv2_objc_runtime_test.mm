@@ -528,6 +528,22 @@ static id<MTLTexture> make_private_rgba8_64(id<MTLDevice> dev) {
     return t;
 }
 
+static void test_metal3_required_constants(id<MTLDevice> dev) {
+    id fn = make_synthetic_ir3_function(dev, @"required", MTLFunctionTypeKernel);
+    SEL needs = sel_registerName("needsFunctionConstantValues");
+    assert([fn respondsToSelector:needs]);
+    auto query = [&]() { return ((BOOL (*)(id, SEL))objc_msgSend)(fn, needs); };
+    assert(!query());
+    id fc = [[objc_getClass("NMV2FunctionConstant") alloc] init];
+    object_setIvar(fn, class_getInstanceVariable([fn class], "_functionConstantsDictionary"), @{@"scale": fc});
+    assert(!query());
+    [fc setValue:@YES forKey:@"required"];
+    assert(query());
+    object_setIvar(fn, class_getInstanceVariable([fn class], "_constantValuesSnapshot"), [MTLFunctionConstantValues new]);
+    assert(!query());
+    printf("PASS: Metal 3 function constant requirements before and after specialization\n");
+}
+
 static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
     assert([dev conformsToProtocol:@protocol(MTLDevice)]);
     assert(dev.name.length > 0);
@@ -9014,6 +9030,7 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_metal3_required_constants, dev);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
         NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
