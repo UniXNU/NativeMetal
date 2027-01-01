@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#define NM_AIR_CHIP_ADRENO_732      UINT32_C(0x43030b00) /* Mesa FD735 */
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
