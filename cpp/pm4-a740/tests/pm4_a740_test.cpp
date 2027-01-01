@@ -2573,6 +2573,13 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    // Test the production heuristic above and explicitly request both GMEM and
+    // SYSMEM for this capture. A740 normally demotes this 1x tiled pass.
+    nm_pm4_a740_result_free(&res);
+    res = {};
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
         assert(nm_pm4_a740_write_rd(&res, 0x0000000115000000ULL, rd_ubwc_path) == NM_EMIT_OK);
     }
@@ -11335,9 +11342,10 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(ops[n - 2u].first == CP_WAIT_FOR_IDLE);
             assert(ops[n - 1u].first == CP_WAIT_FOR_ME);
         } else {
-            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI.
-            assert(ops.size() >= 10u);
-            const size_t n = ops.size();
+            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI -> CP_WAIT_FOR_ME.
+            assert(ops.size() >= 11u);
+            assert(ops.back().first == CP_WAIT_FOR_ME);
+            const size_t n = ops.size() - 1u;
             assert(ops[n - 10u].first == CP_EVENT_WRITE7 && ops[n - 10u].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
             assert(ops[n - 9u].first == CP_EVENT_WRITE7 && ops[n - 9u].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
             assert(ops[n - 8u].first == CP_EVENT_WRITE7 && ops[n - 8u].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
@@ -17478,6 +17486,34 @@ int main(int argc, char **argv) {
             return n;
         };
         const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+
+        // Force real writeback even with the optional texture shortcut enabled.
+        auto check_me_wait = [&](uint32_t dst, uint32_t hints, bool expect_wait) {
+            nm::pm4::IbWriter w;
+            w.reset_scratch(NM_ADRENO740_CHIP_ID);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE, dst, hints) == NM_EMIT_OK);
+            const auto &words = w.scratch_words();
+            assert(count_ev7_bs(words, CACHE_CLEAN) + count_ev7_bs(words, CACHE_FLUSH7) == 1);
+            assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == unsigned(expect_wait));
+            if (expect_wait) {
+                assert(((words.back() >> 16) & 127u) == CP_WAIT_FOR_ME);
+                assert(((words[words.size() - 2] >> 16) & 127u) == CP_WAIT_FOR_IDLE);
+            } else {
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_TOP_OF_PIPE, 64u) == NM_EMIT_OK);
+                assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == 1);
+            }
+        };
+        check_me_wait(NM_STAGE_COMPUTE, 0, false);
+        check_me_wait(NM_STAGE_FRAGMENT, 0, false);
+        check_me_wait(NM_STAGE_COMPUTE, 64, true);
+        check_me_wait(NM_STAGE_COMPUTE | NM_STAGE_TOP_OF_PIPE, 0, true);
+        check_me_wait(NM_STAGE_TOP_OF_PIPE, 64, true);
+        check_me_wait(NM_STAGE_ALL_COMMANDS, 0, true);
+        check_me_wait(0, 0, true);
 
         const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         const bool a740_cs_tex_disabled_bs =
