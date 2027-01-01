@@ -2315,8 +2315,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > NM_MAX_BRANCHSTACK_HW ||
         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -3310,7 +3310,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
