@@ -8612,6 +8612,102 @@ static bool test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(struct 
     return true;
 }
 
+static bool test_calculate_texture_lod(struct ir3_compiler *ir3) {
+    bool ok = true;
+    // Fragment shader calling air.calculate_clamped_lod_texture_2d and
+    // air.calculate_unclamped_lod_texture_2d_array -> nir_texop_lod (ir3 OPC_GETLOD).
+    for (bool bindless : {false, true}) {
+        ModBuilder mb;
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2f32 = mb.t_vec(tf32, 2);
+        const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+        const uint32_t t_tex2d = mb.t_opaque("struct._texture_2d_t");
+        const uint32_t t_tex2da = mb.t_opaque("struct._texture_2d_array_t");
+        const uint32_t t_smp = mb.t_opaque("struct._sampler_t");
+        const uint32_t tp_tex2d = mb.t_ptr(t_tex2d, 1);
+        const uint32_t tp_tex2da = mb.t_ptr(t_tex2da, 1);
+        const uint32_t tp_smp = mb.t_ptr(t_smp, 2);
+        const uint32_t main_t = mb.t_fn(tv4f32, {tp_tex2d, tp_tex2da, tp_smp, tv2f32});
+        const uint32_t fidx = mb.add_func("frag_calc_lod", main_t, false);
+
+        const uint32_t fn_clamped_t = mb.t_fn(tf32, {tp_tex2d, tp_smp, tv2f32});
+        const uint32_t fn_clamped = mb.add_func("air.calculate_clamped_lod_texture_2d", fn_clamped_t, true);
+        const uint32_t fn_unclamped_t = mb.t_fn(tf32, {tp_tex2da, tp_smp, tv2f32});
+        const uint32_t fn_unclamped = mb.add_func("air.calculate_unclamped_lod_texture_2d_array", fn_unclamped_t, true);
+
+        const uint32_t c_zero_v4 = mb.add_const_null(tv4f32);
+        const uint32_t c0_i32 = mb.add_const_int(mb.t_int(32), 0);
+        const uint32_t c1_i32 = mb.add_const_int(mb.t_int(32), 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        AirInst c1{}; c1.kind = InstKind::Call; c1.type_id = tf32;
+        c1.callee_val_id = mb.mod.functions[fn_clamped].value_id;
+        c1.operands = {args[0], args[2], args[3]};
+        const uint32_t v_clamped = mb.emit(fidx, 0, c1);
+
+        AirInst c2{}; c2.kind = InstKind::Call; c2.type_id = tf32;
+        c2.callee_val_id = mb.mod.functions[fn_unclamped].value_id;
+        c2.operands = {args[1], args[2], args[3]};
+        const uint32_t v_unclamped = mb.emit(fidx, 0, c2);
+
+        AirInst ins0{}; ins0.kind = InstKind::InsertElement; ins0.type_id = tv4f32;
+        ins0.operands = {c_zero_v4, v_clamped, c0_i32};
+        const uint32_t r0 = mb.emit(fidx, 0, ins0);
+
+        AirInst ins1{}; ins1.kind = InstKind::InsertElement; ins1.type_id = tv4f32;
+        ins1.operands = {r0, v_unclamped, c1_i32};
+        const uint32_t r1 = mb.emit(fidx, 0, ins1);
+
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f32;
+        ret.operands = {r1};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "frag_calc_lod";
+        AirArgMeta a_t0{};
+        a_t0.arg_index = 0; a_t0.kind = AirArgKind::Texture;
+        a_t0.location_index = 0; a_t0.has_location_index = true;
+        a_t0.access = 1; a_t0.tex_dim = 2; a_t0.type_name = "texture2d<float, access::sample>";
+        AirArgMeta a_t1{};
+        a_t1.arg_index = 1; a_t1.kind = AirArgKind::Texture;
+        a_t1.location_index = 1; a_t1.has_location_index = true;
+        a_t1.access = 1; a_t1.tex_dim = 2; a_t1.tex_array = true;
+        a_t1.type_name = "texture2d_array<float, access::sample>";
+        AirArgMeta a_s0{};
+        a_s0.arg_index = 2; a_s0.kind = AirArgKind::Sampler;
+        a_s0.location_index = 0; a_s0.has_location_index = true;
+        AirArgMeta a_uv{};
+        a_uv.arg_index = 3; a_uv.kind = AirArgKind::FragmentInput;
+        a_uv.location_index = 0; a_uv.has_location_index = true;
+        ep.inputs = {a_t0, a_t1, a_s0, a_uv};
+        AirOutputMeta o0{};
+        o0.kind = AirOutputKind::RenderTarget;
+        o0.rt_index = 0;
+        o0.struct_elem_index = 0;
+        ep.outputs = {o0};
+
+        LoweringOptions copts{};
+        copts.bindless = bindless;
+        copts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, copts);
+        const auto first = res.nir_text.find("lod ");
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            first == std::string::npos ||
+            res.nir_text.find("lod ", first + 4) == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] frag_calc_lod: bindless=%d st=%d err=%s\n%s\n",
+                         bindless, res.status, res.error_detail.c_str(), res.nir_text.c_str());
+            ok = false;
+        }
+    }
+
+    if (ok) std::printf("[PASS] test_calculate_texture_lod\n");
+    return ok;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8972,6 +9068,7 @@ int main() {
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
     if (!test_v129_simd_and_quad_shuffle_and_fill(ir3)) ++failures;
     if (!test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(ir3)) ++failures;
+    if (!test_calculate_texture_lod(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
