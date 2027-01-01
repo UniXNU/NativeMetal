@@ -619,7 +619,8 @@ const char *nm_air_compiler_revision(void) {
         // with pre-merge disk caches.
         // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
         // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
-        std::string tag = "air-to-nir-v125-tpcap" + std::to_string(fstpcap) +
+        // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
+        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -637,6 +638,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
