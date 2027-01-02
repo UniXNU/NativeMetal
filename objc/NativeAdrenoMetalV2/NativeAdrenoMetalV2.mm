@@ -25808,7 +25808,20 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
 - (const void *)bitCodeHash {
     NMV2_LOCK(self) {
         if (!_hasClientBitCodeHash) {
-            memcpy(_clientBitCodeHash, _bitCodeHash, sizeof(_clientBitCodeHash));
+            if (_glirData.length > 0u) {
+                // An OpenGL function may not be compiled yet: its source and the plugin data it is specialized with
+                CC_SHA256_CTX ctx;
+                CC_SHA256_Init(&ctx);
+                const uint32_t kind[2] = {(uint32_t)_functionType, (uint32_t)_glirPluginData.length};
+                CC_SHA256_Update(&ctx, kind, sizeof(kind));
+                if (_glirPluginData.length > 0u) {
+                    CC_SHA256_Update(&ctx, _glirPluginData.bytes, (CC_LONG)_glirPluginData.length);
+                }
+                CC_SHA256_Update(&ctx, _glirData.bytes, (CC_LONG)_glirData.length);
+                CC_SHA256_Final(_clientBitCodeHash, &ctx);
+            } else {
+                memcpy(_clientBitCodeHash, _bitCodeHash, sizeof(_clientBitCodeHash));
+            }
             _hasClientBitCodeHash = YES;
         }
     }
