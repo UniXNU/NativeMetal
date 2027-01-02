@@ -2870,11 +2870,13 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .cs_state = true,
         .cs_uav = true,
     );
+    // Match Mesa Turnip tu_pipeline.cc:374,385: compute shaders upload constants via
+    // CP_LOAD_STATE6_FRAG(SB6_CS_SHADER) (never IR3_PUSH_CONSTS_SHARED_PREAMBLE).
     const auto cs_const_cfg = SP_CS_CONST_CONFIG(
         A7XX,
         .constlen = state.constlen_vec4s,
         .enabled = true,
-        .read_imm_shared_consts = true,
+        .read_imm_shared_consts = false,
     );
     const auto cs_config = A6XX_SP_CS_CONFIG(
         .bindless_tex = state.bindless_tex,
