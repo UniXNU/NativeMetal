@@ -65,7 +65,7 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool member = false);
 
 void parse_struct_type_info(const AirModule &mod,
                             const AirMetadata &sti,
@@ -98,7 +98,7 @@ void parse_struct_type_info(const AirModule &mod,
                     const AirMetadata *fmd = get_md(mod, ops[j + 1]);
                     j += 2;
                     if (fmd && fmd->kind == MdKind::Node) {
-                        AirArgMeta sub = parse_arg_node(mod, *fmd);
+                        AirArgMeta sub = parse_arg_node(mod, *fmd, true);
                         f.kind = sub.kind;
                         f.location_index = sub.location_index;
                         f.array_length = sub.array_length;
@@ -131,7 +131,7 @@ void parse_struct_type_info(const AirModule &mod,
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool member) {
     AirArgMeta arg;
     if (node.operands.empty()) return arg;
     uint64_t v = 0;
@@ -161,7 +161,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 const uint32_t md_id = node.operands[i++];
                 arg.struct_type_info_md_id = md_id;
                 const AirMetadata *sti = get_md(mod, md_id);
-                if (sti && sti->kind == MdKind::Node) {
+                // A member pointer's own struct is not needed, and may be the struct we are in.
+                if (!member && sti && sti->kind == MdKind::Node) {
                     parse_struct_type_info(mod, *sti, 0, arg.argbuf_fields);
                 }
             }
@@ -230,6 +231,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::SampleMask;
         } else if (key == "air.point_coord") {
             arg.kind = AirArgKind::PointCoord;
+        } else if (key == "air.barycentric_coord") {
+            arg.kind = AirArgKind::BarycentricCoord;
         } else if (key == "air.thread_position_in_grid") {
             arg.kind = AirArgKind::ThreadPosInGrid;
         } else if (key == "air.thread_position_in_threadgroup") {
@@ -238,6 +241,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadgroupPosInGrid;
         } else if (key == "air.threads_per_threadgroup") {
             arg.kind = AirArgKind::ThreadsPerThreadgroup;
+        } else if (key == "air.dispatch_threads_per_threadgroup") {
+            arg.kind = AirArgKind::DispatchThreadsPerThreadgroup;
         } else if (key == "air.threadgroups_per_grid") {
             arg.kind = AirArgKind::ThreadgroupsPerGrid;
         } else if (key == "air.thread_index_in_threadgroup") {
@@ -339,6 +344,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.interp = AirInterpMode::Flat;
         } else if (key == "air.no_perspective") {
             arg.interp = AirInterpMode::NoPerspective;
+        } else if (key == "air.interpolation_function") {
+            arg.interpolant = true;
         } else if (key == "air.perspective") {
             arg.interp = AirInterpMode::Smooth;
         } else if (key == "air.sample_perspective" || key == "air.sample_no_perspective") {
@@ -362,7 +369,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
     }
     if (saw_air_sample) {
         if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||
-            arg.kind == AirArgKind::RenderTargetInput) {
+            arg.kind == AirArgKind::RenderTargetInput || arg.kind == AirArgKind::BarycentricCoord) {
             arg.sample_interp = true;
         } else {
             arg.access |= 1u;
