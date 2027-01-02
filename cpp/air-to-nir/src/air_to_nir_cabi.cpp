@@ -46,9 +46,21 @@ bool early_preamble_disabled() {
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0') return e[0] != '0';
+        return true;
     }();
     return sEnabled;
+}
+
+// Turnip predicates short branches on every a7xx (ir3_compiler.c:321). Adreno 750 showed corruption and a
+// hang with it (v276), so there it stays opt-in while Adreno 740 enables it by default.
+bool predication_enabled(uint32_t chip_id) {
+    static const int sOverride = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_PREDICATION");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (sOverride >= 0) return sOverride != 0;
+    return chip_id == NM_AIR_CHIP_ADRENO_740;
 }
 
 bool a740_preamble_consts_enabled() {
@@ -392,10 +404,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             }
         }
         // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
-        const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
-        if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
+        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); enable
+        // on A740 by default (matching Turnip) with NM_AIR_ENABLE_PREDICATION=0/1 override.
+        if (!predication_enabled(chip_id)) {
             ctx->ir3->has_predication = false;
             ctx->ir3_safe->has_predication = false;
             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
@@ -2679,6 +2690,33 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+
+#ifdef NM_AIR_HAS_MESA
+    // IR3-50-R1: Auto-retry loop-heavy compute shaders with ir3_nosalu when SALU promotion
+    // splits fused mad.f32/mad.f16 into unfused cat2 mul.f+add.f + mov swaps on r48..r55.
+    // Adopt the nosalu variant strictly when it has zero spilling and >=15% smaller IR3 binary.
+    if (res.status == NM_AIR_OK &&
+        entry->stage == nm::air::AirStage::Compute &&
+        !use_cs_nosalu &&
+        compiler->ir3_nosalu != nullptr &&
+        res.reflection.pvtmem_size_bytes == 0u &&
+        res.ir3_bytes.size() >= 1024u) {
+        static const bool sNoAutoNosalu = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_AUTO_NOSALU");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!sNoAutoNosalu) {
+            nm::air::LoweringResult res_ns = nm::air::compile_air_entry_to_ir3(
+                compiler->ir3_nosalu, compiler->chip_id, mod, *entry, lopts, compiler->ir3_nosalu_safe);
+            if (res_ns.status == NM_AIR_OK &&
+                res_ns.reflection.pvtmem_size_bytes == 0u &&
+                res_ns.ir3_bytes.size() > 0u &&
+                res_ns.ir3_bytes.size() * 100u < res.ir3_bytes.size() * 85u) {
+                res = std::move(res_ns);
+            }
+        }
+    }
+#endif
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);

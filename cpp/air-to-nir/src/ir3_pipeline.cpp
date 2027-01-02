@@ -11808,6 +11808,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         simplify_sub16_unpack_and_rcp_chain(nir);
         fold_bool_float_sum_and_loop_log2_ratio(nir);
         opt_txf_floor_half_and_guarded_inc_select(nir);
+        // IR3-50-R7..R9: Late algebraic fmad fusion + CSE/DCE + live-range sinking/moving
+        // to cut register pressure and nop stalls before IR3 scheduling.
+        if (nir_opt_algebraic_late(nir)) {
+            nir_opt_cse(nir);
+            nir_opt_dce(nir);
+        }
+        const nir_move_options sink_opts = static_cast<nir_move_options>(
+            nir_move_load_ubo | nir_move_load_input | nir_move_comparisons);
+        nir_opt_sink(nir, sink_opts);
+        const nir_move_options move_opts = static_cast<nir_move_options>(
+            nir_move_load_ubo | nir_move_load_input | nir_move_comparisons | nir_move_copies);
+        nir_opt_move(nir, move_opts);
     }
     // v302: Loop-Invariant Code Motion (nir_opt_licm) AFTER ir3_finalize_nir (so fdiv -> fmul+frcp
     // is already split, exposing loop-invariant frcp(ray_dir) in raymarch loops!) and BEFORE
@@ -12100,13 +12112,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     static const int s_w128_max_reg = []() {
         const char *e = std::getenv("NM_AIR_W128_MAX_REG");
-        if (!e || !e[0]) return 20;
+        if (!e || !e[0]) return 24;
         const int v = std::atoi(e);
         return (v < 0) ? 0 : (v > 32 ? 32 : v);
     }();
     static const int s_w128_min_waves = []() {
         const char *e = std::getenv("NM_AIR_W128_MIN_WAVES");
-        if (!e || !e[0]) return 6;
+        if (!e || !e[0]) return 4;
         const int v = std::atoi(e);
         return (v < 0) ? 0 : (v > 16 ? 16 : v);
     }();
