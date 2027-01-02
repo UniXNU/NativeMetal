@@ -471,7 +471,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_source_tag(void) {
-#define NM_AIR_VERSION "air-to-nir-v128" // raise it with every change of the generated code
+#define NM_AIR_VERSION "air-to-nir-v129" // raise it with every change of the generated code
 #ifdef NM_AIR_BUILD_ID
     return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
 #else
@@ -666,6 +666,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";

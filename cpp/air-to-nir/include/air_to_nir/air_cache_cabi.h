@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: widen NmAirFuncConstInfo::name to 256 bytes for C++-namespaced Metal FCs */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(14) /* v14: persist vertex input numeric class (v13: widen NmAirFuncConstInfo::name to 256 bytes) */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 
@@ -86,6 +86,24 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
                                        const NmAirCacheKey *key,
                                        int metal_sandbox_naming,
                                        const NmAirCompiledShader *shader);
+
+/* Serialize a compiled IR3 shader + full hardware reflection into a self-authenticating in-memory
+ * NMAC blob (128-byte header + SHA-256 + chip_id + compiler ABI/revision + IR3 + reflection).
+ * On NM_AIR_CACHE_STORED, caller owns *out_bytes and frees it with nm_air_cache_free_blob(). */
+NmAirCacheStatus nm_air_cache_encode_blob(const NmAirCacheKey *key,
+                                          const NmAirCompiledShader *shader,
+                                          uint8_t **out_bytes,
+                                          size_t *out_size);
+void             nm_air_cache_free_blob(uint8_t *bytes);
+
+/* Decode and SHA-256-validate an in-memory NMAC blob (e.g. embedded in a Metal MTLBinaryArchive).
+ * Strictly verifies magic, format version, CABI version, chip_id, key, compiler revision, and SHA-256.
+ * On NM_AIR_CACHE_HIT, caller owns out_shader and frees it with nm_air_shader_free(). */
+NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *raw_data,
+                                          size_t raw_size,
+                                          uint32_t chip_id,
+                                          const NmAirCacheKey *key,
+                                          NmAirCompiledShader *out_shader);
 
 /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store

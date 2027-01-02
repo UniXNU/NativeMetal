@@ -220,6 +220,7 @@ enum NmCommandFlags {
     NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
     NM_CMD_FLAG_HAS_UAV_WRITE             = 1u << 4,
     NM_CMD_FLAG_CS_WRITES_UBWC            = 1u << 5,
+    NM_CMD_FLAG_CS_WRITES_IMAGE           = 1u << 6,
     NM_CMD_FLAG_BLIT_ROTATE_SHIFT         = 8u,
     NM_CMD_FLAG_BLIT_ROTATE_MASK          = 3u << 8u,
 };
@@ -452,6 +453,9 @@ typedef struct NmVertexBufferBinding {
     uint32_t step_function;
 } NmVertexBufferBinding;
 
+#define NM_VTX_DST_FLOAT_INPUT UINT32_C(0x1000)
+
+/* dst_regid: bits 0..7 register, 8..11 component mask, 12 float input. */
 typedef struct NmVertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;

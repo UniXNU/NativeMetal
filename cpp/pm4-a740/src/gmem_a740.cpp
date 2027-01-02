@@ -1316,6 +1316,7 @@ int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
 }
 
 int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
+    // The event blit averages the stored values, so not sRGB (Mesa tu_clear_blit.cc, blit_can_resolve).
     // Exact match to Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
     // BLIT_EVENT_STORE hardware averages <= 10-bit unsigned normalized color formats only
     // (excludes RGBA16_FLOAT > 10b and RG8_UNORM HW quirk — those use A2D MSAA resolve).
@@ -1323,9 +1324,7 @@ int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
         case NM_FMT_A8_UNORM:
         case NM_FMT_R8_UNORM:
         case NM_FMT_RGBA8_UNORM:
-        case NM_FMT_RGBA8_UNORM_SRGB:
         case NM_FMT_BGRA8_UNORM:
-        case NM_FMT_BGRA8_UNORM_SRGB:
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_BGR10A2_UNORM:
             return 1;

@@ -90,6 +90,9 @@ typedef struct NmV2TelemetrySnapshot {
 } NmV2TelemetrySnapshot;
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+// Exclusive shutdown. Only success consumes dev and proves mappings are gone.
+// After a close failure isolate dev and its host storage. Only close may be retried.
+int32_t nm_v2_device_destroy_checked(NmV2Device *dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
@@ -442,7 +445,7 @@ typedef struct NmV2VertexAttrDesc {
     uint32_t buffer_index;
     uint32_t offset;
     uint32_t vertex_format;
-    uint32_t dst_regid;
+    uint32_t dst_regid; /* register [7:0], compmask [11:8], float input [12] */
 } NmV2VertexAttrDesc;
 
 typedef struct NmV2ViewportScissorEntry {
@@ -1283,6 +1286,7 @@ uint32_t nm_v2_block_height(uint16_t pixel_format);
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
 
 #if defined(NM_V2_HOST_TEST)
+void nm_v2_test_set_close_failures(NmV2Device *dev, uint32_t failures);
 int32_t nm_v2_host_test_set_dpu_ubwc_mode(NmV2Device *dev, uint32_t mode);
 int32_t nm_v2_host_test_ubwc_mock_stats(NmV2Device *dev,
                                         uint32_t *out_paired_count,
