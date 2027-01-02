@@ -1404,27 +1404,51 @@ impl DeviceInner {
         fallback_fence: NmFenceToken,
         mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
     ) {
-        let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
-        let keys_to_drain: Vec<u64> = self
-            .submitted_fences
-            .range(..=fence_value)
-            .map(|(&k, _)| k)
-            .collect();
-        for k in keys_to_drain {
-            if let Some(f) = self.submitted_fences.remove(&k) {
-                let gk = (f.backend_kind, f.ctx_id, f.generation);
-                max_per_gen
-                    .entry(gk)
-                    .and_modify(|cur| {
-                        if f.value > cur.value {
-                            *cur = f;
+        // Zero-allocation fast path: drain submitted_fences <= fence_value from the front
+        // via first_entry() (O(1) amortized, zero Vec/BTreeMap heap allocations) and track
+        // max fence per (backend_kind, ctx_id, generation) in a 4-slot stack array.
+        let mut stack_gens: [((u32, u32, u64), NmFenceToken); 4] =
+            [((0, 0, 0), fallback_fence); 4];
+        let mut stack_len: usize = 0;
+        let mut overflow_gens: Vec<((u32, u32, u64), NmFenceToken)> = Vec::new();
+        while let Some(entry) = self.submitted_fences.first_entry() {
+            if *entry.key() > fence_value {
+                break;
+            }
+            let f = entry.remove();
+            let gk = (f.backend_kind, f.ctx_id, f.generation);
+            let mut found = false;
+            for item in &mut stack_gens[..stack_len] {
+                if item.0 == gk {
+                    if f.value > item.1.value {
+                        item.1 = f;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if stack_len < stack_gens.len() {
+                    stack_gens[stack_len] = (gk, f);
+                    stack_len += 1;
+                } else {
+                    for item in &mut overflow_gens {
+                        if item.0 == gk {
+                            if f.value > item.1.value {
+                                item.1 = f;
+                            }
+                            found = true;
+                            break;
                         }
-                    })
-                    .or_insert(f);
+                    }
+                    if !found {
+                        overflow_gens.push((gk, f));
+                    }
+                }
             }
         }
-        if max_per_gen.is_empty() {
-            max_per_gen.insert(
+        if stack_len == 0 {
+            stack_gens[0] = (
                 (
                     fallback_fence.backend_kind,
                     fallback_fence.ctx_id,
@@ -1432,10 +1456,15 @@ impl DeviceInner {
                 ),
                 fallback_fence,
             );
+            stack_len = 1;
         }
         let mut all_retired = Vec::new();
         let mut recycled_leases = Vec::new();
-        for (_, f) in max_per_gen {
+        for (_, f) in stack_gens[..stack_len]
+            .iter()
+            .copied()
+            .chain(overflow_gens.into_iter())
+        {
             let _ = self.backend.retire(f);
             let mut retired = self.lifecycle.on_gpu_completion_recycling(
                 &mut self.registry,
@@ -1443,7 +1472,11 @@ impl DeviceInner {
                 &mut recycled_leases,
                 MAX_POOLED_PLANS,
             );
-            all_retired.append(&mut retired);
+            if all_retired.is_empty() {
+                all_retired = retired;
+            } else {
+                all_retired.append(&mut retired);
+            }
         }
         if !recycled_leases.is_empty() {
             if let Ok(mut p) = self.pools.lock() {
@@ -1587,19 +1620,15 @@ impl DeviceInner {
     /// pending_fence_bo_frees[0] so reset drain frees them without touching any newer generation.
     fn flush_stale_pending_submit_bo_frees(&mut self) {
         let cur_gen = self.registry.address_space_generation() as u32;
-        let stale_gens: Vec<u32> = self
-            .pending_submit_bo_frees
-            .keys()
-            .copied()
-            .filter(|&g| g < cur_gen)
-            .collect();
-        for g in stale_gens {
-            if let Some(pending) = self.pending_submit_bo_frees.remove(&g) {
-                self.pending_fence_bo_frees
-                    .entry(0)
-                    .or_default()
-                    .extend(pending);
+        while let Some(entry) = self.pending_submit_bo_frees.first_entry() {
+            if *entry.key() >= cur_gen {
+                break;
             }
+            let pending = entry.remove();
+            self.pending_fence_bo_frees
+                .entry(0)
+                .or_default()
+                .extend(pending);
         }
     }
 
@@ -1631,28 +1660,27 @@ impl DeviceInner {
         force_all: bool,
         mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
     ) {
-        while let Some(&retire_fence) = self.pending_fence_bo_frees.keys().next() {
-            if !force_all && retire_fence > self.last_completed_fence {
+        while let Some(entry) = self.pending_fence_bo_frees.first_entry() {
+            if !force_all && *entry.key() > self.last_completed_fence {
                 break;
             }
-            if let Some(entries) = self.pending_fence_bo_frees.remove(&retire_fence) {
-                for (tok, size_bytes) in entries {
-                    self.pending_fence_bo_free_bytes = self
-                        .pending_fence_bo_free_bytes
-                        .saturating_sub(size_bytes);
-                    self.note_lrz_bo_freed(tok);
-                    if let Some(ref mut out) = unlocked_frees {
-                        if let Ok(prep) = self.backend.prepare_free_bo(tok) {
-                            self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
-                            out.push((prep, true));
-                        } else {
-                            self.queue_failed_bo_free(tok);
-                        }
-                    } else if self.backend.free_bo(tok).is_ok() {
-                        self.cleanup_freed_root_metadata(tok, true);
+            let entries = entry.remove();
+            for (tok, size_bytes) in entries {
+                self.pending_fence_bo_free_bytes = self
+                    .pending_fence_bo_free_bytes
+                    .saturating_sub(size_bytes);
+                self.note_lrz_bo_freed(tok);
+                if let Some(ref mut out) = unlocked_frees {
+                    if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                        self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
+                        out.push((prep, true));
                     } else {
                         self.queue_failed_bo_free(tok);
                     }
+                } else if self.backend.free_bo(tok).is_ok() {
+                    self.cleanup_freed_root_metadata(tok, true);
+                } else {
+                    self.queue_failed_bo_free(tok);
                 }
             }
         }
@@ -11904,7 +11932,40 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
             if (f & NM_V2_COMPUTE_BUNDLE_DISPATCH_INDIRECT) != 0 {
                 let n = bnd.bound_count as usize;
                 let mut bound: Vec<(NmResourceToken, u32)> = Vec::with_capacity(n);
-                if n > 0 {
+                if n > 0 && n <= 32 {
+                    let mut stack_ordered = [(0u32, token_from_raw(0, 0, 0, 0), 0u32); 32];
+                    let mut n_ord = 0usize;
+                    let mut sorted = true;
+                    let mut prev_slot = 0u32;
+                    for i in 0..n {
+                        let id = unsafe { *bnd.bound_ids.add(i) };
+                        if id == 0 {
+                            continue;
+                        }
+                        let generation = unsafe { *bnd.bound_gens.add(i) };
+                        let kind = unsafe { *bnd.bound_kinds.add(i) };
+                        let slot = if !bnd.bound_slots.is_null() {
+                            unsafe { *bnd.bound_slots.add(i) }
+                        } else {
+                            i as u32
+                        };
+                        let access = if bnd.bound_is_write.is_null() || unsafe { *bnd.bound_is_write.add(i) } != 0 {
+                            ACCESS_READ | ACCESS_WRITE
+                        } else {
+                            ACCESS_READ
+                        };
+                        if n_ord > 0 && slot < prev_slot {
+                            sorted = false;
+                        }
+                        prev_slot = slot;
+                        stack_ordered[n_ord] = (slot, token_from_raw(id, generation, kind, 0), access);
+                        n_ord += 1;
+                    }
+                    if !sorted {
+                        stack_ordered[..n_ord].sort_unstable_by_key(|&(slot, _, _)| slot);
+                    }
+                    bound.extend(stack_ordered[..n_ord].iter().map(|&(_, tok, acc)| (tok, acc)));
+                } else if n > 32 {
                     let mut ordered: Vec<(u32, NmResourceToken, u32)> = Vec::with_capacity(n);
                     let mut sorted = true;
                     let mut prev_slot = 0u32;
@@ -11932,7 +11993,7 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
                         ordered.push((slot, token_from_raw(id, generation, kind, 0), access));
                     }
                     if !sorted {
-                        ordered.sort_by_key(|&(slot, _, _)| slot);
+                        ordered.sort_unstable_by_key(|&(slot, _, _)| slot);
                     }
                     bound.extend(ordered.into_iter().map(|(_, tok, acc)| (tok, acc)));
                 }

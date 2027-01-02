@@ -1136,6 +1136,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.status_page_wait_hits += 1;
             return Some(true);
         }
+        // GPU50-R6: Bounded user-space adaptive spin on shared status page for micro-dispatches
+        // (< 50 us) to avoid a full IOKit WAIT_FENCE syscall roundtrip when the GPU is about to retire.
+        if !non_blocking {
+            for _ in 0..64u32 {
+                core::hint::spin_loop();
+                if let Some(s2) = Self::read_shared_status_raw(sp.0) {
+                    if (s2.flags & status_page::FLAG_POISONED) != 0
+                        || s2.fault_epoch != self.cached_fault_epoch
+                        || s2.suspends != self.cached_suspends
+                        || s2.recovery_epoch != self.cached_recovery_epoch
+                    {
+                        return None;
+                    }
+                    if (s2.global_retired.wrapping_sub(fence32) as i32) >= 0 {
+                        self.status_page_wait_hits += 1;
+                        return Some(true);
+                    }
+                }
+            }
+        }
         if non_blocking && (s.flags & status_page::FLAG_IRQ_RETIRE) != 0 {
             let mut max_ring_ret = s.ring_retired[0];
             if (s.flags & status_page::FLAG_PREEMPTION) != 0

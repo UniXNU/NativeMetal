@@ -9061,11 +9061,34 @@ private:
         if (starts_with(op, "air.clamp.") && a0() && a1() && a2()) {
             if (contains(op, ".s.")) out.ssa = nir_imin(&b_, nir_imax(&b_, a0(), a1()), a2());
             else if (contains(op, ".u.")) out.ssa = nir_umin(&b_, nir_umax(&b_, a0(), a1()), a2());
-            else out.ssa = nir_fclamp(&b_, a0(), a1(), a2());
+            else {
+                // SHDR-50-R7: clamp(x, 0.0, 1.0) -> fsat(x) (free (sat) output modifier on Adreno ALU).
+                nir_def *x = a0(), *lo = a1(), *hi = a2();
+                const uint32_t bs = x->bit_size;
+                auto is_all_const_val = [&](nir_def *d, double val) -> bool {
+                    if (!d || d->bit_size != bs || nir_def_instr(d)->type != nir_instr_type_load_const) return false;
+                    nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(d));
+                    for (unsigned c = 0; c < d->num_components; ++c) {
+                        if (nir_const_value_as_float(lc->value[c], bs) != val) return false;
+                    }
+                    return true;
+                };
+                if ((bs == 16u || bs == 32u) && is_all_const_val(lo, 0.0) && is_all_const_val(hi, 1.0)) {
+                    out.ssa = nir_fsat(&b_, x);
+                } else {
+                    out.ssa = nir_fclamp(&b_, x, lo, hi);
+                }
+            }
             return true;
         }
         if (starts_with(op, "air.mix.") && a0() && a1() && a2()) {
-            out.ssa = nir_flrp(&b_, a0(), a1(), a2());
+            // SHDR-50-R6: Emit fmad(t, y - x, x) directly for native Adreno mad.f32/mad.f16 fusion.
+            nir_def *x = a0(), *y = a1(), *t = a2();
+            if (x->bit_size == 16u || x->bit_size == 32u) {
+                out.ssa = nir_fmad(&b_, t, nir_fsub(&b_, y, x), x);
+            } else {
+                out.ssa = nir_flrp(&b_, x, y, t);
+            }
             return true;
         }
         if (starts_with(op, "air.dot.") && a0() && a1()) {
@@ -9073,13 +9096,13 @@ private:
             return true;
         }
         if (starts_with(op, "air.cross.") && a0() && a1()) {
+            // SHDR-50-R5: FMA-friendly cross product (3 mul + 3 mad.f32 instead of 6 mul + 3 sub).
             nir_def *x = a0(), *y = a1();
-            nir_def *c0 = nir_fsub(&b_, nir_fmul(&b_, nir_channel(&b_, x, 1), nir_channel(&b_, y, 2)),
-                                        nir_fmul(&b_, nir_channel(&b_, x, 2), nir_channel(&b_, y, 1)));
-            nir_def *c1 = nir_fsub(&b_, nir_fmul(&b_, nir_channel(&b_, x, 2), nir_channel(&b_, y, 0)),
-                                        nir_fmul(&b_, nir_channel(&b_, x, 0), nir_channel(&b_, y, 2)));
-            nir_def *c2 = nir_fsub(&b_, nir_fmul(&b_, nir_channel(&b_, x, 0), nir_channel(&b_, y, 1)),
-                                        nir_fmul(&b_, nir_channel(&b_, x, 1), nir_channel(&b_, y, 0)));
+            nir_def *x0 = nir_channel(&b_, x, 0), *x1 = nir_channel(&b_, x, 1), *x2 = nir_channel(&b_, x, 2);
+            nir_def *y0 = nir_channel(&b_, y, 0), *y1 = nir_channel(&b_, y, 1), *y2 = nir_channel(&b_, y, 2);
+            nir_def *c0 = nir_fmad(&b_, x1, y2, nir_fneg(&b_, nir_fmul(&b_, x2, y1)));
+            nir_def *c1 = nir_fmad(&b_, x2, y0, nir_fneg(&b_, nir_fmul(&b_, x0, y2)));
+            nir_def *c2 = nir_fmad(&b_, x0, y1, nir_fneg(&b_, nir_fmul(&b_, x1, y0)));
             out.ssa = nir_vec3(&b_, c0, c1, c2);
             return true;
         }
@@ -9131,10 +9154,14 @@ private:
             return true;
         }
         if (starts_with(op, "air.fract.") && a0()) {
-            // MSL fract(x) = min(x - floor(x), nextafter(1.0, 0.0)), preserving NaN and -0.0.
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
             nir_def *f = nir_ffract(&b_, x);
+            // SHDR-50-R2: Fast-math fract skips the 2-op nextafter(1.0, 0.0) clamp.
+            if (is_fast_op) {
+                out.ssa = f;
+                return true;
+            }
             const double cap_v = (bs == 16u) ? 0.99951171875
                                : (bs == 64u) ? 0.99999999999999989
                                              : 0.99999994039535522;
@@ -9284,7 +9311,34 @@ private:
             return true;
         }
         if ((starts_with(op, "air.powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
-            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, a0())));
+            nir_def *x = a0(), *y = a1();
+            const uint32_t bs = x->bit_size;
+            if ((bs == 16 || bs == 32) && y->bit_size == bs &&
+                nir_def_instr(y)->type == nir_instr_type_load_const) {
+                nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
+                const double yv = nir_const_value_as_float(lc->value[0], bs);
+                bool all_same = std::isfinite(yv);
+                for (unsigned c = 1; all_same && c < y->num_components; ++c) {
+                    if (nir_const_value_as_float(lc->value[c], bs) != yv) all_same = false;
+                }
+                if (all_same) {
+                    if (yv == 0.5) { out.ssa = nir_fsqrt(&b_, x); return true; }
+                    if (yv == -0.5) { out.ssa = nir_frsq(&b_, x); return true; }
+                    if (yv == 1.5) { out.ssa = nir_fmul(&b_, x, nir_fsqrt(&b_, x)); return true; }
+                    if (yv == -1.5) {
+                        nir_def *r = nir_frsq(&b_, x);
+                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, r, r), r);
+                        return true;
+                    }
+                    if (yv == -1.0) { out.ssa = nir_frcp(&b_, x); return true; }
+                    if (yv == -2.0) {
+                        nir_def *r = nir_frcp(&b_, x);
+                        out.ssa = nir_fmul(&b_, r, r);
+                        return true;
+                    }
+                }
+            }
+            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, x)));
             return true;
         }
         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
@@ -9363,11 +9417,41 @@ private:
             return true;
         }
         if (starts_with(op, "air.smoothstep.") && a0() && a1() && a2()) {
-            const uint32_t bs = a0()->bit_size;
-            nir_def *t = nir_fsat(&b_, nir_fdiv(&b_, nir_fsub(&b_, a2(), a0()), nir_fsub(&b_, a1(), a0())));
+            // SHDR-50-R3 & R4: Precompute constant edge0/edge1 reciprocal to eliminate runtime frcp SFU
+            // and use native fmad(t, -2.0, 3.0) for the Hermite polynomial.
+            nir_def *e0 = a0(), *e1 = a1(), *x = a2();
+            const uint32_t bs = e0->bit_size;
+            nir_def *t = nullptr;
+            if ((bs == 16u || bs == 32u) &&
+                nir_def_instr(e0)->type == nir_instr_type_load_const &&
+                nir_def_instr(e1)->type == nir_instr_type_load_const) {
+                nir_load_const_instr *lc0 = nir_instr_as_load_const(nir_def_instr(e0));
+                nir_load_const_instr *lc1 = nir_instr_as_load_const(nir_def_instr(e1));
+                const double v0 = nir_const_value_as_float(lc0->value[0], bs);
+                const double v1 = nir_const_value_as_float(lc1->value[0], bs);
+                bool same = std::isfinite(v0) && std::isfinite(v1) && (v1 != v0);
+                for (unsigned c = 1; same && c < e0->num_components; ++c) {
+                    if (nir_const_value_as_float(lc0->value[c], bs) != v0 ||
+                        nir_const_value_as_float(lc1->value[c], bs) != v1) {
+                        same = false;
+                    }
+                }
+                if (same) {
+                    if (v0 == 0.0 && v1 == 1.0) {
+                        t = nir_fsat(&b_, x);
+                    } else {
+                        const double inv_span = 1.0 / (v1 - v0);
+                        t = nir_fsat(&b_, nir_fmad(&b_, x,
+                            nir_imm_floatN_t(&b_, inv_span, bs),
+                            nir_imm_floatN_t(&b_, -v0 * inv_span, bs)));
+                    }
+                }
+            }
+            if (!t) {
+                t = nir_fsat(&b_, nir_fdiv(&b_, nir_fsub(&b_, x, e0), nir_fsub(&b_, e1, e0)));
+            }
             nir_def *t2 = nir_fmul(&b_, t, t);
-            nir_def *f = nir_fsub(&b_, nir_imm_floatN_t(&b_, 3.0, bs),
-                                  nir_fmul(&b_, nir_imm_floatN_t(&b_, 2.0, bs), t));
+            nir_def *f = nir_fmad(&b_, t, nir_imm_floatN_t(&b_, -2.0, bs), nir_imm_floatN_t(&b_, 3.0, bs));
             out.ssa = nir_fmul(&b_, t2, f);
             return true;
         }

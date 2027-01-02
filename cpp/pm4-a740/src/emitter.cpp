@@ -159,10 +159,10 @@ uint32_t vsc_max_draws_limit(uint32_t chip_id) {
     }
     static const uint32_t lim = []() -> uint32_t {
         const char *env = std::getenv("NATIVE_METAL_VSC_MAX_DRAWS");
-        if (!env || env[0] == '\0') return 1024u;
+        if (!env || env[0] == '\0') return 4096u;
         const unsigned long v = std::strtoul(env, nullptr, 10);
         if (v < 64ul) return 64u;
-        if (v > 2048ul) return 2048u;
+        if (v > 4096ul) return 4096u;
         return static_cast<uint32_t>(v);
     }();
     return lim;
@@ -183,7 +183,7 @@ bool a740_vsc_promote_enabled() {
 uint32_t a740_vsc_promote_min_draws() {
     static const uint32_t md = []() -> uint32_t {
         const char *env = std::getenv("NATIVE_METAL_A740_VSC_PROMOTE_MIN_DRAWS");
-        if (!env || env[0] == '\0') return 12u;
+        if (!env || env[0] == '\0') return 6u;
         const unsigned long v = std::strtoul(env, nullptr, 10);
         if (v < 1ul) return 1u;
         if (v > 256ul) return 256u;
