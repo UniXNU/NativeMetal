@@ -11085,11 +11085,28 @@ fn single_draw_load_store_prefers_sysmem(
     let pass_pixels = (rp.render_width as u64).saturating_mul(rp.render_height as u64);
     let ccu_small_multi_px: u64 = if chip_id == ADRENO750_CHIP_ID { 262_144 } else { 131_072 };
     let ccu_small_single_px: u64 = if chip_id == ADRENO750_CHIP_ID { 393_216 } else { 196_608 };
+    let c0_bpp = pl_colors
+        .iter()
+        .find(|c| c.pixel_format != PixelFormat::None as u16)
+        .map(|c| bytes_per_pixel(c.pixel_format).max(1))
+        .unwrap_or(4);
+    let pass_bytes = pass_pixels.saturating_mul(u64::from(c0_bpp));
     if rp.depth_stencil_attachment.is_none() {
         if !has_fb_fetch_barrier {
-            if (pass_pixels <= ccu_small_multi_px || (tiles == 1 && pass_pixels <= ccu_small_single_px))
+            if chip_id != 0x4303_0b00
+                && (pass_pixels <= ccu_small_multi_px || (tiles == 1 && pass_pixels <= ccu_small_single_px))
                 && draw_count >= 1
                 && draw_count <= 8
+            {
+                return true;
+            }
+            // Adreno 732 has 768 KiB SYSMEM Color CCU (1/4 of A750's 3 MiB): budget by actual
+            // attachment bytes (<=256 KiB multi-tile, <=384 KiB single-tile) so BGRA8 single-tile
+            // UI passes up to 98,304 px stay in SYSMEM while RGBA32F passes never overflow CCU.
+            if chip_id == 0x4303_0b00
+                && (pass_bytes <= 262_144 || (tiles == 1 && pass_bytes <= 393_216))
+                && draw_count >= 1
+                && draw_count <= 4
             {
                 return true;
             }
@@ -11101,10 +11118,18 @@ fn single_draw_load_store_prefers_sysmem(
             {
                 return true;
             }
-        } else if tiles == 1
+        } else if chip_id != 0x4303_0b00
+            && tiles == 1
             && pass_pixels <= ccu_small_single_px
             && draw_count >= 1
             && draw_count <= 6
+        {
+            return true;
+        } else if chip_id == 0x4303_0b00
+            && tiles == 1
+            && pass_bytes <= 393_216
+            && draw_count >= 1
+            && draw_count <= 4
         {
             return true;
         }

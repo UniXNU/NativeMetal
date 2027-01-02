@@ -1631,8 +1631,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex2(uint32_t chip_id,
     }
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+    const uint32_t usable_gmem_bytes = nm_adreno_gmem_color_ccu_offset(chip_id);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1813,8 +1812,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         //    (0x000000..0x2ABFFF); always drain CCU_CLEAN_* with CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE
         //    BEFORE CCU_INVALIDATE_* and wait for CCU_INVALIDATE_* before reprogramming RB_CCU_CACHE_CNTL
         //    so dirty 16x4 SYSMEM CCU lines can never be discarded/clobbered before reaching DDR.
+        const bool is_a750_or_a732 = writer.is_a750() || writer.chip_id() == NM_ADRENO732_CHIP_ID;
         const bool a750_ccu_dirty =
-            !writer.is_a750() ||
+            !is_a750_or_a732 ||
             ((writer.dirty_domains() &
               (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
         if (a750_ccu_dirty) {
@@ -1822,7 +1822,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             if (st != NM_EMIT_OK) return st;
             st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
             if (st != NM_EMIT_OK) return st;
-            if (!writer.is_a750() || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+            if (!is_a750_or_a732 || (writer.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
                 st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
                 if (st != NM_EMIT_OK) return st;
             }
@@ -1835,7 +1835,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a750()) {
+        if (is_a750_or_a732) {
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
@@ -1862,8 +1862,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
 
         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
-        const uint32_t gmem_ccu_offset =
-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+        const uint32_t gmem_ccu_offset = nm_adreno_gmem_color_ccu_offset(writer.chip_id());
         const auto ccu_cache = RB_CCU_CACHE_CNTL(
             A7XX,
             .depth_offset_hi = 0,
@@ -2660,13 +2659,13 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
-    // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
-    // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
-    if (writer.is_a750()) {
+    // Adreno 750 & 732 (Mesa tu_cmd_buffer.cc:3643-3694, CHIP >= A7XX): snapshot
+    // VSC_CHANNEL_VISIBILITY(0..31) to VSC state memory and load it into CP scratch memory
+    // so per-tile CP_REG_TEST (SOURCE_SCRATCH_MEM) can skip empty tiles safely across preemption.
+    if (writer.is_a750() || writer.chip_id() == NM_ADRENO732_CHIP_ID) {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
-            : NM_A750_VSC_STATE_OFFSET;
+            : (writer.is_a750() ? NM_A750_VSC_STATE_OFFSET : NM_A740_VSC_STATE_OFFSET);
         const uint64_t vsc_state_va = vsc_bo_va + state_off;
         const uint32_t reg2mem[3] = {
             CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
@@ -3731,7 +3730,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         return atoi(e);
     }();
     const bool need_tile_end_wfi =
-        !writer.is_a750() ||
+        !(writer.is_a750() || writer.chip_id() == NM_ADRENO732_CHIP_ID) ||
         cp_blit_store_mask != 0u ||
         cp_blit_resolve_mask != 0u ||
         disable_sample_counter ||
@@ -3797,7 +3796,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
+        .color_offset = writer.sysmem_color_ccu_offset(),
     );
     const auto buf_sys = RB_BUFFER_CNTL(
         A7XX,

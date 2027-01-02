@@ -266,7 +266,7 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_732 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -292,6 +292,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+    } else if (chip_id == NM_AIR_CHIP_ADRENO_732) {
+        // Adreno 732 (a7xx_gen2 / FD735): Compute shaders do not use HW-VSC culling, so keep
+        // hardware early preambles enabled on Compute (dev_info / dev_info_nosalu) while keeping
+        // Graphics (dev_info_gfx) conservative unless NM_AIR_A740_EARLY_PREAMBLE=1 is set.
+        ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
@@ -300,19 +305,23 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
+    if (chip_id == NM_AIR_CHIP_ADRENO_732 &&
+        (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+        ctx->dev_info_gfx.props.has_early_preamble = false;
+    }
     // Single-thread (1,1,1) compute workgroups have zero sibling lanes to share SALU registers
     // with; leaving has_scalar_alu=true forces loop accumulators into the 32-slot r48..r55 file
     // which cannot execute cat3 mad.f32 and thrashes with mov/xor swaps + (ss) stalls (e.g. SNL
     // GatherDiffuseShs). Keep a dedicated has_scalar_alu=false compiler for 1x1x1 compute shaders.
     ctx->dev_info_nosalu = ctx->dev_info;
     ctx->dev_info_nosalu.props.has_scalar_alu = false;
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true
+    // Adreno 750 / 732 (a7xx_gen3, Mesa freedreno_devices.py:864) enable load_shader_consts_via_preamble=true
     // by default; Adreno 740 supports opt-in A/B via NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
     // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the shader preamble
     // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
     if (!preamble_consts_disabled() &&
-        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+        (chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_732 ||
          (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
