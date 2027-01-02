@@ -5327,6 +5327,22 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
         return true;
     };
 
+    // The software grid clip around an A6xx kernel: !any(base_workgroup_id - 1 < thread position).
+    std::function<bool(nir_def *)> is_past_grid = [&](nir_def *d) -> bool {
+        if (nir_def_instr(d)->type != nir_instr_type_alu) return false;
+        const nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(d));
+        if (alu->op == nir_op_ult) {
+            nir_instr *last = nir_def_instr(alu->src[0].src.ssa);
+            if (last->type != nir_instr_type_alu || nir_instr_as_alu(last)->op != nir_op_iadd) return false;
+            nir_instr *base = nir_def_instr(nir_instr_as_alu(last)->src[0].src.ssa);
+            return base->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(base)->intrinsic == nir_intrinsic_load_base_workgroup_id;
+        }
+        if (alu->op == nir_op_ior) return is_past_grid(alu->src[0].src.ssa) && is_past_grid(alu->src[1].src.ssa);
+        return (alu->op == nir_op_bany_inequal3 || alu->op == nir_op_mov) && is_past_grid(alu->src[0].src.ssa);
+    };
+    bool grid_clip = false;
+
     struct MatchedImgblkWrite {
         CanonicalAxisLoop y_axis;
         CanonicalAxisLoop x_axis;
@@ -5353,6 +5369,15 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
                 if (is_wg_uniform(nif->condition.ssa, 0)) {
                     scan_uniform_cf(&nif->then_list);
                     scan_uniform_cf(&nif->else_list);
+                    continue;
+                }
+
+                // The threads left by the grid clip are a box at the group's origin, thread 0 among them.
+                nir_instr *ci = nir_def_instr(nif->condition.ssa);
+                if (ci->type == nir_instr_type_alu && nir_instr_as_alu(ci)->op == nir_op_inot &&
+                    is_past_grid(nir_instr_as_alu(ci)->src[0].src.ssa)) {
+                    grid_clip = true;
+                    scan_uniform_cf(&nif->then_list);
                     continue;
                 }
 
@@ -5612,6 +5637,11 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
             b.cursor = nir_before_cf_node(&cand.nif->cf_node);
             nir_def *lid = nir_load_local_invocation_id(&b);
             nir_def *wgs = nir_load_workgroup_size(&b);
+            if (grid_clip) { // a partial group shares the texels among the threads it has
+                nir_def *left = nir_isub(&b, nir_iadd_imm(&b, nir_load_base_workgroup_id(&b, 32), -1),
+                                         nir_imul(&b, nir_load_workgroup_id(&b), wgs));
+                wgs = nir_iadd_imm(&b, nir_umin(&b, nir_iadd_imm(&b, wgs, -1), left), 1);
+            }
             nir_def *lid_x = nir_channel(&b, lid, 0);
             nir_def *lid_y = nir_channel(&b, lid, 1);
             nir_def *lid_z = nir_channel(&b, lid, 2);

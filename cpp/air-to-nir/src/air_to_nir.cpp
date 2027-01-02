@@ -740,7 +740,15 @@ public:
 
         // Lower entry function body (with return emission -> NIR outputs).
         AirVal ret_dummy;
-        if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != NM_AIR_OK) {
+        // A6xx always runs whole threadgroups: end the threads dispatchThreads did not ask for.
+        nir_if *in_grid = nullptr;
+        if (software_grid()) {
+            nir_def *past = nir_ult(&b_, last_thread_in_grid(), thread_pos_in_grid());
+            in_grid = nir_push_if(&b_, nir_inot(&b_, nir_bany(&b_, past)));
+        }
+        const bool lowered = lower_function(*entry_fn, root_vals, true, ret_dummy);
+        if (in_grid) nir_pop_if(&b_, in_grid);
+        if (!lowered || status_ != NM_AIR_OK) {
             ralloc_free(b_.shader);
             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
@@ -3957,10 +3965,7 @@ private:
                 break;
             }
             case AirArgKind::ThreadPosInGrid: {
-                nir_def *gid = nir_iadd(&b_,
-                                        nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
-                                        nir_load_local_invocation_id(&b_));
-                av.ssa = cast_sysval_to_type(gid, tid);
+                av.ssa = cast_sysval_to_type(thread_pos_in_grid(), tid);
                 break;
             }
             case AirArgKind::ThreadPosInThreadgroup:
@@ -3969,7 +3974,16 @@ private:
             case AirArgKind::ThreadgroupPosInGrid:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
                 break;
-            case AirArgKind::ThreadsPerThreadgroup:
+            case AirArgKind::ThreadsPerThreadgroup: {
+                nir_def *wgs = nir_load_workgroup_size(&b_);
+                if (software_grid()) {
+                    nir_def *left = nir_isub(&b_, last_thread_in_grid(),
+                                             nir_imul(&b_, nir_load_workgroup_id(&b_), wgs));
+                    wgs = nir_iadd_imm(&b_, nir_umin(&b_, nir_iadd_imm(&b_, wgs, -1), left), 1);
+                }
+                av.ssa = cast_sysval_to_type(wgs, tid);
+                break;
+            }
             case AirArgKind::DispatchThreadsPerThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_size(&b_), tid);
                 break;
@@ -4321,6 +4335,20 @@ private:
         if (aligned > 65536ULL) return false;
         out_size = static_cast<uint32_t>(aligned);
         return true;
+    }
+
+    bool software_grid() const {
+        return compiler_ && compiler_->gen == 6 && entry_.stage == AirStage::Compute;
+    }
+
+    nir_def *thread_pos_in_grid() {
+        return nir_iadd(&b_, nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
+                        nir_load_local_invocation_id(&b_));
+    }
+
+    // The driver passes the exact dispatchThreads grid as the base workgroup, 0 (so ~0 here) when it is whole.
+    nir_def *last_thread_in_grid() {
+        return nir_iadd_imm(&b_, nir_load_base_workgroup_id(&b_, 32), -1);
     }
 
     // Offset of a sample from the pixel's upper-left corner: the standard patterns.
