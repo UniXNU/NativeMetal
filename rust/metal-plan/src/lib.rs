@@ -1032,7 +1032,9 @@ mod tests {
 
     #[test]
     fn phase3_layer2_gmem_selection_feedback_and_unpadded_fallback() {
-        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+        use native_metal_schema::{
+            BlendFactor, BlendOp, CullMode, LoadAction, PrimitiveType, RenderMode, StoreAction,
+        };
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
         let mut cache = CacheOwnershipTracker::default();
 
@@ -1182,10 +1184,88 @@ mod tests {
         .unwrap();
         p2.set_graphics_bindless_with_refs(0, pool, vec![(rt_ok, ACCESS_READ)]).unwrap();
         p2.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p2.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
         p2.end_render_pass().unwrap();
         let f2 = p2.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert_eq!(extract_render_mode(&f2.batch_bytes), RenderMode::Sysmem as u32);
-        assert_eq!(extract_feedback_arg(&f2.batch_bytes), 1);
+        // Plain texture2d self-read without [[color(0..7)]] shader framebuffer fetch demotes to
+        // SYSMEM without engaging pass-wide FLUSH_PER_OVERLAP_AND_OVERWRITE (which stalls non-FB-fetch
+        // dstRead passes 10x-25x).
+        assert_eq!(extract_feedback_arg(&f2.batch_bytes), 0);
+
+        // 2b. Real [[color(0..7)]] shader framebuffer fetch + color self-feedback -> SYSMEM with
+        //     RASTER_ORDER_FEEDBACK enabled.
+        let mut p2b = CommandPlan::new(4021, BackendKind::XnuAdreno, 0, flags_gmem);
+        p2b.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_ok,
+                    resolve_texture: None,
+                    load_action: LoadAction::Load,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 1024,
+                render_height: 768,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let fb_pso = RenderPipelineState {
+            vs_shader: pool,
+            vs_offset: 0,
+            vs_constlen_vec4s: 4,
+            vs_instrlen: 2,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 0,
+            vs_flags: 0,
+            fs_shader: pool,
+            fs_offset: 0,
+            fs_constlen_vec4s: 4,
+            fs_instrlen: 2,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 0,
+            fs_flags: 1u32 << 8, // [[color(0)]] framebuffer fetch mask
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 255,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::None,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+        p2b.bind_render_pipeline(fb_pso).unwrap();
+        p2b.set_graphics_bindless_with_refs(0, pool, vec![(rt_ok, ACCESS_READ)]).unwrap();
+        p2b.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p2b.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p2b.end_render_pass().unwrap();
+        let f2b = p2b.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(extract_render_mode(&f2b.batch_bytes), RenderMode::Sysmem as u32);
+        assert_eq!(extract_feedback_arg(&f2b.batch_bytes), 1);
 
         // 3. Tight unpadded 3048x2030 IOSurface (64B-aligned stride=12224, unpadded height):
         //    Clear+Store stays in GMEM (exact-rect CP_BLIT store); Load+Store falls back to SYSMEM
@@ -1216,6 +1296,7 @@ mod tests {
             )
             .unwrap();
             p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p3.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
             p3.end_render_pass().unwrap();
             let f3 = p3.freeze_to_batch(&reg, &mut cache, 1).unwrap();
             assert_eq!(extract_render_mode(&f3.batch_bytes), expected as u32);
@@ -1244,6 +1325,7 @@ mod tests {
             true,
         )
         .unwrap();
+        p4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
         p4.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
         p4.end_render_pass().unwrap();
         let f4 = p4.freeze_to_batch(&reg, &mut cache, 1).unwrap();
@@ -1280,6 +1362,8 @@ mod tests {
         )
         .unwrap();
         p5.set_graphics_bindless_with_refs(0, pool, vec![(rt_alias, ACCESS_READ)])
+            .unwrap();
+        p5.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
             .unwrap();
         p5.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
             .unwrap();
@@ -1860,16 +1944,16 @@ mod tests {
             (0, 1)
         );
 
-        // Passes that do not load the attachment keep GMEM: no load to save, and the GMEM
-        // store writes the (UBWC) attachment in one resolve per tile.
+        // Single-draw multi-tile color-only passes (DontCare/Clear + Store, MRT 1..=4, no DS)
+        // write each pixel at most once and render directly in SYSMEM on A740/A750 to avoid
+        // multi-tile loops, GMEM->DRAM resolve, and CCU mode-switch flushes.
         for (id, load) in [(742u64, LoadAction::DontCare), (743, LoadAction::Clear)] {
             assert_eq!(
                 run(id, vec![mk_att(rt0, load, StoreAction::Store)], None, 1, &mut cache),
-                (1, 0)
+                (0, 1)
             );
         }
-        // More than one draw, more than one colour attachment, or a depth attachment that
-        // is used: GMEM.
+        // More than one draw, or a depth attachment that is used: GMEM.
         assert_eq!(run(744, load_store(), None, 2, &mut cache), (1, 0));
         assert_eq!(
             run(
@@ -1880,6 +1964,19 @@ mod tests {
                 ],
                 None,
                 1,
+                &mut cache
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            run(
+                7451,
+                vec![
+                    mk_att(rt0, LoadAction::Load, StoreAction::Store),
+                    mk_att(rt1, LoadAction::Load, StoreAction::Store),
+                ],
+                None,
+                2,
                 &mut cache
             ),
             (1, 0)

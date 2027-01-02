@@ -509,6 +509,19 @@ impl ResourceLeaseSet {
         self.index.capacity().min(self.entries.capacity())
     }
 
+    /// Reclaim the `recent` lookup slab from a moved-out lease set so a pooled plan keeps
+    /// its warm slab across freeze/reuse without allocating (and the frozen batch does not
+    /// carry a dead 16 KiB slab while in flight).
+    #[inline]
+    pub fn reclaim_recent_from(&mut self, other: &mut Self) {
+        if !other.recent.is_empty() {
+            self.recent = core::mem::take(&mut other.recent);
+            self.recent_epoch = other.recent_epoch;
+            other.recent_epoch = 0;
+            self.invalidate_recent();
+        }
+    }
+
     #[inline]
     pub fn reserve(&mut self, lease_cap: usize, undo_cap: usize) {
         if self.entries.capacity() < lease_cap {
@@ -586,14 +599,14 @@ impl ResourceLeaseSet {
         if self.entries.is_empty() {
             core::mem::swap(&mut self.entries, &mut other.entries);
             core::mem::swap(&mut self.index, &mut other.index);
-            core::mem::swap(&mut self.recent, &mut other.recent);
-            core::mem::swap(&mut self.recent_epoch, &mut other.recent_epoch);
             self.has_any_write = other.has_any_write;
             self.write_bloom = other.write_bloom;
             self.may_contain_imported = other_may_imp;
             other.has_any_write = false;
             other.write_bloom = [0u64; 8];
             other.may_contain_imported = false;
+            self.invalidate_recent();
+            other.invalidate_recent();
             return;
         }
         if self.entries.len() < other.entries.len() {

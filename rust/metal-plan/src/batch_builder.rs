@@ -10485,7 +10485,8 @@ impl CommandPlan {
 
         let saved_gf = self.explicit_leases.clone_global_write_filter();
         let saved_gif = self.explicit_leases.clone_global_import_filter();
-        let taken_leases = core::mem::take(&mut self.explicit_leases);
+        let mut taken_leases = core::mem::take(&mut self.explicit_leases);
+        self.explicit_leases.reclaim_recent_from(&mut taken_leases);
         if saved_gf.is_some() {
             self.explicit_leases.set_global_write_filter(saved_gf);
         }
