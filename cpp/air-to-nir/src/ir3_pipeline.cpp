@@ -4134,7 +4134,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
             if (!trips) continue;
 
-            const uint32_t unroll_shift = (unroll_k == 2u) ? 1u : 2u;
+            const uint32_t unroll_shift = (unroll_k == 8u) ? 3u : ((unroll_k == 4u) ? 2u : 1u);
             nir_def *rem_quads = nir_ushr_imm(&b, trips, unroll_shift);
             nir_def *rem_tail = nir_iand_imm(&b, trips, unroll_k - 1u);
 
@@ -7444,6 +7444,132 @@ void fold_rcp_square(nir_shader *nir) {
         if (s_log) {
             std::fprintf(stderr, "[NM-AIR] RCP-SQ-FOLD stg=%u folded=%u\n",
                          static_cast<unsigned>(nir->info.stage), folded);
+        }
+    }
+}
+
+// Fold adjacent 1/8-rate SFU `exp2` products & quotients into a single `exp2`:
+//   - `fmul(fexp2(a), fexp2(b))` -> `fexp2(fadd(a, b))` (saves 1 SFU exp2 + 1 fmul)
+//   - `fdiv(fexp2(a), fexp2(b))` / `fmul(fexp2(a), frcp(fexp2(b)))` -> `fexp2(fsub(a, b))`
+//     (saves 1 SFU exp2 + 1 SFU rcp + 1 fmul)
+// Restricted to scalar FP16/FP32 non-exact ALU ops where the consumed `fexp2` (and optional `frcp`)
+// have single uses, so we never increase SFU count or break exact IEEE semantics.
+void fold_efu_exp_mul(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_EXP_MUL_FOLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    static const bool s_log = []() {
+        const char *e = std::getenv("NATIVE_METAL_LOG_EFU_FOLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir) return;
+
+    auto as_single_use_exp2 = [](nir_def *d, uint8_t swiz, uint8_t bs, bool allow_same) -> nir_alu_instr * {
+        if (!d || d->num_components != 1u || d->bit_size != bs || swiz != 0u) return nullptr;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins || ins->type != nir_instr_type_alu) return nullptr;
+        nir_alu_instr *alu = nir_instr_as_alu(ins);
+        if (alu->op != nir_op_fexp2 || nir_alu_instr_is_exact(alu)) return nullptr;
+        unsigned uses = 0u;
+        nir_foreach_use_including_if (u, &alu->def) {
+            (void)u;
+            if (++uses > (allow_same ? 2u : 1u)) return nullptr;
+        }
+        return alu;
+    };
+
+    uint32_t folded_mul = 0u;
+    uint32_t folded_div = 0u;
+    nir_foreach_function_impl (impl, nir) {
+        bool impl_progress = false;
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (nir_alu_instr_is_exact(alu) || alu->def.num_components != 1u) continue;
+                const uint8_t bs = static_cast<uint8_t>(alu->def.bit_size);
+                if (bs != 32u && bs != 16u) continue;
+
+                if (alu->op == nir_op_fmul) {
+                    nir_def *s0 = alu->src[0].src.ssa;
+                    nir_def *s1 = alu->src[1].src.ssa;
+                    const uint8_t sw0 = alu->src[0].swizzle[0];
+                    const uint8_t sw1 = alu->src[1].swizzle[0];
+                    const bool same = (s0 == s1 && sw0 == sw1);
+
+                    // Case 1: fmul(fexp2(a), fexp2(b)) -> fexp2(fadd(a, b))
+                    nir_alu_instr *e0 = as_single_use_exp2(s0, sw0, bs, same);
+                    nir_alu_instr *e1 = same ? e0 : as_single_use_exp2(s1, sw1, bs, false);
+                    if (e0 && e1) {
+                        b.cursor = nir_before_instr(&alu->instr);
+                        nir_def *a = nir_channel(&b, e0->src[0].src.ssa, e0->src[0].swizzle[0]);
+                        nir_def *bb = nir_channel(&b, e1->src[0].src.ssa, e1->src[0].swizzle[0]);
+                        nir_def *rep = nir_fexp2(&b, nir_fadd(&b, a, bb));
+                        nir_def_rewrite_uses(&alu->def, rep);
+                        nir_instr_remove(&alu->instr);
+                        ++folded_mul;
+                        impl_progress = true;
+                        continue;
+                    }
+
+                    // Case 2: fmul(fexp2(a), frcp(fexp2(b))) -> fexp2(fsub(a, b))
+                    for (int side = 0; side < 2; ++side) {
+                        nir_def *num_def = (side == 0) ? s0 : s1;
+                        uint8_t num_sw = (side == 0) ? sw0 : sw1;
+                        nir_def *rcp_def = (side == 0) ? s1 : s0;
+                        uint8_t rcp_sw = (side == 0) ? sw1 : sw0;
+                        if (rcp_sw != 0u || rcp_def->num_components != 1u || rcp_def->bit_size != bs) continue;
+                        nir_instr *rins = nir_def_instr(rcp_def);
+                        if (!rins || rins->type != nir_instr_type_alu) continue;
+                        nir_alu_instr *ralu = nir_instr_as_alu(rins);
+                        if (ralu->op != nir_op_frcp || nir_alu_instr_is_exact(ralu)) continue;
+                        unsigned ruses = 0u;
+                        nir_foreach_use_including_if (u, &ralu->def) {
+                            (void)u;
+                            if (++ruses > 1u) break;
+                        }
+                        if (ruses != 1u) continue;
+                        nir_alu_instr *ea = as_single_use_exp2(num_def, num_sw, bs, false);
+                        nir_alu_instr *eb = as_single_use_exp2(ralu->src[0].src.ssa, ralu->src[0].swizzle[0], bs, false);
+                        if (ea && eb && ea != eb) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            nir_def *a = nir_channel(&b, ea->src[0].src.ssa, ea->src[0].swizzle[0]);
+                            nir_def *bb = nir_channel(&b, eb->src[0].src.ssa, eb->src[0].swizzle[0]);
+                            nir_def *rep = nir_fexp2(&b, nir_fsub(&b, a, bb));
+                            nir_def_rewrite_uses(&alu->def, rep);
+                            nir_instr_remove(&alu->instr);
+                            ++folded_div;
+                            impl_progress = true;
+                            break;
+                        }
+                    }
+                } else if (alu->op == nir_op_fdiv) {
+                    nir_alu_instr *ea = as_single_use_exp2(alu->src[0].src.ssa, alu->src[0].swizzle[0], bs, false);
+                    nir_alu_instr *eb = as_single_use_exp2(alu->src[1].src.ssa, alu->src[1].swizzle[0], bs, false);
+                    if (ea && eb && ea != eb) {
+                        b.cursor = nir_before_instr(&alu->instr);
+                        nir_def *a = nir_channel(&b, ea->src[0].src.ssa, ea->src[0].swizzle[0]);
+                        nir_def *bb = nir_channel(&b, eb->src[0].src.ssa, eb->src[0].swizzle[0]);
+                        nir_def *rep = nir_fexp2(&b, nir_fsub(&b, a, bb));
+                        nir_def_rewrite_uses(&alu->def, rep);
+                        nir_instr_remove(&alu->instr);
+                        ++folded_div;
+                        impl_progress = true;
+                    }
+                }
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+        }
+    }
+    if (folded_mul + folded_div > 0u) {
+        nir_opt_dce(nir);
+        if (s_log) {
+            std::fprintf(stderr, "[NM-AIR] EXP-MUL-FOLD stg=%u mul=%u div=%u\n",
+                         static_cast<unsigned>(nir->info.stage), folded_mul, folded_div);
         }
     }
 }
@@ -11350,6 +11476,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         fold_half_integer_pow(nir);
         fold_sqrt_with_rsq(nir);
         fold_rcp_square(nir);
+        fold_efu_exp_mul(nir);
         simplify_sub16_unpack_and_rcp_chain(nir);
         fold_bool_float_sum_and_loop_log2_ratio(nir);
         opt_txf_floor_half_and_guarded_inc_select(nir);
@@ -11697,7 +11824,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         !legacy_v34_mode() && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
         (entry.stage == AirStage::Fragment ||
-         (entry.stage == AirStage::Compute && cs_wg_size >= 128u));
+         (entry.stage == AirStage::Compute && (cs_wg_size == 0u || cs_wg_size >= 128u)));
     const bool eligible_cs_w8_occ_retry =
         !legacy_v34_mode() && !s_no_w8_occ_retry &&
         entry.stage == AirStage::Compute;
