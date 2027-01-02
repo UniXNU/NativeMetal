@@ -1,12 +1,102 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// NativeAdrenoMetalV2_MTL4_ML.inc
+// Metal 4 MLLibrary (.mtlpackage), MTL4MachineLearningPipelineState,
+// MTL4MachineLearningCommandEncoder, and Hexagon v73 HTP FastRPC execution backend.
+// Included inside NativeAdrenoMetalV2_MTL4.inc after NativeAdrenoMetalV2_MTL4_Tensor.inc.
+
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 
 #include <dlfcn.h>
 #include <math.h>
 #include <atomic>
 #include <vector>
+#include "HmxPacked.h"
+
+// ---------------------------------------------------------------------------
+// Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libbaldur_htp_skel.so)
+// ---------------------------------------------------------------------------
+
 #include <array>
+
+struct NMV2HtpOp {
+    uint32_t op;
+    uint32_t x, w, y;
+    uint32_t m, n, k;
+    uint32_t ih, iw, r, s, t, p;
+    float a;
+};
+static_assert(sizeof(NMV2HtpOp) == 56, "BaldurHTP Op ABI");
+
+enum : uint32_t {
+    NM_V2_HTP_OP_MM   = 1u,
+    NM_V2_HTP_OP_MM32 = 2u,
+    NM_V2_HTP_OP_CONV = 6u,
+    NM_V2_HTP_OP_LN = 9u,
+    NM_V2_HTP_OP_RMS = 10u,
+    NM_V2_HTP_OP_SM = 11u,
+    NM_V2_HTP_OP_SILU = 12u,
+    NM_V2_HTP_OP_GELU = 13u,
+    NM_V2_HTP_OP_ATTN = 17u,
+    NM_V2_HTP_OP_RELU = 14u,
+    NM_V2_HTP_OP_ADD  = 15u,
+    NM_V2_HTP_OP_MUL  = 16u,
+};
+
+struct NMV2HtpRemoteBuf {
+    void *pv;
+    size_t nLen;
+};
+
+union NMV2HtpRemoteArg {
+    NMV2HtpRemoteBuf buf;
+    uint64_t h;
+};
+
+struct NMV2HtpUnsignedCfg {
+    int domain;
+    int enable;
+};
+
+struct NMV2HtpDmaBuf {
+    void *ptr = nullptr;
+    size_t cap = 0u;
+};
+
 struct NMV2HtpRuntime {
+    using FnSessCtrl = int (*)(uint32_t, void *, uint32_t);
+    using FnOpen64   = int (*)(const char *, uint64_t *);
+    using FnClose64  = int (*)(uint64_t);
+    using FnInvoke64 = int (*)(uint64_t, uint32_t, NMV2HtpRemoteArg *);
+    using FnRpcAlloc = void *(*)(int, uint32_t, int);
+    using FnRpcFree  = void (*)(void *);
+    using FnRpcDeinit = void (*)(void);
+
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    void *dl = nullptr;
+    FnSessCtrl sessCtrl = nullptr;
+    FnOpen64 open64 = nullptr;
+    FnClose64 close64 = nullptr;
+    FnInvoke64 invoke64 = nullptr;
+    FnRpcAlloc rpcAlloc = nullptr;
+    FnRpcFree rpcFree = nullptr;
+    FnRpcDeinit rpcDeinit = nullptr;
+    uint64_t skelHandle = 0ULL;
+    uint32_t caps[8] = {0};
+    uint32_t features = 0;
+    bool triedLoad = false;
+    bool live = false;
+    bool warmed = false;
+
+    // Persistent SMMU DMA pool + reusable pack scratch (eliminates per-dispatch mmap/unmap & heap churn)
+    NMV2HtpDmaBuf packedWeights;
+    std::vector<uint16_t> weightSnapshot;
+    NMHmxKey weightKey{};
+    NMV2HtpDmaBuf dmaX;
+    NMV2HtpDmaBuf dmaW;
+    NMV2HtpDmaBuf dmaY;
+    std::vector<uint16_t> scratchA16;
+    std::vector<uint16_t> scratchBt16;
+
     enum Backend { GPU, HTP, CPU };
     // Row zero is the aggregate. Count accepted primary dispatches once.
     std::atomic<uint64_t> counts[17][3]{};
@@ -26,11 +116,233 @@ struct NMV2HtpRuntime {
     std::atomic<uint64_t> mlFenceUpdates{0};
     std::atomic<uint64_t> mlFenceWaits{0};
     std::atomic<uint64_t> mlSyncErrors{0};
+
+    void *ensureDmaLocked(NMV2HtpDmaBuf &slot, size_t need) {
+        if (!rpcAlloc || !rpcFree || !need || need > INT32_MAX - 4095u) return nullptr;
+        // Amortize small shape increases without overallocating large tensors.
+        size_t aligned = (need + 4095u) & ~(size_t)4095u;
+        if (slot.cap && slot.cap < aligned && aligned < (1u << 24))
+            aligned = std::max(aligned, std::min(slot.cap * 2, size_t(1u << 24)));
+        if (slot.ptr && slot.cap >= aligned) {
+            dmaReuses.fetch_add(1ULL, std::memory_order_relaxed);
+            return slot.ptr;
+        }
+        if (slot.ptr && rpcFree) {
+            if (&slot == &packedWeights) weightKey = {};
+            rpcFree(slot.ptr);
+            slot.ptr = nullptr;
+            slot.cap = 0u;
+        }
+        void *p = rpcAlloc(25, 1u, (int)aligned);
+        if (!p) return nullptr;
+        slot.ptr = p;
+        slot.cap = aligned;
+        dmaAllocs.fetch_add(1ULL, std::memory_order_relaxed);
+        return p;
+    }
+
+    void freeDmaLocked() {
+        if (packedWeights.ptr && rpcFree) rpcFree(packedWeights.ptr);
+        packedWeights={};
+        weightKey={};
+        std::vector<uint16_t>().swap(weightSnapshot);
+        if (dmaX.ptr && rpcFree) rpcFree(dmaX.ptr);
+        if (dmaW.ptr && rpcFree) rpcFree(dmaW.ptr);
+        if (dmaY.ptr && rpcFree) rpcFree(dmaY.ptr);
+        dmaX = {};
+        dmaW = {};
+        dmaY = {};
+    }
+
+    bool ensureOpenLocked() {
+        const char *disableEnv = getenv("NM_MTL4_ML_DISABLE_HTP");
+        if (disableEnv && disableEnv[0] != '\0' && disableEnv[0] != '0') return false;
+        if (live) return true;
+        const char *enable = getenv("NM_MTL4_ML_ENABLE_HTP");
+        const char *force = getenv("NM_MTL4_ML_FORCE_HTP");
+        if ((!enable || strcmp(enable,"1")) && (!force || strcmp(force,"1"))) return false;
+        if (!triedLoad) {
+            triedLoad = true;
+            // Load only the installed companion. No working-directory search.
+            dl = dlopen("/Library/UniXNU/libcdsprpc.dylib", RTLD_NOW | RTLD_LOCAL);
+            if (!dl) return false;
+            sessCtrl  = reinterpret_cast<FnSessCtrl>(dlsym(dl, "remote_session_control"));
+            open64    = reinterpret_cast<FnOpen64>(dlsym(dl, "remote_handle64_open"));
+            close64   = reinterpret_cast<FnClose64>(dlsym(dl, "remote_handle64_close"));
+            invoke64  = reinterpret_cast<FnInvoke64>(dlsym(dl, "remote_handle64_invoke"));
+            rpcAlloc  = reinterpret_cast<FnRpcAlloc>(dlsym(dl, "rpcmem_alloc"));
+            rpcFree   = reinterpret_cast<FnRpcFree>(dlsym(dl, "rpcmem_free"));
+            rpcDeinit = reinterpret_cast<FnRpcDeinit>(dlsym(dl, "rpcmem_deinit"));
+            if (!sessCtrl || !open64 || !close64 || !invoke64) return false;
+        }
+        if (!sessCtrl || !open64 || !close64 || !invoke64) return false;
+        NMV2HtpUnsignedCfg cfg = { 3, 1 };
+        if (sessCtrl(2u /* DSPRPC_CONTROL_UNSIGNED_MODULE */, &cfg, sizeof(cfg)) != 0) return false;
+        const char *uri =
+            "file:///libbaldur_htp_skel.so?baldur_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        if (open64(uri, &skelHandle) != 0 || skelHandle == 0ULL) {
+            if (rpcDeinit) rpcDeinit();
+            skelHandle = 0ULL;
+            return false;
+        }
+        NMV2HtpRemoteArg a = {};
+        memset(caps, 0, sizeof(caps));
+        a.buf.pv = caps;
+        a.buf.nLen = sizeof(caps);
+        if (invoke64(skelHandle, 0x02000100u, &a) != 0 || caps[0] != 1u || caps[1] != 73u) {
+            close64(skelHandle);
+            skelHandle = 0ULL;
+            if (rpcDeinit) rpcDeinit();
+            return false;
+        }
+        features = 0;
+        if (caps[1] == 73 && caps[3] == 4) {
+            NMV2HtpRemoteArg featureArg = {};
+            featureArg.buf = {&features, sizeof(features)};
+            if (invoke64(skelHandle, 0x05000100u, &featureArg)) features = 0;
+        }
+        live = true;
+        if (getenv("NM_MTL4_ML_LOG")) {
+            fprintf(stderr, "[NM-V2 MTL4-ML] Hexagon HTP v%u LIVE (HVX=%uB workers=%u max_ops=%u)\n",
+                    caps[1], caps[2], caps[3], caps[7]);
+        }
+        return true;
+    }
+
+    int execSingleOp(const NMV2HtpOp &op,
+                     const void *x, size_t nx,
+                     const void *w, size_t nw,
+                     void *y, size_t ny, const void *values = nullptr) {
+        // v1 method 3 has no individual feature bits. Method 5 advertises
+        // optional extensions only. Never wait behind an unrelated GEMM.
+        constexpr size_t limit = 1u << 27;
+        if (!op.m || op.m > 65536 || !op.n || op.n > 65536 || !op.k || op.k > 8192 ||
+            nx > limit || nw > limit || ny > limit || (nw && !w) ||
+            !os_unfair_lock_trylock(&lock)) return -1;
+        const bool ready = ensureOpenLocked() && caps[0] == 1 && caps[1] == 73 &&
+            caps[2] == 128 && caps[3] && caps[3] <= 8 && caps[6] >= op.k && caps[7] &&
+            (op.op != NM_V2_HTP_OP_ATTN || caps[4] >= 262144);
+        // ATTN takes K followed by V. Reuse the mapped weight slot directly.
+        if (ready && values) {
+            auto *kv = static_cast<uint8_t *>(ensureDmaLocked(dmaW, nw));
+            if (!kv) { os_unfair_lock_unlock(&lock); return -2; }
+            memcpy(kv, w, nw/2);
+            memcpy(kv + nw/2, values, nw/2);
+            w = kv;
+        }
+        int rc = ready ? execLocked(op, x, nx, w, nw, y, ny) : -1;
+        os_unfair_lock_unlock(&lock);
+        return rc;
+    }
+
+    int execLocked(const NMV2HtpOp &op,
+                     const void *x, size_t nx,
+                     const void *w, size_t nw,
+                     void *y, size_t ny) {
+        static uint8_t dummyW[128] = {0};
+        const bool needDmaX = (nx > 65536u);
+        const bool needDmaW = (nw > 65536u);
+        const bool needDmaY = (ny > 65536u);
+        void *px = const_cast<void *>(x);
+        void *pw = (w && nw > 0u) ? const_cast<void *>(w) : dummyW;
+        size_t effNw = (w && nw > 0u) ? nw : sizeof(dummyW);
+        void *py = y;
+
+        bool usedDmaY = false;
+        if (needDmaX && rpcAlloc && x != dmaX.ptr) {
+            px = ensureDmaLocked(dmaX, nx);
+            if (!px) { return -2; }
+            memcpy(px, x, nx);
+        }
+        if (needDmaW && rpcAlloc && w != dmaW.ptr) {
+            pw = ensureDmaLocked(dmaW, effNw);
+            if (!pw) { return -2; }
+            memcpy(pw, (w && nw > 0u) ? w : dummyW, effNw);
+        }
+        if (needDmaY && rpcAlloc) {
+            py = ensureDmaLocked(dmaY, ny);
+            if (!py) { return -2; }
+            usedDmaY = true;
+        }
+
+        NMV2HtpOp opCopy = op;
+        NMV2HtpRemoteArg a[4] = {};
+        a[0].buf = { &opCopy, sizeof(opCopy) };
+        a[1].buf = { px, nx };
+        a[2].buf = { pw, effNw };
+        a[3].buf = { py, ny };
+        const int rc = invoke64(skelHandle, 0x03030100u, a);
+        if (rc == 0 && usedDmaY) memcpy(y, py, ny);
+        return rc;
+    }
+
+    // Optional preparation during pipeline creation. Exercise one small
+    // reduction and release both hardware locks before returning to the app.
+    void prewarm() {
+        os_unfair_lock_lock(&lock);
+        if(!warmed && ensureOpenLocked() && (features&32u) && rpcAlloc && rpcFree) {
+            void *x=ensureDmaLocked(dmaX,4096);
+            void *w=ensureDmaLocked(dmaW,8192);
+            void *y=ensureDmaLocked(dmaY,4096);
+            if(x && w && y) {
+                memset(x,0,4096); memset(w,0,8192);
+                NMV2HtpOp op{}; op.op=NM_V2_HTP_OP_MM; op.m=32; op.n=64; op.k=64;
+                NMV2HtpRemoteArg a[4]{};
+                a[0].buf={&op,sizeof(op)}; a[1].buf={x,4096};
+                a[2].buf={w,8192}; a[3].buf={y,4096};
+                warmed=invoke64(skelHandle,0x0a030100u,a)==0;
+                if(!warmed) features &= ~32u;
+            }
+        }
+        os_unfair_lock_unlock(&lock);
+    }
+
+    void release() {
+        os_unfair_lock_lock(&lock);
+        freeDmaLocked();
+        if (live && close64 && skelHandle) {
+            close64(skelHandle);
+        }
+        skelHandle = 0ULL;
+        live = false;
+        warmed = false;
+        if (rpcDeinit) rpcDeinit();
+        os_unfair_lock_unlock(&lock);
+    }
 };
-static NMV2HtpRuntime &nm_v2_mtl4_htp_runtime() {
-    static NMV2HtpRuntime counters;
-    return counters;
+
+#ifdef NM_V2_HOST_TEST
+// Host-only transport injection. Keep the real FastRPC session untouched.
+static NMV2HtpRuntime testSession;
+using TestInvoke = int (*)(uint32_t, const void *, const void *, const void *, void *, size_t, size_t, size_t);
+static TestInvoke testInvoke;
+extern "C" void nm_v2_test_session(TestInvoke fn, uint32_t version) {
+    testSession.release();
+    testInvoke = fn;
+    testSession.live = fn != nullptr;
+    uint32_t caps[] = {version,73,128,1,262144,0,8192,64};
+    memcpy(testSession.caps, caps, sizeof(caps));
+    testSession.rpcAlloc = [](int, uint32_t, int n) { return malloc(n); };
+    testSession.rpcFree = [](void *p) { free(p); };
+    testSession.invoke64 = [](uint64_t, uint32_t sc, NMV2HtpRemoteArg *args) {
+        if (args[0].buf.nLen != 56) return -1;
+        return testInvoke(sc, args[0].buf.pv, args[1].buf.pv, args[2].buf.pv, args[3].buf.pv,
+                          args[1].buf.nLen, args[2].buf.nLen, args[3].buf.nLen);
+    };
 }
+#endif
+static NMV2HtpRuntime &nm_v2_mtl4_htp_runtime(void) {
+#ifdef NM_V2_HOST_TEST
+    if (testInvoke) return testSession;
+#endif
+    static NMV2HtpRuntime sRuntime;
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        atexit([]() { nm_v2_mtl4_htp_runtime().release(); });
+    });
+    return sRuntime;
+}
+
 static inline uint16_t nm_v2_f32_to_f16(float f) {
     __fp16 h = (__fp16)f;
     uint16_t bits = 0u;
@@ -706,6 +1018,11 @@ struct NMV2MLConcreteBinding {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML output exceeds RPC allocation limit");
             return nil;
         }
+        const char *warm=getenv("NM_MTL4_HMX_PREWARM");
+        if(warm && !strcmp(warm,"1") && out.dataType==MTLTensorDataTypeFloat16 &&
+           a.dims[1]<=2048 && b.dims[0]<=2048 && a.dims[0]<=1024 &&
+           !(a.dims[1]%32 || b.dims[0]%64 || a.dims[0]%64))
+            nm_v2_mtl4_htp_runtime().prewarm();
         const NSUInteger elemSz = nm_v2_tensor_elem_size(out.dataType);
         _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(out.dims[0] * out.dims[1] * (NSInteger)elemSz));
     } else if ((_opKind == NM_V2_ML_OP_ADD || _opKind == NM_V2_ML_OP_MUL ||
@@ -809,6 +1126,17 @@ struct NMV2MTL4MLDispatch {
     std::vector<NMV2Tensor *> tensors;
     __strong NMV2Buffer *scratch = nil;
 };
+
+static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
+    const char *force = getenv("NM_MTL4_ML_FORCE_HTP");
+    if (force && force[0] != '\0' && force[0] != '0') return 0ULL;
+    const char *thr = getenv("NM_MTL4_ML_HTP_MIN_MACS");
+    if (thr && thr[0] != '\0') return strtoull(thr, nullptr, 10);
+    // The contiguous FP32 CPU path outperforms v73 single-worker MM32
+    // throughout the measured range. Keep FP16 and explicit offload intact.
+    if (fp32) return UINT64_MAX;
+    return 2097152ULL;
+}
 
 static bool nm_v2_mtl4_valid_bindings(const NMV2MTL4MLDispatch &d) {
     if (!d.pso || d.tensors.size() < 2 || d.tensors.size() > kNmV2Mtl4MaxBufs ||
@@ -929,6 +1257,17 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         if (!X || !F || !Y) return false;
         // Metal is NCHW/OIHW, DSP is HWC/OHWI. Only this subset
         // has identical byte order on all three ports.
+        if (fp16 && N == 1 && Cin == 1 && Cout == 1 && H <= 8192 && W <= 8192 &&
+            kH <= 31 && kW <= 31) {
+            NMV2HtpOp op{};
+            op.op = NM_V2_HTP_OP_CONV;
+            op.m = op.n = op.k = op.t = 1;
+            op.ih = H; op.iw = W; op.r = kH; op.s = kW;
+            if (!htp.execSingleOp(op, X, H*W*2, F, kH*kW*2, Y, Ho*Wo*2)) {
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                return true;
+            }
+        }
         const auto load = [fp16](const uint8_t *base, size_t i) -> double {
             if (fp16) {
                 uint16_t value;
@@ -988,6 +1327,131 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
 
         const bool isF32 = (tA->_dataType == MTLTensorDataTypeFloat32 && tY->_dataType == MTLTensorDataTypeFloat32);
         const bool isF16 = (tA->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16);
+        const uint64_t macs = (uint64_t)M * (uint64_t)K * (uint64_t)N;
+        // MM32 accumulates in FP32 but consumes FP16 inputs. Never silently
+        // narrow arbitrary FP32 operands, even when the threshold is forced.
+        auto lossless = [](const float *src, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                float v = src[i];
+                if (!__builtin_isfinite(v) || (float)(__fp16)v != v) return false;
+            }
+            return true;
+        };
+        // Only select the measured four-worker panel geometry automatically.
+        const auto threshold = nm_v2_mtl4_ml_htp_min_macs(isF32);
+        const bool panel = isF32 && threshold == UINT64_MAX && M >= 256 && !(M % 4) &&
+            N >= 512 && !(N % 256) && K >= 256 && K <= 1024 && !(K % 64);
+        const bool tryHtp = (panel || macs >= threshold) &&
+            (isF16 || (isF32 && lossless((const float *)pA, (size_t)M * K) &&
+                               lossless((const float *)pB, (size_t)K * N)));
+
+        if (tryHtp && os_unfair_lock_trylock(&htp.lock)) {
+            // Pack A [M, K] and blocked-transpose B^T [N, K] into persistent FP16 scratch buffers.
+
+            // Serialize packing and RPC together. Large operands are written
+            // directly into the mapped pool, avoiding two staging copies.
+            bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
+            auto packBuffer = [&](NMV2HtpDmaBuf &slot, std::vector<uint16_t> &scratch, size_t count) -> uint16_t * {
+                if (!htpReady) return nullptr;
+                if (count > 32768u && htp.rpcAlloc)
+                    return static_cast<uint16_t *>(htp.ensureDmaLocked(slot, count * sizeof(uint16_t)));
+                scratch.resize(count);
+                return scratch.data();
+            };
+            if(htpReady && isF16 && (htp.features & 32u) && htp.rpcAlloc && htp.rpcFree &&
+               M>=32 && M<=2048 && N>=64 && N<=2048 && K>=64 && K<=1024 &&
+               !(M%32 || N%64 || K%64)) {
+                const size_t wa=(size_t)N*K, xa=(size_t)M*K, ny=(size_t)M*N*2;
+                if(htp.packedWeights.cap < wa*2) htp.weightKey={};
+                auto *dst=(uint16_t *)htp.ensureDmaLocked(htp.packedWeights,wa*2);
+                void *xp=htp.ensureDmaLocked(htp.dmaX,xa*2);
+                void *yp=htp.ensureDmaLocked(htp.dmaY,ny);
+                if(dst && xp && yp) {
+                    htp.weightSnapshot.resize(wa);
+                    int hit=nm_hmx_pack(&htp.weightKey,htp.weightSnapshot.data(),dst,
+                                        (const uint16_t *)pB,N,K);
+                    memcpy(xp,pA,xa*2);
+                    NMV2HtpOp op{};
+                    op.op=NM_V2_HTP_OP_MM; op.m=M; op.n=N; op.k=K;
+                    NMV2HtpRemoteArg args[4]{};
+                    args[0].buf={&op,sizeof(op)};
+                    args[1].buf={xp,xa*2}; args[2].buf={dst,wa*2}; args[3].buf={yp,ny};
+                    int rc=htp.invoke64(htp.skelHandle,0x0a030100u,args);
+                    if(getenv("NM_MTL4_ML_LOG"))
+                        fprintf(stderr,"HMX %ux%ux%u hit=%d rc=%d\n",M,K,N,hit,rc);
+                    if(!rc) {
+                        memcpy(pY,yp,ny);
+                        htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                        os_unfair_lock_unlock(&htp.lock);
+                        return true;
+                    }
+                    // Avoid repeating a failed device transaction on this session.
+                    htp.features &= ~32u;
+                    htp.weightKey={};
+                    htpReady=false; // skip the unpacked retry, use the CPU reference below
+                }
+            }
+            uint16_t *a16 = packBuffer(htp.dmaX, htp.scratchA16, (size_t)M * K);
+            uint16_t *bt16 = packBuffer(htp.dmaW, htp.scratchBt16, (size_t)N * K);
+            if (a16 && bt16) {
+                if (isF32) {
+                    const float *fa = (const float *)pA;
+                    const float *fb = (const float *)pB;
+                    const size_t nA = (size_t)M * K;
+                    for (size_t i = 0u; i < nA; ++i) a16[i] = nm_v2_f32_to_f16(fa[i]);
+                    constexpr uint32_t BLK = 16u;
+                    for (uint32_t r0 = 0u; r0 < K; r0 += BLK) {
+                        const uint32_t rEnd = std::min(r0 + BLK, K);
+                        for (uint32_t c0 = 0u; c0 < N; c0 += BLK) {
+                            const uint32_t cEnd = std::min(c0 + BLK, N);
+                            for (uint32_t r = r0; r < rEnd; ++r) {
+                                const float *srcRow = fb + (size_t)r * N;
+                                for (uint32_t c = c0; c < cEnd; ++c) {
+                                    bt16[(size_t)c * K + r] = nm_v2_f32_to_f16(srcRow[c]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const uint16_t *ha = (const uint16_t *)pA;
+                    const uint16_t *hb = (const uint16_t *)pB;
+                    memcpy(a16, ha, (size_t)M * K * sizeof(uint16_t));
+                    constexpr uint32_t BLK = 16u;
+                    for (uint32_t r0 = 0u; r0 < K; r0 += BLK) {
+                        const uint32_t rEnd = std::min(r0 + BLK, K);
+                        for (uint32_t c0 = 0u; c0 < N; c0 += BLK) {
+                            const uint32_t cEnd = std::min(c0 + BLK, N);
+                            for (uint32_t r = r0; r < rEnd; ++r) {
+                                const uint16_t *srcRow = hb + (size_t)r * N;
+                                for (uint32_t c = c0; c < cEnd; ++c) {
+                                    bt16[(size_t)c * K + r] = srcRow[c];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                NMV2HtpOp op = {};
+                op.op = isF32 ? NM_V2_HTP_OP_MM32 : NM_V2_HTP_OP_MM;
+                op.m = M; op.n = N; op.k = K;
+                const size_t ny = (size_t)M * N * (isF32 ? sizeof(float) : sizeof(uint16_t));
+                const int rc = htp.execLocked(op,
+                                                a16, (size_t)M * K * sizeof(uint16_t),
+                                                bt16, (size_t)N * K * sizeof(uint16_t),
+                                                pY, ny);
+                if (rc == 0) {
+                    htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                    if (getenv("NM_MTL4_ML_LOG")) {
+                        fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
+                                M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
+                    }
+                    os_unfair_lock_unlock(&htp.lock);
+                    return true;
+                }
+            }
+            os_unfair_lock_unlock(&htp.lock);
+        }
+
         // Reference CPU fallback (when libcdsprpc.dylib is absent or HTP busy)
         htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         if (isF32) {
@@ -1043,6 +1507,19 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         if (pW) pW += tW->_bufferOffset;
         pY += tY->_bufferOffset;
 
+        if (tX->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16) {
+            NMV2HtpOp op = {};
+            op.op = (pso->_opKind == NM_V2_ML_OP_ADD) ? NM_V2_HTP_OP_ADD
+                  : (pso->_opKind == NM_V2_ML_OP_MUL) ? NM_V2_HTP_OP_MUL : NM_V2_HTP_OP_RELU;
+            op.m = pso->_bindings[0].dims[1];
+            op.n = 1;
+            op.k = pso->_bindings[0].dims[0];
+            const size_t nbytes = (size_t)count * sizeof(uint16_t);
+            if (htp.execSingleOp(op, pX, nbytes, pW, unary ? 0u : nbytes, pY, nbytes) == 0) {
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                return true;
+            }
+        }
 
         htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         if (tX->_dataType == MTLTensorDataTypeFloat32) {
@@ -1147,6 +1624,16 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             else reinterpret_cast<float *>(base)[i] = static_cast<float>(v);
         };
         const double scale = 1.0 / sqrt(static_cast<double>(d_k));
+        if (fp16 && d_k == d_v && d_k <= 256 && seq_q <= 65536 && seq_k <= 65536) {
+            NMV2HtpOp op{};
+            op.op = NM_V2_HTP_OP_ATTN;
+            op.m = seq_q; op.n = seq_k; op.k = d_k; op.a = (float)scale;
+            const size_t bytes = seq_k*d_k*2;
+            if (!htp.execSingleOp(op, pQ, seq_q*d_k*2, pK, 2*bytes, pO, seq_q*d_k*2, pV)) {
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                return true;
+            }
+        }
         std::vector<double> fallback;
         if (!d.scratch) fallback.resize(seq_k);
         double *scores = d.scratch ? (double *)d.scratch->_res.cpu_ptr : fallback.data();
@@ -1230,6 +1717,50 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                 reinterpret_cast<float *>(yBase)[i] = v;
         };
 
+        if (fp16 && rows <= 65536 && cols <= 8192 && rows*cols <= (1u << 26)) {
+            NMV2HtpOp op{};
+            op.m = rows; op.n = 1; op.k = cols;
+            switch (pso->_opKind) {
+                case NM_V2_ML_OP_LAYERNORM: op.op = NM_V2_HTP_OP_LN; break;
+                case NM_V2_ML_OP_RMSNORM: op.op = NM_V2_HTP_OP_RMS; break;
+                case NM_V2_ML_OP_SOFTMAX: op.op = NM_V2_HTP_OP_SM; break;
+                case NM_V2_ML_OP_SILU: op.op = NM_V2_HTP_OP_SILU; break;
+                case NM_V2_ML_OP_GELU: op.op = NM_V2_HTP_OP_GELU; break;
+                default: break;
+            }
+            // Identity gamma followed by zero beta, shared across rows.
+            static const auto weights = [] {
+                std::array<uint16_t, 16384> w{};
+                std::fill_n(w.begin(), 8192, 0x3c00);
+                return w;
+            }();
+            const bool ln = op.op == NM_V2_HTP_OP_LN;
+            const bool norm = ln || op.op == NM_V2_HTP_OP_RMS;
+            if (norm) op.a = 1e-5f;
+            const size_t bytes = rows*cols*2;
+            if (op.op && !htp.execSingleOp(op, xBase, bytes,
+                    norm ? weights.data()+8192-cols : nullptr, norm ? cols*(ln ? 4 : 2) : 0,
+                    yBase, bytes)) {
+                // HVX GELU approximates erf. Preserve the existing binary16
+                // contract even when a compatible skel reports success.
+                bool valid = true;
+                for (size_t i = 0; i < rows*cols; ++i) {
+                    const auto bits = reinterpret_cast<const uint16_t *>(yBase)[i];
+                    if ((bits & 0x7c00) == 0x7c00) { valid = false; break; }
+                    if (op.op == NM_V2_HTP_OP_GELU) {
+                        float x = loadX(i);
+                        if (bits != nm_v2_f32_to_f16(0.5f*x*(1.0f+erff(x*0.7071067811865475f)))) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (valid) {
+                    htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
+                    return true;
+                }
+            }
+        }
         htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
 
         for (size_t r = 0; r < rows; ++r) {
@@ -1454,8 +1985,11 @@ extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
     auto &htp = nm_v2_mtl4_htp_runtime();
     if (outHtpDispatches) *outHtpDispatches = htp.counts[0][NMV2HtpRuntime::HTP].load(std::memory_order_relaxed);
     if (outFallbackDispatches) *outFallbackDispatches = htp.counts[0][NMV2HtpRuntime::CPU].load(std::memory_order_relaxed);
-    if (outHtpArch) *outHtpArch = 0;
-    if (outHtpWorkers) *outHtpWorkers = 0;
+    if (!outHtpArch && !outHtpWorkers) return;
+    os_unfair_lock_lock(&htp.lock);
+    if (outHtpArch) *outHtpArch = htp.caps[1];
+    if (outHtpWorkers) *outHtpWorkers = htp.caps[3];
+    os_unfair_lock_unlock(&htp.lock);
 }
 
 extern "C" void nm_v2_mtl4_ml_get_dma_stats(uint64_t *outDmaAllocs,

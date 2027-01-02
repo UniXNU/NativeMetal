@@ -12415,6 +12415,110 @@ static void test_metal4_ml_sync(id<MTLDevice> dev) {
         [cb4 endCommandBuffer];
     }
 }
+static void check_metal4_feedback(id<MTLDevice> dev, id<MTL4CommandBuffer> cb, NSInteger expected) {
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == expected);
+    [cb endCommandBuffer];
+    auto q = [dev newMTL4CommandQueue];
+    auto opts = [MTL4CommitOptions new];
+    auto done = dispatch_semaphore_create(0);
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        assert((fb.error != nil) == (expected != 0) && fb.error.code == expected);
+        dispatch_semaphore_signal(done);
+    }];
+    const id<MTL4CommandBuffer> batch[] = {cb};
+    [q commit:batch count:1 options:opts];
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
+}
+
+#include "../../../tools/hot/p9_case.h"
+extern "C" bool nm_v2_mtl4_ml_backend_counts(uint32_t, uint64_t *);
+extern "C" void nm_v2_mtl4_ml_get_dma_stats(uint64_t *, uint64_t *);
+extern "C" void nm_v2_test_session(int (*)(uint32_t, const void *, const void *, const void *,
+                                          void *, size_t, size_t, size_t), uint32_t);
+static P9Case *p9Active;
+static std::vector<__fp16> p9Golden;
+static int p9Calls, p9Rc;
+static int p9Invoke(uint32_t sc, const void *desc, const void *x, const void *w, void *y,
+                    size_t nx, size_t nw, size_t ny) {
+    ++p9Calls;
+    uint32_t d[14];
+    memcpy(d,desc,sizeof(d));
+    const unsigned ids[] = {0,1,15,16,14,13,12,0,11,9,10,0,0,0,17,6};
+    auto &t = *p9Active;
+    assert(sc == 0x03030100 && d[0] == ids[t.kind] && !d[1] && !d[2] && !d[3]);
+    assert(nx == t.data[0].size()*2 && !memcmp(x,t.data[0].data(),nx) && ny == p9Golden.size()*2);
+    float scale;
+    memcpy(&scale,d+13,4);
+    auto weights = (const __fp16 *)w;
+    if (t.kind == 15) {
+        assert(d[4]==1 && d[5]==1 && d[6]==1 && d[7]==128 && d[8]==128);
+        assert(d[9]==3 && d[10]==3 && d[11]==1 && !d[12] && nw==18 && !memcmp(w,t.data[1].data(),nw));
+    } else {
+        assert(d[4]==128 && d[6]==128 && d[5]==(t.kind==14 ? 128u : 1u));
+        if (t.kind==9 || t.kind==10) {
+            assert(scale==1e-5f && nw==(t.kind==9 ? 512u : 256u));
+            for (size_t i=0;i<nw/2;++i) assert(weights[i]==(i<128 ? 1 : 0));
+        } else if (t.kind==14) {
+            assert(scale==float(1/sqrt(128.)) && nw==2*nx);
+            assert(!memcmp(w,t.data[1].data(),nx) && !memcmp(weights+nx/2,t.data[2].data(),nx));
+        } else if (t.inputs==2) assert(nw==nx && !memcmp(w,t.data[1].data(),nx));
+        else assert(nw==128 && scale==0);
+    }
+    if (p9Rc) memset(y,0xff,ny);
+    else memcpy(y,p9Golden.data(),ny);
+    return p9Rc;
+}
+
+static void p9Run(id<MTLDevice> dev, int rc, unsigned version) {
+    p9Rc=rc;
+    p9Calls=0;
+    nm_v2_test_session(p9Invoke,version);
+    uint64_t a[3], b[3], totals[3], end[3], alloc, reuse;
+    assert(!nm_v2_mtl4_ml_backend_counts(17,a));
+    assert(nm_v2_mtl4_ml_backend_counts(0,totals));
+    int runs=0;
+    for (NSNumber *key in p9Ops()) {
+        if (key.intValue==1) continue;
+        P9Case t{};
+        assert(t.init(dev,key.unsignedIntValue,p9Ops()[key]));
+        p9Active=&t;
+        setenv("NM_MTL4_ML_DISABLE_HTP","1",1);
+        check_metal4_feedback(dev,t.encode(dev),0);
+        p9Golden=t.read();
+        auto ref=t.reference();
+        for (size_t i=0;i<ref.size();++i) assert(fabs(ref[i]-p9Golden[i])<0.002);
+        unsetenv("NM_MTL4_ML_DISABLE_HTP");
+        for (int rep=0;rep<2;++rep) {
+            assert(nm_v2_mtl4_ml_backend_counts(t.kind,a));
+            check_metal4_feedback(dev,t.encode(dev),0);
+            assert(nm_v2_mtl4_ml_backend_counts(t.kind,b));
+            bool hit=version==1 && !rc;
+            assert(b[0]==a[0] && b[1]==a[1]+hit && b[2]==a[2]+!hit);
+            auto result=t.read();
+            assert(!memcmp(result.data(),p9Golden.data(),result.size()*2));
+            ++runs;
+        }
+    }
+    p9Active=nullptr;
+    assert(p9Calls==(version==1 ? runs : 0));
+    assert(nm_v2_mtl4_ml_backend_counts(0,end));
+    assert(end[0]==totals[0] && end[1]+end[2]==totals[1]+totals[2]+runs*3/2);
+    nm_v2_mtl4_ml_get_dma_stats(&alloc,&reuse);
+    if (version==1) assert(alloc && reuse);
+    nm_v2_test_session(nullptr,0);
+}
+
+static void test_metal4_p9_htp(id<MTLDevice> dev) {
+    p9Run(dev,0,1);
+    puts("PASS: Metal 4 P9 FP16 method 3 ABI, DMA reuse and per-op accounting");
+}
+
+static void test_metal4_p9_fallback(id<MTLDevice> dev) {
+    p9Run(dev,20,1);
+    p9Run(dev,0,2);
+    puts("PASS: Metal 4 P9 unsupported and incompatible HTP, bit-exact CPU fallback");
+}
+
 
 static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     assert(![dev supportsFamily:MTLGPUFamilyMetal4]);
@@ -13247,6 +13351,8 @@ int main() {
             NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
             NMV2_RUN_TEST(test_metal4_ml_pipeline_and_encoder_e2e, dev);
             NMV2_RUN_TEST(test_metal4_ml_sync, dev);
+            NMV2_RUN_TEST(test_metal4_p9_htp, dev);
+            NMV2_RUN_TEST(test_metal4_p9_fallback, dev);
             NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
             NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
             NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
