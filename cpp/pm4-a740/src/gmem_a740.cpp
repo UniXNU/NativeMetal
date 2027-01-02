@@ -1066,6 +1066,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_R16_SINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG16_SINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
             return R2D_INT16;
@@ -1086,6 +1087,9 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_R16_UNORM:
         case NM_FMT_RG16_UNORM:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_R16_SNORM:
+        case NM_FMT_RG16_SNORM:
+        case NM_FMT_RGBA16_SNORM:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA32_FLOAT:

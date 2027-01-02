@@ -1037,6 +1037,7 @@ static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
             return YES;
@@ -1063,12 +1064,29 @@ static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
 }
 
 static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
+    // The value saturates to what a channel holds; the packers further down only mask it.
+    int bits = 32;
+    switch (fmt) {
+        case NM_FMT_R8_UINT: case NM_FMT_RG8_UINT: case NM_FMT_RGBA8_UINT:
+        case NM_FMT_R8_SINT: case NM_FMT_RG8_SINT: case NM_FMT_RGBA8_SINT:
+            bits = 8;
+            break;
+        case NM_FMT_RGB10A2_UINT:
+            bits = 10;
+            break;
+        case NM_FMT_R16_UINT: case NM_FMT_RG16_UINT: case NM_FMT_RGBA16_UINT:
+        case NM_FMT_R16_SINT: case NM_FMT_RG16_SINT: case NM_FMT_RGBA16_SINT:
+            bits = 16;
+            break;
+        default:
+            break;
+    }
     if (nm_v2_is_uint_format(fmt)) {
-        if (v <= 0.0) return 0u;
-        if (v >= 4294967295.0) return 0xFFFFFFFFu;
-        return (uint32_t)v;
+        v = fmin(v, (double)((1ull << bits) - 1u));
+        return v > 0.0 ? (uint32_t)v : 0u;
     }
     if (nm_v2_is_sint_format(fmt)) {
+        v = fmax(fmin(v, (double)((1ll << (bits - 1)) - 1)), -(double)(1ll << (bits - 1)));
         if (v <= -2147483648.0) return (uint32_t)INT32_MIN;
         if (v >= 2147483647.0) return (uint32_t)INT32_MAX;
         return (uint32_t)(int32_t)v;
@@ -38137,10 +38155,22 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         return;
     }
     if (d->_desc && d->_desc.sampleCount > 1) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromBuffer:toTexture: MSAA textures are unsupported");
-        }
+        // Metal does not define this copy; WebKit fills a new texture with zeros this way.
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        const MTLPixelFormat pf = d->_desc.pixelFormat;
+        const BOOL both = pf == MTLPixelFormatDepth32Float_Stencil8 || pf == MTLPixelFormatDepth24Unorm_Stencil8;
+        const BOOL stencil = both ? (options & MTLBlitOptionStencilFromDepthStencil) != 0 : pf == MTLPixelFormatStencil8;
+        const BOOL depth = both ? !stencil : (pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth16Unorm);
+        MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment
+            : stencil ? (MTLRenderPassAttachmentDescriptor *)rp.stencilAttachment
+                      : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
+        a.texture = d;
+        a.slice = destinationSlice;
+        a.loadAction = MTLLoadActionClear;
+        a.storeAction = MTLStoreActionStore;
+        if (depth) rp.depthAttachment.clearDepth = 0.0;
+        if (!depth && !stencil) rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        [[_cmdBuf renderCommandEncoderWithDescriptor:rp] endEncoding];
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);

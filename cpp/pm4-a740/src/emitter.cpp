@@ -889,6 +889,7 @@ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_
         srgb_out = false;
         return FMT6_8_8_UNORM;
     }
+    if (fmt == NM_FMT_RGB9E5_FLOAT) fmt = NM_FMT_R32_UINT; // the 2D engine does not write it, see Turnip's copy_format()
     return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
 }
 
@@ -965,6 +966,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_RGBA8_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA32_UINT:
             return OUTPUT_IFMT_2D_UINT;
         case NM_FMT_R8_SINT:
