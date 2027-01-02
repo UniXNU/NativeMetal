@@ -18764,16 +18764,25 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
     }
 }
-// Remote (cross-GPU) views and MTLTensor are not supported (supportsTensors == NO).
+// Remote (cross-GPU) views are not supported.
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)device {
     (void)device;
     return nil;
 }
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                          offset:(NSUInteger)offset error:(NSError **)error {
+    return ((id<MTLTensor> (*)(id, SEL, id, NSUInteger, NSError **))objc_msgSend)(
+        self, @selector(_nmv2NewTensorWithDescriptor:offset:error:), descriptor, offset, error);
+}
+#else
 - (id)newTensorWithDescriptor:(id)descriptor offset:(NSUInteger)offset error:(NSError **)error {
     (void)descriptor; (void)offset;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLTensor is unsupported");
     return nil;
 }
+#endif
+
 @end
 
 // Metal SPI: the shared texture handle around an IOSurface, as -[IOGPUMetalTexture newSharedTextureHandle] makes it.
@@ -50551,7 +50560,13 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsMTL4RenderCommandEncoder { return NO; }
 - (BOOL)supportsMTL4Counters { return NO; }
 #endif
-- (BOOL)supportsTensors { return NO; }
+- (BOOL)supportsTensors {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    return nm_v2_metal4_enabled();
+#else
+    return NO;
+#endif
+}
 - (BOOL)supportsDynamicAttributeStride { return YES; }
 - (BOOL)supportsSharedTextureHandles { return YES; }
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }

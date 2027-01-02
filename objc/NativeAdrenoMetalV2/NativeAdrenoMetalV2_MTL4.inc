@@ -226,7 +226,69 @@ static constexpr NSUInteger kNmV2Mtl4MaxBufs = 32u;
 static constexpr NSUInteger kNmV2Mtl4MaxTexs = 128u;
 static constexpr NSUInteger kNmV2Mtl4MaxSmps = 16u;
 
+// A weak load promotes atomically with respect to dealloc. The numeric
+// identity is only for unregister (weak references may already be zero).
+struct NMWeakRIDRegistry {
+    struct Key {
+        uintptr_t device;
+        uint64_t rid;
+        bool operator==(const Key &k) const { return device == k.device && rid == k.rid; }
+    };
+    struct Hash {
+        size_t operator()(Key k) const { return (k.device >> 4) ^ k.rid; }
+    };
+    struct Entry { __weak id object; uintptr_t identity; };
+    NMV2Lock lock{};
+    std::unordered_map<Key, Entry, Hash> entries;
+    std::unordered_map<uintptr_t, Key> owners;
+    std::atomic<uint64_t> epoch{1};
+
+    void bind(uint64_t rid, id object) {
+        if (!rid || !object) return;
+        id dev = [object device];
+        if (!dev) return;
+        Key key{(uintptr_t)(__bridge void *)dev, rid};
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto old = owners.find(owner);
+            if (old != owners.end()) {
+                if (old->second == key) return;
+                entries.erase(old->second);
+            }
+            auto &entry = entries[key];
+            owners.erase(entry.identity);
+            entry.identity = owner;
+            entry.object = object;
+            owners[owner] = key;
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    void remove(__unsafe_unretained id object) {
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto it = owners.find(owner);
+            if (it == owners.end()) return;
+            entries.erase(it->second);
+            owners.erase(it);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    id lookup(uint64_t rid, id dev) {
+        if (!rid || !dev) return nil;
+        id result = nil;
+        NMV2_LOCK_RAW(lock) {
+            auto it = entries.find({(uintptr_t)(__bridge void *)dev, rid});
+            if (it != entries.end()) result = it->second.object;
+        }
+        return [result device] == dev ? result : nil;
+    }
+};
+static auto &nmTensors = *new NMWeakRIDRegistry;
+
+#include "NativeAdrenoMetalV2_MTL4_Tensor.inc"
+
 struct NMV2MTL4BufBinding {
+    __strong NMV2Tensor *tensor = nil;
     uint64_t resolvedEpoch = 0ULL;
     uint64_t gpuAddress = 0ULL;
     NSUInteger offset = 0u;
@@ -251,6 +313,7 @@ struct NMV2MTL4SmpBinding {
     __strong id<MTLDevice> _device;
     __unsafe_unretained NMV2DeviceState *_devState;
     NSString *_label;
+    NSUInteger _bufCount;
     uint32_t _bufMask;
     uint64_t _texMask[2];
     uint32_t _smpMask;
@@ -278,6 +341,7 @@ struct NMV2MTL4SmpBinding {
     _devState = nm_v2_state(device);
     _label = [descriptor.label copy];
     _supportAttributeStrides = descriptor ? descriptor.supportAttributeStrides : NO;
+    _bufCount = MIN(descriptor.maxBufferBindCount, kNmV2Mtl4MaxBufs);
     _bufMask = 0u;
     _texMask[0] = 0ULL;
     _texMask[1] = 0ULL;
@@ -300,6 +364,7 @@ struct NMV2MTL4SmpBinding {
            atIndex:(NSUInteger)bindingIndex {
     if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
+    slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
         (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
@@ -339,7 +404,9 @@ struct NMV2MTL4SmpBinding {
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex >= _bufCount) return;
     [self setAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
+    _buffers[bindingIndex].tensor = nmTensors.lookup(resourceID._impl, _device);
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
@@ -1772,10 +1839,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               toTensor:(id<MTLTensor>)destinationTensor
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions;
-    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 copyFromTensor: is not implemented");
+    id<MTLBlitCommandEncoder> be = [self _ensureBlit];
+    nm_v2_mtl4_encode_copy_tensor(be, sourceTensor, sourceOrigin, sourceDimensions,
+                                  destinationTensor, destinationOrigin, destinationDimensions);
 }
 
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor
@@ -1786,10 +1852,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions
       destinationPlane:(MTLTensorPlaneType)destinationPlane {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)sourcePlane;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; (void)destinationPlane;
-    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 copyFromTensor: is not implemented");
+    if (sourcePlane != MTLTensorPlaneTypeData || destinationPlane != MTLTensorPlaneTypeData) return;
+    [self copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
+                toTensor:destinationTensor destinationOrigin:destinationOrigin destinationDimensions:destinationDimensions];
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {

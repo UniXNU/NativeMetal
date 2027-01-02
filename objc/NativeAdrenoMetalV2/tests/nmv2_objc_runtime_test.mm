@@ -12088,6 +12088,120 @@ static void test_metal4_disabled(id<MTLDevice> dev) {
     printf("PASS: Metal 4 frontend disabled\n");
 }
 
+static void test_metal4_tensor_lifecycle_slices_and_copies(id<MTLDevice> dev) {
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsTensors)));
+
+    // 1. Standalone 2D FP32 tensor (dims=[4, 3]: 4 cols x 3 rows)
+    NSInteger dims2d[2] = {4, 3};
+    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+    td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims2d];
+    td.dataType = MTLTensorDataTypeFloat32;
+    td.usage = MTLTensorUsageCompute | MTLTensorUsageMachineLearning;
+    td.resourceOptions = MTLResourceStorageModeShared;
+
+    MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+    assert(sa.size == 48u && sa.align == 64u);
+
+    NSError *err = nil;
+    id<MTLTensor> tA = [dev newTensorWithDescriptor:td error:&err];
+    assert(tA != nil && err == nil);
+    assert(tA.buffer == nil && tA.bufferOffset == 0u && tA.strides == nil);
+    assert(tA.dataType == MTLTensorDataTypeFloat32);
+    assert(tA.dimensions.rank == 2u && [tA.dimensions extentAtDimensionIndex:0] == 4 &&
+           [tA.dimensions extentAtDimensionIndex:1] == 3);
+    assert(tA.gpuResourceID._impl != 0ULL);
+
+    // Replace full slice and read back
+    float srcData[12];
+    for (int i = 0; i < 12; ++i) srcData[i] = (float)(i + 1) * 0.5f;
+    NSInteger orig0[2] = {0, 0}, strides2d[2] = {1, 4};
+    MTLTensorExtents *eOrig0 = [[MTLTensorExtents alloc] initWithRank:2 values:orig0];
+    MTLTensorExtents *eDims = [[MTLTensorExtents alloc] initWithRank:2 values:dims2d];
+    MTLTensorExtents *eStrides = [[MTLTensorExtents alloc] initWithRank:2 values:strides2d];
+    [tA replaceSliceOrigin:eOrig0 sliceDimensions:eDims withBytes:srcData strides:eStrides];
+
+    float readBack[12] = {0};
+    [tA getBytes:readBack strides:eStrides fromSliceOrigin:eOrig0 sliceDimensions:eDims];
+    for (int i = 0; i < 12; ++i) assert(readBack[i] == srcData[i]);
+
+    // 2. Buffer-backed tensor with non-zero offset and padded row stride (stride=[1, 8])
+    NSInteger paddedStrides[2] = {1, 8};
+    MTLTensorDescriptor *tdPad = [MTLTensorDescriptor new];
+    tdPad.dimensions = eDims;
+    tdPad.strides = [[MTLTensorExtents alloc] initWithRank:2 values:paddedStrides];
+    tdPad.dataType = MTLTensorDataTypeFloat32;
+    tdPad.usage = MTLTensorUsageCompute | MTLTensorUsageMachineLearning;
+    tdPad.resourceOptions = MTLResourceStorageModeShared;
+
+    id<MTLBuffer> backing = [dev newBufferWithLength:256u options:MTLResourceStorageModeShared];
+    id<MTLTensor> tB = [backing newTensorWithDescriptor:tdPad offset:16u error:&err];
+    assert(tB != nil && err == nil);
+    assert(tB.buffer == backing && tB.bufferOffset == 16u);
+    assert(tB.strides != nil && [tB.strides extentAtDimensionIndex:1] == 8);
+    assert(tB.gpuResourceID._impl && tB.bufferOffset == 16u);
+    id<MTLTensor> alias = [backing newTensorWithDescriptor:tdPad offset:16u error:&err];
+    assert(alias && alias.gpuResourceID._impl != tB.gpuResourceID._impl);
+
+    // 3. Invalid descriptors rejected cleanly
+    MTLTensorDescriptor *tdBad = [MTLTensorDescriptor new];
+    tdBad.dataType = MTLTensorDataTypeNone;
+    err = nil;
+    assert([dev newTensorWithDescriptor:tdBad error:&err] == nil && err != nil);
+    err = nil;
+    assert([backing newTensorWithDescriptor:tdPad offset:2u error:&err] == nil && err != nil); // unaligned
+
+    // 4. Argument table binding + ResidencySet + GPU blit copyFromTensor (sub-slice [1,1] size [2,2])
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxBufferBindCount = 4u;
+    err = nil;
+    id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(at != nil && err == nil);
+    [at setResource:tA.gpuResourceID atBufferIndex:0u];
+    [at setResource:tB.gpuResourceID atBufferIndex:1u];
+
+    MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rset != nil);
+    [rset addAllocation:tA];
+    [rset addAllocation:tB];
+    [rset commit];
+
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce4 = [cb4 computeCommandEncoder];
+    NSInteger subOrig[2] = {1, 1}, subDims[2] = {2, 2}, dstOrig[2] = {0, 0};
+    MTLTensorExtents *eSubOrig = [[MTLTensorExtents alloc] initWithRank:2 values:subOrig];
+    MTLTensorExtents *eSubDims = [[MTLTensorExtents alloc] initWithRank:2 values:subDims];
+    MTLTensorExtents *eDstOrig = [[MTLTensorExtents alloc] initWithRank:2 values:dstOrig];
+    [ce4 copyFromTensor:tA sourceOrigin:eSubOrig sourceDimensions:eSubDims
+               toTensor:tB destinationOrigin:eDstOrig destinationDimensions:eSubDims];
+    [ce4 endEncoding];
+    [cb4 endCommandBuffer];
+    assert(nm_v2_test_mtl4_op_count(cb4) >= 2u);
+    [q4 commit:&cb4 count:1];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    [q4 signalEvent:ev value:1];
+    assert([ev waitUntilSignaledValue:1 timeoutMS:2000]);
+
+    // Verify strided 2D sub-slice replace + getBytes on buffer-backed padded tensor tB
+    NSInteger subStrides[2] = {1, 2};
+    MTLTensorExtents *eSubStrides = [[MTLTensorExtents alloc] initWithRank:2 values:subStrides];
+    float inSub[4] = {srcData[5], srcData[6], srcData[9], srcData[10]};
+    [tB replaceSliceOrigin:eDstOrig sliceDimensions:eSubDims withBytes:inSub strides:eSubStrides];
+    float outSub[4] = {0};
+    [tB getBytes:outSub strides:eSubStrides fromSliceOrigin:eDstOrig sliceDimensions:eSubDims];
+    assert(outSub[0] == srcData[5] && outSub[1] == srcData[6] &&
+           outSub[2] == srcData[9] && outSub[3] == srcData[10]);
+    // Verify backing buffer layout directly (offset 16 bytes = 4 floats, row stride = 8 floats)
+    const float *rawB = (const float *)((const uint8_t *)[backing contents] + 16u);
+    assert(rawB[0] == srcData[5] && rawB[1] == srcData[6] &&
+           rawB[8] == srcData[9] && rawB[9] == srcData[10]);
+
+    printf("PASS: Metal 4 MTLTensor lifecycle, strided slices, argtable binding, and GPU copyFromTensor\n");
+}
+
 static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     assert(![dev supportsFamily:MTLGPUFamilyMetal4]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
@@ -12916,6 +13030,7 @@ int main() {
         const char *enable = getenv("NM_V2_ENABLE_METAL4");
         const char *disable = getenv("NM_V2_DISABLE_METAL4");
         if (enable && strcmp(enable, "1") == 0 && !(disable && *disable && *disable != '0')) {
+            NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
             NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
             NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
             NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
