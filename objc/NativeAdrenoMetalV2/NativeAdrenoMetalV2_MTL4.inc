@@ -313,7 +313,7 @@ struct NMV2MTL4SmpBinding {
     __strong id<MTLDevice> _device;
     __unsafe_unretained NMV2DeviceState *_devState;
     NSString *_label;
-    NSUInteger _bufCount;
+    NSUInteger _bufCount, _texCount, _smpCount;
     uint32_t _bufMask;
     uint64_t _texMask[2];
     uint32_t _smpMask;
@@ -341,7 +341,12 @@ struct NMV2MTL4SmpBinding {
     _devState = nm_v2_state(device);
     _label = [descriptor.label copy];
     _supportAttributeStrides = descriptor ? descriptor.supportAttributeStrides : NO;
-    _bufCount = MIN(descriptor.maxBufferBindCount, kNmV2Mtl4MaxBufs);
+    _bufCount = descriptor.maxBufferBindCount;
+    _texCount = descriptor.maxTextureBindCount;
+    _smpCount = descriptor.maxSamplerStateBindCount;
+    // MTL4ArgumentTableDescriptor limits buffer bindings to 31.
+    if (!descriptor || _bufCount > 31u ||
+        _texCount > kNmV2Mtl4MaxTexs || _smpCount > kNmV2Mtl4MaxSmps) return nil;
     _bufMask = 0u;
     _texMask[0] = 0ULL;
     _texMask[1] = 0ULL;
@@ -362,7 +367,7 @@ struct NMV2MTL4SmpBinding {
 - (void)setAddress:(MTLGPUAddress)gpuAddress
    attributeStride:(NSUInteger)stride
            atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
+    if (bindingIndex >= _bufCount) return;
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
     slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
@@ -410,7 +415,7 @@ struct NMV2MTL4SmpBinding {
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxTexs) return;
+    if (bindingIndex >= _texCount) return;
     NMV2MTL4TexBinding &slot = _textures[bindingIndex];
     const uint64_t rid = resourceID._impl;
     const uint64_t curEpoch = gNmV2Mtl4TexEpoch.load(std::memory_order_acquire);
@@ -432,7 +437,7 @@ struct NMV2MTL4SmpBinding {
 }
 
 - (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxSmps) return;
+    if (bindingIndex >= _smpCount) return;
     NMV2MTL4SmpBinding &slot = _samplers[bindingIndex];
     const uint64_t rid = resourceID._impl;
     const uint64_t curEpoch = gNmV2Mtl4SmpEpoch.load(std::memory_order_acquire);
@@ -3262,7 +3267,13 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    return [[NMV2MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    auto table = [[NMV2MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    if (!table && error) {
+        *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                                     code:MTL4CommandQueueErrorInternal
+                                 userInfo:@{NSLocalizedDescriptionKey: @"Invalid Metal 4 argument table capacity"}];
+    }
+    return table;
 }
 
 - (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
