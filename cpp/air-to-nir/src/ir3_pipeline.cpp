@@ -12109,13 +12109,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     static const int s_w128_max_reg = []() {
         const char *e = std::getenv("NM_AIR_W128_MAX_REG");
-        if (!e || !e[0]) return 24;
+        if (!e || !e[0]) return 20;
         const int v = std::atoi(e);
         return (v < 0) ? 0 : (v > 32 ? 32 : v);
     }();
     static const int s_w128_min_waves = []() {
         const char *e = std::getenv("NM_AIR_W128_MIN_WAVES");
-        if (!e || !e[0]) return 4;
+        if (!e || !e[0]) return 6;
         const int v = std::atoi(e);
         return (v < 0) ? 0 : (v > 16 ? 16 : v);
     }();
