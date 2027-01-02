@@ -2007,7 +2007,7 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
                                               id<MTLFence> fence,
                                               BOOL isUpdate,
                                               MTLStages stages,
-                                              uint32_t defaultMask) {
+                                              uint32_t defaultMask, int32_t *outRc = nullptr) {
     if (![underlyingCB isKindOfClass:[NMV2CommandBuffer class]] ||
         ![fence isKindOfClass:[NMV2Fence class]]) {
         return NO;
@@ -2031,6 +2031,7 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
                                 (src & ~spStages) == 0u) ? (1u | 2u | 128u) : 0u;
         rc = nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, stageMask, hints);
     }
+    if (outRc) *outRc = rc;
     if (rc != NM_V2_OK) {
         NMV2_LOCK(cb) {
             if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 fence encoding failed");
@@ -2246,6 +2247,78 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
 
+#include "NativeAdrenoMetalV2_MTL4_ML.inc"
+// ML runs as an ordered CPU/DSP segment. Its completion is guaranteed by
+// the segment executor. Flush the adjacent GPU batch, including non-SP caches.
+// Use the transfer domain for ML fences to avoid compute-only shortcuts.
+static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update) {
+    if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cb4->_underlyingCB;
+    auto &htp = nm_v2_mtl4_htp_runtime();
+    if (fence) {
+        int32_t fenceRc = NM_V2_OK;
+        if (nm_v2_mtl4_emit_fence_sync(cb, fence, update, MTLStageMachineLearning,
+                                       NM_V2_STAGE_BLIT, &fenceRc)) {
+            if (fenceRc != NM_V2_OK) {
+                htp.mlSyncErrors.fetch_add(1ULL, std::memory_order_relaxed);
+            } else if (update) {
+                htp.mlFenceUpdates.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                htp.mlFenceWaits.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    const int32_t rc = (!fence && cb->_batch) ? nm_v2_batch_barrier(cb->_batch, 1u, 1u)
+                                             : NM_V2_ERR_INVALID_ARG;
+    if (rc == NM_V2_OK) {
+        cb->_hasGpuCommands = YES;
+        htp.mlBarrierSyncs.fetch_add(1ULL, std::memory_order_relaxed);
+    } else {
+        htp.mlSyncErrors.fetch_add(1ULL, std::memory_order_relaxed);
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 ML synchronization failed");
+        }
+    }
+}
+
+static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap) {
+    if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
+    auto cb = cb4->_underlyingCB;
+    if (d.pso.device != cb4->_device || !nm_v2_mtl4_valid_bindings(d)) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid ML pipeline or table");
+        return;
+    }
+    for (auto *t : d.tensors) {
+        if (t.device != cb4->_device) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Missing or foreign ML tensor");
+            return;
+        }
+    }
+    if (heap) {
+        if (![heap isKindOfClass:[NMV2Heap class]] || heap.device != cb4->_device ||
+            heap.type != MTLHeapTypeAutomatic || !heap.size) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid or foreign ML intermediates heap");
+            return;
+        }
+        d.scratch = (NMV2Buffer *)[heap newBufferWithLength:d.pso.intermediatesHeapSize options:heap.resourceOptions];
+        if (!d.scratch || !d.scratch->_res.cpu_ptr) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Insufficient or unavailable ML intermediates heap");
+            return;
+        }
+    }
+    // Seal prior GPU work and retain the bindings in the command segment.
+    // Subsequent GPU batches and queue feedback must follow ML completion.
+    NMV2CommandBuffer *parent = (NMV2CommandBuffer *)cb4->_underlyingCB;
+    const NMV2MTL4MLDispatch snapshot = std::move(d);
+    if (![parent _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **err) {
+        if (nm_v2_mtl4_execute_ml_dispatch(snapshot)) return YES;
+        if (err) *err = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid or unsupported ML tensor binding");
+        return NO;
+    }]) nm_v2_mtl4_report_cb_error(parent, NM_V2_ERR_BACKEND, @"Failed to record ML command segment");
+}
+
+
 @implementation NMV2MTL4CommandBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue {
     self = [super init];
@@ -2341,7 +2414,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 }
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
-    return nil;
+    if (!_underlyingCB || _ended) return nil;
+    return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
@@ -2977,9 +3051,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
                                                                                          error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
-    return nil;
+    return [[NMV2MTL4MachineLearningPipelineState alloc] initWithDevice:_device
+                                                             descriptor:descriptor
+                                                                  error:error];
 }
 
 - (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
@@ -3134,6 +3208,10 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     return q;
 }
 
+- (nullable id<MTLLibrary>)_nmv2NewMLLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    return nm_v2_mtl4_new_ml_library_from_package((id<MTLDevice>)self, url, error);
+}
+
 - (nullable id<MTL4CommandQueue>)newMTL4CommandQueue {
     return [self newMTL4CommandQueueWithDescriptor:nil error:nil];
 }
@@ -3276,6 +3354,16 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj) {
+    if (![cb4Obj isKindOfClass:[NMV2MTL4CommandBuffer class]]) return 0;
+    id<MTLCommandBuffer> ucb = ((NMV2MTL4CommandBuffer *)cb4Obj)->_underlyingCB;
+    if (![ucb isKindOfClass:[NMV2CommandBuffer class]]) return 0;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)ucb;
+    NSError *err = nil;
+    NMV2_LOCK(cb) { err = cb->_error; }
+    return err ? (int64_t)err.code : 0;
 }
 
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {

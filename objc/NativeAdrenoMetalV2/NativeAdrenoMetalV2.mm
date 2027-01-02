@@ -55226,6 +55226,18 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
 }
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled() && url.isFileURL && [self respondsToSelector:@selector(_nmv2NewMLLibraryWithURL:error:)]) {
+        NSError *mlErr = nil;
+        id<MTLLibrary> mlLib = ((id<MTLLibrary> (*)(id, SEL, id, NSError **))objc_msgSend)(
+            self, @selector(_nmv2NewMLLibraryWithURL:error:), url, &mlErr);
+        if (mlLib) return mlLib;
+        if (mlErr) {
+            if (error) *error = mlErr;
+            return nil;
+        }
+    }
+#endif
     if (!url) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
         return nil;
