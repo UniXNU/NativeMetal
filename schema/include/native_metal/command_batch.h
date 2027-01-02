@@ -181,6 +181,7 @@ enum NmVertexFormat {
     NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
     NM_VTX_FMT_UINT1010102_NORM  = 50,
     NM_VTX_FMT_INT1010102_NORM   = 51,
+    NM_VTX_FMT_RG11B10_FLOAT     = 54,
 };
 
 enum NmBlendFactor {
@@ -469,7 +470,7 @@ typedef struct NmVertexInputPayload {
     uint32_t reserved0;
     uint32_t reserved1;
     NmVertexBufferBinding bindings[16];
-    NmVertexAttributeDesc attrs[16];
+    NmVertexAttributeDesc attrs[31];
 } NmVertexInputPayload;
 
 typedef struct NmDepthStencilPayload {
@@ -656,7 +657,7 @@ NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayloa
 NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 896, "NmVertexInputPayload must be 896 bytes");
 NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");

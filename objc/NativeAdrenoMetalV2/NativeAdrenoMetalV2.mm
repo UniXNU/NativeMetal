@@ -1226,6 +1226,7 @@ static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
         case MTLVertexFormatUInt4:                 return NM_VTX_FMT_UINT4;
         case MTLVertexFormatUInt1010102Normalized: return NM_VTX_FMT_UINT1010102_NORM;
         case MTLVertexFormatInt1010102Normalized:  return NM_VTX_FMT_INT1010102_NORM;
+        case MTLVertexFormatFloatRG11B10:          return NM_VTX_FMT_RG11B10_FLOAT;
         default:                                   return NM_VTX_FMT_NONE;
     }
 }
@@ -13947,7 +13948,7 @@ struct NMV2FastSpecEntry {
 @end
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
-static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+static constexpr uint32_t kNMV2MaxVertexAttrs = 31;
 
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
@@ -28547,7 +28548,7 @@ static NMV2BinaryArchive *nmba_create_archive(id<MTLDevice> device,
                      ld.stepFunction != MTLVertexStepFunctionPerInstance &&
                      ld.stepFunction != MTLVertexStepFunctionConstant) ||
                     (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate != 0) ||
-                    (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate != 1)) {
+                    (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate == 0)) {
                     if (error) {
                         *error = nm_make_binary_archive_error(
                             MTLBinaryArchiveErrorCompilationFailure,
@@ -54454,12 +54455,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
                 if (ld) {
-                    // Support PerVertex, PerInstance (stepRate==1), and Constant (stride=0, stepRate==0).
+                    // Support PerVertex, PerInstance (stepRate>=1), and Constant (stride=0, stepRate==0).
                     if ((ld.stepFunction != MTLVertexStepFunctionPerVertex &&
                          ld.stepFunction != MTLVertexStepFunctionPerInstance &&
                          ld.stepFunction != MTLVertexStepFunctionConstant) ||
                         (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate != 0) ||
-                        (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate != 1)) {
+                        (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate == 0)) {
                         if (error) {
                             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                    @"unsupported MTLVertexStepFunction or stepRate");
@@ -54484,7 +54485,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     }
                 }
                 bindingPerInstance[bindingCount] =
-                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
+                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
                 bindingCount += 1;
             }
             parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
@@ -55672,7 +55673,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // the full VS exports non-position varyings that can be stripped during HW-VSC binning.
     if (!binFromCache && isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
-        vsFn->_airCompiled.reflection.output_count > 1u) {
+        vsFn->_airCompiled.reflection.output_count > 1u && attrCount <= 16u) {
         NMV2Function *binVs = nil;
         BOOL needCompileBin = NO;
         NMV2_LOCK(vsFn) {

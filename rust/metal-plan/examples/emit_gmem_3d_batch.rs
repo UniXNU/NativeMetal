@@ -179,7 +179,7 @@ fn main() {
     )
     .unwrap();
     plan.set_vertex_buffers(
-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
+        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: 0 }],
         vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float4, dst_regid: 0 }],
     )
     .unwrap();

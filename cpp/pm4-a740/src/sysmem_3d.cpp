@@ -557,6 +557,7 @@ enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &
         case NM_VTX_FMT_UINT3:             is_float_out = false; writemask_out = 0x7u; return FMT6_32_32_32_UINT;
         case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
         case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
+        case NM_VTX_FMT_RG11B10_FLOAT:    writemask_out = 0x7u; return FMT6_11_11_10_FLOAT;
         case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
         default:
             writemask_out = 0u;
@@ -3912,7 +3913,7 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
 }
 
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 16 || pl.attr_count > 16) {
+    if (pl.binding_count > 16 || pl.attr_count > 31) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     // Validate all bindings and attributes before emitting any PM4 words.
@@ -3928,7 +3929,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         uint32_t step_val;
         uint32_t dest_reg;
         uint32_t dest_val;
-    } attrs[16]{};
+    } attrs[31]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
@@ -3946,20 +3947,20 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         // Integer storage may feed a floating-point AIR input (legacy GL).
         // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
         is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
-        const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+        const uint32_t step_rate = pl.bindings[a.buffer_index].step_function; // 0 = per vertex
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
             i,
             .idx = a.buffer_index,
             .offset = a.offset,
-            .instanced = instanced,
+            .instanced = step_rate != 0u,
             .format = hw_vfmt,
             .swap = vswap,
             .unk30 = true,
             ._float = is_float,
         );
-        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
+        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = step_rate ? step_rate : 1u);
         // Match Mesa Turnip tu_shader.cc:2294-2299: VFD_DEST_CNTL_INSTR.WRITEMASK must be the VS
         // shader input's compmask so VFD writes hardware-expanded default (0,0,0,1) components
         // when the vertex format has fewer channels than the shader input, never clobbers adjacent
@@ -4002,10 +4003,10 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     }
 
     // All VFD_FETCH_INSTR(i) regs are contiguous at REG_A6XX_VFD_FETCH_INSTR_INSTR(0) + 2*i
-    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 32 dwords < 127 PKT4 limit).
+    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 62 dwords < 127 PKT4 limit).
     if (pl.attr_count > 0) {
-        uint32_t fi_all[16 * 2];
-        uint32_t dest_vals[16];
+        uint32_t fi_all[31 * 2];
+        uint32_t dest_vals[31];
         for (uint32_t i = 0; i < pl.attr_count; ++i) {
             fi_all[i * 2u + 0u] = attrs[i].instr_val;
             fi_all[i * 2u + 1u] = attrs[i].step_val;
@@ -4020,7 +4021,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
 }
 
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 16 || pl.attr_count > 16) {
+    if (pl.binding_count > 16 || pl.attr_count > 31) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     for (uint32_t i = 0; i < pl.binding_count; ++i) {

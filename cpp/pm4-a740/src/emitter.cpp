@@ -1685,8 +1685,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint32_t last_vi_off = 0u;
         uint32_t last_vi_len = 0u;
         uint32_t last_vi_attr_count = 0u;
-        uint16_t last_vi_instanced_mask = 0u;
-        NmVertexAttributeDesc last_vi_attrs[16]{};
+        uint32_t last_vi_instanced_mask = 0u;
+        NmVertexAttributeDesc last_vi_attrs[31]{};
         bool last_bl_valid[8]{};
         uint64_t last_bl_va[8]{};
         uint32_t last_bl_seg = 0u;
@@ -3129,8 +3129,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 bool attrs_same = false;
-                uint16_t cur_instanced_mask = 0u;
-                if (vi.binding_count <= 16u && vi.attr_count <= 16u) {
+                uint32_t cur_instanced_mask = 0u; // bit 31: some step rate is above 1
+                if (vi.binding_count <= 16u && vi.attr_count <= 31u) {
                     bool attr_bi_ok = true;
                     for (uint32_t i = 0; i < vi.attr_count; ++i) {
                         const uint32_t bi = vi.attrs[i].buffer_index;
@@ -3139,10 +3139,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             break;
                         }
                         if (vi.bindings[bi].step_function != 0u) {
-                            cur_instanced_mask |= static_cast<uint16_t>(1u << i);
+                            cur_instanced_mask |= (1u << i) | (vi.bindings[bi].step_function > 1u ? 1u << 31 : 0u);
                         }
                     }
-                    if (attr_bi_ok &&
+                    if (attr_bi_ok && !(cur_instanced_mask >> 31) &&
                         pstate.last_vi_valid &&
                         vi.attr_count == pstate.last_vi_attr_count &&
                         cur_instanced_mask == pstate.last_vi_instanced_mask &&
