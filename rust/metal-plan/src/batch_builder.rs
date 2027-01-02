@@ -4851,8 +4851,11 @@ impl CommandPlan {
         // The bind owns hazards and relocations. Only carry its image bits to dispatches,
         // independently per table (e.g. Tier-2 binds in slots 2/3 leave slot 0 intact).
         let mut bindless_cs_writes = [0u16; 8];
-        let cs_write_flags = |tok, mask| {
-            if mask & ACCESS_WRITE == 0 {
+        let cs_write_flags = |tok: NmResourceToken, mask: u32| {
+            // Even a heap-backed or aliasable Buffer carries barrier_hints() bit 0;
+            // never misclassify buffer writes as storage-image writes (which would poison
+            // NM_DIRTY_IMAGE_WRITE and disable A750 cs_to_cs_buf FastSync on heap/explicit barriers).
+            if mask & ACCESS_WRITE == 0 || tok.kind == ResourceKind::Buffer as u16 {
                 return 0;
             }
             let hints = registry.barrier_hints(tok);
@@ -10410,8 +10413,11 @@ impl CommandPlan {
                 }
                 PlannedOp::SetComputeConcurrent { concurrent } => {
                     bindless_cs_writes.fill(0);
-                    if !concurrent && in_concurrent_compute {
-                        flush_concurrent_compute(hazards, pending_concurrent_compute);
+                    if !concurrent {
+                        declared_cs_writes = 0;
+                        if in_concurrent_compute {
+                            flush_concurrent_compute(hazards, pending_concurrent_compute);
+                        }
                     }
                     in_concurrent_compute = concurrent;
                 }

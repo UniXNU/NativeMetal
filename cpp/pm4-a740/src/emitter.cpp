@@ -8828,7 +8828,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     t_prof.cur_barriers = 0u;
                     t_prof.entries.push_back(pe);
                 }
-                if (cs_cmd_writes_image(ci, false)) {
+                if (cs_cmd_writes_image(ci, writer.is_a750())) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
                 if (cs_instrlen_wa) {
@@ -9115,7 +9115,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     t_prof.cur_barriers = 0u;
                     t_prof.entries.push_back(pe);
                 }
-                if (cs_cmd_writes_image(ci, false)) {
+                if (cs_cmd_writes_image(ci, writer.is_a750())) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
                 if (cs_instrlen_wa) {

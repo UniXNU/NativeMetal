@@ -41940,8 +41940,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     for (uint32_t i = 0u; i < n; ++i) {
         (void)nm_v2_emit_timestamp_sample(_cmdBuf, _endSamples[i].sampleBuffer, _endSamples[i].sampleIndex, NO);
     }
-    // End the planner's descriptor scope for serial encoders too.
+    // End the planner's descriptor/declared-resource scope for serial encoders too.
     if (_cmdBuf && _cmdBuf->_batch && (_csHasEmittedBindless ||
+        (_declaredResources && _declaredResources.count > 0) ||
+        (_declaredHeaps && _declaredHeaps.count > 0) ||
         (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled()))) {
         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
     }
@@ -43048,6 +43050,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                             indirectDeclaredWritable = true;
                         }
                         bool directlyBound = false;
+                        bool directlyBoundWritable = false;
                         uint32_t bmCheck = activeBufMaskDecl;
                         while (bmCheck != 0u) {
                             const uint32_t slot = (uint32_t)__builtin_ctz(bmCheck);
@@ -43055,12 +43058,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                             const uint32_t encSlot = slot + openClShiftDecl;
                             if (encSlot < kNMV2MaxComputeBufferSlots && _boundBuffers[encSlot] == db) {
                                 directlyBound = true;
-                                break;
+                                const BOOL slotWritable =
+                                    ((_pipeline->_uboSlotMask & (1u << slot)) == 0u) &&
+                                    (!_pipeline->_hasBindingReflection ||
+                                     ((_pipeline->_rwBufSlotMask & (1u << slot)) != 0u));
+                                if (slotWritable) {
+                                    directlyBoundWritable = true;
+                                    break;
+                                }
                             }
                         }
                         if (directlyBound) {
                             boundDeclaredWritable = true;
-                        } else {
+                        }
+                        if (!directlyBoundWritable) {
                             unboundDeclaredWritable = true;
                         }
                     }
