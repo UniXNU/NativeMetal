@@ -50128,6 +50128,53 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+// Region conversion is independent of residency. Do not advertise sparse
+// heaps or fabricate dense backing for a placement sparse allocation.
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)size {
+    switch (size) {
+        case MTLSparsePageSize16: return 16u << 10;
+        case MTLSparsePageSize64: return 64u << 10;
+        case MTLSparsePageSize256: return 256u << 10;
+        default: return 0;
+    }
+}
+- (void)convertSparsePixelRegions:(const MTLRegion *)pixels toTileRegions:(MTLRegion *)tiles
+                     withTileSize:(MTLSize)size alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode
+                       numRegions:(NSUInteger)count {
+    if (!pixels || !tiles) return;
+    const bool inward = mode == MTLSparseTextureRegionAlignmentModeInward;
+    for (NSUInteger i=0; i<count; ++i) {
+        const auto r=pixels[i];
+        MTLRegion result{};
+        auto axis=[&](NSUInteger x, NSUInteger n, NSUInteger step, NSUInteger &start, NSUInteger &length) {
+            if (!step || n > NSUIntegerMax-x) return false;
+            start=x/step + (inward && x%step);
+            NSUInteger end=(x+n)/step + (!inward && (x+n)%step);
+            length=n && end>start ? end-start : 0;
+            return true;
+        };
+        bool ok=(inward || mode==MTLSparseTextureRegionAlignmentModeOutward) &&
+            axis(r.origin.x,r.size.width,size.width,result.origin.x,result.size.width) &&
+            axis(r.origin.y,r.size.height,size.height,result.origin.y,result.size.height) &&
+            axis(r.origin.z,r.size.depth,size.depth,result.origin.z,result.size.depth);
+        tiles[i]=ok ? result : MTLRegion{};
+    }
+}
+- (void)convertSparseTileRegions:(const MTLRegion *)tiles toPixelRegions:(MTLRegion *)pixels
+                    withTileSize:(MTLSize)size numRegions:(NSUInteger)count {
+    if (!pixels || !tiles) return;
+    for (NSUInteger i=0; i<count; ++i) {
+        const auto r=tiles[i];
+        auto fits=[](NSUInteger x, NSUInteger n, NSUInteger step) {
+            return step && x<=NSUIntegerMax/step && n<=NSUIntegerMax/step-x;
+        };
+        if (fits(r.origin.x,r.size.width,size.width) && fits(r.origin.y,r.size.height,size.height) &&
+            fits(r.origin.z,r.size.depth,size.depth))
+            pixels[i]=MTLRegionMake3D(r.origin.x*size.width,r.origin.y*size.height,r.origin.z*size.depth,
+                                      r.size.width*size.width,r.size.height*size.height,r.size.depth*size.depth);
+        else pixels[i]={};
+    }
+}
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount {

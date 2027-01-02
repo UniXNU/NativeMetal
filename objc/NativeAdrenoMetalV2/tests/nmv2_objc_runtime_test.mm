@@ -449,6 +449,29 @@ static void test_protocol_selector_coverage(id<MTLDevice> dev) {
 // Capability getters that `_MTLDevice` / `_MTLDeviceFeatureQueries` answer from a generic feature profile
 // must report what this driver actually does, and the macOS 27 queries clients call unconditionally must
 // return usable values.
+static void test_sparse_regions(id<MTLDevice> dev) {
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16]==16384);
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64]==65536);
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize256]==262144);
+    MTLRegion p[]={MTLRegionMake3D(3,8,1,34,32,7),MTLRegionMake3D(1,1,1,0,1,1),
+                   MTLRegionMake3D(NSUIntegerMax,0,0,1,1,1)};
+    MTLRegion t[3]{};
+    auto size=MTLSizeMake(16,8,2);
+    [dev convertSparsePixelRegions:p toTileRegions:t withTileSize:size
+                     alignmentMode:MTLSparseTextureRegionAlignmentModeOutward numRegions:3];
+    assert(t[0].origin.x==0 && t[0].size.width==3 && t[0].origin.y==1 && t[0].size.height==4);
+    assert(t[0].origin.z==0 && t[0].size.depth==4 && !t[1].size.width && !t[2].size.width);
+    [dev convertSparsePixelRegions:p toTileRegions:t withTileSize:size
+                     alignmentMode:MTLSparseTextureRegionAlignmentModeInward numRegions:3];
+    assert(t[0].origin.x==1 && t[0].size.width==1 && t[0].size.depth==3 && !t[1].size.height);
+    [dev convertSparseTileRegions:t toPixelRegions:t withTileSize:size numRegions:3];
+    assert(t[0].origin.x==16 && t[0].size.width==16 && t[0].origin.z==2 && t[0].size.depth==6);
+    t[0]=MTLRegionMake3D(NSUIntegerMax/16,0,0,1,1,1);
+    [dev convertSparseTileRegions:t toPixelRegions:t withTileSize:size numRegions:1];
+    assert(!t[0].size.width);
+    printf("PASS: sparse page sizes, inward/outward 3D regions and overflow\n");
+}
+
 static void test_device_capability_answers(id<MTLDevice> dev) {
     unsigned failures = 0;
 #define NMV2_CAP_CHECK(cond)                                         \
@@ -12120,6 +12143,7 @@ int main() {
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+        NMV2_RUN_TEST(test_sparse_regions, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
