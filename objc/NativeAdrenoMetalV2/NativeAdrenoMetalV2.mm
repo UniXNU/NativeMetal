@@ -15669,7 +15669,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray *_retainedObjects;
     uintptr_t _retainedRecent[256];
     id _videoLease;
-    NSMutableArray<NMV2HeapRangeLease *> *_heapLeases;
+    // Per-CB heap range pins are created lazily only on unretired/timeout quarantine.
     std::shared_ptr<NMV2QuarantinedHeapPins> _quarantinedHeapPins;
     BOOL _hasMultiPlaneSurface;
     BOOL _inlineSafeWaitsAtCommit;
@@ -28033,6 +28033,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         (w > 0 && h > 0 && d > 0 && w <= 1024 && h <= 1024 && d <= 1024 && (w * h * d) <= 1024);
     const NSUInteger totalTpg = validTpg ? (w * h * d) : 0u;
     const BOOL wantNoSalu1x1 = (validTpg && totalTpg == 1 && !_isTpgSpecialized);
+    const BOOL wantSubgroupW32 =
+        (validTpg && !wantNoSalu1x1 && _pvtmemSizePerItem == 0u && _usesSubgroups &&
+         totalTpg <= 32);
     const BOOL wantSubgroupW64 =
         (validTpg && !wantNoSalu1x1 && _pvtmemSizePerItem == 0u && _usesSubgroups &&
          _threadsizeMode == 1u && !sDisableSubgroupTpgW64 && totalTpg <= 64);
@@ -28042,7 +28045,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     const BOOL wantWgsSpec = (validTpg && sEnableWgsDivSpec && _needsWgsSpec);
     const BOOL wantTpg =
         (!sDisableTpgSpec && !_isTpgSpecialized && validTpg &&
-         (_pvtmemSizePerItem != 0u || wantNoSalu1x1 || wantSubgroupW64 || wantSmallTpg || wantWgsSpec));
+         (_pvtmemSizePerItem != 0u || wantNoSalu1x1 || wantSubgroupW32 || wantSubgroupW64 ||
+          wantSmallTpg || wantWgsSpec));
     const BOOL needMaskSpec = (wantMask != _globalAddrBufMask);
     const BOOL needUboSpec = (!_isUboDivSpecialized && uboSpecCount > 0u && uboSpecKey != nil);
     if (!wantTpg && !needMaskSpec && !needUboSpec) {
@@ -28096,6 +28100,11 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (acceptResult && !needMaskSpec && !needUboSpec) {
         if (wantNoSalu1x1) {
             acceptResult = (result->_pvtmemSizePerItem <= _pvtmemSizePerItem);
+        } else if (wantSubgroupW32) {
+            acceptResult = (result->_pvtmemSizePerItem == 0u &&
+                            (result->_threadsizeMode == 0u ||
+                             result->_instrlenBlocks < _instrlenBlocks ||
+                             result->_fullRegs < _fullRegs));
         } else if (wantSubgroupW64) {
             acceptResult = (result->_pvtmemSizePerItem == 0u && result->_threadsizeMode == 0u);
         } else if (_pvtmemSizePerItem == 0u) {
@@ -32627,7 +32636,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 // Consume the snapshot once, so an observer can reap even during notification.
 - (void)_quarantineUnretiredResourcesAtFence:(uint64_t)fence waitPending:(BOOL)waitPending {
     NSArray *snapshot;
-    NSMutableArray *leases;
     NMV2BackendBox *box;
     NMV2_LOCK(self) {
         if (!_retainedObjects) return;
@@ -32644,28 +32652,38 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         snapshot = _retainedObjects;
         _retainedObjects = nil;
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
-        if (waitPending && _heapLeases) {
-            // Share only the pin release with the outstanding wait. All other
-            // leases and wrappers keep their normal backend lifetime.
-            NMV2HeapFenceLease *lease = [NMV2HeapFenceLease new];
-            lease->_pins = std::make_shared<NMV2QuarantinedHeapPins>(_heapLeases);
-            _quarantinedHeapPins = lease->_pins;
-            leases = [NSMutableArray new];
-            [leases addObject:lease];
-        } else {
-            leases = _heapLeases;
-        }
-        _heapLeases = nil;
     }
-    if (!snapshot.count && !leases) return;
+    if (!snapshot.count) return;
+    // Pin heap ranges only for unretired/timed-out submissions so normal
+    // MTLHeapTypePlacement aliasing, makeAliasable, and useHeap:/residency
+    // remain spec-compliant with zero per-CB submit-path overhead.
+    NSMutableArray<NMV2HeapRangeLease *> *heapLeases = nil;
+    nm_v2_reserve_heap_ranges(snapshot, heapLeases);
+    NSMutableArray *leases = nil;
+    if (waitPending && heapLeases.count) {
+        // Share only the pin release with the outstanding wait. All other
+        // leases and wrappers keep their normal backend lifetime.
+        NMV2HeapFenceLease *lease = [NMV2HeapFenceLease new];
+        lease->_pins = std::make_shared<NMV2QuarantinedHeapPins>(heapLeases);
+        NMV2_LOCK(self) {
+            _quarantinedHeapPins = lease->_pins;
+        }
+        leases = [NSMutableArray new];
+        [leases addObject:lease];
+    } else {
+        leases = heapLeases;
+    }
     if (!leases) leases = [NSMutableArray new];
     nm_v2_collect_fence_leases(snapshot, leases);
     [box _quarantineLeases:leases wrappers:snapshot fence:fence];
 }
 - (void)_retireHeapLeases {
     // Releasing a pin can reenter the heap and device. Hold no CB or box lock.
-    _heapLeases = nil;
-    if (_quarantinedHeapPins) _quarantinedHeapPins->retire();
+    std::shared_ptr<NMV2QuarantinedHeapPins> pins;
+    NMV2_LOCK(self) {
+        pins.swap(_quarantinedHeapPins);
+    }
+    if (pins) pins->retire();
 }
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
@@ -32680,7 +32698,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     if (fenceRetired) [self _retireHeapLeases];
     else [self _quarantineUnretiredResourcesAtFence:_fenceValue waitPending:NO];
-    _quarantinedHeapPins.reset();
+    NMV2_LOCK(self) {
+        _quarantinedHeapPins.reset();
+    }
     if (nm_v2_prof_enabled() && !_profDispatches.empty() && _profSubmitT0 > 0.0) {
         const double dtMs = std::max(0.0, (nm_v2_uptime_sec() - _profSubmitT0) * 1000.0);
         uint64_t sumTgs = 0;
@@ -33046,12 +33066,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [self _startCompletedDeliveryOnQueue:cbQ];
     }
 }
-- (void)_reserveHeapRanges {
-    // Snapshot under the CB lock, then take heap locks after releasing it.
-    NSArray *objects;
-    NMV2_LOCK(self) { objects = [_retainedObjects copy]; }
-    nm_v2_reserve_heap_ranges(objects, _heapLeases);
-}
 - (void)_executeCommitOnSubmitQueue {
     [self _executeCommitOnSubmitQueueWithCoalesced:nil];
 }
@@ -33118,10 +33132,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         os_unfair_lock_unlock(&_cbArenaLocalLock);
         sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
     }
-    // Queue residency has been applied and encoding is sealed. Each coalesced
-    // CB owns a separate snapshot for the shared fence.
-    [self _reserveHeapRanges];
-    for (NMV2CommandBuffer *f in coalescedFollowers) [f _reserveHeapRanges];
     // Re-mark all shared transient arena chunks touched by this CB right before GPU submission
     // so non-coherent ARM64 DDR cache cleaning always observes slices written after an earlier
     // sibling CB committed on the same shared chunk.
