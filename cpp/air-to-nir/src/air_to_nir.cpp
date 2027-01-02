@@ -14997,9 +14997,8 @@ private:
                                     (void)try_eval_sccp_global(p.gvid, p.offset, inst.type_id, lv);
                                 }
                                 // A vector stands for the memory it was loaded from; ExtractElement reads the element there.
-                                if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
-                                    changed |= update_sccp_ptr(inst.value_id, inst.is_volatile ? SccpPtr{} : p);
-                                }
+                                const bool vector = inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector;
+                                changed |= update_sccp_ptr(inst.value_id, vector && !inst.is_volatile ? p : SccpPtr{});
                             }
                             changed |= update_sccp_val(inst.value_id, lv);
                             break;
@@ -15039,10 +15038,12 @@ private:
                             break;
                         }
                         case InstKind::Cast: {
-                            if ((inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu) && !inst.operands.empty() &&
-                                inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Pointer) {
-                                changed |= update_sccp_ptr(inst.value_id, get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0));
-                            }
+                            // A cast pointer points where it did, and a bitcast vector still stands for the bytes it was loaded from.
+                            const TypeKind to = inst.type_id < cur_mod_->types.size() ? cur_mod_->types[inst.type_id].kind : TypeKind::Void;
+                            const bool same = !inst.operands.empty() &&
+                                              ((to == TypeKind::Pointer && (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) ||
+                                               (to == TypeKind::Vector && inst.opcode == 11));
+                            changed |= update_sccp_ptr(inst.value_id, same ? get_sccp_ptr(get_sccp_ptr, inst.operands[0], 0) : SccpPtr{});
                             const uint32_t dbs = sccp_int_bits(inst.type_id);
                             if (dbs == 0u || inst.operands.empty()) {
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
@@ -15067,6 +15068,7 @@ private:
                         }
                         case InstKind::BinOp: {
                             const uint32_t bs = sccp_int_bits(inst.type_id);
+                            changed |= update_sccp_ptr(inst.value_id, {});
                             if (bs == 0u || inst.operands.size() < 2u) {
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
                                 break;
@@ -15134,6 +15136,7 @@ private:
                         case InstKind::Cmp: {
                             if (inst.opcode < 32 || inst.opcode > 41 || inst.operands.size() < 2u ||
                                 sccp_int_bits(inst.type_id) != 1u) {
+                                changed |= update_sccp_ptr(inst.value_id, {});
                                 changed |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 1});
                                 break;
                             }
@@ -15284,9 +15287,20 @@ private:
                 }
             }
             if (!changed) {
-                // Soundness guard: if any executable terminator still references a Top value
-                // (e.g., self-referential unseeded PHI), promote it to Bottom and continue.
+                // Soundness guard: a value of a reached block that is still Top at the fixed point (e.g., self-referential unseeded PHI) is
+                // not known. Left at Top, a PHI or a select would take its other operand for the result. Values other than PHIs go first:
+                // a PHI may still get a value from them.
                 bool promoted = false;
+                for (int phis = 0; phis < 2 && !promoted; ++phis) {
+                    for (uint32_t bi = 0; bi < nbb; ++bi) {
+                        if (!sccp_bb_exec[bi]) continue;
+                        for (const auto &inst : fn.blocks[bi].insts) {
+                            if (inst.value_id == 0u || (inst.kind == InstKind::Phi) != (phis == 1)) continue;
+                            if (get_sccp_val(inst.value_id).kind == SccpKind::Top) promoted |= update_sccp_val(inst.value_id, SccpVal{SccpKind::Bottom, 0, 32});
+                            if (get_sccp_ptr(get_sccp_ptr, inst.value_id, 0).kind == SccpKind::Top) promoted |= update_sccp_ptr(inst.value_id, {});
+                        }
+                    }
+                }
                 for (uint32_t bi = 0; bi < nbb; ++bi) {
                     if (!sccp_bb_exec[bi] || fn.blocks[bi].insts.empty()) continue;
                     const auto &term = fn.blocks[bi].insts.back();
