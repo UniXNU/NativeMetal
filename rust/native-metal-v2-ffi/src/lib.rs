@@ -296,6 +296,16 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a740_compile_icb_pipeline(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        extra: *mut core::ffi::c_void,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_compile_pso_draw_state_binning(
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
@@ -5893,6 +5903,26 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
     max_dwords: u32,
     out_written_dwords: *mut u32,
 ) -> i32 {
+    nm_v2_compile_icb_pipeline(
+        dev, desc, mrt_ext, linkage_ext, ext2, core::ptr::null_mut(), out_dwords, max_dwords, out_written_dwords,
+    )
+}
+
+/// The same for a pipeline bound from an indirect command: `icb_extra` (`NmIcbPipelineExtra`) adds what an
+/// encoder would otherwise emit around it.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_compile_icb_pipeline(
+    dev: *mut NmV2Device,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    icb_extra: *mut core::ffi::c_void,
+    out_dwords: *mut u32,
+    max_dwords: u32,
+    out_written_dwords: *mut u32,
+) -> i32 {
     guard_ffi(|| {
         if dev.is_null()
             || desc.is_null()
@@ -5933,15 +5963,28 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
-                    &pso_pl,
-                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
-                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
-                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
-                    out_dwords,
-                    max_dwords,
-                    out_written_dwords,
-                )
+                if icb_extra.is_null() {
+                    nm_pm4_a740_compile_pso_draw_state(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                } else {
+                    nm_pm4_a740_compile_icb_pipeline(
+                        &pso_pl,
+                        mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                        link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                        ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                        icb_extra,
+                        out_dwords,
+                        max_dwords,
+                        out_written_dwords,
+                    )
+                }
             };
             if st == 0 {
                 NM_V2_OK
@@ -5951,7 +5994,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, icb_extra);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
             if max_dwords < 4 {
@@ -9210,6 +9253,9 @@ fn decode_use_resource_mask(is_write: u32) -> u32 {
     }
     if (is_write & 0x800) != 0 {
         mask |= metal_plan::USE_RESOURCE_LEASE_ONLY;
+    }
+    if (is_write & 0x1000) != 0 {
+        mask |= metal_plan::USE_RESOURCE_STAGE_INDIRECT;
     }
     mask
 }

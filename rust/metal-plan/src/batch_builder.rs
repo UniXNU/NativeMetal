@@ -659,10 +659,15 @@ pub const USE_RESOURCE_STAGE_VERTEX: u32 = 1 << 16;
 pub const USE_RESOURCE_STAGE_FRAGMENT: u32 = 1 << 17;
 pub const USE_RESOURCE_STAGE_COMPUTE: u32 = 1 << 18;
 pub const USE_RESOURCE_LEASE_ONLY: u32 = 1 << 19;
+/// Read by the CP itself, past the UCHE: indirect command ranges.
+pub const USE_RESOURCE_STAGE_INDIRECT: u32 = 1 << 20;
 
 #[inline]
 fn decode_use_resource_stages(uacc: u32) -> (u32, u32) {
     let acc = uacc & 0xFFFF;
+    if (uacc & USE_RESOURCE_STAGE_INDIRECT) != 0 {
+        return (acc, stage_mask::ALL_COMMANDS);
+    }
     let stg_bits = uacc & (USE_RESOURCE_STAGE_VERTEX | USE_RESOURCE_STAGE_FRAGMENT);
     let stages = if stg_bits == 0 {
         stage_mask::VERTEX | stage_mask::FRAGMENT

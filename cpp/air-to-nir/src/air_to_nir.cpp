@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "native_metal/icb_layout.h"
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
@@ -69,6 +70,7 @@ struct PointerRef {
     PtrKind kind = PtrKind::Invalid;
     uint32_t metal_index = 0;
     uint32_t desc_slot = 0;
+    uint32_t desc_set = UINT32_MAX; // of desc_slot, if not the stage's own
     uint32_t array_length = 1;
     uint32_t buffer_size = 0;
     uint32_t pointee_tid = 0;
@@ -838,6 +840,7 @@ private:
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
     bool module_has_device_writes_ = true;
+    std::unordered_map<const nir_def *, uint32_t> icb_va_slots_;
     uint32_t cfg_ro_direct_dev_mask_ = 0u; // Direct Metal [[buffer(k)]] as=1 params proven CFG-unreachable from any device write
     bool has_pre_an_ = false;
     struct PromotedArgbufDynInfo {
@@ -1072,8 +1075,31 @@ private:
         return sOff;
     }
 
+    // Compiled for indirect commands: every buffer comes from the command's own address table (icb_layout.h).
+    bool for_indirect_commands() const { return (opts_.global_addr_buffer_mask & NM_ICB_GLOBAL_ADDR_MODE) != 0u; }
+
+    PointerRef indirect_command_buffer_arg(const PointerRef &p) {
+        struct _nir_load_ubo_indices idx{};
+        idx.align_mul = 8u;
+        idx.range = 256u;
+        nir_def *pair = _nir_build_load_ubo(
+            &b_, 2, 32, make_bindless_handle(NM_ICB_DESC_SET, entry_.stage == AirStage::Fragment ? 1u : 0u),
+            nir_imm_int(&b_, static_cast<int>(p.metal_index * 8u)), idx);
+        meta_.uses_bindless = true;
+        PointerRef r = p;
+        r.kind = PtrKind::GlobalAddr;
+        r.is_constant_space = p.address_space == 2u;
+        r.global_va = nir_pack_64_2x32(&b_, pair);
+        // Reads that may go through the texture cache use the command's descriptor of the buffer.
+        if (entry_.stage != AirStage::Compute && !(p.access & NM_AIR_ACCESS_WRITE) &&
+            (p.address_space == 2u || !module_has_device_writes_)) {
+            icb_va_slots_[r.global_va] = NM_ICB_BUFFER_SLOT(p.metal_index, entry_.stage == AirStage::Fragment);
+        }
+        return r;
+    }
+
     bool can_use_direct_st6_ubo() const {
-        if (in_static_init_ || !opts_.bindless || disable_direct_st6_ubo()) {
+        if (in_static_init_ || !opts_.bindless || disable_direct_st6_ubo() || for_indirect_commands()) {
             return false;
         }
         if (entry_.stage == AirStage::Vertex) {
@@ -1202,7 +1228,7 @@ private:
         // Enable across all stages (VS, Binning VS, FS, CS). Normal VS and Binning VS run the exact
         // same lower_air_to_nir pass over identical AIR, so they assign identical descriptor slots 200..231!
         if (in_static_init_ || !opts_.bindless || !opts_.tier2_argbuf ||
-            disable_argbuf_tp_promote()) {
+            disable_argbuf_tp_promote() || for_indirect_commands()) {
             return false;
         }
         if (entry_.stage == AirStage::Fragment && !opts_.fs_desc_set_1) {
@@ -3076,6 +3102,10 @@ private:
         return _nir_build_bindless_resource_ir3(&b_, 32, nir_imm_int(&b_, static_cast<int>(desc_slot)), idx);
     }
 
+    nir_def *buffer_handle(const PointerRef &p) {
+        return make_bindless_handle(p.desc_set == UINT32_MAX ? stage_desc_set() : p.desc_set, p.desc_slot);
+    }
+
     nir_def *make_bindless_handle_dynamic(uint32_t desc_set, nir_def *desc_slot) {
         struct _nir_bindless_resource_ir3_indices idx{};
         idx.desc_set = desc_set;
@@ -3594,6 +3624,16 @@ private:
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                if (for_indirect_commands() && arg.address_space != 3 && arg.location_index < 31u) {
+                    av.ptr = indirect_command_buffer_arg(av.ptr);
+                    if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind != TypeKind::Pointer) {
+                        const PointerRef src = av.ptr;
+                        av = AirVal{};
+                        av.type_id = tid;
+                        if (!lower_load(src, tid, arg.type_align ? arg.type_align : 4u, av)) return false;
+                    }
+                    break;
+                }
                 const bool is_ptr_to_ptr =
                     !is_opaque_buf_ptr &&
                     (av.ptr.pointee_tid < cur_mod_->types.size() &&
@@ -3770,6 +3810,10 @@ private:
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
+                if (for_indirect_commands() && arg.location_index < 31u) {
+                    av.ptr = indirect_command_buffer_arg(av.ptr);
+                    break;
+                }
                 av.ptr.argbuf_fields = std::make_shared<std::vector<AirArgBufField>>(arg.argbuf_fields);
                 av.ptr.argbuf_name = arg.arg_name;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
@@ -5270,6 +5314,17 @@ private:
         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
+        if (ptr.kind == PtrKind::GlobalAddr) {
+            if (auto it = icb_va_slots_.find(ptr.global_va); it != icb_va_slots_.end()) {
+                PointerRef buf = ptr;
+                buf.kind = PtrKind::DeviceBuffer;
+                buf.desc_set = NM_ICB_DESC_SET;
+                buf.desc_slot = it->second;
+                buf.is_promoted_tp_argbuf = true;
+                if (buf.byte_offset) buf.byte_offset = as_u32(buf.byte_offset);
+                return lower_load(buf, res_tid, align, out, load_val_id);
+            }
+        }
         out.type_id = res_tid;
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
@@ -5641,7 +5696,7 @@ private:
             } else if (ptr.kind == PtrKind::DeviceBuffer) {
                 nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
                 nir_def *buf = opts_.bindless
-                                   ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                   ? buffer_handle(ptr)
                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
                 struct _nir_load_ssbo_indices idx{};
                 const bool is_cfg_ro_direct =
@@ -5862,7 +5917,7 @@ private:
                 }
             }
             nir_def *buf = opts_.bindless
-                               ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                               ? buffer_handle(ptr)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             if (ptr.is_promoted_tp_u8_buf && opts_.bindless && load_bs == 8u && nc == 1u) {
                 // Pure-i8 promoted Tier-2 ArgBuf buffer packed as 1D FMT6_8_UINT A6XX_TEX_BUFFER:
@@ -8238,6 +8293,8 @@ private:
 
 #include "air_imageblock.inc"
 
+#include "air_indirect_command.inc"
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
@@ -8273,6 +8330,11 @@ private:
             starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
             starts_with(name, "air.alias") || name == "llvm.agx3.yield") {
             return true;
+        }
+
+        if (name.size() > 15u && (name.find("_render_command") != std::string::npos ||
+                                  name.find("_compute_command") != std::string::npos)) {
+            return lower_indirect_command(name, args);
         }
 
         // Function constant predicates

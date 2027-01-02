@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "native_metal/icb_layout.h"
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -1386,7 +1387,7 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
 // store_global_ir3 with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
 // Unlocks hardware ldg/stg imm13, ldg.a/stg.a g[base + off32 + imm8], and ldg.k bulk copies.
-bool lower_global_to_ir3_base_offset(nir_shader *nir) {
+bool lower_global_to_ir3_base_offset(nir_shader *nir, uint32_t gen) {
     if (legacy_v34_mode()) return false;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_GLOBAL_IR3_ADDR");
@@ -1566,7 +1567,11 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
                         eff_base = nir_iadd_imm(&b, base64, hi);
                     }
                     eff_off = off32;
-                    eff_base_imm = static_cast<int32_t>(rem);
+                    if (gen < 7u) { // .base is in elements there, and Mesa scales the offset source only
+                        eff_off = nir_iadd_imm(&b, off32, rem);
+                    } else {
+                        eff_base_imm = static_cast<int32_t>(rem);
+                    }
                 }
 
                 const uint32_t orig_align = nir_combined_align(
@@ -11656,7 +11661,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir);
+    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir, compiler->gen);
     if (!initial_global_ir3_changed && pre_global_ir3_nir) {
         ralloc_free(pre_global_ir3_nir);
         pre_global_ir3_nir = nullptr;
@@ -11845,7 +11850,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return !e || !e[0] || e[0] != '0';
     }();
     struct ir3_shader_options sh_opts{};
+    if ((opts.global_addr_buffer_mask & NM_ICB_GLOBAL_ADDR_MODE) != 0u && entry.stage != AirStage::Fragment) {
+        // An indirect command loads its parameters without knowing the pipeline: keep them at c4, used or not.
+        sh_opts.const_allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 = 4u;
+        sh_opts.const_allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4 = 4u;
+        sh_opts.const_allocs.max_const_offset_vec4 = 8u;
+    }
     if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+        // The parameters hold the subgroup size too.
+        ((opts.global_addr_buffer_mask & NM_ICB_GLOBAL_ADDR_MODE) != 0u && entry.stage == AirStage::Compute) ||
         (s_small_tpg_single && cs_wg_size >= 1ULL && cs_wg_size <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
@@ -12095,7 +12108,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_speculatable_global_const_loads(mid_nir);
                 hoist_uniform_if_const_loads(mid_nir, /*aggressive=*/true, scalar_cap);
                 mark_speculatable_global_const_loads(mid_nir);
-                lower_global_to_ir3_base_offset(mid_nir);
+                lower_global_to_ir3_base_offset(mid_nir, compiler->gen);
                 lower_ssbo_aligned_offset_shift(mid_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(mid_nir);
                 mark_nonuniform_bindless_accesses(mid_nir);
@@ -12158,7 +12171,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (pre_hoist_nir && check_cons) {
             hoist_uniform_if_const_loads(pre_hoist_nir, /*aggressive=*/false);
             mark_speculatable_global_const_loads(pre_hoist_nir);
-            lower_global_to_ir3_base_offset(pre_hoist_nir);
+            lower_global_to_ir3_base_offset(pre_hoist_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(pre_hoist_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(pre_hoist_nir);
             mark_nonuniform_bindless_accesses(pre_hoist_nir);
@@ -12251,7 +12264,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_speculatable_global_const_loads(fb_nir);
                 hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
                 mark_speculatable_global_const_loads(fb_nir);
-                lower_global_to_ir3_base_offset(fb_nir);
+                lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
                 lower_ssbo_aligned_offset_shift(fb_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
                 mark_nonuniform_bindless_accesses(fb_nir);
@@ -12334,7 +12347,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             mark_speculatable_global_const_loads(fb_nir);
             hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
             mark_speculatable_global_const_loads(fb_nir);
-            lower_global_to_ir3_base_offset(fb_nir);
+            lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(fb_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
@@ -12420,7 +12433,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             mark_speculatable_global_const_loads(fb_nir);
             hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
             mark_speculatable_global_const_loads(fb_nir);
-            lower_global_to_ir3_base_offset(fb_nir);
+            lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(fb_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
@@ -12627,7 +12640,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     mark_speculatable_global_const_loads(base_nir);
                     hoist_uniform_if_const_loads(base_nir, /*aggressive=*/true);
                     mark_speculatable_global_const_loads(base_nir);
-                    lower_global_to_ir3_base_offset(base_nir);
+                    lower_global_to_ir3_base_offset(base_nir, compiler->gen);
                     lower_ssbo_aligned_offset_shift(base_nir);
                     if (!legacy_v34_mode()) loop_iv_strength_reduce(base_nir);
                     mark_nonuniform_bindless_accesses(base_nir);
@@ -12799,7 +12812,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     mark_speculatable_global_const_loads(base_nir);
                     hoist_uniform_if_const_loads(base_nir, /*aggressive=*/true);
                     mark_speculatable_global_const_loads(base_nir);
-                    lower_global_to_ir3_base_offset(base_nir);
+                    lower_global_to_ir3_base_offset(base_nir, compiler->gen);
                     lower_ssbo_aligned_offset_shift(base_nir);
                     if (!legacy_v34_mode()) loop_iv_strength_reduce(base_nir);
                     mark_nonuniform_bindless_accesses(base_nir);

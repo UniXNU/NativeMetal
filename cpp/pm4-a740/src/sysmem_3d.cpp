@@ -3963,17 +3963,8 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
     return emit_viewports_scissors_state(writer, &pl, 1u);
 }
 
-NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 16 || pl.attr_count > 31) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    // Validate all bindings and attributes before emitting any PM4 words.
-    for (uint32_t i = 0; i < pl.binding_count; ++i) {
-        const auto &b = pl.bindings[i];
-        if (b.va == 0 || b.size_bytes == 0 || b.size_bytes > UINT32_MAX) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
-        }
-    }
+NmEmitStatus emit_vertex_fetch_state(IbWriter &writer, const NmVertexAttributeDesc *attrs_in,
+                                     uint32_t attr_count, const uint32_t *step_rate_in) {
     struct ResolvedAttr {
         uint32_t instr_reg;
         uint32_t instr_val;
@@ -3981,11 +3972,11 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         uint32_t dest_reg;
         uint32_t dest_val;
     } attrs[31]{};
-    for (uint32_t i = 0; i < pl.attr_count; ++i) {
-        const auto &a = pl.attrs[i];
+    for (uint32_t i = 0; i < attr_count; ++i) {
+        const auto &a = attrs_in[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
+        if (a.buffer_index >= 32u || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -3998,7 +3989,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         // Integer storage may feed a floating-point AIR input (legacy GL).
         // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
         is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
-        const uint32_t step_rate = pl.bindings[a.buffer_index].step_function; // 0 = per vertex
+        const uint32_t step_rate = step_rate_in[a.buffer_index]; // 0 = per vertex
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
@@ -4031,8 +4022,45 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         };
     }
 
-    const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
+    const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = attr_count, .decode_cnt = attr_count);
     NmEmitStatus st = writer.emit_reg32(vfd0);
+    if (st != NM_EMIT_OK) return st;
+
+    // All VFD_FETCH_INSTR(i) regs are contiguous at REG_A6XX_VFD_FETCH_INSTR_INSTR(0) + 2*i
+    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 62 dwords < 127 PKT4 limit).
+    if (attr_count > 0) {
+        uint32_t fi_all[31 * 2];
+        uint32_t dest_vals[31];
+        for (uint32_t i = 0; i < attr_count; ++i) {
+            fi_all[i * 2u + 0u] = attrs[i].instr_val;
+            fi_all[i * 2u + 1u] = attrs[i].step_val;
+            dest_vals[i] = attrs[i].dest_val;
+        }
+        st = writer.emit_pkt4(attrs[0].instr_reg, fi_all, attr_count * 2u);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt4(attrs[0].dest_reg, dest_vals, attr_count);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
+    if (pl.binding_count > 16 || pl.attr_count > 31) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    // Validate all bindings and attributes before emitting any PM4 words.
+    for (uint32_t i = 0; i < pl.binding_count; ++i) {
+        const auto &b = pl.bindings[i];
+        if (b.va == 0 || b.size_bytes == 0 || b.size_bytes > UINT32_MAX) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    uint32_t step_rate[16]{};
+    for (uint32_t i = 0; i < pl.binding_count; ++i) step_rate[i] = pl.bindings[i].step_function;
+    for (uint32_t i = 0; i < pl.attr_count; ++i) {
+        if (pl.attrs[i].buffer_index >= pl.binding_count) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    NmEmitStatus st = emit_vertex_fetch_state(writer, pl.attrs, pl.attr_count, step_rate);
     if (st != NM_EMIT_OK) return st;
 
     // All VFD_VERTEX_BUFFER(i) regs are contiguous at REG_A6XX_VFD_VERTEX_BUFFER_BASE(0) + 4*i
@@ -4053,21 +4081,6 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (st != NM_EMIT_OK) return st;
     }
 
-    // All VFD_FETCH_INSTR(i) regs are contiguous at REG_A6XX_VFD_FETCH_INSTR_INSTR(0) + 2*i
-    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 62 dwords < 127 PKT4 limit).
-    if (pl.attr_count > 0) {
-        uint32_t fi_all[31 * 2];
-        uint32_t dest_vals[31];
-        for (uint32_t i = 0; i < pl.attr_count; ++i) {
-            fi_all[i * 2u + 0u] = attrs[i].instr_val;
-            fi_all[i * 2u + 1u] = attrs[i].step_val;
-            dest_vals[i] = attrs[i].dest_val;
-        }
-        st = writer.emit_pkt4(attrs[0].instr_reg, fi_all, pl.attr_count * 2u);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_pkt4(attrs[0].dest_reg, dest_vals, pl.attr_count);
-        if (st != NM_EMIT_OK) return st;
-    }
     return NM_EMIT_OK;
 }
 
@@ -5103,6 +5116,17 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         static_cast<uint32_t>(max_indices),
     };
     return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
+}
+
+NmEmitStatus emit_icb_range(IbWriter &writer, uint64_t va, uint32_t dwords, bool emit_wfm, bool keep_state) {
+    if (va == 0 || (va & 63u) != 0u || dwords == 0u || dwords > 0xFFFFFu) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (emit_wfm) st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    writer.reset_sysmem_mrt_dirty_mask();
+    writer.invalidate_sysmem_fast_chain();
+    const uint32_t ib[3] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32), dwords};
+    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_INDIRECT_BUFFER, ib, 3);
+    return st == NM_EMIT_OK && !keep_state ? writer.emit_disable_all_draw_states() : st;
 }
 
 // Phase 3 Layer 6: Adreno 740 non-indexed indirect draw via CP_DRAW_INDIRECT_MULTI

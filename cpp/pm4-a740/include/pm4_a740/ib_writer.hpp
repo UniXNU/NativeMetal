@@ -1079,6 +1079,9 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0,
                                            bool scissor_only = false);
+// step_rate is indexed by the buffer index; 0 = per vertex.
+NmEmitStatus emit_vertex_fetch_state(IbWriter &writer, const NmVertexAttributeDesc *attrs,
+                                     uint32_t attr_count, const uint32_t *step_rate);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
@@ -1191,6 +1194,8 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
                                           bool emit_vfd_idx_off = true,
                                           bool emit_vfd_inst_off = true,
                                           bool emit_vs_dp = true);
+// Runs encoded indirect commands (icb_layout.h) and, unless keep_state, drops the draw states they bound.
+NmEmitStatus emit_icb_range(IbWriter &writer, uint64_t va, uint32_t dwords, bool emit_wfm, bool keep_state);
 NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
                                            uint64_t indirect_va, uint32_t draw_count,
                                            uint32_t stride, uint32_t vs_dp_dst_off = 0,

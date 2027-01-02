@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "native_metal/command_batch.h"
+#include "native_metal/icb_layout.h"
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
 
@@ -225,6 +226,51 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
+
+/* What a pipeline needs besides its registers to be bound from an indirect command (icb_layout.h). */
+typedef struct NmIcbPipelineExtra {
+    NmFsPrefetchPayload prefetch;
+    struct NmIcbStageConsts { /* [0] vertex, [1] fragment */
+        const uint8_t *imm;
+        uint32_t imm_bytes, imm_offset_vec4;
+        uint32_t ubo_index, ubo_bytes;
+        uint64_t ubo_va;
+    } stage[2];
+    uint32_t attr_count;
+    NmVertexAttributeDesc attrs[31]; /* buffer_index is the Metal buffer index */
+    uint32_t stride[31], step_rate[31];
+    uint64_t bindless_va[2];  /* descriptors that belong to the pipeline (constexpr samplers), sets 0 and 1 */
+    uint32_t inherited_words; /* out: length without those, for a pipeline that comes from the encoder */
+} NmIcbPipelineExtra;
+/* All state of a render pipeline as one draw state segment; what the encoder owns (cull and fill mode,
+ * depth clip) is left out. */
+NmEmitStatus nm_pm4_a740_compile_icb_pipeline(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    NmIcbPipelineExtra *extra,
+    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count);
+/* Lays out a render record for the given table sizes and, with `words`, writes an empty one for `va` with its
+ * descriptors at desc_va. */
+NmEmitStatus nm_pm4_a740_icb_render_record(NmIcbHeader *h, uint64_t va, uint64_t desc_va, uint32_t *words,
+                                           uint32_t *desc);
+/* The same for compute: all state of a pipeline in NM_ICB_C_PSO_WORDS dwords, and an empty compute record. */
+typedef struct NmIcbComputePipeline {
+    uint64_t shader_va, pvtmem_va, imm_va, ubo_va, bindless_va;
+    uint32_t constlen_vec4s, instrlen, full_regs, half_regs, branchstack;
+    uint32_t shared_size_bytes, threadsize_mode, reflect_flags, local_id_regid, wgid_constid;
+    uint32_t pvtmem_size_per_item, pvtmem_total_size;
+    uint32_t imm_offset_vec4, imm_vec4s, imm_bytes, ubo_index, ubo_bytes;
+    const uint8_t *imm; /* used if imm_vec4s is 0 */
+} NmIcbComputePipeline;
+NmEmitStatus nm_pm4_a740_compile_icb_compute_pipeline(const NmIcbComputePipeline *p, uint32_t *words);
+NmEmitStatus nm_pm4_a740_icb_compute_record(NmIcbHeader *h, int own_pipeline, uint64_t va, uint32_t *words);
+/* Commands that run the {location, length} at range_va, for `count` commands in the buffer: `*parts` IBs of 16
+ * dwords that jump to it, and after them `*setup` dwords, to run first, that patch the jumps. Without `words` only
+ * the sizes. */
+NmEmitStatus nm_pm4_a740_icb_indirect_range(const NmIcbHeader *h, uint32_t count, uint64_t range_va, uint64_t va,
+                                            uint32_t *words, uint32_t *setup, uint32_t *parts);
 
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
