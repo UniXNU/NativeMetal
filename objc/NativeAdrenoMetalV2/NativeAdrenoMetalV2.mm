@@ -13964,6 +13964,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
+    uint8_t _clientBitCodeHash[32]; // What -bitCodeHash first returned: clients key their caches with it
+    BOOL _hasClientBitCodeHash;
     uint8_t _fcHash[32];
     uint8_t _airCacheKey[32];
     BOOL _hasAirCacheKey;
@@ -18358,15 +18360,11 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0; }
+// The four channels of -swizzle, a byte each from red up (0x05040302 without a swizzle). The OpenGL renderer compares it with its own key
+// and samples through a view with that swizzle when they differ.
 - (uint32_t)swizzleKey {
-    if (_swizzle[0] == NM_A740_SWIZ_RED && _swizzle[1] == NM_A740_SWIZ_GREEN &&
-        _swizzle[2] == NM_A740_SWIZ_BLUE && _swizzle[3] == NM_A740_SWIZ_ALPHA) {
-        return 0u;
-    }
-    return ((uint32_t)(_swizzle[0] & 0x7u)) |
-           ((uint32_t)(_swizzle[1] & 0x7u) << 3u) |
-           ((uint32_t)(_swizzle[2] & 0x7u) << 6u) |
-           ((uint32_t)(_swizzle[3] & 0x7u) << 9u);
+    const MTLTextureSwizzleChannels c = self.swizzle;
+    return (uint32_t)c.red | (uint32_t)c.green << 8u | (uint32_t)c.blue << 16u | (uint32_t)c.alpha << 24u;
 }
 - (NSInteger)writeAccessPattern { return 0; }
 - (IOSurfaceRef)_effectiveIoSurface {
@@ -25805,7 +25803,17 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
     });
 }
 - (id)debugInstrumentationData { return nil; }
-- (const void *)bitCodeHash { return _bitCodeHash; }
+// The same bytes for the whole life of the function, also after a compile replaced _bitCodeHash: the OpenGL renderer finds a
+// function of an earlier draw again by this hash.
+- (const void *)bitCodeHash {
+    NMV2_LOCK(self) {
+        if (!_hasClientBitCodeHash) {
+            memcpy(_clientBitCodeHash, _bitCodeHash, sizeof(_clientBitCodeHash));
+            _hasClientBitCodeHash = YES;
+        }
+    }
+    return _clientBitCodeHash;
+}
 - (void)dealloc {
 #if NM_V2_HAS_AIR_COMPILER
     if (_hasAirCompiled && !_airCompiledOwner) {
