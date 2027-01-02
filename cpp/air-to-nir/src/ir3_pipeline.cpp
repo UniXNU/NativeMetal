@@ -7727,6 +7727,77 @@ void fold_efu_exp_mul(nir_shader *nir) {
                         continue;
                     }
 
+                    // Helper for single-use non-exact scalar SFU op matching (IR3-R2/R3/R4).
+                    auto as_single_use_sfu = [](nir_def *d, uint8_t swiz, uint8_t bsz, nir_op want_op,
+                                                bool allow_same) -> nir_alu_instr * {
+                        if (!d || d->num_components != 1u || d->bit_size != bsz || swiz != 0u) return nullptr;
+                        nir_instr *ins = nir_def_instr(d);
+                        if (!ins || ins->type != nir_instr_type_alu) return nullptr;
+                        nir_alu_instr *sa = nir_instr_as_alu(ins);
+                        if (sa->op != want_op || nir_alu_instr_is_exact(sa)) return nullptr;
+                        unsigned uses = 0u;
+                        nir_foreach_use_including_if (u, &sa->def) {
+                            (void)u;
+                            if (++uses > (allow_same ? 2u : 1u)) return nullptr;
+                        }
+                        return sa;
+                    };
+
+                    // IR3-R2: fmul(frcp(a), frcp(b)) -> frcp(fmul(a, b)) (2 SFUs -> 1 SFU, distinct a != b)
+                    if (!same) {
+                        nir_alu_instr *r0 = as_single_use_sfu(s0, sw0, bs, nir_op_frcp, false);
+                        nir_alu_instr *r1 = as_single_use_sfu(s1, sw1, bs, nir_op_frcp, false);
+                        if (r0 && r1) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            nir_def *a = nir_channel(&b, r0->src[0].src.ssa, r0->src[0].swizzle[0]);
+                            nir_def *bb = nir_channel(&b, r1->src[0].src.ssa, r1->src[0].swizzle[0]);
+                            nir_def *rep = nir_frcp(&b, nir_fmul(&b, a, bb));
+                            nir_def_rewrite_uses(&alu->def, rep);
+                            nir_instr_remove(&alu->instr);
+                            ++folded_div;
+                            impl_progress = true;
+                            continue;
+                        }
+                    }
+
+                    // IR3-R3 & IR3-R4: fsqrt/frsq product & self-square folding:
+                    //   fmul(fsqrt(x), fsqrt(x)) -> x (1 SFU + 1 FMUL -> 0 ops, when single-use)
+                    //   fmul(fsqrt(a), fsqrt(b)) -> fsqrt(fmul(a, b)) (2 SFUs -> 1 SFU)
+                    //   fmul(frsq(x),  frsq(x))  -> frcp(x) (saves 1 FMUL when single-use)
+                    //   fmul(frsq(a),  frsq(b))  -> frsq(fmul(a, b)) (2 SFUs -> 1 SFU)
+                    {
+                        nir_alu_instr *sq0 = as_single_use_sfu(s0, sw0, bs, nir_op_fsqrt, same);
+                        nir_alu_instr *sq1 = same ? sq0 : as_single_use_sfu(s1, sw1, bs, nir_op_fsqrt, false);
+                        if (sq0 && sq1) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            nir_def *a = nir_channel(&b, sq0->src[0].src.ssa, sq0->src[0].swizzle[0]);
+                            nir_def *rep = same
+                                ? a
+                                : nir_fsqrt(&b, nir_fmul(&b, a,
+                                    nir_channel(&b, sq1->src[0].src.ssa, sq1->src[0].swizzle[0])));
+                            nir_def_rewrite_uses(&alu->def, rep);
+                            nir_instr_remove(&alu->instr);
+                            ++folded_rsq;
+                            impl_progress = true;
+                            continue;
+                        }
+                        nir_alu_instr *rs0 = as_single_use_sfu(s0, sw0, bs, nir_op_frsq, same);
+                        nir_alu_instr *rs1 = same ? rs0 : as_single_use_sfu(s1, sw1, bs, nir_op_frsq, false);
+                        if (rs0 && rs1) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            nir_def *a = nir_channel(&b, rs0->src[0].src.ssa, rs0->src[0].swizzle[0]);
+                            nir_def *rep = same
+                                ? nir_frcp(&b, a)
+                                : nir_frsq(&b, nir_fmul(&b, a,
+                                    nir_channel(&b, rs1->src[0].src.ssa, rs1->src[0].swizzle[0])));
+                            nir_def_rewrite_uses(&alu->def, rep);
+                            nir_instr_remove(&alu->instr);
+                            ++folded_rsq;
+                            impl_progress = true;
+                            continue;
+                        }
+                    }
+
                     // Case 2: fmul(fexp2(a), frcp(fexp2(b))) -> fexp2(fsub(a, b))
                     for (int side = 0; side < 2; ++side) {
                         nir_def *num_def = (side == 0) ? s0 : s1;

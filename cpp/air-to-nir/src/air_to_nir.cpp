@@ -9284,7 +9284,34 @@ private:
             return true;
         }
         if ((starts_with(op, "air.powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
-            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, a0())));
+            nir_def *x = a0(), *y = a1();
+            const uint32_t bs = x->bit_size;
+            if ((bs == 16 || bs == 32) && y->bit_size == bs &&
+                nir_def_instr(y)->type == nir_instr_type_load_const) {
+                nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
+                const double yv = nir_const_value_as_float(lc->value[0], bs);
+                bool all_same = std::isfinite(yv);
+                for (unsigned c = 1; all_same && c < y->num_components; ++c) {
+                    if (nir_const_value_as_float(lc->value[c], bs) != yv) all_same = false;
+                }
+                if (all_same) {
+                    if (yv == 0.5) { out.ssa = nir_fsqrt(&b_, x); return true; }
+                    if (yv == -0.5) { out.ssa = nir_frsq(&b_, x); return true; }
+                    if (yv == 1.5) { out.ssa = nir_fmul(&b_, x, nir_fsqrt(&b_, x)); return true; }
+                    if (yv == -1.5) {
+                        nir_def *r = nir_frsq(&b_, x);
+                        out.ssa = nir_fmul(&b_, nir_fmul(&b_, r, r), r);
+                        return true;
+                    }
+                    if (yv == -1.0) { out.ssa = nir_frcp(&b_, x); return true; }
+                    if (yv == -2.0) {
+                        nir_def *r = nir_frcp(&b_, x);
+                        out.ssa = nir_fmul(&b_, r, r);
+                        return true;
+                    }
+                }
+            }
+            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, x)));
             return true;
         }
         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
