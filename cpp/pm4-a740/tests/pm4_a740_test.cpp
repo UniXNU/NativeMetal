@@ -937,6 +937,31 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     pso.vs_vpc_dst[0] = 0x00000004u;
     auto [pso_off, pso_sz] = push_pod(pso);
 
+    // ir3_shader_branchstack_hw() is align(MIN2(branchstack, max_branchstack = 64), 2) and BRANCHSTACK
+    // is a 7-bit field: a shader at the divergence cap reports exactly 64 and must be accepted (macOS
+    // WindowServer has such a fragment shader); anything above is not an ir3 value.
+    {
+        std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
+        for (const uint32_t chip : chips) {
+            for (const uint32_t bs : {64u, 65u}) {
+                for (const bool fs : {false, true}) {
+                    nm::pm4::IbLimits lim{8192, 64, 128, 16};
+                    lim.chip_id = chip;
+                    nm::pm4::IbWriter bw(lim);
+                    assert(bw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+                    NmRenderPipelinePayload p = pso;
+                    (fs ? p.fs_branchstack : p.vs_branchstack) = bs;
+                    const NmEmitStatus bst = nm::pm4::emit_render_pipeline_state(bw, p);
+                    if ((bst == NM_EMIT_OK) != (bs == 64u)) {
+                        std::fprintf(stderr, "branchstack chip=0x%x %s=%u: status %d\n", chip, fs ? "fs" : "vs", bs,
+                                     static_cast<int>(bst));
+                        assert(false);
+                    }
+                }
+            }
+        }
+    }
+
     NmViewportScissorPayload vp{};
     vp.origin_x = 0.0f;
     vp.origin_y = 0.0f;
@@ -2571,6 +2596,13 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
     NmPm4SegmentedResult res{};
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+    // Test the production heuristic above and explicitly request both GMEM and
+    // SYSMEM for this capture. A740 normally demotes this 1x tiled pass.
+    nm_pm4_a740_result_free(&res);
+    res = {};
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
@@ -5337,6 +5369,36 @@ void test_stage_b_run3_blend_and_vertex_formats() {
     assert(saw_stride0_vfd);
     assert(saw_sysmem_ccu_cache);
     nm_pm4_a740_result_free(&res);
+
+    // Legacy GL integer storage -> float inputs must set VFD FLOAT without
+    // changing format/signedness. Integer shader inputs must leave it clear.
+    const uint32_t integer_formats[] = {
+        NM_VTX_FMT_UCHAR2, NM_VTX_FMT_CHAR2, NM_VTX_FMT_USHORT2,
+        NM_VTX_FMT_SHORT2, NM_VTX_FMT_UINT2, NM_VTX_FMT_INT2,
+    };
+    for (uint32_t fmt : integer_formats) {
+        for (bool fp : {false, true}) {
+            vi.attrs[5].vertex_format = fmt;
+            vi.attrs[5].dst_regid = 20u | (0x3u << 8u) |
+                (fp ? NM_VTX_DST_FLOAT_INPUT : 0u);
+            std::memcpy(pl.data() + vi_off, &vi, sizeof(vi));
+            auto converted = build_batch(as_gen, cmds, ress, {}, {}, pl);
+            NmPm4SegmentedResult out{};
+            assert(nm_pm4_a740_emit_batch(converted.data(), converted.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
+            bool saw = false;
+            for (const auto &[reg, val] : extract_reg_writes(out.words, out.word_count)) {
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(5)) {
+                    assert(((val >> 31u) != 0u) == fp);
+                    saw = true;
+                }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(5)) {
+                    assert(val == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(5, .writemask = 3u, .regid = 20u).value));
+                }
+            }
+            assert(saw);
+            nm_pm4_a740_result_free(&out);
+        }
+    }
 }
 
 void test_stage_b_run4_br_bv_init_and_bgr10a2() {
@@ -8098,9 +8160,9 @@ void test_vfd_dest_cntl_shader_compmask() {
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
 
-    // Negative: bits above [11:8] must still be rejected.
+    // Negative: bits above the float-input flag must still be rejected.
     NmVertexInputPayload bad_vi = vi;
-    bad_vi.attrs[0].dst_regid = 0x1000u;
+    bad_vi.attrs[0].dst_regid = 0x2000u;
     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
 }
 
@@ -8722,10 +8784,15 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         // An inter-draw framebuffer barrier cannot order overlapping primitives
         // within a draw. Keep the fast path for one full-screen triangle.
         auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
-                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true, bool sysmem = false) {
             auto variant = cmds;
             auto resources = ress;
             auto payload = pl;
+            if (sysmem) {
+                auto direct = rp;
+                direct.render_mode = NM_RENDER_MODE_SYSMEM;
+                memcpy(payload.data() + variant[0].payload_offset, &direct, sizeof(direct));
+            }
             if (!fetch) {
                 auto ordinary = pso;
                 ordinary.fs_flags = 0;
@@ -8774,6 +8841,18 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
         assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
         assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
+        // A linear SYSMEM target has no UBWC metadata to trigger implicit ordering.
+        auto direct_order = [&](uint32_t chip, uint32_t count, uint32_t instances,
+                                uint32_t op = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
+            return fetch_order(chip, NM_PRIM_TRIANGLE_LIST, count, instances, op, fetch, true);
+        };
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 1) == 0u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 3, 2) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
+        assert(direct_order(NM_ADRENO740_CHIP_ID, 6, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
+        assert(direct_order(NM_ADRENO750_CHIP_ID, 6, 1) == 0u);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
@@ -9320,6 +9399,47 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         nm_pm4_a740_result_free(&res_legacy);
         nm_pm4_a740_result_free(&res_sds);
         nm_pm4_a740_result_free(&res_no_reloc);
+
+        // The same BGRA8 pipeline in a pass with no colour attachment (Metal allows a nil texture where the pipeline has a
+        // colour format; Apple GPUs drop those writes): the pass leaves RB_MRT[0] at base 0, so the pipeline must not turn
+        // MRT0 output on. Its SDS (which has the writes on) is skipped and the inline state masks MRT0 off.
+        {
+            NmRenderPassBeginPayload rp_nc = rp;
+            rp_nc.color_count = 0;
+            rp_nc.colors[0] = NmRenderPassAttachmentDesc{};
+            std::memcpy(pl.data() + rp_off, &rp_nc, sizeof(rp_nc));
+            auto nc_bytes = build_sds_batch(ress[3].gpu_addr.va, sds_cnt);
+            std::memcpy(pl.data() + rp_off, &rp, sizeof(rp));
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+            NmPm4SegmentedResult res_nc{};
+            assert(nm_pm4_a740_emit_batch(nc_bytes.data(), nc_bytes.size(), as_gen, &cfg, &res_nc) == NM_EMIT_OK);
+            uint32_t nc_enable_cnt = 0;
+            for (uint32_t i = 0; i < res_nc.word_count;) {
+                const uint32_t w = res_nc.words[i];
+                const uint32_t ty = (w >> 28u) & 0xFu;
+                if (ty == 4u) {
+                    i += 1u + (w & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (w >> 16u) & 0x7Fu;
+                    const uint32_t cnt = w & 0x7FFFu;
+                    if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                        (res_nc.words[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                        ++nc_enable_cnt;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    assert(false);
+                }
+            }
+            assert(nc_enable_cnt == 0u);
+            const std::vector<uint32_t> words(res_nc.words, res_nc.words + res_nc.word_count);
+            uint32_t v = 0xFFFFFFFFu;
+            assert(last_reg_value(words, A6XX_RB_MRT_CONTROL(0, .dword = 0u).reg, &v));
+            assert(((v >> 7u) & 0xFu) == 0u);   // COMPONENT_ENABLE
+            assert(last_reg_value(words, A6XX_RB_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
+            assert(last_reg_value(words, A6XX_SP_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
+            nm_pm4_a740_result_free(&res_nc);
+        }
     }
 
     // 4. #912 P0-3: Unaligned 4x MSAA GMEM resolve (renderArea 31x29 into 64x64 1x UBWC4 resolve
@@ -11318,9 +11438,10 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(ops[n - 2u].first == CP_WAIT_FOR_IDLE);
             assert(ops[n - 1u].first == CP_WAIT_FOR_ME);
         } else {
-            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI.
-            assert(ops.size() >= 10u);
-            const size_t n = ops.size();
+            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI -> CP_WAIT_FOR_ME.
+            assert(ops.size() >= 11u);
+            assert(ops.back().first == CP_WAIT_FOR_ME);
+            const size_t n = ops.size() - 1u;
             assert(ops[n - 10u].first == CP_EVENT_WRITE7 && ops[n - 10u].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
             assert(ops[n - 9u].first == CP_EVENT_WRITE7 && ops[n - 9u].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
             assert(ops[n - 8u].first == CP_EVENT_WRITE7 && ops[n - 8u].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
@@ -17461,6 +17582,34 @@ int main(int argc, char **argv) {
             return n;
         };
         const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+
+        // Force real writeback even with the optional texture shortcut enabled.
+        auto check_me_wait = [&](uint32_t dst, uint32_t hints, bool expect_wait) {
+            nm::pm4::IbWriter w;
+            w.reset_scratch(NM_ADRENO740_CHIP_ID);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE, dst, hints) == NM_EMIT_OK);
+            const auto &words = w.scratch_words();
+            assert(count_ev7_bs(words, CACHE_CLEAN) + count_ev7_bs(words, CACHE_FLUSH7) == 1);
+            assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == unsigned(expect_wait));
+            if (expect_wait) {
+                assert(((words.back() >> 16) & 127u) == CP_WAIT_FOR_ME);
+                assert(((words[words.size() - 2] >> 16) & 127u) == CP_WAIT_FOR_IDLE);
+            } else {
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_TOP_OF_PIPE, 64u) == NM_EMIT_OK);
+                assert(count_pkt7_bs(words, CP_WAIT_FOR_ME) == 1);
+            }
+        };
+        check_me_wait(NM_STAGE_COMPUTE, 0, false);
+        check_me_wait(NM_STAGE_FRAGMENT, 0, false);
+        check_me_wait(NM_STAGE_COMPUTE, 64, true);
+        check_me_wait(NM_STAGE_COMPUTE | NM_STAGE_TOP_OF_PIPE, 0, true);
+        check_me_wait(NM_STAGE_TOP_OF_PIPE, 64, true);
+        check_me_wait(NM_STAGE_ALL_COMMANDS, 0, true);
+        check_me_wait(0, 0, true);
 
         const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         const bool a740_cs_tex_disabled_bs =

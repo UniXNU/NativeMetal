@@ -295,7 +295,15 @@ bool fsync_fd(int fd) {
 #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    // The WebKit GPU sandbox can allow writes and rename but deny sync.
+    // Only this disposable cache tolerates that denial. A partial entry
+    // after a crash will fail the length or digest check on load.
+    return errno == EPERM;
+#else
+    return false;
+#endif
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
@@ -846,6 +854,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.output_count; ++i) {
@@ -861,6 +870,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.func_constant_count; ++i) {
@@ -1095,7 +1105,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
@@ -1108,7 +1118,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
