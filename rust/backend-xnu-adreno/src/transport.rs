@@ -49,7 +49,24 @@ where
     None
 }
 
-pub trait XnuAdrenoTransport: Send {
+/// # Safety
+/// Mappings must remain valid for their advertised size until explicitly
+/// unmapped, freed or closed by the owning backend. Shared references and
+/// other handles must never be able to revoke or replace them.
+pub unsafe trait XnuAdrenoTransport: Send {
+    /// Terminal for all operations except checked close, even if close failed.
+    fn is_closed(&self) -> bool;
+
+    /// Only success proves that the user client released its mappings.
+    /// A failed close must never turn into success merely because the handle is gone.
+    fn close_connection(&mut self) -> Result<(), i32>;
+
+    /// The owning connection for unlocked IOKit operations, valid until close.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn direct_tunnel(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
     /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
     fn call_tunnel(
@@ -142,6 +159,7 @@ pub mod iokit {
     }
 
     enum TransportChannel {
+        Closed,
         Tunnel { selector: u32 },
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
     }
@@ -157,7 +175,7 @@ pub mod iokit {
     /// Executes an arbitrary `Tunnel`-mode ABI call directly on an IOKit `io_connect_t` without
     /// requiring `&mut IoKitAdrenoTransport` (used to run blocking `SUBMIT` / `SUBMIT_MANIFEST`
     /// ioctls outside `DeviceInner`'s mutex while serialized by a dedicated submit-ioctl mutex).
-    pub fn call_tunnel_raw(
+    pub(crate) fn call_tunnel_raw(
         connect: IoConnect,
         selector: u32,
         abi_method: u32,
@@ -210,7 +228,7 @@ pub mod iokit {
     /// without holding `DeviceInner`'s mutex (paired with unlocked `BO_CPU_UNMAP` / `BO_FREE`).
     /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
     /// without requiring mutable access to the owning transport or holding `DeviceInner`.
-    pub fn map_cpu_view_raw(
+    pub(crate) fn map_cpu_view_raw(
         connect: IoConnect,
         token: u32,
     ) -> Result<(*mut u8, usize), XnuAdrenoError> {
@@ -235,7 +253,10 @@ pub mod iokit {
         Ok((addr as *mut u8, size as usize))
     }
 
-    pub fn unmap_cpu_view_raw(
+    /// # Safety
+    /// The caller must exclusively own this live connection's token and CPU view
+    /// and exclude all readers until unmapping completes.
+    pub(crate) unsafe fn unmap_cpu_view_raw(
         connect: IoConnect,
         token: u32,
         addr: *mut u8,
@@ -396,16 +417,12 @@ pub mod iokit {
             })
         }
 
-        pub const fn raw_connect(&self) -> IoConnect {
-            self.connect
-        }
-
         /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
         /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
-                TransportChannel::Mailbox { .. } => None,
+                TransportChannel::Mailbox { .. } | TransportChannel::Closed => None,
             }
         }
 
@@ -487,29 +504,49 @@ pub mod iokit {
     impl Drop for IoKitAdrenoTransport {
         fn drop(&mut self) {
             if self.connect != 0 {
-                if let TransportChannel::Mailbox { base, .. } = self.channel {
-                    if !base.is_null() {
-                        unsafe {
-                            let _ = IOConnectUnmapMemory64(
-                                self.connect,
-                                NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
-                                mach_task_self(),
-                                base as MachVmAddress,
-                            );
-                        }
-                    }
-                }
-                unsafe {
-                    let _ = IOServiceClose(self.connect);
-                }
-                self.connect = 0;
+                let _ = self.close_connection();
             }
         }
     }
 
-    impl XnuAdrenoTransport for IoKitAdrenoTransport {
+    // SAFETY: The transport owns the connection and its kernel mappings.
+    unsafe impl XnuAdrenoTransport for IoKitAdrenoTransport {
+        fn is_closed(&self) -> bool {
+            matches!(self.channel, TransportChannel::Closed)
+        }
+
+        fn close_connection(&mut self) -> Result<(), i32> {
+            // IOServiceClose may consume the send right even on error. Never
+            // issue a second close on a potentially recycled Mach port name.
+            let channel = std::mem::replace(&mut self.channel, TransportChannel::Closed);
+            let connect = std::mem::take(&mut self.connect);
+            if connect == 0 {
+                return Err(-1);
+            }
+            if let TransportChannel::Mailbox { base, .. } = channel {
+                if !base.is_null() {
+                    unsafe {
+                        let _ = IOConnectUnmapMemory64(
+                            connect,
+                            NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+                            mach_task_self(),
+                            base as MachVmAddress,
+                        );
+                    }
+                }
+            }
+            match unsafe { IOServiceClose(connect) } {
+                KERN_SUCCESS => Ok(()),
+                status => Err(status),
+            }
+        }
+
+        fn direct_tunnel(&self) -> Option<(u32, u32)> {
+            self.wait_fence_handle()
+        }
+
         fn supports_submit(&self) -> bool {
-            !self.is_mailbox()
+            matches!(self.channel, TransportChannel::Tunnel { .. })
         }
 
         fn call_tunnel(
@@ -519,6 +556,7 @@ pub mod iokit {
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
             match &mut self.channel {
+                TransportChannel::Closed => Err(XnuAdrenoError::ConnectionClosed),
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
@@ -569,6 +607,9 @@ pub mod iokit {
         }
 
         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+            if self.is_closed() {
+                return Err(XnuAdrenoError::ConnectionClosed);
+            }
             let mut addr: MachVmAddress = 0;
             let mut size: MachVmSize = 0;
             let kr = unsafe {
@@ -591,6 +632,9 @@ pub mod iokit {
         }
 
         fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
+            if self.is_closed() {
+                return Err(XnuAdrenoError::ConnectionClosed);
+            }
             let kr = unsafe {
                 IOConnectUnmapMemory64(self.connect, token, mach_task_self(), addr as MachVmAddress)
             };
@@ -604,6 +648,9 @@ pub mod iokit {
         }
 
         fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+            if self.is_closed() {
+                return None;
+            }
             let mut addr: MachVmAddress = 0;
             let mut size: MachVmSize = 0;
             let kr = unsafe {
@@ -663,6 +710,21 @@ pub mod iokit {
                 }
             }
         }
+    }
+
+    #[test]
+    fn close_disarms_mailbox_even_without_a_valid_port() {
+        // No IOKit calls. An already consumed port still has to invalidate the channel.
+        let mut page = [0u32; 1024];
+        let mut tr = IoKitAdrenoTransport {
+            connect: 0,
+            channel: TransportChannel::Mailbox { base: page.as_mut_ptr(), seq: 0, poisoned: false },
+        };
+        assert!(tr.close_connection().is_err());
+        assert!(tr.is_closed() && !tr.is_mailbox() && !tr.supports_submit());
+        assert!(tr.wait_fence_handle().is_none());
+        assert_eq!(tr.call_tunnel(method::QUERY, &[], &mut []), Err(XnuAdrenoError::ConnectionClosed));
+        assert_eq!(page, [0; 1024]);
     }
 }
 
@@ -728,9 +790,14 @@ pub struct MockXnuTransport {
     pub params_flags: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
+    /// Mock close failures before success. u32::MAX keeps the connection unresolved.
+    pub close_failures: u32,
+    closed: bool,
     /// Optional status returned as `IoKitError` from `SUBMIT` / `SUBMIT_MANIFEST` / `SUBMIT_MANIFEST_FLEX`.
     pub force_submit_status: Option<i32>,
     pub fail_map_cpu_view: bool,
+    pub fail_unmap_cpu_view: bool,
+    pub unmap_cpu_view_calls: u32,
     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
     /// overlapping host addresses with different `permissions & WRITE` (RO coherent vs RW non-coherent).
@@ -821,8 +888,12 @@ impl Default for MockXnuTransport {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
             fail_method: None,
+            close_failures: 0,
+            closed: false,
             force_submit_status: None,
             fail_map_cpu_view: false,
+            fail_unmap_cpu_view: false,
+            unmap_cpu_view_calls: 0,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
             last_mapped_writeback: None,
@@ -986,14 +1057,43 @@ impl MockXnuTransport {
     }
 }
 
-impl XnuAdrenoTransport for MockXnuTransport {
+// SAFETY: BO storage and the status page have stable, privately owned allocations.
+unsafe impl XnuAdrenoTransport for MockXnuTransport {
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn supports_submit(&self) -> bool {
+        !self.closed
+    }
+
+    fn close_connection(&mut self) -> Result<(), i32> {
+        self.closed = true;
+        if self.close_failures != 0 {
+            if self.close_failures != u32::MAX {
+                self.close_failures -= 1;
+            }
+            return Err(-536_870_212); // kIOReturnError
+        }
+        self.bos.clear();
+        self.tokens.clear();
+        Ok(())
+    }
+
     fn call_tunnel(
         &mut self,
         abi_method: u32,
         input: &[u8],
         output: &mut [u8],
     ) -> Result<usize, XnuAdrenoError> {
-        if self.fail_method == Some(abi_method) {
+        if self.closed {
+            return Err(XnuAdrenoError::ConnectionClosed);
+        }
+        // During injected shutdown failures the queue also remains live.
+        // This exercises the case where the kernel still owns mapped BOs.
+        if self.fail_method == Some(abi_method)
+            || (abi_method == method::CLOSE_QUEUE && self.close_failures != 0)
+        {
             return Err(XnuAdrenoError::IoKitError {
                 method: abi_method,
                 status: -536_870_212, // kIOReturnError
@@ -2269,6 +2369,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
     }
 
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        if self.is_closed() {
+            return Err(XnuAdrenoError::ConnectionClosed);
+        }
         if self.fail_map_cpu_view {
             return Err(XnuAdrenoError::IoKitError {
                 method: method::BO_CPU_MAP,
@@ -2281,10 +2384,23 @@ impl XnuAdrenoTransport for MockXnuTransport {
     }
 
     fn unmap_cpu_view(&mut self, _token: u32, _addr: *mut u8) -> Result<(), XnuAdrenoError> {
+        if self.is_closed() {
+            return Err(XnuAdrenoError::ConnectionClosed);
+        }
+        self.unmap_cpu_view_calls += 1;
+        if self.fail_unmap_cpu_view {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_CPU_UNMAP,
+                status: -536_870_212,
+            });
+        }
         Ok(())
     }
 
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+        if self.is_closed() {
+            return None;
+        }
         if (self.params_flags & params_flags::STATUS_PAGE) != 0 {
             Some(&*self.status_page_box as *const NativeAdrenoSharedStatus)
         } else {
