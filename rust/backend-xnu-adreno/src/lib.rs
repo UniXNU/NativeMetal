@@ -9,6 +9,7 @@
 //!   before GPU use and `dc civac` (clean+invalidate) after GPU writes.
 
 pub mod abi;
+pub mod sparse;
 pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
