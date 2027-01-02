@@ -18455,8 +18455,8 @@ mod tests {
         let mut fs = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc(
-                dev, ResourceKind::Texture2D as u16, 256 * 256 * 4, 4096,
-                PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, 0, &mut rt
+                dev, ResourceKind::Texture2D as u16, 1024 * 512 * 4, 4096,
+                PixelFormat::Bgra8Unorm as u16, 1024, 512, 4096, 0, &mut rt
             ),
             NM_V2_OK
         );
@@ -18484,8 +18484,8 @@ mod tests {
         for load in [LoadAction::Clear as u32, LoadAction::Load as u32, LoadAction::Load as u32] {
             let mut rp = NmV2RenderPassDesc::default();
             rp.color_count = 1;
-            rp.render_width = 256;
-            rp.render_height = 256;
+            rp.render_width = 1024;
+            rp.render_height = 512;
             rp.sample_count = 1;
             rp.render_mode = RenderMode::Gmem as u32;
             rp.colors[0] = NmV2RenderAttachmentDesc {
@@ -21375,12 +21375,12 @@ mod tests {
             nm_v2_resource_alloc(
                 dev,
                 ResourceKind::Texture2D as u16,
-                256 * 256 * 4,
+                1024 * 512 * 4,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
-                256,
-                256,
-                256 * 4,
+                1024,
+                512,
+                1024 * 4,
                 0,
                 &mut color1x,
             ),
@@ -21440,8 +21440,8 @@ mod tests {
         );
         let mut rp = NmV2RenderPassDesc::default();
         rp.color_count = 1;
-        rp.render_width = 256;
-        rp.render_height = 256;
+        rp.render_width = 1024;
+        rp.render_height = 512;
         rp.sample_count = 1;
         rp.render_mode = RenderMode::Gmem as u32;
         rp.colors[0].token_id = color1x.token_id;
@@ -24022,7 +24022,8 @@ mod tests {
         );
         {
             let d = unsafe { &*dev };
-            let g = d.inner.lock().unwrap();
+            let mut g = d.inner.lock().unwrap();
+            d.drain_pending_heap_ops(&mut g);
             let r3 = g
                 .registry
                 .get_live(token_from_raw(
