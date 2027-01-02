@@ -5511,7 +5511,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NMV2YCbCrCscPipeline _ycbcrCscPipelines[12];
     std::mutex _planarPipeMu; // guards _planarPipes
     id<MTLComputePipelineState> _planarPipes[nm_v2_planar::KernelCount];
-    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_flipPipes; // by colour format; guarded by _planarPipeMu
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_flipPipes; // by colour format, and 1 << 32 for yInvert; guarded by _planarPipeMu
 #endif
 #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
     std::mutex _ycbcrCscDispatchMu; // serializes seed check through RGB publication
@@ -15751,7 +15751,7 @@ struct NMV2DrawTail {
 };
 
 // An attachment that the pass does not render to itself: it renders to `rgb`, then the planes of a two-plane `target` are written,
-// or the rows of `target` from the bottom up (`flip`).
+// or `target` by a draw (`drawn`), with its rows from the bottom up for `yInvert`.
 struct NMV2PlanarStore {
     __unsafe_unretained NMV2Texture *target; // retained in _cmdBuf->_retainedObjects
     __unsafe_unretained NMV2Texture *rgb;    // retained in _cmdBuf->_retainedObjects
@@ -15759,7 +15759,8 @@ struct NMV2PlanarStore {
     uint8_t slot;
     BOOL isResolve;
     BOOL active;
-    BOOL flip;
+    BOOL drawn;
+    BOOL yInvert;
 };
 
 struct NMV2SingleSampleResolveCopy {
@@ -30664,7 +30665,7 @@ static BOOL nm_v2_begin_planar_attachment(NMV2CommandBuffer *cb, NMV2Texture *ta
     nm_v2_cb_retain_fast(cb, target);
     nm_v2_cb_retain_fast(cb, rgb);
     if (before) nm_v2_cb_retain_fast(cb, before);
-    *out = NMV2PlanarStore{target, rgb, before, 0u, NO, NO, NO};
+    *out = NMV2PlanarStore{target, rgb, before, 0u, NO, NO, NO, NO};
     if (load && !nm_v2_encode_planar_transfer(cb, packed ? nm_v2_planar::PackedLoad : nm_v2_planar::Load, *out,
                                               (uint32_t)w, (uint32_t)h)) {
         NMV2_LOCK(cb) {
@@ -30677,12 +30678,13 @@ static BOOL nm_v2_begin_planar_attachment(NMV2CommandBuffer *cb, NMV2Texture *ta
 
 // yInvert of a colour attachment, which Apple's OpenGL renderer sets for a layer's drawable: what the pass draws in row y is stored
 // in row height - 1 - y. The pass renders to a texture of its own, so that positions and derivatives in its shaders stay as they are.
-static id<MTLRenderPipelineState> nm_v2_flip_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
+static id<MTLRenderPipelineState> nm_v2_flip_pipeline(id<MTLDevice> device, MTLPixelFormat format, BOOL yInvert) {
 #if NM_V2_HAS_AIR_COMPILER
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st) return nil;
     std::lock_guard<std::mutex> guard(st->_planarPipeMu);
-    id<MTLRenderPipelineState> pipeline = st->_flipPipes[@(format)];
+    NSNumber *key = @((uint64_t)format | (yInvert ? 1ull << 32 : 0ull));
+    id<MTLRenderPipelineState> pipeline = st->_flipPipes[key];
     if (!pipeline) {
         NSData *air = [[NSData alloc] initWithBase64EncodedString:@(kNmPlanarAirBase64) options:0];
         dispatch_data_t data = dispatch_data_create(air.bytes, air.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -30690,34 +30692,36 @@ static id<MTLRenderPipelineState> nm_v2_flip_pipeline(id<MTLDevice> device, MTLP
         id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
         MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.vertexFunction = [library newFunctionWithName:@"nm_flip_vertex"];
-        desc.fragmentFunction = [library newFunctionWithName:@"nm_flip_fragment"];
+        desc.fragmentFunction = [library newFunctionWithName:yInvert ? @"nm_flip_fragment" : @"nm_copy_fragment"];
         desc.colorAttachments[0].pixelFormat = format;
         pipeline = desc.vertexFunction && desc.fragmentFunction
             ? [device newRenderPipelineStateWithDescriptor:desc error:&error] : nil;
         if (!pipeline) {
-            nm_v2_oslog_err("yInvert pipeline for format %lu unavailable: %s", (unsigned long)format,
+            nm_v2_oslog_err("attachment copy pipeline for format %lu unavailable: %s", (unsigned long)format,
                             error.localizedDescription.UTF8String ?: "no function");
             return nil;
         }
         if (!st->_flipPipes) st->_flipPipes = [NSMutableDictionary dictionary];
-        st->_flipPipes[@(format)] = pipeline;
+        st->_flipPipes[key] = pipeline;
     }
     return pipeline;
 #else
-    (void)device; (void)format;
+    (void)device; (void)format; (void)yInvert;
     return nil;
 #endif
 }
 
-static BOOL nm_v2_encode_flip(NMV2CommandBuffer *cb, NMV2Texture *source, NMV2Texture *target) {
-    id<MTLRenderPipelineState> pipeline = nm_v2_flip_pipeline(target->_device, target.pixelFormat);
+static BOOL nm_v2_encode_flip(NMV2CommandBuffer *cb, NMV2Texture *source, NMV2Texture *target, BOOL yInvert) {
+    id<MTLRenderPipelineState> pipeline = nm_v2_flip_pipeline(target->_device, target.pixelFormat, yInvert);
     if (!pipeline) return NO;
+    const BOOL whole = source.width == target.width && source.height == target.height;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = (id<MTLTexture>)target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return NO;
+    if (!whole) [encoder setScissorRect:MTLScissorRect{0, 0, source.width, source.height}];
     [encoder setRenderPipelineState:pipeline];
     [encoder setFragmentTexture:(id<MTLTexture>)source atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -30734,11 +30738,13 @@ static NMV2Texture *nm_v2_attachment_view(id<MTLTexture> texture, NSUInteger lev
     return [view isKindOfClass:[NMV2Texture class]] ? (NMV2Texture *)view : nil;
 }
 
-// The texture that a pass renders to, or resolves to, in place of `target`; with `load` it starts as what `target` holds.
-static BOOL nm_v2_begin_flip(NMV2CommandBuffer *cb, NMV2Texture *target, BOOL load, uint8_t slot, BOOL isResolve, NMV2PlanarStore *out) {
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
-                                                                                    width:target.width
-                                                                                   height:target.height
+// The texture, with the format and size of `like`, that a pass renders to, or resolves to, in place of `target`; with `load` it starts
+// as what `target` holds.
+static BOOL nm_v2_begin_flip(NMV2CommandBuffer *cb, NMV2Texture *target, NMV2Texture *like, BOOL yInvert, BOOL load, uint8_t slot,
+                             BOOL isResolve, NMV2PlanarStore *out) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like.pixelFormat
+                                                                                    width:like.width
+                                                                                   height:like.height
                                                                                 mipmapped:NO];
     desc.storageMode = MTLStorageModePrivate;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -30746,8 +30752,8 @@ static BOOL nm_v2_begin_flip(NMV2CommandBuffer *cb, NMV2Texture *target, BOOL lo
     if (!upright) return NO;
     nm_v2_cb_retain_fast(cb, target);
     nm_v2_cb_retain_fast(cb, upright);
-    *out = NMV2PlanarStore{target, upright, nil, slot, isResolve, NO, YES};
-    return !load || nm_v2_encode_flip(cb, target, upright);
+    *out = NMV2PlanarStore{target, upright, nil, slot, isResolve, NO, YES, yInvert};
+    return !load || nm_v2_encode_flip(cb, target, upright, yInvert);
 }
 
 static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res);
@@ -36058,7 +36064,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         if (isResolve && !att.resolveTexture) continue;
         NMV2Texture *target = isResolve ? nm_v2_attachment_view(att.resolveTexture, att.resolveLevel, att.resolveSlice)
                                         : nm_v2_attachment_view(att.texture, att.level, att.slice);
-        if (!target || !nm_v2_begin_flip(self, target, !isResolve && att.loadAction == MTLLoadActionLoad, (uint8_t)i, isResolve, &stores[count])) {
+        if (!target || !nm_v2_begin_flip(self, target, isResolve ? (NMV2Texture *)att.texture : target, YES, !isResolve && att.loadAction == MTLLoadActionLoad, (uint8_t)i, isResolve, &stores[count])) {
             NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_BACKEND, @"colour attachment with yInvert is not writable or out of memory"); }
             *failed = YES;
             return nil;
@@ -46710,9 +46716,9 @@ regularIndexed:
     for (uint32_t i = 0u; i < planarCount && _cmdBuf && _cmdBuf->_batch; ++i) {
         const NMV2PlanarStore &ps = _planarStores[i];
         if (!ps.active) continue;
-        if (ps.flip) {
-            if (!nm_v2_encode_flip(_cmdBuf, ps.rgb, ps.target)) {
-                [self _recordError:NM_V2_ERR_BACKEND message:@"writing a colour attachment with yInvert failed"];
+        if (ps.drawn) {
+            if (!nm_v2_encode_flip(_cmdBuf, ps.rgb, ps.target, ps.yInvert)) {
+                [self _recordError:NM_V2_ERR_BACKEND message:@"writing a colour attachment from its copy failed"];
             }
             continue;
         }
@@ -46919,15 +46925,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     NMV2Texture *target = depthPlane == 0u ? nm_v2_attachment_view(texture, level, slice) : nil;
     NMV2Texture *color = _colorAttachments[index];
     if (!target || target->_res.token_id == 0 || target->_gpuReadOnly || target->_isImmutableGpuRo || target.sampleCount > 1u ||
-        target->_nmPixelFormat != color->_nmPixelFormat || target.width < color.width || target.height < color.height) {
+        target.width < color.width || target.height < color.height) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setColorResolveTexture: texture does not fit the colour attachment"];
         return;
     }
     nm_v2_cb_retain_fast(_cmdBuf, target);
-    if (yInvert) {
+    // The hardware resolves to the format of the attachment; OpenGL has RGBA8 and BGRA8 resolve to each other.
+    if (yInvert || target->_nmPixelFormat != color->_nmPixelFormat) {
         NMV2PlanarStore store{};
-        if (_planarStoreCount >= 16u || !nm_v2_begin_flip(_cmdBuf, target, NO, (uint8_t)index, YES, &store)) {
-            [self _recordError:NM_V2_ERR_BACKEND message:@"setColorResolveTexture: out of memory for yInvert"];
+        if (_planarStoreCount >= 16u || !nm_v2_begin_flip(_cmdBuf, target, color, yInvert, NO, (uint8_t)index, YES, &store)) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"setColorResolveTexture: out of memory for the copy"];
             return;
         }
         _planarStores[_planarStoreCount++] = store;

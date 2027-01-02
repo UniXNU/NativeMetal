@@ -284,7 +284,8 @@ kernel void nm_packed_load(texture2d<float, access::write> rgb [[texture(0)]],
     rgb.write(float4(float3(c.g, float(packed_sample(luma, at.x, at.y)), c.r) / p.scale, 1.0f), at);
 }
 
-// A colour attachment whose rows are stored from the bottom up (yInvert): one triangle over the whole target.
+// An attachment written from the texture that the pass rendered or resolved to: one triangle over the whole target, with the rows
+// from the bottom up for yInvert.
 struct FlipVertex {
     float4 position [[position]];
 };
@@ -296,4 +297,8 @@ vertex FlipVertex nm_flip_vertex(uint id [[vertex_id]]) {
 fragment float4 nm_flip_fragment(FlipVertex in [[stage_in]], texture2d<float, access::read> source [[texture(0)]]) {
     const uint2 at = uint2(in.position.xy);
     return source.read(uint2(at.x, source.get_height() - 1 - at.y));
+}
+
+fragment float4 nm_copy_fragment(FlipVertex in [[stage_in]], texture2d<float, access::read> source [[texture(0)]]) {
+    return source.read(uint2(in.position.xy));
 }
