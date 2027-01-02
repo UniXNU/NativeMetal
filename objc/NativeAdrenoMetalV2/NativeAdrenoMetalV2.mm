@@ -25153,6 +25153,15 @@ struct NMV2ReflectionObjectBuilder {
         return _functionConstantsDictionary ?: @{};
     }
 }
+- (BOOL)needsFunctionConstantValues {
+    [self _ensureFunctionConstantMetadata];
+    NMV2_LOCK(self) {
+        if (_constantValuesSnapshot) return NO;
+        for (MTLFunctionConstant *constant in _functionConstantsDictionary.allValues)
+            if (constant.required) return YES;
+        return NO;
+    }
+}
 - (void)_ensureStitchReflection {
     NMV2_LOCK(self) {
         if (_stitchReflectionParsed) return;
