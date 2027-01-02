@@ -58,6 +58,7 @@ struct IbLimits {
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
     bool prefer_gmem_1x = false;
+    uint64_t event_va = 0ULL; // A6xx: where the *_TS cache events write their sequence number
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -367,6 +368,9 @@ public:
     }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
         // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+#if NM_A6XX
+        if (reg == 0) return NM_EMIT_OK; // no such register on A6xx
+#endif
         if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -379,6 +383,9 @@ public:
         return NM_EMIT_OK;
     }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
+#if NM_A6XX
+        if (reg.reg == 0) return NM_EMIT_OK; // no such register on A6xx
+#endif
         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -402,9 +409,36 @@ public:
         dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u);
         dst[1] = static_cast<uint32_t>(combined & 0xFFFFFFFFu);
         dst[2] = static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu);
+#if NM_A6XX
+        if (const uint32_t mirror = a6xx_hlsq_bindless(reg_lo.reg)) {
+            return emit_pkt4(mirror, reinterpret_cast<const uint32_t *>(&combined), 2u);
+        }
+#endif
         return NM_EMIT_OK;
     }
+#if NM_A6XX
+    // On A6xx HLSQ keeps its own copy of the bindless bases.
+    static constexpr uint32_t a6xx_hlsq_bindless(uint32_t reg) {
+        if (reg >= REG_A6XX_SP_GFX_BINDLESS_BASE(0) && reg < REG_A6XX_SP_GFX_BINDLESS_BASE(5)) {
+            return reg - REG_A6XX_SP_GFX_BINDLESS_BASE(0) + REG_A6XX_HLSQ_BINDLESS_BASE(0);
+        }
+        if (reg >= REG_A6XX_SP_CS_BINDLESS_BASE(0) && reg < REG_A6XX_SP_CS_BINDLESS_BASE(5)) {
+            return reg - REG_A6XX_SP_CS_BINDLESS_BASE(0) + REG_A6XX_HLSQ_CS_BINDLESS_BASE(0);
+        }
+        return 0u;
+    }
+    // Emits what an A7xx CP_EVENT_WRITE7 stands for with the A6xx CP_EVENT_WRITE.
+    NmEmitStatus emit_a6xx_event(uint32_t event);
+    NmEmitStatus emit_a6xx_ccu_cntl(bool gmem);
+    // A6xx does not fetch a program by its address alone: the CP has to load it.
+    NmEmitStatus emit_a6xx_shader_load(enum a6xx_state_block block, uint64_t va, uint32_t instrlen);
+#endif
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
+#if NM_A6XX
+        // One CP thread; no CCHE, the texture caches are invalidated together with UCHE.
+        if (opcode == CP_THREAD_CONTROL) return NM_EMIT_OK;
+        if (opcode == CP_CCHE_INVALIDATE) return emit_a6xx_event(CACHE_INVALIDATE7);
+#endif
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -570,6 +604,9 @@ public:
                     break;
             }
         }
+#if NM_A6XX
+        if (opcode == CP_EVENT_WRITE7) return emit_a6xx_event(payload[0] & 0xFFu);
+#endif
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
         uint32_t *dst = alloc_words(1u + count);
@@ -727,7 +764,7 @@ public:
     NmEmitStatus finish(SegmentedBatch &out);
 
 private:
-    static constexpr uint32_t kPostBarrierReserveDwordsA740 = 24;
+    static constexpr uint32_t kPostBarrierReserveDwordsA740 = NM_A6XX ? 64 : 24; // A6xx: a cache event is 5 dwords
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {
         if (!limits_.emit_ib1_preamble) return 0u;
@@ -902,6 +939,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
                                                bool pass_has_draws = true);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+#if NM_A6XX
+struct fd_reg_pair a6xx_render_cntl(const bool (&color_ubwc)[8], bool depth_ubwc);
+#endif
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
                                       const NmRenderPassAttachmentDesc &dst_1x,

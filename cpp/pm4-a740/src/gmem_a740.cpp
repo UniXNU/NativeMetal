@@ -847,7 +847,7 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
     st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
         .type = BLIT_EVENT_CLEAR,
         .clear_mask = 0xFu,
-        .buffer_id = buffer_id,
+        .buffer_id = NM_A6XX ? 0u : buffer_id,
     ));
     if (st != NM_EMIT_OK) return st;
 
@@ -1009,7 +1009,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
         .sample_0 = is_ds || is_pure_int,
         .depth = is_ds,
         .clear_mask = 0u,
-        .buffer_id = buffer_id,
+        .buffer_id = NM_A6XX ? 0u : buffer_id,
     ));
     if (st != NM_EMIT_OK) return st;
 
@@ -1745,6 +1745,12 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
 
     if (!skip_ccu_setup) {
+#if NM_A6XX
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_a6xx_ccu_cntl(true);
+        if (st != NM_EMIT_OK) return st;
+#else
         if (!writer.ccu_cntl_emitted()) {
             const auto ccu_cntl = RB_CCU_CNTL(
                 A7XX,
@@ -1775,6 +1781,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         );
         st = writer.emit_reg32(ccu_cache);
         if (st != NM_EMIT_OK) return st;
+#endif
     }
 
     // Under Adreno 750 Concurrent Binning, switch to BOTH threads AFTER BR-only CCU setup so
@@ -1811,12 +1818,21 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
     if (st != NM_EMIT_OK) return st;
 
+#if NM_A6XX
+    bool color_is_ubwc[8]{};
+    for (uint32_t i = 0; i < rp.color_count; ++i) {
+        color_is_ubwc[i] = rp.colors[i].layout == NM_LAYOUT_UBWC_4 && rp.colors[i].va != 0ULL;
+    }
+    const auto rb_render = a6xx_render_cntl(color_is_ubwc, rp.has_depth_stencil &&
+        rp.depth_stencil.layout == NM_LAYOUT_UBWC_4 && rp.depth_stencil.va != 0ULL);
+#else
     const auto rb_render = RB_RENDER_CNTL(
         A7XX,
         .fs_disable = false,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
     );
+#endif
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto fb_prim_mode =
@@ -2343,6 +2359,19 @@ NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va, con
     const uint64_t prim_base = vsc_bo_va + prim_off;
     const uint64_t draw_base = vsc_bo_va + draw_off;
     const uint64_t size_base = vsc_bo_va + size_off;
+#if NM_A6XX
+    const std::pair<uint32_t, uint64_t> bases[3] = {
+        {REG_A6XX_VSC_SIZE_BASE, size_base},
+        {REG_A6XX_VSC_PIPE_DATA_PRIM_BASE, prim_base},
+        {REG_A6XX_VSC_PIPE_DATA_DRAW_BASE, draw_base},
+    };
+    for (const auto &b : bases) {
+        const uint32_t words[2] = {static_cast<uint32_t>(b.second), static_cast<uint32_t>(b.second >> 32u)};
+        const NmEmitStatus st = writer.emit_pkt4(b.first, words, 2);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+#endif
     const uint32_t pseudo_pkt[9] = {
         A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
         static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
@@ -3622,15 +3651,6 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
     //    never inherits stale GMEM tile offsets or BINW/BINH.
-    const auto ccu_sys = RB_CCU_CACHE_CNTL(
-        A7XX,
-        .depth_offset_hi = 0,
-        .color_offset_hi = 0,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = 0,
-        .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
-    );
     const auto buf_sys = RB_BUFFER_CNTL(
         A7XX,
         .z_sysmem = true,
@@ -3668,7 +3688,20 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
     const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
 
+#if NM_A6XX
+    st = writer.emit_a6xx_ccu_cntl(false);
+#else
+    const auto ccu_sys = RB_CCU_CACHE_CNTL(
+        A7XX,
+        .depth_offset_hi = 0,
+        .color_offset_hi = 0,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL,
+        .depth_offset = 0,
+        .color_cache_size = CCU_CACHE_SIZE_FULL,
+        .color_offset = 0x180000u,
+    );
     st = writer.emit_reg32(ccu_sys);
+#endif
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_a750_vpc_attr_buf(false);
     if (st != NM_EMIT_OK) return st;

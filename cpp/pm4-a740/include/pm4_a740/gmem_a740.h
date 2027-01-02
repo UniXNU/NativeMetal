@@ -19,8 +19,12 @@ extern "C" {
 #endif
 
 #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
+#if NM_A6XX
+#define NM_A740_GMEM_COLOR_CCU_OFFSET   NM_A690_GMEM_CCU_OFFSET
+#else
 #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
-#define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+#endif
+#define NM_A740_GMEM_USABLE_BYTES       NM_A740_GMEM_COLOR_CCU_OFFSET
 /* Adreno 750 (0x43051401, a7xx_gen3, has_gmem_vpc_attr_buf = true):
  *   - GMEM VPC attr buf: 6 * 0xC000 = 0x48000 @ 0x2B8000..0x300000
  *   - GMEM color CCU carveout: 6 * 8 KiB = 0xC000 @ 0x2AC000..0x2B8000
@@ -33,10 +37,10 @@ extern "C" {
 #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
 #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
 #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
-#define NM_A740_TILE_ALIGN_W            UINT32_C(96)
+#define NM_A740_TILE_ALIGN_W            (NM_A6XX ? UINT32_C(64) : UINT32_C(96))
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
-#define NM_A740_TILE_MAX_W              UINT32_C(2016)
-#define NM_A740_TILE_MAX_H              UINT32_C(2032)
+#define NM_A740_TILE_MAX_W              (NM_A6XX ? UINT32_C(1024) : UINT32_C(2016))
+#define NM_A740_TILE_MAX_H              (NM_A6XX ? UINT32_C(1024) : UINT32_C(2032))
 #define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
 #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
 #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
