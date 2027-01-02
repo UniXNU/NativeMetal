@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use native_metal_schema::{
         batch_flags, validate_command_batch, visibility_flags, CoherencyMode, ImageLayout,
-        PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
+        PixelFormat, ResourceKind, DEFAULT_CHIP_ID, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
         GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
     };
 
@@ -546,7 +546,7 @@ mod tests {
 
         // PipelineCacheKey rejects missing linked functions (Contract 7)
         let mut key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id: DEFAULT_CHIP_ID,
             compiler_rev: "mesa-85fda3b36405".into(),
             shader_abi: 1,
             shader_content_hash: [1u8; 32],
