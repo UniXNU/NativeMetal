@@ -114,6 +114,7 @@ struct LoweredReflectionMeta {
     std::vector<NmAirFuncConstInfo> func_constants;
     std::vector<NmAirInlineSamplerInfo> inline_samplers;
     std::unordered_map<uint32_t, uint32_t> output_compmask_by_slot;
+    std::unordered_map<uint32_t, uint32_t> vertex_float_input_by_slot;
     std::unordered_map<uint32_t, std::string> input_name_by_slot;
     std::unordered_map<uint32_t, std::string> output_name_by_slot;
     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;

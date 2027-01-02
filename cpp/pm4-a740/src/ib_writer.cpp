@@ -228,6 +228,7 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     seg_had_cp_reg_to_mem_ = false;
     seg_had_lrz_flush_ = false;
     reset_barrier_state();
+    pending_me_wait_ = false;
     dirty_domains_ = NM_DIRTY_ALL;
     current_segment_ib2_dwords_ = 0u;
     active_pass_id_ = 0u;
@@ -1778,8 +1779,22 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         !indirect_read_only &&
         (uche_inv_needed || (is_a750() && want_uche_clean)) &&
         (did_clean || !barrier_uche_invalidated_);
-    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+    // ALL_COMMANDS is the union of stages, not a separate bit. TOP_OF_PIPE
+    // survives a merged indirect + shader barrier even when hint 64 is lost.
+    // A clean for an SP reader can also satisfy a later indirect barrier.
+    // Defer the PFP wait until that consumer, even if its clean coalesces.
+    const bool cp_reader = is_indirect_read || dst_stages == 0u ||
+                           (dst_stages & NM_STAGE_TOP_OF_PIPE) != 0u;
+    auto finish_barrier = [&]() -> NmEmitStatus {
+        if (did_clean) pending_me_wait_ = true;
+        if (cp_reader && pending_me_wait_) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         return maybe_emit_bv_wait_for_br(dst_stages);
+    };
+    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+        return finish_barrier();
     }
 
     struct ScopedBarrierEmit {
@@ -1903,15 +1918,6 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         }
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        // Mesa tu_cmd_buffer.cc:415-416: When CP PFP/ME will read GPU-written memory
-        // (CP_DRAW_INDIRECT_MULTI / CP_EXEC_CS_INDIRECT / SS6_INDIRECT -> ALL_COMMANDS or
-        // generic dst_stages==0), emit CP_WAIT_FOR_ME strictly after WFI so PFP never
-        // prefetches stale indirect counts before CACHE_CLEAN reaches DRAM.
-        if (did_clean &&
-            (dst_stages == 0u || (dst_stages & (NM_STAGE_ALL_COMMANDS | NM_STAGE_TOP_OF_PIPE)) != 0u)) {
-            st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        }
         if (want_ccu_clean_color) {
             dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
             ccu_color_multi_mrt_or_layered_ = false;
@@ -1942,7 +1948,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         barrier_uche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_uche_invalidated_);
         barrier_cche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_cche_invalidated_);
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
 
     // Legacy fallback path (NATIVE_METAL_DISABLE_FAST_SYNC=1): double-WFI clean-then-invalidate.
@@ -1987,7 +1993,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             barrier_cche_invalidated_ = true;
         }
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
 
     if (!did_clean) {
@@ -1996,9 +2002,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
-    return maybe_emit_bv_wait_for_br(dst_stages);
+    return finish_barrier();
 }
 
 NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
@@ -2735,7 +2741,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
-        state.half_regs > 63u || state.branchstack > 63u) {
+        state.half_regs > 63u || state.branchstack > NM_MAX_BRANCHSTACK_HW) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
