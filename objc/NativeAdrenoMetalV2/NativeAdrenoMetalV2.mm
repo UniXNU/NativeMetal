@@ -43266,6 +43266,12 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
         }
     }
     BOOL handledSingleSample = NO;
+    for (uint32_t pi = 0u; wantsResolve && pi < _planarStoreCount; ++pi) {
+        if (_planarStores[pi].slot == (uint8_t)colorAttachmentIndex && _planarStores[pi].isResolve && _planarStores[pi].rgb == ctex) {
+            mapped = NM_STORE_ACTION_STORE;
+            handledSingleSample = YES;
+        }
+    }
     for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
         if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
             _singleSampleResolveCopies[ri].active = wantsResolve;
@@ -46930,6 +46936,15 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         return;
     }
     nm_v2_cb_retain_fast(_cmdBuf, target);
+    if (color.sampleCount > 1u && nm_v2_tex_hw_sample_count(color) == 1u) {
+        // The attachment holds one sample per pixel (nm_v2_single_sample_enabled): its texels are the resolved ones.
+        if (_planarStoreCount >= 16u) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"setColorResolveTexture: too many attachments"];
+            return;
+        }
+        _planarStores[_planarStoreCount++] = NMV2PlanarStore{target, color, nil, (uint8_t)index, YES, NO, YES, yInvert};
+        return;
+    }
     // The hardware resolves to the format of the attachment; OpenGL has RGBA8 and BGRA8 resolve to each other.
     if (yInvert || target->_nmPixelFormat != color->_nmPixelFormat) {
         NMV2PlanarStore store{};
