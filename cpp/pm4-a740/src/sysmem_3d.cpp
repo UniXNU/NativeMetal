@@ -3714,7 +3714,8 @@ uint32_t calc_guardband_a740(float offset, float scale) {
 //      + GRAS_CL_VIEWPORT_ZCLAMP[idx] + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GRAS_CL_GUARDBAND_CLIP_ADJ
 //   2. Contiguous PKT4 (or per-slot PKT4): GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
-                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {
+                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h,
+                                           bool scissor_only) {
     if (!pls || count == 0u || count > 16u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -3752,7 +3753,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             contiguous_from_zero = false;
         }
         const bool empty_vp = (pl.width == 0.0f || pl.height == 0.0f);
-        if (!empty_vp) {
+        if (!empty_vp && !scissor_only) {
             const float xscale = pl.width * 0.5f;
             const float xoffset = pl.origin_x + xscale;
             const float yscale = -pl.height * 0.5f;
@@ -3781,6 +3782,43 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             }
         }
     }
+
+    auto emit_screen_scissors = [&]() -> NmEmitStatus {
+        // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
+        //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
+        auto encode_screen_scissor = [](const NmViewportScissorPayload &pl, uint32_t idx,
+                                        uint32_t &out_reg, uint32_t &out_tl, uint32_t &out_br) {
+            const bool empty = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+            const uint32_t sx0 = empty ? 1u : pl.scissor_x;
+            const uint32_t sy0 = empty ? 1u : pl.scissor_y;
+            const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
+            const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
+            const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
+            const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+            out_reg = sc_tl.reg;
+            out_tl = static_cast<uint32_t>(sc_tl.value);
+            out_br = static_cast<uint32_t>(sc_br.value);
+        };
+        if (contiguous_from_zero) {
+            uint32_t sc_words[32]{};
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t reg = 0u;
+                encode_screen_scissor(pls[i], i, reg, sc_words[i * 2u], sc_words[i * 2u + 1u]);
+            }
+            const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
+            return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t reg = 0u;
+            uint32_t pair[2] = {};
+            encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
+            const NmEmitStatus st = writer.emit_pkt4(reg, pair, 2u);
+            if (st != NM_EMIT_OK) return st;
+        }
+        return NM_EMIT_OK;
+    };
+    // The scissor alone is what changes between the draws of Core Animation.
+    if (scissor_only) return emit_screen_scissors();
 
     std::pair<uint32_t, uint32_t> bunch[164];
     size_t bunch_n = 0;
@@ -3874,38 +3912,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
     NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
-    //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
-    auto encode_screen_scissor = [](const NmViewportScissorPayload &pl, uint32_t idx,
-                                    uint32_t &out_reg, uint32_t &out_tl, uint32_t &out_br) {
-        const bool empty = (pl.scissor_w == 0u || pl.scissor_h == 0u);
-        const uint32_t sx0 = empty ? 1u : pl.scissor_x;
-        const uint32_t sy0 = empty ? 1u : pl.scissor_y;
-        const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
-        const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
-        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
-        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
-        out_reg = sc_tl.reg;
-        out_tl = static_cast<uint32_t>(sc_tl.value);
-        out_br = static_cast<uint32_t>(sc_br.value);
-    };
-    if (contiguous_from_zero) {
-        uint32_t sc_words[32]{};
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t reg = 0u;
-            encode_screen_scissor(pls[i], i, reg, sc_words[i * 2u], sc_words[i * 2u + 1u]);
-        }
-        const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
-        return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t reg = 0u;
-        uint32_t pair[2] = {};
-        encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
-        st = writer.emit_pkt4(reg, pair, 2u);
-        if (st != NM_EMIT_OK) return st;
-    }
-    return NM_EMIT_OK;
+    return emit_screen_scissors();
 }
 
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl) {

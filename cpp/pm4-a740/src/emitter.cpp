@@ -3089,13 +3089,23 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (count == 0u || count > 16u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NmViewportScissorPayload vps[16]{};
+                NmViewportScissorPayload vps[16];
                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
+                bool scissor_only = pstate.last_vp_valid && c.payload_bytes == pstate.last_vp_len;
+                for (uint32_t i = 0; scissor_only && i < count; ++i) {
+                    NmViewportScissorPayload prev;
+                    std::memcpy(&prev, payload_base + pstate.last_vp_off + i * sizeof(prev), sizeof(prev));
+                    prev.scissor_x = vps[i].scissor_x;
+                    prev.scissor_y = vps[i].scissor_y;
+                    prev.scissor_w = vps[i].scissor_w;
+                    prev.scissor_h = vps[i].scissor_h;
+                    scissor_only = std::memcmp(&prev, &vps[i], sizeof(prev)) == 0;
+                }
+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h, scissor_only);
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
                     pstate.last_vp_valid = true;
