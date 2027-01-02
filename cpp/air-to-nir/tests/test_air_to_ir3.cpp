@@ -856,26 +856,38 @@ int main(int argc, char **argv) {
                                          fsh.reflection.fs_sysval_regs_count, bad_slot ? 1 : 0,
                                          fsh.error_detail_utf8 ? fsh.error_detail_utf8 : "");
                             ++failures;
-                        } else if (fi == 0 && mode == 0 && vst == NM_AIR_OK) {
+                        } else if (vst == NM_AIR_OK) {
                             NmAirVsFsLinkage qlk{};
                             const NmAirStatus qst_lk = nm_air_link_vs_fs(&vsh.reflection, &fsh.reflection, &qlk);
-                            // v7 predicates off unused varyings/dest_0..2/color1..2 -> total_in=22,
-                            // VARYING_SLOT_PNTC at inloc=20 -> vpc_ps_repl_mode[1]==0x00000900,
-                            // fb_fetch_mask==0, fs_mrt_written_mask==0x1!
-                            if (qst_lk != NM_AIR_OK || qlk.vpc_ps_repl_mode[1] != 0x00000900u ||
-                                fsh.reflection.fb_fetch_mask != 0u || fsh.reflection.fs_mrt_written_mask != 0x1u) {
+                            const bool link_required = (fi < 2);
+                            if (fsh.reflection.constlen_vec4s > 384u ||
+                                (link_required ? (qst_lk != NM_AIR_OK) : (qst_lk == NM_AIR_ERR_IR3_COMPILE_FAILED))) {
                                 std::fprintf(stderr,
-                                             "[FAIL] B1-P0.1+v7 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): "
-                                             "st=%d repl[1]=0x%08x fb_mask=0x%x mrt_mask=0x%x\n",
-                                             qst_lk, qlk.vpc_ps_repl_mode[1],
-                                             fsh.reflection.fb_fetch_mask, fsh.reflection.fs_mrt_written_mask);
+                                             "[FAIL] B1-P0.1+const384 link(fixed_vert_lph_gen[cl=%u] -> %s[cl=%u] mode=%d): st=%d\n",
+                                             vsh.reflection.constlen_vec4s, fname, fsh.reflection.constlen_vec4s, mode, qst_lk);
                                 ++failures;
+                            } else if (fi == 0 && mode == 0) {
+                                // v7 predicates off unused varyings/dest_0..2/color1..2 -> total_in=22,
+                                // VARYING_SLOT_PNTC at inloc=20 -> vpc_ps_repl_mode[1]==0x00000900,
+                                // fb_fetch_mask==0, fs_mrt_written_mask==0x1!
+                                if (qlk.vpc_ps_repl_mode[1] != 0x00000900u ||
+                                    fsh.reflection.fb_fetch_mask != 0u || fsh.reflection.fs_mrt_written_mask != 0x1u) {
+                                    std::fprintf(stderr,
+                                                 "[FAIL] B1-P0.1+v7 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): "
+                                                 "st=%d repl[1]=0x%08x fb_mask=0x%x mrt_mask=0x%x\n",
+                                                 qst_lk, qlk.vpc_ps_repl_mode[1],
+                                                 fsh.reflection.fb_fetch_mask, fsh.reflection.fs_mrt_written_mask);
+                                    ++failures;
+                                } else {
+                                    std::printf("[PASS] B1-P0.1+v7 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
+                                                "cl=%u repl[1]=0x%08x mrt=0x%x fb=0x%x psiz_outs=%u\n",
+                                                fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
+                                                fsh.reflection.total_in, fsh.reflection.constlen_vec4s, qlk.vpc_ps_repl_mode[1],
+                                                fsh.reflection.fs_mrt_written_mask, fsh.reflection.fb_fetch_mask, psiz_outs);
+                                }
                             } else {
-                                std::printf("[PASS] B1-P0.1+v7 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
-                                            "repl[1]=0x%08x mrt=0x%x fb=0x%x psiz_outs=%u\n",
-                                            fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
-                                            fsh.reflection.total_in, qlk.vpc_ps_repl_mode[1],
-                                            fsh.reflection.fs_mrt_written_mask, fsh.reflection.fb_fetch_mask, psiz_outs);
+                                std::printf("[PASS] B1-P0.1+const384 fixed_vert_lph_gen[cl=%u] -> %s[cl=%u] mode=%d st=%d\n",
+                                            vsh.reflection.constlen_vec4s, fname, fsh.reflection.constlen_vec4s, mode, qst_lk);
                             }
                         }
                         nm_air_shader_free(&fsh);
