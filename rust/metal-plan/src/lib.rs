@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use native_metal_schema::{
         batch_flags, validate_command_batch, visibility_flags, CoherencyMode, ImageLayout,
-        PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
+        PixelFormat, ResourceKind, DEFAULT_CHIP_ID, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
         GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
     };
 
@@ -546,7 +546,7 @@ mod tests {
 
         // PipelineCacheKey rejects missing linked functions (Contract 7)
         let mut key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id: DEFAULT_CHIP_ID,
             compiler_rev: "mesa-85fda3b36405".into(),
             shader_abi: 1,
             shader_content_hash: [1u8; 32],
@@ -842,7 +842,7 @@ mod tests {
             0,
         ).unwrap();
         plan.set_vertex_buffers(
-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
+            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: 0 }],
             vec![
                 VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
                 VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },
@@ -4369,7 +4369,7 @@ mod tests {
                 buffer: data_arena,
                 offset: 64,
                 stride: 16,
-                per_instance: false,
+                per_instance: 0,
             }],
             vec![128],
             vec![VertexAttributeSpec {
@@ -4475,7 +4475,7 @@ mod tests {
                     buffer: data_arena,
                     offset: 64,
                     stride: 16,
-                    per_instance: false,
+                    per_instance: 0,
                 }],
                 vec![0],
                 vec![VertexAttributeSpec {
@@ -4498,7 +4498,7 @@ mod tests {
                     buffer: data_arena,
                     offset: 64,
                     stride: 16,
-                    per_instance: false,
+                    per_instance: 0,
                 }],
                 vec![256 * 1024],
                 vec![VertexAttributeSpec {
@@ -5389,7 +5389,7 @@ mod tests {
         };
         plan.begin_render_pass_with_desc(rp, true).unwrap();
         plan.set_vertex_buffers(
-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
+            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: 0 }],
             vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: native_metal_schema::VertexFormat::Float4, dst_regid: 0 }],
         ).unwrap();
         plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
@@ -6183,7 +6183,7 @@ mod tests {
                     buffer: vbo,
                     offset: 0,
                     stride: 16,
-                    per_instance: false,
+                    per_instance: 0,
                 }],
                 vec![VertexAttributeSpec {
                     buffer_index: 0,

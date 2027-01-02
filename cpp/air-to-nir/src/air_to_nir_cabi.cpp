@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 &&
+        chip_id != NM_AIR_CHIP_ADRENO_690) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,7 +277,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != (chip_id == NM_AIR_CHIP_ADRENO_690 ? 6 : 7)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -620,7 +621,8 @@ const char *nm_air_compiler_revision(void) {
         // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
         // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
         // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
-        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
+        // v127: more AIR intrinsics; no barrier between threads that keep to their own imageblock texel.
+        std::string tag = "air-to-nir-v127-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -1567,7 +1569,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table") {
+                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
+                                   ik == "air.render_pipeline_state" || ik == "air.compute_pipeline_state") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;

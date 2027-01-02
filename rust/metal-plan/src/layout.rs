@@ -3,14 +3,15 @@
 //! GOP 3048x2032@120Hz scanout contract, and complete 10-dimension PipelineCacheKey (Phase 4 ready).
 
 use native_metal_schema::{
-    is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
+    A6XX, is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
     ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
     ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
 };
 
 /// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
 /// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
-pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+// 3 MiB - 48 KiB color CCU @ 0x2F4000; Adreno 690: NM_A690_GMEM_CCU_OFFSET
+pub const ADRENO740_GMEM_USABLE_BYTES: u32 = if A6XX { 0x003E_0000 } else { 0x002F_4000 };
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
 
 #[inline]
@@ -21,10 +22,10 @@ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
         ADRENO740_GMEM_USABLE_BYTES
     }
 }
-pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO740_TILE_ALIGN_W: u32 = if A6XX { 64 } else { 96 };
 pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
-pub const ADRENO740_TILE_MAX_W: u32 = 2016;
-pub const ADRENO740_TILE_MAX_H: u32 = 2032;
+pub const ADRENO740_TILE_MAX_W: u32 = if A6XX { 1024 } else { 2016 };
+pub const ADRENO740_TILE_MAX_H: u32 = if A6XX { 1024 } else { 2032 };
 pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
 pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
 pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;

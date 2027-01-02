@@ -53,6 +53,16 @@ struct fd_reg_pair {
 #include "a6xx-pack.xml.h"
 #include "adreno-pm4-pack.xml.h"
 #include "freedreno_pm4.h"
+#include "native_metal/resource_contract.h"
+
+// Mesa packs the same register name for either generation, and packs a register that A6xx lacks
+// as address 0, which IbWriter drops. So the emitters keep saying A7XX.
+#if NM_A6XX
+#define A7XX A6XX
+#define NM_BINDLESS_ALL 0x1Fu
+#else
+#define NM_BINDLESS_ALL 0xFFu
+#endif
 
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
