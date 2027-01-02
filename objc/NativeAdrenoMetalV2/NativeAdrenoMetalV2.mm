@@ -5843,6 +5843,14 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 
 static void nm_v2_ws_drain_pending_submits(void);
 static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static inline BOOL nm_v2_metal4_enabled(void);
+static std::atomic<uint64_t> gNmV2Mtl4BufEpoch{1ULL};
+static inline void nm_v2_mtl4_bump_buf_epoch(void) {
+    gNmV2Mtl4BufEpoch.fetch_add(1ULL, std::memory_order_release);
+}
+#endif
+
 @implementation NMV2DeviceState
 - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV2ResourceInfo &)res owner:(NMV2Buffer *)owner {
     if (gpuVa == 0ULL || res.token_id == 0ULL || !owner) return;
@@ -5871,6 +5879,9 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
         }
     }
     os_unfair_lock_unlock(&_bufVaMapLock);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_bump_buf_epoch();
+#endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -15423,6 +15434,7 @@ enum : uint32_t {
     kNMV2PresentNow = 0,
     kNMV2PresentAtTime = 1,
     kNMV2PresentAfterMinDuration = 2,
+    kNMV2PrepareDrawableOnly = 3,
 };
 
 @interface NMV2PendingPresent : NSObject {
@@ -17478,6 +17490,13 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (void)removeAllDebugMarkers {}
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex);
+static inline void nm_v2_mtl4_unregister_tex_owner(NMV2Texture *tex);
+static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp);
+static inline void nm_v2_mtl4_unregister_smp_owner(NMV2SamplerState *smp);
+#endif
+
 static inline BOOL nm_v2_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len) {
     if (!bytes || len < 4u) return NO;
     // Raw LLVM bitcode ("BC\xC0\xDE") or Darwin LLVM bitcode wrapper (0x0B17C0DE LE).
@@ -19061,12 +19080,20 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
             }
         }
     }
-    if (slot != 0u) return MTLResourceID{(uint64_t)slot};
-    uint64_t fallbackTok = 0ULL;
-    NMV2_LOCK_RAW(_purgeLock) {
-        fallbackTok = _backingPurged ? 0ULL : _res.token_id;
+    uint64_t rid = 0ULL;
+    if (slot != 0u) {
+        rid = (uint64_t)slot;
+    } else {
+        uint64_t fallbackTok = 0ULL;
+        NMV2_LOCK_RAW(_purgeLock) {
+            fallbackTok = _backingPurged ? 0ULL : _res.token_id;
+        }
+        rid = fallbackTok ? fallbackTok : _globalTraceObjectID;
     }
-    return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_register_tex_rid(rid, self);
+#endif
+    return MTLResourceID{rid};
 }
 - (uint64_t)allocationID {
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
@@ -21469,6 +21496,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocTex);
     nm_v2_set_ws_ubwc_candidate(self, NO);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_unregister_tex_owner(self);
+#endif
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
@@ -21713,6 +21743,8 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
                                       (unsigned long long)[self usedSize]];
 }
 - (NSUInteger)size { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
+- (uint64_t)allocationID { return _res.token_id; }
 - (NSUInteger)usedSize {
     NMV2_LOCK(self) {
         return (NSUInteger)_usedBytes;
@@ -28421,13 +28453,20 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
             }
         }
     }
-    return MTLResourceID{slot ? (uint64_t)slot : _globalTraceObjectID};
+    const uint64_t rid = slot ? (uint64_t)slot : _globalTraceObjectID;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_register_smp_rid(rid, self);
+#endif
+    return MTLResourceID{rid};
 }
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
 - (uint64_t)gpuAddress { return 0; }
 - (NSUInteger)resourceIndex { return 0; }
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 - (void)dealloc {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_unregister_smp_owner(self);
+#endif
     if (_tier2SmpSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2SmpSlot:_tier2SmpSlot];
@@ -33015,7 +33054,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     continue;
                 }
             }
-            if (p->_drawable) {
+            if (p->_drawable && p->_mode != kNMV2PrepareDrawableOnly) {
                 if (p->_mode == kNMV2PresentAtTime &&
                     [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
                     [p->_drawable presentAtTime:p->_param];
@@ -33946,7 +33985,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             hasAnyPresent = NO;
             dispatch_async(st->_presentQueue, ^{
                 for (NMV2PendingPresent *p in schedPresents) {
-                    if (p->_drawable) {
+                    if (p->_drawable && p->_mode != kNMV2PrepareDrawableOnly) {
                         if (p->_mode == kNMV2PresentAtTime &&
                             [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
                             [p->_drawable presentAtTime:p->_param];
@@ -50497,12 +50536,21 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)requiresBFloat16Emulation { return YES; }
 - (BOOL)requiresMeshShaderEmulation { return NO; }
 - (BOOL)requiresRaytracingEmulation { return NO; }
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+- (BOOL)supportsMTL4CommandQueue { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4CommandAllocator { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4Compiler { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4RenderCommandEncoder { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4Counters { return nm_v2_metal4_enabled(); }
+#else
 - (BOOL)supportsMTL4CommandQueue { return NO; }
 - (BOOL)supportsMTL4CommandAllocator { return NO; }
 - (BOOL)supportsMTL4Compiler { return NO; }
 - (BOOL)supportsMTL4ComputeCommandEncoder { return NO; }
 - (BOOL)supportsMTL4RenderCommandEncoder { return NO; }
 - (BOOL)supportsMTL4Counters { return NO; }
+#endif
 - (BOOL)supportsTensors { return NO; }
 - (BOOL)supportsDynamicAttributeStride { return YES; }
 - (BOOL)supportsSharedTextureHandles { return YES; }
@@ -50760,6 +50808,10 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
             return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
 #endif
         }
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        case MTLGPUFamilyMetal4:
+            return NO; // The opt-in frontend only implements a subset of the family.
+#endif
 #if !TARGET_OS_OSX
         // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
         // extensions require Apple1..3 (excluding RenderBox.framework from Apple3).
@@ -60264,7 +60316,9 @@ static void nm_v2_fill_base_limits(id device);
 }
 // -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
 // -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.
-// `_MTLDevice` answers these with nil; say so once per process.
+// Metal 4 entry points (newMTL4CommandQueue, newCommandAllocator, etc.) are implemented
+// in NativeAdrenoMetalV2_MTL4.inc when building against macOS 26+ / iOS 26+ SDKs.
+#if !defined(__MAC_26_0) && !defined(__IPHONE_26_0)
 - (id)newMTL4CommandQueue {
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
@@ -60273,6 +60327,7 @@ static void nm_v2_fill_base_limits(id device);
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
+#endif
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
 // insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
@@ -60305,6 +60360,8 @@ static void nm_v2_fill_base_limits(id device);
 }
 
 @end
+
+#include "NativeAdrenoMetalV2_MTL4.inc"
 
 static void nm_v2_fill_base_limits(id device) {
     Class base = objc_getClass("_MTLDevice");
