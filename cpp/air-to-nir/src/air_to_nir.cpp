@@ -5297,7 +5297,16 @@ private:
             out = make_zero_val(res_tid);
             return true;
         }
-        // Handle struct & small array load by decomposing into element loads
+        // Handle struct & small array load by decomposing into element loads, propagating
+        // exact power-of-2 sub-alignment from the parent load so naturally aligned fields
+        // keep 32-bit/128-bit memory ops while explicitly unaligned/packed loads stay align 1.
+        auto agg_elem_align = [&](uint32_t agg_tid, uint32_t byte_off) -> uint32_t {
+            const uint32_t raw_base = align ? align : cur_mod_->type_align_bytes(agg_tid);
+            const uint32_t base_pow2 = raw_base ? (raw_base & (~raw_base + 1u)) : 1u;
+            if (byte_off == 0u) return base_pow2;
+            const uint32_t off_pow2 = byte_off & (~byte_off + 1u);
+            return std::min(base_pow2, off_pow2);
+        };
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Struct) {
             out.is_agg = true;
             const AirType &st = cur_mod_->types[res_tid];
@@ -5309,7 +5318,8 @@ private:
                                                     : nir_imm_int(&b_, static_cast<int>(foff));
                 }
                 AirVal fv;
-                if (!lower_load(fp, st.fields[fi], 1, fv)) return false;
+                const uint32_t falign = agg_elem_align(res_tid, foff);
+                if (!lower_load(fp, st.fields[fi], falign, fv)) return false;
                 out.agg.push_back(std::move(fv));
             }
             return true;
@@ -5324,12 +5334,14 @@ private:
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count); ++ei) {
                 PointerRef ep = ptr;
-                if (ei * stride > 0) {
-                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
-                                                    : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                const uint32_t eoff = ei * stride;
+                if (eoff > 0) {
+                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(eoff))
+                                                    : nir_imm_int(&b_, static_cast<int>(eoff));
                 }
                 AirVal ev;
-                if (!lower_load(ep, at.elem_type, 1, ev)) return false;
+                const uint32_t ealign = agg_elem_align(res_tid, eoff);
+                if (!lower_load(ep, at.elem_type, ealign, ev)) return false;
                 out.agg.push_back(std::move(ev));
             }
             return true;
@@ -6112,6 +6124,13 @@ private:
             --dynamic_cf_depth_;
             return ok;
         }
+        auto agg_store_align = [&](uint32_t agg_tid, uint32_t byte_off) -> uint32_t {
+            const uint32_t raw_base = align ? align : cur_mod_->type_align_bytes(agg_tid);
+            const uint32_t base_pow2 = raw_base ? (raw_base & (~raw_base + 1u)) : 1u;
+            if (byte_off == 0u) return base_pow2;
+            const uint32_t off_pow2 = byte_off & (~byte_off + 1u);
+            return std::min(base_pow2, off_pow2);
+        };
         if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Struct) {
             const AirType &st = cur_mod_->types[val.type_id];
             for (uint32_t fi = 0; fi < st.fields.size() && fi < val.agg.size(); ++fi) {
@@ -6121,7 +6140,8 @@ private:
                     fp.byte_offset = fp.byte_offset ? nir_iadd_imm(&b_, fp.byte_offset, static_cast<int>(foff))
                                                     : nir_imm_int(&b_, static_cast<int>(foff));
                 }
-                if (!lower_store(fp, val.agg[fi], 1)) return false;
+                const uint32_t falign = agg_store_align(val.type_id, foff);
+                if (!lower_store(fp, val.agg[fi], falign)) return false;
             }
             return true;
         }
@@ -6133,11 +6153,13 @@ private:
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count) && ei < val.agg.size(); ++ei) {
                 PointerRef ep = ptr;
-                if (ei * stride > 0) {
-                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
-                                                    : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                const uint32_t eoff = ei * stride;
+                if (eoff > 0) {
+                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(eoff))
+                                                    : nir_imm_int(&b_, static_cast<int>(eoff));
                 }
-                if (!lower_store(ep, val.agg[ei], 1)) return false;
+                const uint32_t ealign = agg_store_align(val.type_id, eoff);
+                if (!lower_store(ep, val.agg[ei], ealign)) return false;
             }
             return true;
         }
@@ -8307,17 +8329,99 @@ private:
             if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
             }
-            uint32_t i8_tid = 0;
+            const uint32_t nbytes = static_cast<uint32_t>(len_c->int_val);
+            if (nbytes == 0u) return true;
+            uint32_t i8_tid = 0u, i32_tid = 0u;
+            bool has_i32 = false;
             for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
-                if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 8) { i8_tid = t; break; }
+                if (cur_mod_->types[t].kind == TypeKind::Integer) {
+                    if (cur_mod_->types[t].bit_width == 8) i8_tid = t;
+                    else if (cur_mod_->types[t].bit_width == 32 && !has_i32) { i32_tid = t; has_i32 = true; }
+                }
+            }
+            auto add_off = [&](nir_def *base, uint32_t o) -> nir_def * {
+                if (!base) return nir_imm_int(&b_, static_cast<int>(o));
+                return (o > 0u) ? nir_iadd_imm(&b_, base, static_cast<int>(o)) : base;
+            };
+            auto is_def_align4 = [&](auto &self, nir_def *d, int depth) -> bool {
+                if (!d) return true;
+                uint64_t cv = 0;
+                if (eval_const_u64(d, cv)) return (cv & 3ull) == 0ull;
+                if (depth >= 8) return false;
+                nir_instr *ins = nir_def_instr(d);
+                if (!ins || ins->type != nir_instr_type_alu) return false;
+                nir_alu_instr *alu = nir_instr_as_alu(ins);
+                switch (alu->op) {
+                case nir_op_u2u32:
+                case nir_op_i2i32:
+                case nir_op_u2u64:
+                case nir_op_i2i64:
+                    return self(self, alu->src[0].src.ssa, depth + 1);
+                case nir_op_iadd:
+                case nir_op_isub:
+                case nir_op_ior:
+                    return self(self, alu->src[0].src.ssa, depth + 1) &&
+                           self(self, alu->src[1].src.ssa, depth + 1);
+                case nir_op_ishl: {
+                    uint64_t k = 0;
+                    if (eval_const_u64(alu->src[1].src.ssa, k) && k >= 2ull) return true;
+                    return self(self, alu->src[0].src.ssa, depth + 1);
+                }
+                case nir_op_imul:
+                    return self(self, alu->src[0].src.ssa, depth + 1) ||
+                           self(self, alu->src[1].src.ssa, depth + 1);
+                case nir_op_iand:
+                    return self(self, alu->src[0].src.ssa, depth + 1) ||
+                           self(self, alu->src[1].src.ssa, depth + 1);
+                default:
+                    return false;
+                }
+            };
+            const PointerRef &dst_p = args[0].ptr;
+            const bool off_align4 = is_def_align4(is_def_align4, dst_p.byte_offset, 0);
+            bool word_store_ok = false;
+            if (has_i32 && nbytes >= 4u && off_align4) {
+                if (dst_p.kind == PtrKind::DeviceBuffer || dst_p.kind == PtrKind::GlobalAddr) {
+                    word_store_ok = true;
+                } else if (dst_p.kind == PtrKind::ThreadgroupBuffer) {
+                    word_store_ok = (dst_p.dyn_shared_base != nullptr) || ((dst_p.shared_base & 3u) == 0u);
+                } else if (dst_p.kind == PtrKind::LocalAlloca && !dst_p.local_is_scalar_or_vec) {
+                    if (dst_p.local_is_typed_array) {
+                        const glsl_type *et = dst_p.local_var ? glsl_get_array_element(dst_p.local_var->type) : nullptr;
+                        word_store_ok = (dst_p.local_elem_stride == 4u && et &&
+                                         glsl_get_bit_size(et) == 32 && glsl_get_vector_elements(et) == 1);
+                    } else {
+                        word_store_ok = true;
+                    }
+                }
+            }
+            uint32_t off = 0u;
+            if (word_store_ok) {
+                nir_def *w32 = nullptr;
+                uint64_t fill_c = 0;
+                if (eval_const_u64(args[1].ssa, fill_c)) {
+                    const uint32_t rep = static_cast<uint32_t>(fill_c & 0xFFu) * 0x01010101u;
+                    w32 = nir_imm_int(&b_, static_cast<int>(rep));
+                } else {
+                    nir_def *b32 = (args[1].ssa->bit_size == 32u) ? args[1].ssa : nir_u2u32(&b_, args[1].ssa);
+                    w32 = nir_imul_imm(&b_, nir_iand_imm(&b_, b32, 0xFF), 0x01010101);
+                }
+                AirVal wv;
+                wv.type_id = i32_tid;
+                wv.ssa = w32;
+                while (off + 4u <= nbytes) {
+                    PointerRef dp = dst_p;
+                    dp.byte_offset = add_off(dp.byte_offset, off);
+                    if (!lower_store(dp, wv, 4)) return false;
+                    off += 4u;
+                }
             }
             AirVal bv; bv.type_id = i8_tid; bv.ssa = args[1].ssa;
-            for (uint32_t off = 0; off < static_cast<uint32_t>(len_c->int_val); ++off) {
-                PointerRef dp = args[0].ptr;
-                dp.byte_offset = dp.byte_offset
-                                     ? (off ? nir_iadd_imm(&b_, dp.byte_offset, static_cast<int>(off)) : dp.byte_offset)
-                                     : nir_imm_int(&b_, static_cast<int>(off));
+            while (off < nbytes) {
+                PointerRef dp = dst_p;
+                dp.byte_offset = add_off(dp.byte_offset, off);
                 if (!lower_store(dp, bv, 1)) return false;
+                off += 1u;
             }
             return true;
         }
@@ -8783,11 +8887,19 @@ private:
             }
         }
 
-        // Normalize air.fast_<op> -> air.<op> for math intrinsics without heap copies on the common path.
+        // Normalize air.fast_<op> -> air.<op> for math intrinsics without heap copies on the common path,
+        // and allow NIR fast-math algebraic transforms for explicit fast:: calls.
         std::string normalized;
-        if (starts_with(name, "air.fast_")) {
+        const bool is_fast_op = starts_with(name, "air.fast_");
+        struct FpMathCtrlScope {
+            nir_builder &b;
+            uint32_t saved;
+            ~FpMathCtrlScope() { b.fp_math_ctrl = saved; }
+        } fp_ctrl_scope{b_, b_.fp_math_ctrl};
+        if (is_fast_op) {
             normalized.reserve(name.size() - 5);
             normalized.assign("air.").append(name, 9, std::string::npos);
+            b_.fp_math_ctrl = nir_fp_fast_math;
         }
         const std::string &op = normalized.empty() ? name : normalized;
 
@@ -9181,6 +9293,12 @@ private:
                     }
                 }
             }
+            if (is_fast_op) {
+                // MSL fast::pow(x, y) is defined as powr(x, y) (undefined for x < 0),
+                // avoiding the 10-op IEEE negative-base/odd-integer/y==0 guard chain.
+                out.ssa = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, x)));
+                return true;
+            }
             nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
             nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
             nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
@@ -9564,11 +9682,8 @@ private:
             return true;
         }
         // Inverse trig: air.atan.* / air.atan2.* / air.asin.* / air.acos.* (covers fast_* variants)
-        auto build_atan = [&](nir_def *x) -> nir_def * {
-            const uint32_t bs = x->bit_size;
-            nir_def *ax = nir_fabs(&b_, x);
-            nir_def *gt1 = nir_flt(&b_, nir_imm_floatN_t(&b_, 1.0, bs), ax);
-            nir_def *t = nir_bcsel(&b_, gt1, nir_frcp(&b_, ax), ax);
+        auto build_atan_unit = [&](nir_def *t) -> nir_def * {
+            const uint32_t bs = t->bit_size;
             nir_def *t2 = nir_fmul(&b_, t, t);
             // Abramowitz-Stegun minimax polynomial for atan(t) on [0, 1]
             nir_def *p = nir_fmad(&b_, t2, nir_imm_floatN_t(&b_, -0.013480470, bs), nir_imm_floatN_t(&b_, 0.057477314, bs));
@@ -9576,7 +9691,14 @@ private:
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.195635925, bs));
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, -0.332994597, bs));
             p = nir_fmad(&b_, p, t2, nir_imm_floatN_t(&b_, 0.999995630, bs));
-            nir_def *r = nir_fmul(&b_, t, p);
+            return nir_fmul(&b_, t, p);
+        };
+        auto build_atan = [&](nir_def *x) -> nir_def * {
+            const uint32_t bs = x->bit_size;
+            nir_def *ax = nir_fabs(&b_, x);
+            nir_def *gt1 = nir_flt(&b_, nir_imm_floatN_t(&b_, 1.0, bs), ax);
+            nir_def *t = nir_bcsel(&b_, gt1, nir_frcp(&b_, ax), ax);
+            nir_def *r = build_atan_unit(t);
             r = nir_bcsel(&b_, gt1, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), r), r);
             return nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
         };
@@ -9598,7 +9720,9 @@ private:
             nir_def *mx_zero = nir_feq(&b_, mx, zero);
             nir_def *safe_mx = nir_bcsel(&b_, mx_zero, nir_imm_floatN_t(&b_, 1.0, bs), mx);
             nir_def *ratio = nir_bcsel(&b_, mx_zero, zero, nir_fdiv(&b_, mn, safe_mx));
-            nir_def *r = build_atan(ratio);
+            // ratio = min(|x|, |y|) / max(|x|, |y|) is already in [0, 1], so skip the
+            // redundant reciprocal/sign range reduction in build_atan().
+            nir_def *r = build_atan_unit(ratio);
             r = nir_bcsel(&b_, nir_flt(&b_, ax, ay), nir_fsub(&b_, hpi, r), r);
             r = nir_bcsel(&b_, nir_flt(&b_, x, zero), nir_fsub(&b_, pi, r), r);
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, y, zero), nir_fneg(&b_, r), r);
