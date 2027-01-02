@@ -3920,10 +3920,13 @@ fn resource_create_view_impl(
                     && view_size_bytes >= ls
                     && (view_size_bytes % ls) == 0;
                 // 1x TILE6_3 mip/sub-slice views may start on any 4 KiB mip offset when smaller
-                // than mip 0, or at/past one full mip-0 layer for mipmapped array slices.
+                // than mip 0, or at zero or past one full mip-0 layer for mipmapped array slices.
                 // MSAA parents and padded/mismatched parent strides stay strictly on exact slices.
                 let mip_subview_ok = parent_samples == 1
-                    && (!is_full_mip0 || (ls > 0 && byte_offset >= ls && view_size_bytes >= ls))
+                    && (!is_full_mip0
+                        || (ls > 0
+                            && (byte_offset == 0 || byte_offset >= ls)
+                            && view_size_bytes >= ls))
                     && pt.pitchalign_rel == vt.pitchalign_rel
                     && pt.height_align == vt.height_align
                     && stride_bytes >= vt.pixel_pitch
@@ -3963,8 +3966,8 @@ fn resource_create_view_impl(
                     && view_size_bytes >= u64::from(vt.layer_size)
             });
         let d32fs8_plane_ok = parent_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
-            && width == parent_desc.width
-            && height == parent_desc.height
+            && width <= parent_desc.width
+            && height <= parent_desc.height
             && (byte_offset & 4095) == 0
             && view_size_bytes > 0
             && ((parent_desc.layout == ImageLayout::Tiled6_3 as u16
@@ -3979,9 +3982,13 @@ fn resource_create_view_impl(
                     1,
                 )
                 .is_some_and(|p| {
-                    p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size)
+                    stride_bytes >= p.pixel_pitch
+                        && stride_bytes % p.pitch_align_bytes == 0
+                        && view_size_bytes >= u64::from(p.layer_size)
                 }))
                 || (parent_desc.layout == ImageLayout::Ubwc4 as u16
+                    && width == parent_desc.width
+                    && height == parent_desc.height
                     && ((pixel_format == PixelFormat::Depth32Float as u16
                         && view_layout == ImageLayout::Ubwc4 as u16
                         && byte_offset == 0
@@ -4130,11 +4137,10 @@ fn resource_create_view_impl(
         height,
         stride_bytes,
     };
-    // Sub-range mip/slice/buffer views on non-UBWC parents retain their exact `(offset, size)`
+    // Sub-range mip/slice/buffer views (of UBWC parents: the range of their pixels) retain their exact `(offset, size)`
     // byte range in `ResourceRegistry` / `HazardTracker` so disjoint mip-chain/slice passes
     // (Hi-Z pyramid, Bloom, FSR2 mip downsamples) never trigger false whole-texture WFI barriers.
-    let sub_range = if parent_desc.layout != ImageLayout::Ubwc4 as u16
-        && view_size_bytes > 0
+    let sub_range = if view_size_bytes > 0
         && view_size_bytes < parent_desc.gpu_addr.size_bytes
     {
         Some(metal_plan::HeapSubRange {
