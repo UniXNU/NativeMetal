@@ -15986,6 +15986,16 @@ static BOOL nm_v2_emit_timestamp_sample(NMV2CommandBuffer *cb,
     BOOL _ended;
 }
 @property(copy, nullable) NSString *label;
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options;
 @end
 
 @interface NMV2DeclaredResourceEntry : NSObject {
@@ -36976,8 +36986,15 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 if (singleSampleLowered) {
                     const BOOL exactDimsMatch =
                         (rtex->_desc.width == tex->_desc.width && rtex->_desc.height == tex->_desc.height);
+                    // Never direct-swap into a shader-readable resolveTexture when tex has its own
+                    // backing BO: the pass may legally sample rtex while rendering into the MSAA
+                    // attachment (e.g. Chrome Dawn / WebGPU self-feedback), and LoadActionClear
+                    // would clobber rtex before the fragment shader reads it.
+                    const BOOL resolveReadable =
+                        (rtex->_desc && ((rtex->_desc.usage & MTLTextureUsageShaderRead) != 0));
                     if (wantsResolve && att.loadAction != MTLLoadActionLoad &&
-                        att.storeAction == MTLStoreActionMultisampleResolve && exactDimsMatch) {
+                        att.storeAction == MTLStoreActionMultisampleResolve && exactDimsMatch &&
+                        (!resolveReadable || tex->_isMemorylessVirtual)) {
                         // Direct-render straight into 1x resolveTexture when MSAA source is discarded.
                         tex = rtex;
                         cStore = NM_STORE_ACTION_STORE;
@@ -37216,7 +37233,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             }
             if (drtex) {
                 const uint32_t drSamples = drtex->_desc.sampleCount ? (uint32_t)drtex->_desc.sampleCount : 1u;
-                const BOOL drFmtOk = dCanHwResolve
+                const BOOL dAllowCrossFmtResolve = (dCanHwResolve || dSingleLowered);
+                const BOOL drFmtOk = dAllowCrossFmtResolve
                     ? ((dtex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM && drtex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM) ||
                        ((dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT ||
                          dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
@@ -37258,8 +37276,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                      stCheck.storeAction == MTLStoreActionMultisampleResolve);
                 const BOOL dExactDims =
                     (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
+                const BOOL dResolveReadable =
+                    (drtex->_desc && ((drtex->_desc.usage & MTLTextureUsageShaderRead) != 0));
                 if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
                     depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
+                    drtex->_nmPixelFormat == dtex->_nmPixelFormat &&
+                    (!dResolveReadable || dtex->_isMemorylessVirtual) &&
                     (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
                     dtex = drtex;
                     dStore = NM_STORE_ACTION_STORE;
@@ -37532,7 +37554,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 }
                 if (srtex) {
                     const uint32_t srSamples = srtex->_desc.sampleCount ? (uint32_t)srtex->_desc.sampleCount : 1u;
-                    const BOOL srFmtOk = sCanHwResolve
+                    const BOOL sAllowCrossFmtResolve = (sCanHwResolve || sSingleLowered);
+                    const BOOL srFmtOk = sAllowCrossFmtResolve
                         ? (srtex->_nmPixelFormat == NM_FMT_STENCIL8 ||
                            srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8)
                         : (srtex->_nmPixelFormat == stex->_nmPixelFormat);
@@ -37545,7 +37568,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                             srtex->_layout == NM_LAYOUT_UBWC_4))
                         : (stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
                            ((stex->_layout == NM_LAYOUT_TILED_6_3 || stex->_layout == NM_LAYOUT_UBWC_4) &&
-                            (srtex->_layout == NM_LAYOUT_TILED_6_3 || srtex->_layout == NM_LAYOUT_UBWC_4)));
+                            (srtex->_layout == NM_LAYOUT_TILED_6_3 ||
+                             (srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                              srtex->_layout == NM_LAYOUT_UBWC_4))));
                     if (srtex->_res.token_id == 0 || srSamples != 1u || srtex->_gpuReadOnly || srtex->_isImmutableGpuRo ||
                         srtex == stex || srtex->_res.token_id == stex->_res.token_id ||
                         !srFmtOk || !srDimsOk || !srLayoutOk) {
@@ -37561,8 +37586,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     if (passTextureCount < 24u) passTextures[passTextureCount++] = stencilResolveTex;
                     const BOOL sExactDims =
                         (srtex->_desc.width == stex->_desc.width && srtex->_desc.height == stex->_desc.height);
+                    const BOOL sResolveReadable =
+                        (srtex->_desc && ((srtex->_desc.usage & MTLTextureUsageShaderRead) != 0));
                     if (depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
                         stencilAtt.loadAction != MTLLoadActionLoad && sExactDims &&
+                        srtex->_nmPixelFormat == stex->_nmPixelFormat &&
+                        (!sResolveReadable || stex->_isMemorylessVirtual) &&
                         (srtex->_layout == NM_LAYOUT_TILED_6_3 ||
                          (srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 && srtex->_layout == NM_LAYOUT_UBWC_4))) {
                         stex = srtex;
@@ -47869,16 +47898,37 @@ regularIndexed:
                         blit = [_cmdBuf blitCommandEncoder];
                     }
                     if (blit) {
+                        MTLBlitOption blitOpt = MTLBlitOptionNone;
+                        if (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                            (c.aspectMask == 1u || c.aspectMask == 2u)) {
+                            blitOpt = (c.aspectMask == 1u)
+                                ? MTLBlitOptionDepthFromDepthStencil
+                                : MTLBlitOptionStencilFromDepthStencil;
+                        }
                         for (NSUInteger layer = 0; layer < layerCount; ++layer) {
-                            [blit copyFromTexture:c.src
-                                      sourceSlice:layer
-                                      sourceLevel:0
-                                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                                       sourceSize:MTLSizeMake(c.width, c.height, 1)
-                                        toTexture:c.dst
-                                 destinationSlice:layer
-                                 destinationLevel:0
-                                destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            if (blitOpt != MTLBlitOptionNone &&
+                                [blit isKindOfClass:[NMV2BlitCommandEncoder class]]) {
+                                [(NMV2BlitCommandEncoder *)blit copyFromTexture:c.src
+                                                                    sourceSlice:layer
+                                                                    sourceLevel:0
+                                                                   sourceOrigin:MTLOriginMake(0, 0, 0)
+                                                                     sourceSize:MTLSizeMake(c.width, c.height, 1)
+                                                                      toTexture:c.dst
+                                                               destinationSlice:layer
+                                                               destinationLevel:0
+                                                              destinationOrigin:MTLOriginMake(0, 0, 0)
+                                                                        options:blitOpt];
+                            } else {
+                                [blit copyFromTexture:c.src
+                                          sourceSlice:layer
+                                          sourceLevel:0
+                                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                                           sourceSize:MTLSizeMake(c.width, c.height, 1)
+                                            toTexture:c.dst
+                                     destinationSlice:layer
+                                     destinationLevel:0
+                                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            }
                         }
                     }
                 }

@@ -43,6 +43,14 @@ bool early_preamble_disabled() {
     return sDisabled;
 }
 
+bool a750_cs_early_preamble_enabled() {
+    static const bool sEnabled = []() {
+        const char *e = std::getenv("NM_AIR_CS_EARLY_PREAMBLE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sEnabled;
+}
+
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
@@ -289,8 +297,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_alias_rt = false;
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
-        // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+        // Adreno 750 (a7xx_gen3) keeps early preambles enabled on VS/FS graphics shaders
+        // (`dev_info_gfx`) by default; allow global opt-out via NM_AIR_DISABLE_EARLY_PREAMBLE=1.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
@@ -300,6 +308,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
+    // On Adreno 750, keep compute preambles on wave-0 (`SP_CS_CNTL_0.EARLYPREAMBLE = 0`) unless
+    // explicitly opted in via NM_AIR_CS_EARLY_PREAMBLE=1: A750 compute early-preamble `stc.u32`
+    // writes corrupt preamble constants across back-to-back CP_EXEC_CS dispatches (30/30 fail on
+    // simd32 lane=31 with EARLYPREAMBLE=1 vs 5/5 pass with 0), while VS/FS `dev_info_gfx` keeps
+    // `has_early_preamble = true` untouched with zero graphics performance impact.
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !a750_cs_early_preamble_enabled()) {
+        ctx->dev_info.props.has_early_preamble = false;
+    }
     // Single-thread (1,1,1) compute workgroups have zero sibling lanes to share SALU registers
     // with; leaving has_scalar_alu=true forces loop accumulators into the 32-slot r48..r55 file
     // which cannot execute cat3 mad.f32 and thrashes with mov/xor swaps + (ss) stalls (e.g. SNL
@@ -623,7 +639,8 @@ const char *nm_air_compiler_revision(void) {
         // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
         // v127: native cluster_size=32 reductions, <=32 single-group fast paths, and direct shfl.rdown/rup.
         // v128: compute reflection flags for indirect/loaded global pointer reads & writes.
-        std::string tag = "air-to-nir-v128-tpcap" + std::to_string(fstpcap) +
+        // v129: disable A750 compute EARLYPREAMBLE (wave-0 CS preamble) to prevent stc.u32 constant corruption.
+        std::string tag = "air-to-nir-v129-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -704,6 +721,7 @@ const char *nm_air_compiler_revision(void) {
         if (nofsdynubo) tag += "-nofsdynubo";
         if (ssbodynfold) tag += "-ssbodynfold";
         if (early_preamble_disabled()) tag += "-noep";
+        if (a750_cs_early_preamble_enabled() && !early_preamble_disabled()) tag += "-csep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
         const size_t pos = base.find("-a750r3");
