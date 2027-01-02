@@ -75,7 +75,8 @@ bool predication_enabled(uint32_t chip_id) {
 bool a740_preamble_consts_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return true;
+        return e[0] != '0';
     }();
     return sEnabled;
 }
@@ -471,7 +472,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_source_tag(void) {
-#define NM_AIR_VERSION "air-to-nir-v129" // raise it with every change of the generated code
+#define NM_AIR_VERSION "air-to-nir-v130" // raise it with every change of the generated code
 #ifdef NM_AIR_BUILD_ID
     return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
 #else
@@ -3105,6 +3106,42 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
 #endif
     nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
         ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+    if (res.status != NM_AIR_OK) {
+        out_shader->error_detail_utf8 = dup_string(res.error_detail);
+        return res.status;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+    if (!out_shader->ir3_bytes) {
+        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+    out_shader->ir3_byte_count = res.ir3_bytes.size();
+
+    bool oom = false;
+    out_shader->reflection = res.reflection;
+    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    if (oom) {
+        nm_air_shader_free(out_shader);
+        out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_split_csc_cs(NmAirCompiler *compiler,
+                                              uint32_t eotf_mode,
+                                              NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    nm::air::LoweringResult res = nm::air::compile_ycbcr_split_csc_cs(
+        ir3_handle, compiler->chip_id, eotf_mode);
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;

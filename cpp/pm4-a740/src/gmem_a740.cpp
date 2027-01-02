@@ -610,30 +610,44 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
              att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
         if (att.store_action != NM_STORE_ACTION_DONT_CARE &&
             att.store_action != NM_STORE_ACTION_STORE &&
-            !(is_color && is_msaa_resolve_action && eff_samples > 1u)) {
+            !(is_msaa_resolve_action && eff_samples > 1u)) {
             return false;
         }
     }
 
-    // Stage B Run #8 + Item 4: Support standalone STENCIL8 (253, TILE6_3) and combined
-    // DEPTH32_FLOAT_STENCIL8 (260, TILE6_3 or dual-plane UBWC4 D32F + TILE6_3 S8) in GMEM.
+    // Stage B Run #8 + Item 4 + v645 DS MSAA resolve: Support standalone STENCIL8 (253, TILE6_3)
+    // and combined DEPTH32_FLOAT_STENCIL8 (260, TILE6_3 or dual-plane UBWC4 D32F + TILE6_3 S8)
+    // in GMEM, including 1x resolve targets (`is_resolve_target == true`, `eff_samples == 1`).
     if (att.pixel_format == NM_FMT_STENCIL8 || att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         const bool is_s8_only = (att.pixel_format == NM_FMT_STENCIL8);
-        if (is_resolve_target || (is_s8_only && att.layout == NM_LAYOUT_UBWC_4)) return false;
-        uint32_t s_load = 0u, s_store = 0u;
-        extract_stencil_actions(att, s_load, s_store);
-        if (s_load != NM_LOAD_ACTION_DONT_CARE &&
-            s_load != NM_LOAD_ACTION_LOAD &&
-            s_load != NM_LOAD_ACTION_CLEAR) {
-            return false;
+        if (is_s8_only && att.layout == NM_LAYOUT_UBWC_4) return false;
+        bool ds_needs_io = is_resolve_target;
+        if (!is_resolve_target) {
+            uint32_t s_load = 0u, s_store = 0u;
+            extract_stencil_actions(att, s_load, s_store);
+            if (s_load != NM_LOAD_ACTION_DONT_CARE &&
+                s_load != NM_LOAD_ACTION_LOAD &&
+                s_load != NM_LOAD_ACTION_CLEAR) {
+                return false;
+            }
+            const bool s_is_msaa_resolve =
+                (s_store == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                 s_store == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            if (s_store != NM_STORE_ACTION_DONT_CARE &&
+                s_store != NM_STORE_ACTION_STORE &&
+                !(s_is_msaa_resolve && eff_samples > 1u)) {
+                return false;
+            }
+            const bool depth_io = !is_s8_only &&
+                (att.load_action == NM_LOAD_ACTION_LOAD ||
+                 att.store_action == NM_STORE_ACTION_STORE ||
+                 att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            const bool stencil_io =
+                (s_load == NM_LOAD_ACTION_LOAD ||
+                 s_store == NM_STORE_ACTION_STORE ||
+                 s_store == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            ds_needs_io = depth_io || stencil_io;
         }
-        if (s_store != NM_STORE_ACTION_DONT_CARE && s_store != NM_STORE_ACTION_STORE) {
-            return false;
-        }
-        const bool depth_io = !is_s8_only &&
-            (att.load_action == NM_LOAD_ACTION_LOAD || att.store_action == NM_STORE_ACTION_STORE);
-        const bool stencil_io = (s_load == NM_LOAD_ACTION_LOAD || s_store == NM_STORE_ACTION_STORE);
-        const bool ds_needs_io = depth_io || stencil_io;
         if (!ds_needs_io) {
             if ((att.va & 0x3FULL) != 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
             return true;
@@ -1301,6 +1315,19 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
     if (st != NM_EMIT_OK) return st;
 
+    // On Adreno 750, GMEM tile RAM [0..0x2ABFFF] is strictly disjoint from GMEM-mode Color CCU
+    // [0x2AC000..0x2B7FFF], and each tile resolves a disjoint rect of dst_1x through the write-back
+    // A2D Color CCU. Deferring CCU_CLEAN_COLOR to pass-end emit_gmem_pass_epilogue / inter-pass sync
+    // eliminates N-1 redundant per-tile CCU flushes (e.g. 97/frame on 2560x1686 4x MSAA RGBA16F).
+    // Kill-switch: NATIVE_METAL_CP_BLIT_PER_TILE_CCU_CLEAN=1.
+    static const bool sPerTileCcuClean = []() {
+        const char *e = getenv("NATIVE_METAL_CP_BLIT_PER_TILE_CCU_CLEAN");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (writer.is_a750() && !sPerTileCcuClean) {
+        writer.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+        return NM_EMIT_OK;
+    }
     return emit_event_write7(writer, CCU_CLEAN_COLOR);
 }
 
@@ -1373,6 +1400,18 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
                                                      uint32_t resolve_mask,
                                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                                      NmA740GmemTilePlan *out_plan) {
+    return nm_a740_plan_gmem_tiles_mrt_for_chip_ex2(
+        chip_id, rp, resolve_colors, resolve_mask, sep_stencil, nullptr, nullptr, out_plan);
+}
+
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex2(uint32_t chip_id,
+                                                      const NmRenderPassBeginPayload *rp,
+                                                      const NmRenderPassAttachmentDesc *resolve_colors,
+                                                      uint32_t resolve_mask,
+                                                      const NmRenderPassAttachmentDesc *sep_stencil,
+                                                      const NmRenderPassAttachmentDesc *depth_resolve,
+                                                      const NmRenderPassAttachmentDesc *stencil_resolve,
+                                                      NmA740GmemTilePlan *out_plan) {
     if (!rp || !out_plan) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -1497,6 +1536,71 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         } else {
             if (!attachment_safe_for_fast_gmem_resolve(ds, rp->render_width, rp->render_height,
                                                        pixel_format_cpp(ds.pixel_format), samples, false, false)) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+        }
+        const uint32_t aligned_w = align_up_u32(rp->render_width, NM_A740_GMEM_ALIGN_W);
+        const uint32_t aligned_h = align_up_u32(rp->render_height, NM_A740_GMEM_ALIGN_H);
+        const bool depth_wants_resolve = !is_s8_only &&
+            (ds.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+             ds.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        const bool flag_has_depth_res =
+            ((rp->stencil_clear_value & NM_RP_FLAG_HAS_DEPTH_RESOLVE) != 0u);
+        if (depth_wants_resolve || flag_has_depth_res) {
+            if (!depth_wants_resolve || !flag_has_depth_res || !depth_resolve || samples <= 1u) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+            if ((depth_resolve->sample_count != 0u && depth_resolve->sample_count != 1u) ||
+                depth_resolve->va == 0ULL) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const bool dr_fmt_ok =
+                (ds.pixel_format == NM_FMT_DEPTH16_UNORM &&
+                 depth_resolve->pixel_format == NM_FMT_DEPTH16_UNORM) ||
+                ((ds.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                  ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
+                 (depth_resolve->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                  depth_resolve->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8));
+            if (!dr_fmt_ok) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const bool dr_spill =
+                ((aligned_w > rp->render_width) && (depth_resolve->width > rp->render_width)) ||
+                ((aligned_h > rp->render_height) && (depth_resolve->height > rp->render_height));
+            if (dr_spill ||
+                !attachment_safe_for_fast_gmem_resolve(
+                    *depth_resolve, rp->render_width, rp->render_height,
+                    pixel_format_cpp(depth_resolve->pixel_format), 1u, false, true)) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+        }
+        const bool has_s_plane =
+            (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil);
+        uint32_t s_load_chk = 0u, s_store_chk = 0u;
+        extract_stencil_actions(ds, s_load_chk, s_store_chk);
+        (void)s_load_chk;
+        const bool stencil_wants_resolve = has_s_plane &&
+            (s_store_chk == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+             s_store_chk == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+        const bool flag_has_stencil_res =
+            ((rp->stencil_clear_value & NM_RP_FLAG_HAS_STENCIL_RESOLVE) != 0u);
+        if (stencil_wants_resolve || flag_has_stencil_res) {
+            if (!stencil_wants_resolve || !flag_has_stencil_res || !stencil_resolve || samples <= 1u) {
+                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            }
+            if ((stencil_resolve->sample_count != 0u && stencil_resolve->sample_count != 1u) ||
+                stencil_resolve->va == 0ULL ||
+                (stencil_resolve->pixel_format != NM_FMT_STENCIL8 &&
+                 stencil_resolve->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const bool sr_spill =
+                ((aligned_w > rp->render_width) && (stencil_resolve->width > rp->render_width)) ||
+                ((aligned_h > rp->render_height) && (stencil_resolve->height > rp->render_height));
+            if (sr_spill ||
+                !attachment_safe_for_fast_gmem_resolve(
+                    *stencil_resolve, rp->render_width, rp->render_height,
+                    1u, 1u, false, true)) {
                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             }
         }
@@ -3261,10 +3365,16 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     bool disable_sample_counter,
                                     const NmRenderPassAttachmentDesc *sep_stencil,
                                     bool has_fb_fetch,
-                                    NmGmemTileCondSkip *partial_cond_skip) {
+                                    NmGmemTileCondSkip *partial_cond_skip,
+                                    const NmRenderPassAttachmentDesc *depth_resolve,
+                                    const NmRenderPassAttachmentDesc *stencil_resolve) {
     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
     // a clipped pass loaded only the clip, so it cannot resolve.
-    if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const bool has_ds_resolve =
+        (depth_resolve != nullptr || stencil_resolve != nullptr ||
+         (rp.stencil_clear_value & (NM_RP_FLAG_HAS_DEPTH_RESOLVE | NM_RP_FLAG_HAS_STENCIL_RESOLVE)) != 0u);
+    if (clip != nullptr && (resolve_mask != 0u || has_ds_resolve)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    if (partial_cond_skip != nullptr && has_ds_resolve) return NM_EMIT_ERR_INVALID_ARGUMENT;
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
@@ -3435,6 +3545,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
 
     bool emitted_group1 = false;
     bool need_group2_resolve = false;
+    bool need_group2_depth_resolve = false;
+    bool need_group2_stencil_resolve = false;
     uint32_t cp_blit_store_mask = 0u;
     uint32_t cp_blit_resolve_mask = 0u;
 
@@ -3500,24 +3612,70 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
-        if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
-            st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                       rp.sample_count, 0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
-                                       mem.x0, mem.y0, mem.x2, mem.y2);
-            if (st != NM_EMIT_OK) return st;
-            emitted_group1 = true;
+        if (!is_s8_only) {
+            const bool d_do_store =
+                (ds.store_action == NM_STORE_ACTION_STORE ||
+                 ds.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            const bool d_do_resolve =
+                (ds.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                 ds.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            if (d_do_store) {
+                st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                           rp.sample_count, 0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
+                                           mem.x0, mem.y0, mem.x2, mem.y2);
+                if (st != NM_EMIT_OK) return st;
+                emitted_group1 = true;
+            }
+            if (d_do_resolve) {
+                if (!depth_resolve || rp.sample_count <= 1u) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                if (!d_do_store) {
+                    st = emit_resolve_mem_blit(writer, *depth_resolve, plan.depth_gmem_offset,
+                                               rp.sample_count, 1u /* resolve to MSAA_ONE */,
+                                               0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
+                                               mem.x0, mem.y0, mem.x2, mem.y2);
+                    if (st != NM_EMIT_OK) return st;
+                    emitted_group1 = true;
+                } else {
+                    need_group2_resolve = true;
+                    need_group2_depth_resolve = true;
+                }
+            }
         }
         if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil) {
             const auto &st_att = has_sep_stencil ? *sep_stencil : ds;
             uint32_t s_load = 0u, s_store = 0u;
             extract_stencil_actions(ds, s_load, s_store);
             (void)s_load;
-            if (s_store == NM_STORE_ACTION_STORE) {
+            const bool s_do_store =
+                (s_store == NM_STORE_ACTION_STORE ||
+                 s_store == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            const bool s_do_resolve =
+                (s_store == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                 s_store == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+            if (s_do_store) {
                 st = emit_resolve_mem_blit(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
                                            rp.sample_count, 0x9u, ResolveClearAspect::Stencil, BLIT_EVENT_STORE,
                                            mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
                 emitted_group1 = true;
+            }
+            if (s_do_resolve) {
+                if (!stencil_resolve || rp.sample_count <= 1u) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                if (!s_do_store) {
+                    st = emit_resolve_mem_blit(writer, *stencil_resolve, plan.stencil_gmem_offset,
+                                               rp.sample_count, 1u /* resolve to MSAA_ONE */,
+                                               0x9u, ResolveClearAspect::Stencil, BLIT_EVENT_STORE,
+                                               mem.x0, mem.y0, mem.x2, mem.y2);
+                    if (st != NM_EMIT_OK) return st;
+                    emitted_group1 = true;
+                } else {
+                    need_group2_resolve = true;
+                    need_group2_stencil_resolve = true;
+                }
             }
         }
     }
@@ -3537,6 +3695,20 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                            mem.x0, mem.y0, mem.x2, mem.y2);
                 if (st != NM_EMIT_OK) return st;
             }
+        }
+        if (need_group2_depth_resolve) {
+            st = emit_resolve_mem_blit(writer, *depth_resolve, plan.depth_gmem_offset,
+                                       rp.sample_count, 1u /* resolve to MSAA_ONE */,
+                                       0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (need_group2_stencil_resolve) {
+            st = emit_resolve_mem_blit(writer, *stencil_resolve, plan.stencil_gmem_offset,
+                                       rp.sample_count, 1u /* resolve to MSAA_ONE */,
+                                       0x9u, ResolveClearAspect::Stencil, BLIT_EVENT_STORE,
+                                       mem.x0, mem.y0, mem.x2, mem.y2);
+            if (st != NM_EMIT_OK) return st;
         }
         st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
         if (st != NM_EMIT_OK) return st;

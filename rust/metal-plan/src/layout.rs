@@ -1204,8 +1204,25 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         // Linear targets also take store_cp_blit (exact render rectangle) when they are not padded to the 16x4 fast
         // store grid, e.g. a 300x150 WebGL canvas IOSurface; the backend's GMEM approval only covers that padding.
         let approved = (res_desc.visibility.capability_flags & visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
+        let res_is_ds = matches!(
+            res_desc.pixel_format,
+            x if x == PixelFormat::Depth16Unorm as u16
+                || x == PixelFormat::Depth32Float as u16
+                || x == PixelFormat::Stencil8 as u16
+                || x == PixelFormat::Depth32FloatStencil8 as u16
+        );
         let resolve_ok = if res_desc.width < render_w || res_desc.height < render_h {
             false
+        } else if res_is_ds {
+            // Depth/stencil MSAA resolve in GMEM uses 16x4 BLIT_EVENT_STORE (sample 0).
+            // Route unaligned sub-rects (where 16x4 rounding would spill into live pixels beyond
+            // render_w/render_h) to SYSMEM A2D CP_BLIT which has exact per-pixel scissor.
+            let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
+            let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
+            let unaligned_spill = (aligned_w > render_w && res_desc.width > render_w)
+                || (aligned_h > render_h && res_desc.height > render_h);
+            !unaligned_spill
+                && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true)
         } else if approved && attachment_safe_for_fast_gmem_resolve_msaa(res_desc, render_w, render_h, 1, true) {
             true
         } else if res_desc.layout == ImageLayout::Linear as u16 {

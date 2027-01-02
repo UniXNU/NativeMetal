@@ -126,6 +126,8 @@ struct LoweredReflectionMeta {
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
+    bool cs_reads_untracked_ptr = false;
+    bool cs_writes_untracked_ptr = false;
 };
 
 struct LoweringResult {

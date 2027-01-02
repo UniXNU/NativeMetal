@@ -2095,11 +2095,12 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
 // Phase 3 Layer 5: Sysmem A2D hardware MSAA 2x/4x -> 1x resolve (Mesa tu_clear_blit.cc:4110
 // `resolve_sysmem` -> `r2d_ops` + `fd6_view.cc:433-448` SAMPLES_AVERAGE). Supports ALL color
 // formats including EDR RGBA16_FLOAT and Linear or UBWC 4.0 resolve targets.
-NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
-                                      const NmRenderPassAttachmentDesc &src_msaa,
-                                      const NmRenderPassAttachmentDesc &dst_1x,
-                                      uint32_t render_w, uint32_t render_h,
-                                      uint32_t sample_count) {
+static NmEmitStatus emit_sysmem_msaa_resolve_impl(IbWriter &writer,
+                                                  const NmRenderPassAttachmentDesc &src_msaa,
+                                                  const NmRenderPassAttachmentDesc &dst_1x,
+                                                  uint32_t render_w, uint32_t render_h,
+                                                  uint32_t sample_count,
+                                                  bool force_sample0) {
     if ((sample_count != 2u && sample_count != 4u) ||
         render_w == 0 || render_h == 0 ||
         src_msaa.width < render_w || src_msaa.height < render_h ||
@@ -2222,8 +2223,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
         .flags = src_ubwc,
         .srgb = srgb,
         .samples = hw_src_samples,
-        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer MSAA resolves pick sample 0.
-        .samples_average = !is_pure_int,
+        // Mesa tu_clear_blit.cc:6052-6053 (#240.2): pure integer & depth/stencil MSAA resolves pick sample 0.
+        .samples_average = !force_sample0 && !is_pure_int,
         .unk20 = true,
         .unk22 = true,
     );
@@ -2302,6 +2303,142 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
 
     BarrierOriginScope origin(writer, NmBarrierOrigin::SysmemPass);
     return writer.emit_a740_barrier(true, true, true);
+}
+
+NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                      const NmRenderPassAttachmentDesc &src_msaa,
+                                      const NmRenderPassAttachmentDesc &dst_1x,
+                                      uint32_t render_w, uint32_t render_h,
+                                      uint32_t sample_count) {
+    return emit_sysmem_msaa_resolve_impl(writer, src_msaa, dst_1x, render_w, render_h, sample_count, false);
+}
+
+NmEmitStatus emit_sysmem_msaa_resolve_ds(IbWriter &writer,
+                                         const NmRenderPassAttachmentDesc &src_msaa,
+                                         const NmRenderPassAttachmentDesc &dst_1x,
+                                         uint32_t render_w, uint32_t render_h,
+                                         uint32_t sample_count,
+                                         bool is_stencil) {
+    if ((sample_count != 2u && sample_count != 4u) ||
+        render_w == 0 || render_h == 0 ||
+        src_msaa.width < render_w || src_msaa.height < render_h ||
+        dst_1x.width < render_w || dst_1x.height < render_h ||
+        src_msaa.va == 0ULL || dst_1x.va == 0ULL) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    if (is_stencil) {
+        auto adjust_stencil = [](const NmRenderPassAttachmentDesc &in, uint32_t samp,
+                                 NmRenderPassAttachmentDesc &out) -> NmEmitStatus {
+            out = in;
+            out.flags = 0u;
+            if (in.pixel_format == NM_FMT_STENCIL8 && in.layout == NM_LAYOUT_TILED_6_3) {
+                NmA740Tiled63Layout tiled{};
+                NmEmitStatus st = nm_a740_validate_tiled63_surface(
+                    in.va, in.size_bytes, 1u, in.width, in.height, in.stride_bytes,
+                    NM_FMT_STENCIL8, samp, 1u, &tiled);
+                if (st != NM_EMIT_OK) return st;
+                out.pixel_format = NM_FMT_R8_UINT;
+                out.layout = NM_LAYOUT_TILED_6_3;
+                out.stride_bytes = tiled.pixel_pitch;
+                out.array_pitch_bytes = tiled.layer_size;
+                return NM_EMIT_OK;
+            }
+            if (in.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && in.layout == NM_LAYOUT_UBWC_4) {
+                NmA740Ubwc4Layout ubwc{};
+                NmEmitStatus st = nm_a740_validate_ubwc4_surface(
+                    in.va, in.size_bytes, 1u, in.width, in.height, in.stride_bytes,
+                    NM_FMT_DEPTH32_FLOAT_STENCIL8, samp, 1u, 1u, &ubwc);
+                if (st != NM_EMIT_OK) return st;
+                uint64_t st_off = 0ULL;
+                NmA740Tiled63Layout st_layout{};
+                st = nm_a740_compute_d32s8_stencil_plane_ubwc(
+                    in.width, in.height, samp, &st_off, &st_layout);
+                if (st != NM_EMIT_OK) return st;
+                if (in.size_bytes < st_off + st_layout.layer_size) {
+                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                }
+                out.pixel_format = NM_FMT_R8_UINT;
+                out.layout = NM_LAYOUT_TILED_6_3;
+                out.va = in.va + st_off;
+                out.size_bytes = in.size_bytes - st_off;
+                out.stride_bytes = st_layout.pixel_pitch;
+                out.array_pitch_bytes = st_layout.layer_size;
+                return NM_EMIT_OK;
+            }
+            if (in.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && in.layout == NM_LAYOUT_TILED_6_3) {
+                NmA740Tiled63Layout d32s8{};
+                NmEmitStatus st = nm_a740_validate_tiled63_surface(
+                    in.va, in.size_bytes, 1u, in.width, in.height, in.stride_bytes,
+                    NM_FMT_DEPTH32_FLOAT_STENCIL8, samp, 1u, &d32s8);
+                if (st != NM_EMIT_OK) return st;
+                uint64_t st_off = 0ULL;
+                NmA740Tiled63Layout st_layout{};
+                st = nm_a740_compute_d32s8_stencil_plane(
+                    in.width, in.height, in.stride_bytes, samp, &st_off, &st_layout);
+                if (st != NM_EMIT_OK) return st;
+                if (in.size_bytes < st_off + st_layout.layer_size) {
+                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                }
+                out.pixel_format = NM_FMT_R8_UINT;
+                out.layout = NM_LAYOUT_TILED_6_3;
+                out.va = in.va + st_off;
+                out.size_bytes = in.size_bytes - st_off;
+                out.stride_bytes = st_layout.pixel_pitch;
+                out.array_pitch_bytes = st_layout.layer_size;
+                return NM_EMIT_OK;
+            }
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        };
+        NmRenderPassAttachmentDesc s_adj{}, d_adj{};
+        NmEmitStatus st = adjust_stencil(src_msaa, sample_count, s_adj);
+        if (st != NM_EMIT_OK) return st;
+        // Guardrail #2: compute 1x stencil sub-plane offset at samp = 1u (leaves depth plane untouched).
+        st = adjust_stencil(dst_1x, 1u, d_adj);
+        if (st != NM_EMIT_OK) return st;
+        return emit_sysmem_msaa_resolve_impl(writer, s_adj, d_adj, render_w, render_h, sample_count, true);
+    }
+
+    auto adjust_depth = [](const NmRenderPassAttachmentDesc &in, uint32_t samp,
+                           NmRenderPassAttachmentDesc &out, uint16_t &mapped_fmt) -> NmEmitStatus {
+        if (in.layout != NM_LAYOUT_TILED_6_3 && in.layout != NM_LAYOUT_UBWC_4) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        if (in.pixel_format == NM_FMT_DEPTH16_UNORM) {
+            mapped_fmt = NM_FMT_R16_UNORM;
+        } else if (in.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                   in.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            mapped_fmt = NM_FMT_R32_FLOAT;
+        } else {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        // Validate full native depth/D32S8 backing before aliasing its depth plane as R16/R32.
+        if (in.layout == NM_LAYOUT_UBWC_4) {
+            NmA740Ubwc4Layout ubwc{};
+            uint64_t pva = 0ULL, fva = 0ULL;
+            NmEmitStatus st = nm_a740_resolve_att_ubwc4(&in, samp, &pva, &fva, &ubwc);
+            if (st != NM_EMIT_OK) return st;
+        } else {
+            NmA740Tiled63Layout tiled{};
+            NmEmitStatus st = nm_a740_validate_tiled63_surface(
+                in.va, in.size_bytes, 1u, in.width, in.height, in.stride_bytes,
+                in.pixel_format, samp, 1u, &tiled);
+            if (st != NM_EMIT_OK) return st;
+        }
+        out = in;
+        out.pixel_format = mapped_fmt;
+        return NM_EMIT_OK;
+    };
+    NmRenderPassAttachmentDesc s_adj{}, d_adj{};
+    uint16_t s_fmt = 0u, d_fmt = 0u;
+    NmEmitStatus st = adjust_depth(src_msaa, sample_count, s_adj, s_fmt);
+    if (st != NM_EMIT_OK) return st;
+    st = adjust_depth(dst_1x, 1u, d_adj, d_fmt);
+    if (st != NM_EMIT_OK) return st;
+    if (s_fmt != d_fmt) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    return emit_sysmem_msaa_resolve_impl(writer, s_adj, d_adj, render_w, render_h, sample_count, true);
 }
 
 namespace {

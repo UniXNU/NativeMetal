@@ -263,6 +263,14 @@ pub mod attachment_flags {
     pub const EXPLICIT_UBWC_LAYSZ_MASK: u32 = 0xFFFF;
 }
 
+/// High bits of `NmRenderPassBeginPayload::stencil_clear_value` (bits 0..7 = 8-bit clear value)
+/// explicitly flagging trailing depth/stencil MSAA resolve targets after `resolve_colors` + `sep_stencil`.
+pub mod rp_stencil_flags {
+    pub const STENCIL_CLEAR_VALUE_MASK: u32 = 0xFF;
+    pub const HAS_DEPTH_RESOLVE: u32 = 1 << 8;
+    pub const HAS_STENCIL_RESOLVE: u32 = 1 << 9;
+}
+
 /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
 pub mod depth_bias_flags {
     pub const POLY_OFFSET_EN: u32 = 1 << 0;

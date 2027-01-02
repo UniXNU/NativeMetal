@@ -132,6 +132,9 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
                                 uint32_t gpu_access_mask,
                                 uint32_t *out_gpu_access_mask,
                                 NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_alloc_memoryless(NmV2Device *dev, uint16_t pixel_format,
+                                        uint16_t layout, uint32_t width, uint32_t height,
+                                        uint32_t sample_count, NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id,
                                          uint64_t pixel_va, uint64_t flag_va,
@@ -180,6 +183,35 @@ int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
                                    uint16_t comp_kind, uint16_t comp_flags,
                                    uint32_t pixel_offset, uint32_t pixel_pitch,
                                    uint32_t flag_pitch, uint32_t total_bytes);
+typedef struct NmV2VideoUbwcInfo {
+    uint64_t comp_id;
+    uint64_t generation;
+    uint32_t format;          /* 1 = NV12_UBWC, 2 = TP10_UBWC */
+    uint32_t width;
+    uint32_t height;
+    uint32_t total_bytes;
+    uint32_t y_meta_size;     /* == y_pixel_offset */
+    uint32_t y_stride;
+    uint32_t y_meta_stride;
+    uint32_t y_plane_size;
+    uint32_t uv_meta_offset;
+    uint32_t uv_pixel_offset;
+    uint32_t uv_stride;
+    uint32_t uv_meta_stride;
+    uint32_t color_matrix;    /* 0=unspecified, 1=BT.601, 2=BT.2020, 3=BT.709 */
+    uint32_t full_range;      /* 0=limited, 1=full */
+    uint32_t transfer;        /* 0=SDR, 1=PQ, 2=HLG, 3=Linear */
+    uint32_t reserved;
+} NmV2VideoUbwcInfo;
+
+int32_t nm_v2_query_video_ubwc(NmV2Device *dev, uint64_t anchor_id, uint32_t anchor_gen,
+                               uint16_t anchor_kind, uint16_t anchor_flags,
+                               NmV2VideoUbwcInfo *out_info);
+int32_t nm_v2_import_video_ubwc(NmV2Device *dev, uint64_t anchor_id, uint32_t anchor_gen,
+                                uint16_t anchor_kind, uint16_t anchor_flags,
+                                uint64_t expected_comp_id,
+                                NmV2ResourceInfo *out_res,
+                                NmV2VideoUbwcInfo *out_info);
 int32_t nm_v2_query_ubwc_companion_address(NmV2Device *dev, uint64_t address,
                                            uint64_t comp_id, uint32_t comp_gen,
                                            uint16_t comp_kind, uint16_t comp_flags,
@@ -213,6 +245,10 @@ int32_t nm_v2_resource_unpair_ubwc_anchor(NmV2Device *dev,
                                           uint64_t ios_id, uint32_t ios_gen,
                                           uint16_t ios_kind, uint16_t ios_flags);
 int32_t nm_v2_unpair_ubwc_anchor_address(NmV2Device *dev, uint64_t address);
+int32_t nm_v2_resource_set_iosurface_id(NmV2Device *dev,
+                                        uint64_t ios_id, uint32_t ios_gen,
+                                        uint16_t ios_kind, uint16_t ios_flags,
+                                        uint32_t iosurface_id);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
@@ -273,6 +309,15 @@ int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t 
                                               uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen,
                                               uint16_t dst_kind, uint16_t dst_flags, uint32_t width,
                                               uint32_t height, uint32_t rot_mode);
+int32_t nm_v2_batch_blit_copy_texture_rect(
+    NmV2CommandBatch *batch,
+    uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags,
+    uint64_t src_byte_offset, uint32_t src_width, uint32_t src_height, uint32_t src_stride,
+    uint32_t src_x, uint32_t src_y,
+    uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
+    uint64_t dst_byte_offset, uint32_t dst_width, uint32_t dst_height, uint32_t dst_stride,
+    uint32_t dst_x, uint32_t dst_y,
+    uint32_t copy_width, uint32_t copy_height);
 int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
                                           uint32_t shader_gen, uint16_t shader_kind,
                                           uint16_t shader_flags, uint64_t shader_offset,
@@ -474,7 +519,11 @@ int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t col
                                            uint32_t store_action,
                                            const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+int32_t nm_v2_batch_set_depth_store_action_ex(NmV2CommandBatch *batch, uint32_t store_action,
+                                              const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+int32_t nm_v2_batch_set_stencil_store_action_ex(NmV2CommandBatch *batch, uint32_t store_action,
+                                                const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
@@ -827,6 +876,13 @@ int32_t nm_v2_batch_begin_render_pass_mrt_full(
     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
     const NmV2RenderAttachmentDesc *separate_stencil,
     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_begin_render_pass_mrt_full_v2(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    const NmV2RenderAttachmentDesc *separate_stencil,
+    const NmV2RenderAttachmentDesc *depth_resolve,
+    const NmV2RenderAttachmentDesc *stencil_resolve,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    const NmV2RenderPipelineDesc *desc,
@@ -859,6 +915,12 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
                                         uint32_t width, uint32_t height,
                                         uint16_t pixel_format, uint32_t sample_count,
                                         uint32_t stride_bytes);
+
+/* Arm lazy GPU zero-init for recycled NO_CPU_MAP/Private non-UBWC pooled textures (0-cmd on full Clear/Blit). */
+int32_t nm_v2_resource_mark_needs_zero_init(NmV2Device *dev,
+                                            uint64_t token_id, uint32_t token_gen,
+                                            uint16_t token_kind, uint16_t token_flags,
+                                            uint32_t single_surface);
 
 /* nm04a: Single-lock batched draw-state + draw FFI call. */
 #define NM_V2_DRAW_BUNDLE_BIND_PIPELINE    (1u << 0)
