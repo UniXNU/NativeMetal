@@ -123,7 +123,7 @@ def main() -> int:
             f"-I{pm4_dir / 'include'}",
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             f"-I{objc_dir}",
-            *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
+            f"-I{repo_root / 'cpp/air-to-nir/include'}",
         ]
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
 
@@ -132,7 +132,14 @@ def main() -> int:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
             objs.append(str(obj))
-        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
+        codec_obj = td_path / "NMV2BinaryArchiveCodec.o"
+        run(clang + ["-c", str(objc_dir / "NMV2BinaryArchiveCodec.cpp"), "-o", str(codec_obj)])
+        objs.append(str(codec_obj))
+        for src in (
+            objc_dir / "NMV2BinaryArchiveKey.mm",
+            objc_dir / "NativeAdrenoMetalV2.mm",
+            objc_dir / "tests/nmv2_objc_runtime_test.mm",
+        ):
             obj = td_path / (src.stem + ".o")
             run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
             objs.append(str(obj))
