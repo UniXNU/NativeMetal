@@ -1017,6 +1017,9 @@ static inline BOOL nm_v2_is_depth_stencil_format(uint16_t fmt) {
 }
 
 static inline BOOL nm_v2_is_depth_ubwc_format(uint16_t fmt) {
+#if NM_A6XX
+    return NO; // Turnip: broken_ds_ubwc_quirk of the A690
+#endif
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) return YES;
     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         static const BOOL sDisableD32fs8Ubwc = []() {
@@ -1336,7 +1339,7 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     if (env != nullptr && env[0] != '\0') {
         return (strcmp(env, "0") != 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
+    return (NM_A6XX || chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
@@ -1749,7 +1752,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         return NO;
     }
     const uint32_t perSp = (uint32_t)perSp64;
-    const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
+    const uint64_t totalBo = (NM_A6XX ? 8ULL : 6ULL) * (uint64_t)perSp; // num_sp_cores of the A690 and the A740
     // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
     // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
     // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
@@ -21126,7 +21129,14 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((NM_A6XX || chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+}
+
+// Before A7xx an image that a shader both reads and writes cannot be compressed, and the usage does not say which it will be.
+// Core Animation marks what its kernels write (variable_blur_*) with this private bit and not with ShaderWrite.
+static constexpr NSUInteger kNMV2UsageComputeTarget = 0x10000u;
+static inline BOOL nm_v2_usage_allows_ubwc(MTLTextureUsage usage) {
+    return !NM_A6XX || (usage != MTLTextureUsageUnknown && (usage & (MTLTextureUsageShaderWrite | kNMV2UsageComputeTarget)) == 0);
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -21147,6 +21157,13 @@ static inline BOOL nm_v2_is_tiled63_color_tex_type(MTLTextureType t) {
 }
 
 static inline BOOL nm_v2_has_16bit_tiled63_view_hazard(MTLTextureDescriptor *desc, uint16_t fmt) {
+#if NM_A6XX
+    // Not storage formats: a write from a shader has no effect on a linear one and hangs the GPU on a tiled one.
+    if (desc && (desc.usage & MTLTextureUsageShaderWrite) != 0 &&
+        ((fmt >= NM_FMT_B5G6R5_UNORM && fmt <= NM_FMT_BGR5A1_UNORM) || fmt == NM_FMT_RGB9E5_FLOAT)) {
+        return YES;
+    }
+#endif
     if (!desc || (desc.usage & MTLTextureUsagePixelFormatView) == 0) return NO;
     switch (fmt) {
         case NM_FMT_RG8_UNORM:
@@ -21261,7 +21278,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL isSmallHeapRt =
             ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
         const BOOL wantUbwc =
-            !sDisableHeapUbwc && !isSmallHeapRt &&
+            !sDisableHeapUbwc && !isSmallHeapRt && nm_v2_usage_allows_ubwc(usage) &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
              (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
@@ -21284,7 +21301,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         desc.width <= 512 && desc.height <= 512;
     const BOOL isSmallHeapMipRt =
         ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
-    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
+    if (nm_v2_multimip_ubwc_enabled() && nm_v2_usage_allows_ubwc(usage) && !sDisableHeapUbwc && !isSmallHeapMipRt &&
         (mips > 1 || slices > 1) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
@@ -47004,7 +47021,7 @@ static inline Class nm_v2_device_superclass(void) {
     NMV2DeviceState *st = nm_v2_state(self);
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
-        : @"Qualcomm Adreno 740 (NativeMetal V2)";
+        : NM_A6XX ? @"Qualcomm Adreno 690 (NativeMetal V2)" : @"Qualcomm Adreno 740 (NativeMetal V2)";
 }
 - (uint64_t)registryID {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -47052,7 +47069,7 @@ static inline Class nm_v2_device_superclass(void) {
     NMV2DeviceState *st = nm_v2_state(self);
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
-        : @"Qualcomm Adreno 740";
+        : NM_A6XX ? @"Qualcomm Adreno 690" : @"Qualcomm Adreno 740";
 }
 - (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
 - (id)newGLDrawable {
@@ -48374,7 +48391,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
-        !sDisableUbwc &&
+        !sDisableUbwc && nm_v2_usage_allows_ubwc(desc.usage) &&
         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -48676,7 +48693,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
         NmA740Ubwc4MipLayout ubwcMip{};
-        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
+        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc && nm_v2_usage_allows_ubwc(desc.usage) &&
             isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
