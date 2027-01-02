@@ -18786,13 +18786,8 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
                                         _res.token_kind, _res.token_flags);
     }
 }
-- (BOOL)canGenerateMipmapLevels {
-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
-    return (mips > 1 && (_layout == NM_LAYOUT_LINEAR || _layout == NM_LAYOUT_TILED_6_3) && _hasMipLayout &&
-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            nm_v2_is_bc_format(_nmPixelFormat) == 0u &&
-            (!_desc || _desc.sampleCount <= 1));
-}
+// Asked by the system's OpenGL renderer alone: YES sends it to a CPU path that is an abort() on arm64.
+- (BOOL)canGenerateMipmapLevels { return NO; }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
                outOffset:(uint64_t *)outOffset
@@ -36557,12 +36552,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_depthClipClamp = 0u;
     enc->_viewportTransformEnabled = YES;
     {
-        SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if (desc && [desc respondsToSelector:glModeSel]) {
-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
-        } else {
-            enc->_passOpenGLModeEnabled = NO;
-        }
+        // openGLModeEnabled is always set by the system's OpenGL renderer, but the vertex functions its translator
+        // makes already bring z from [-1,1] to [0,1]; the viewport must not do it again.
+        enc->_passOpenGLModeEnabled = NO;
     }
     // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
     if (enc->_passOpenGLModeEnabled) {
@@ -54939,13 +54931,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
-    BOOL openGLModeEnabled = NO;
-    {
-        SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if ([descriptor respondsToSelector:glModeSel]) {
-            openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
-        }
-    }
+    const BOOL openGLModeEnabled = NO; // see _passOpenGLModeEnabled
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits =
         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
