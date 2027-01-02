@@ -9431,6 +9431,190 @@ static bool test_calculate_texture_lod(struct ir3_compiler *ir3) {
     return ok;
 }
 
+#ifdef NM_AIR_HAS_MESA
+static bool test_generic_nir_opts_struct_align_memset_fast_pow_atan2(struct ir3_compiler *ir3) {
+    // Part 1: Struct load/store propagates parent power-of-2 alignment (align_mul == 4 on field 1).
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t t_pair = mb.t_struct({tf32, tf32}, "struct.Pair");
+        const uint32_t tp_pair = mb.t_ptr(t_pair, 1);
+        const uint32_t main_t = mb.t_fn(tv, {tp_pair, tp_pair});
+        const uint32_t fidx = mb.add_func("struct_align_prop_cs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = t_pair; ld.operands = {args[0]}; ld.alignment = 8;
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[1], v}; st.alignment = 8;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "struct_align_prop_cs";
+        ep.inputs = {make_buf_arg(0, 0, 1, 0, 8), make_buf_arg(1, 1, 1, 0, 8)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
+        if (out.status != NM_AIR_OK || !out.nir) {
+            std::fprintf(stderr, "[FAIL] struct_align_prop lower failed: st=%d err=%s\n",
+                         out.status, out.error_detail.c_str());
+            return false;
+        }
+        uint32_t min_load_align = UINT32_MAX, min_store_align = UINT32_MAX;
+        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic == nir_intrinsic_load_ssbo) {
+                    min_load_align = std::min(min_load_align, nir_intrinsic_align_mul(intrin));
+                } else if (intrin->intrinsic == nir_intrinsic_store_ssbo) {
+                    min_store_align = std::min(min_store_align, nir_intrinsic_align_mul(intrin));
+                }
+            }
+        }
+        ralloc_free(out.nir);
+        if (min_load_align < 4u || min_store_align < 4u || min_load_align == UINT32_MAX || min_store_align == UINT32_MAX) {
+            std::fprintf(stderr, "[FAIL] struct_align_prop expected >=4B align, got load=%u store=%u\n",
+                         min_load_align, min_store_align);
+            return false;
+        }
+    }
+
+    // Part 2: Aligned 16-byte llvm.memset lowers to 4x 32-bit SSBO stores instead of 16 byte stores.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_i8 = mb.t_ptr(ti8, 1);
+        const uint32_t memset_t = mb.t_fn(tv, {tp_i8, ti8, ti32, ti1});
+        const uint32_t memset_idx = mb.add_func("llvm.memset.p1i8.i32", memset_t, true);
+        const uint32_t main_t = mb.t_fn(tv, {tp_i8});
+        const uint32_t fidx = mb.add_func("memset_vec32_cs", main_t, false);
+
+        const uint32_t c_val = mb.add_const_int(ti8, 0x5Au);
+        const uint32_t c_len = mb.add_const_int(ti32, 16u);
+        const uint32_t c_vol = mb.add_const_int(ti1, 0u);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst call{}; call.kind = InstKind::Call; call.type_id = tv;
+        call.callee_val_id = mb.mod.functions[memset_idx].value_id;
+        call.operands = {args[0], c_val, c_len, c_vol};
+        mb.emit(fidx, 0, call, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "memset_vec32_cs";
+        ep.inputs = {make_buf_arg(0, 0, 1, 0, 1)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
+        if (out.status != NM_AIR_OK || !out.nir) {
+            std::fprintf(stderr, "[FAIL] memset_vec32 lower failed: st=%d err=%s\n",
+                         out.status, out.error_detail.c_str());
+            return false;
+        }
+        uint32_t ssbo_stores = 0u, stores_32 = 0u;
+        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic == nir_intrinsic_store_ssbo) {
+                    ++ssbo_stores;
+                    if (intrin->src[0].ssa->bit_size == 32u) ++stores_32;
+                }
+            }
+        }
+        ralloc_free(out.nir);
+        if (ssbo_stores != 4u || stores_32 != 4u) {
+            std::fprintf(stderr, "[FAIL] memset_vec32 expected 4x32-bit stores, got total=%u bit32=%u\n",
+                         ssbo_stores, stores_32);
+            return false;
+        }
+    }
+
+    // Part 3: air.fast_pow.f32 uses direct exp2(y*log2(x)) without ftrunc guard, and air.atan2.f32 omits frcp.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+        const uint32_t fpow_idx = mb.add_func("air.fast_pow.f32", mb.t_fn(tf32, {tf32, tf32}), true);
+        const uint32_t atan2_idx = mb.add_func("air.atan2.f32", mb.t_fn(tf32, {tf32, tf32}), true);
+        const uint32_t main_t = mb.t_fn(tv, {tp_f32, tp_f32, tp_f32});
+        const uint32_t fidx = mb.add_func("fast_pow_atan2_opt_cs", main_t, false);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst lx{}; lx.kind = InstKind::Load; lx.type_id = tf32; lx.operands = {args[0]}; lx.alignment = 4;
+        const uint32_t x = mb.emit(fidx, 0, lx);
+        AirInst ly{}; ly.kind = InstKind::Load; ly.type_id = tf32; ly.operands = {args[1]}; ly.alignment = 4;
+        const uint32_t y = mb.emit(fidx, 0, ly);
+        AirInst cp{}; cp.kind = InstKind::Call; cp.type_id = tf32;
+        cp.callee_val_id = mb.mod.functions[fpow_idx].value_id;
+        cp.operands = {x, y};
+        const uint32_t p = mb.emit(fidx, 0, cp);
+        AirInst ca{}; ca.kind = InstKind::Call; ca.type_id = tf32;
+        ca.callee_val_id = mb.mod.functions[atan2_idx].value_id;
+        ca.operands = {p, y};
+        const uint32_t r = mb.emit(fidx, 0, ca);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[2], r}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "fast_pow_atan2_opt_cs";
+        ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_buf_arg(1, 1, 1, 0, 4), make_buf_arg(2, 2, 1, 0, 4)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
+        if (out.status != NM_AIR_OK || !out.nir) {
+            std::fprintf(stderr, "[FAIL] fast_pow_atan2_opt lower failed: st=%d err=%s\n",
+                         out.status, out.error_detail.c_str());
+            return false;
+        }
+        bool saw_ftrunc = false, saw_frcp = false, saw_fexp2 = false;
+        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (alu->op == nir_op_ftrunc) saw_ftrunc = true;
+                if (alu->op == nir_op_frcp) saw_frcp = true;
+                if (alu->op == nir_op_fexp2) saw_fexp2 = true;
+            }
+        }
+        ralloc_free(out.nir);
+        if (!saw_fexp2 || saw_ftrunc || saw_frcp) {
+            std::fprintf(stderr, "[FAIL] fast_pow_atan2_opt expected fexp2=1 ftrunc=0 frcp=0, got %d %d %d\n",
+                         saw_fexp2 ? 1 : 0, saw_ftrunc ? 1 : 0, saw_frcp ? 1 : 0);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] test_generic_nir_opts_struct_align_memset_fast_pow_atan2\n");
+    return true;
+}
+#endif
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -9799,6 +9983,7 @@ int main() {
     if (!test_bitcode_alignment_shift_cap()) ++failures;
     if (!test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(ir3)) ++failures;
     if (!test_msl_intrinsics_math_mulhi_quad_rotate_and_vector_splat(ir3)) ++failures;
+    if (!test_generic_nir_opts_struct_align_memset_fast_pow_atan2(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

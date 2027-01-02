@@ -2884,7 +2884,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
         .linehalfwidth = 0.5f,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
@@ -3478,7 +3478,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
         .linehalfwidth = 0.5f,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
@@ -4151,7 +4151,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         .front_cw = eff_front_cw,
         .linehalfwidth = 0.5f,
         .poly_offset = poly_en,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
 
     // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).

@@ -3847,6 +3847,8 @@ impl CommandPlan {
 
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
+        let mut cur_pass_desc = None;
+        let mut cur_pass_first_cmd = 0usize;
 
         // R16-2 / v504: 256-slot direct-mapped generation-stamped L1 cache (4 KiB) in
         // `PrepareScratch` so multi-resource draws (10-25 bound textures/UBOs per draw)
@@ -4854,6 +4856,8 @@ impl CommandPlan {
                     bindless_cs_writes.fill(0);
                     cur_pass_id = pass_id;
                     cur_pass_unsplittable = unsplittable;
+                    cur_pass_desc = desc;
+                    cur_pass_first_cmd = commands.len();
                     cur_pass_vis_buf_size = 0;
                     bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
@@ -6490,6 +6494,24 @@ impl CommandPlan {
                 }
                 PlannedOp::EndPass { pass_id } => {
                     bindless_cs_writes.fill(0);
+                    // A barrier inside the pass clears the history of the attachments although the
+                    // draws after it write them again: the next reader has to wait for those.
+                    if commands[cur_pass_first_cmd..]
+                        .iter()
+                        .any(|c| c.opcode == CommandOpcode::Barrier as u16 && c.pass_id == pass_id)
+                    {
+                        if let Some(rp) = cur_pass_desc.map(|i| &arenas.pass_descs[i as usize]) {
+                            for att in rp.color_attachments.iter().filter(|a| a.texture.id != 0) {
+                                hazards.push_access_only_view(registry, att.texture, stage_mask::COLOR_OUTPUT, ACCESS_WRITE);
+                                if let Some(tok) = att.resolve_texture {
+                                    hazards.push_access_only_view(registry, tok, stage_mask::COLOR_OUTPUT, ACCESS_WRITE);
+                                }
+                            }
+                            if let Some(ds) = &rp.depth_stencil_attachment {
+                                hazards.push_access_only_view(registry, ds.texture, stage_mask::DEPTH_STENCIL, ACCESS_WRITE);
+                            }
+                        }
+                    }
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::EndPass as u16,
                         flags: command_flags::SAFE_SPLIT_POINT,
