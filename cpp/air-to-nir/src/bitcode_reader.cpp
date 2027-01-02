@@ -119,6 +119,7 @@ enum FunctionCode : uint32_t {
     FN_INST_PHI = 16,
     FN_INST_ALLOCA = 19,
     FN_INST_LOAD = 20,
+    FN_INST_STORE_OLD = 24,
     FN_INST_EXTRACTVAL = 26,
     FN_INST_INSERTVAL = 27,
     FN_INST_CMP2 = 28,
@@ -1433,11 +1434,19 @@ private:
                         inst.operands = {ptr};
                         return emit_inst(std::move(inst), true, false);
                     }
-                    case FN_INST_STORE: {
+                    case FN_INST_STORE:
+                    case FN_INST_STORE_OLD: {
                         size_t idx = 0;
                         uint32_t ptr = 0, ptr_tid = 0, val = 0, val_tid = 0;
-                        if (!pop_val_and_type(rec.vals, idx, cur_vid, ptr, ptr_tid) ||
-                            !pop_val_and_type(rec.vals, idx, cur_vid, val, val_tid)) {
+                        if (!pop_val_and_type(rec.vals, idx, cur_vid, ptr, ptr_tid)) {
+                            e = "INST_STORE malformed"; return false;
+                        }
+                        if (rec.code == FN_INST_STORE_OLD) {
+                            // LLVM before 3.7: the value never carries a type, it is the pointer's element type.
+                            if (idx >= rec.vals.size()) { e = "INST_STORE malformed"; return false; }
+                            bool fwd = false;
+                            val = resolve_rel_val(cur_vid, rec.vals[idx++], fwd);
+                        } else if (!pop_val_and_type(rec.vals, idx, cur_vid, val, val_tid)) {
                             e = "INST_STORE malformed"; return false;
                         }
                         const uint32_t align_enc = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
