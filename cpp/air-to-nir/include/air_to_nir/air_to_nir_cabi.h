@@ -93,6 +93,8 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_CS_READS_UNTRACKED_PTR  = 1u << 29, /* CS loads via indirect/loaded 64-bit global ptr */
+    NM_AIR_REFL_CS_WRITES_UNTRACKED_PTR = 1u << 30, /* CS stores/atomics via indirect/loaded 64-bit global ptr */
 };
 
 typedef enum NmAirBindingKind {

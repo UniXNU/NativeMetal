@@ -14458,6 +14458,8 @@ struct NMV2FastSpecEntry {
     uint32_t _maxWaves;
     BOOL _hasBarrier;
     BOOL _usesSubgroups;
+    BOOL _csReadsUntrackedPtr;
+    BOOL _csWritesUntrackedPtr;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
     uint32_t _constantDataSize;
@@ -25003,6 +25005,8 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
         if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 6;
         if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 7;
         if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;
+        if (r.flags & NM_AIR_REFL_CS_READS_UNTRACKED_PTR) fn->_shaderFlags |= 1u << 9;
+        if (r.flags & NM_AIR_REFL_CS_WRITES_UNTRACKED_PTR) fn->_shaderFlags |= 1u << 10;
         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
         if ((r.fs_mrt_half_mask & 1u) ||
             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
@@ -42945,9 +42949,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if ((preActiveTexLo | preActiveTexHi) != 0ULL && _scratchCsTexSnaps.size() < 128u) {
         _scratchCsTexSnaps.resize(128u);
     }
-    bool declaresWritableBuffer = false;
+    bool unboundDeclaredWritable = false;
+    bool boundDeclaredWritable = false;
+    bool indirectDeclaredWritable = false;
     auto buildCsTexSnapsAndAcc = [&]() -> BOOL {
-        declaresWritableBuffer = false;
+        unboundDeclaredWritable = false;
+        boundDeclaredWritable = false;
+        indirectDeclaredWritable = false;
         _scratchPhysAcc.clear();
         auto snapOne = [&](uint32_t t) -> BOOL {
             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
@@ -43028,12 +43036,34 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
         }
         if (_declaredResources && _declaredResources.count > 0) {
+            const uint32_t openClShiftDecl = _pipeline->_isOpenCL ? 3u : 0u;
+            const uint32_t activeBufMaskDecl = (_csBufMask >> openClShiftDecl) & _pipeline->_usedBufSlotMask;
             for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
                 if (!entry || !entry->_resource) continue;
                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
-                    declaresWritableBuffer |= dw;
+                    if (dw) {
+                        if (indirectBuf && db == indirectBuf) {
+                            indirectDeclaredWritable = true;
+                        }
+                        bool directlyBound = false;
+                        uint32_t bmCheck = activeBufMaskDecl;
+                        while (bmCheck != 0u) {
+                            const uint32_t slot = (uint32_t)__builtin_ctz(bmCheck);
+                            bmCheck &= (bmCheck - 1u);
+                            const uint32_t encSlot = slot + openClShiftDecl;
+                            if (encSlot < kNMV2MaxComputeBufferSlots && _boundBuffers[encSlot] == db) {
+                                directlyBound = true;
+                                break;
+                            }
+                        }
+                        if (directlyBound) {
+                            boundDeclaredWritable = true;
+                        } else {
+                            unboundDeclaredWritable = true;
+                        }
+                    }
                     if (db->_physRange.byteExtent != 0ULL) {
                         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, db, 0ULL, (uint64_t)db->_length, dw);
                     }
@@ -43103,9 +43133,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     // Serial dispatches must see writes through persistent useResource: buffers
-    // even when the next argument table has a different token. One buffer
-    // barrier covers all such pointees. Keep concurrent encoders caller-ordered.
-    if (_pendingDeclaredBufferWrite) {
+    // even when the next argument table has a different token. Only emit the barrier
+    // when an earlier serial dispatch could actually have written an unbound declared
+    // buffer via an untracked/loaded global pointer AND this dispatch can read/write
+    // an untracked pointer or consumes a declared writable buffer directly/indirectly.
+    // Keep concurrent encoders caller-ordered and keep _pendingDeclaredBufferWrite
+    // armed across independent dispatches that do not touch declared buffers.
+    const BOOL pipeCanWriteUntrackedPtr =
+        !_pipeline->_hasAirCompiled || _pipeline->_csWritesUntrackedPtr;
+    const BOOL pipeCanTouchUntrackedPtr =
+        !_pipeline->_hasAirCompiled ||
+        _pipeline->_argbufTpPtrCount > 0u ||
+        _pipeline->_csReadsUntrackedPtr ||
+        _pipeline->_csWritesUntrackedPtr;
+    if (_pendingDeclaredBufferWrite &&
+        (pipeCanTouchUntrackedPtr || boundDeclaredWritable || indirectDeclaredWritable)) {
         [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
         if (_pendingDeclaredBufferWrite) return; // barrier failed, command buffer carries the error
     }
@@ -43909,7 +43951,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastDpVec4 = dpVec4;
         _hasLastDpWords = YES;
     }
-    _pendingDeclaredBufferWrite = declaresWritableBuffer && _dispatchType == MTLDispatchTypeSerial;
+    if (unboundDeclaredWritable && pipeCanWriteUntrackedPtr && _dispatchType == MTLDispatchTypeSerial) {
+        _pendingDeclaredBufferWrite = YES;
+    }
     if (nm_v2_prof_enabled() && _pipeline) {
         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
             ? _pipeline->_function->_name.UTF8String : "<unnamed>";
@@ -57551,6 +57595,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
     pso->_usesSimdgroupMatrix = ((fn->_shaderFlags & (1u << 6)) != 0u);
     pso->_needsWgsSpec = ((fn->_shaderFlags & ((1u << 7) | (1u << 8))) != 0u);
+    pso->_csReadsUntrackedPtr = ((fn->_shaderFlags & (1u << 9)) != 0u);
+    pso->_csWritesUntrackedPtr = ((fn->_shaderFlags & (1u << 10)) != 0u);
     // Match NM_CS_REFLECT_* bits in ib_writer.hpp and Mesa tu_shader.cc:2220-2236:
     // EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), WG_Z_FIRST(5), WI_TILED(6),
     // ROUND_ROBIN(8), USES_SUBGROUPS(9), WRITES_3D_IMG(10).

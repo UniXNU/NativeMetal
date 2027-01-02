@@ -12800,6 +12800,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image)      refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
     if (entry.stage == AirStage::Compute) {
         refl.flags |= (ubo_div_refl.flags & (NM_AIR_REFL_CS_WGS_IDIV | NM_AIR_REFL_CS_WGS_LOOP));
+        if (res.meta.cs_reads_untracked_ptr)  refl.flags |= NM_AIR_REFL_CS_READS_UNTRACKED_PTR;
+        if (res.meta.cs_writes_untracked_ptr) refl.flags |= NM_AIR_REFL_CS_WRITES_UNTRACKED_PTR;
     }
     if (entry.stage == AirStage::Fragment && v->has_no_side_effects) {
         refl.flags |= NM_AIR_REFL_FS_NO_SIDE_EFFECTS;

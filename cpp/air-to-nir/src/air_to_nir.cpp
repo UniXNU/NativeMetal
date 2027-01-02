@@ -108,6 +108,7 @@ struct PointerRef {
     bool is_promoted_lsu_ssbo = false;  // True iff promoted as hardware-bounds-checked LSU SSBO (ldib, bypasses saturated TP)
     bool has_folded_dyn_off = false;    // True iff spvDynamicOffsets byte GEP on this promoted ptr is baked into the UBO VA
     bool is_direct_st6_ubo = false;     // True iff lowered to non-bindless hardware ST6_UBO[desc_slot] (0..13)
+    bool from_direct_buf_arg = false;   // True iff PtrKind::GlobalAddr came directly from a [[buffer(N)]] entry arg
 };
 
 static uint64_t mask_for_bits(unsigned bs) {
@@ -2497,6 +2498,7 @@ private:
             if (t.kind == PtrKind::GlobalAddr) {
                 r.global_va = nir_bcsel(&b_, cond, effective_global_va(t), effective_global_va(f));
                 r.byte_offset = nir_imm_int(&b_, 0);
+                r.from_direct_buf_arg = (t.from_direct_buf_arg && f.from_direct_buf_arg);
             } else {
                 nir_def *to = t.byte_offset ? t.byte_offset : nir_imm_int(&b_, 0);
                 nir_def *fo = f.byte_offset ? f.byte_offset : nir_imm_int(&b_, 0);
@@ -3701,6 +3703,7 @@ private:
                         av.ptr.desc_slot = arg.location_index;
                         av.ptr.global_va = va;
                         av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                        av.ptr.from_direct_buf_arg = true;
                     } else {
                         av.ptr.kind = PtrKind::DeviceBuffer;
                         if (!opts_.bindless) {
@@ -5513,6 +5516,7 @@ private:
             // Tier 2 Argument Buffer / device pointer / descriptor-table load -> 64-bit GlobalAddr
             nir_def *va64 = nullptr;
             if (ptr.kind == PtrKind::GlobalAddr) {
+                if (!ptr.from_direct_buf_arg) meta_.cs_reads_untracked_ptr = true;
                 nir_def *addr = effective_global_va(ptr);
                 struct _nir_load_global_indices gidx{};
                 if (ptr.is_constant_space) {
@@ -5740,6 +5744,7 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
+            if (!ptr.from_direct_buf_arg) meta_.cs_reads_untracked_ptr = true;
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
             const bool is_ro_direct_ga =
@@ -6252,6 +6257,7 @@ private:
         if (val.is_ptr && val.ptr.kind == PtrKind::GlobalAddr) {
             nir_def *pair = nir_unpack_64_2x32(&b_, effective_global_va(val.ptr));
             if (ptr.kind == PtrKind::GlobalAddr) {
+                if (!ptr.from_direct_buf_arg) meta_.cs_writes_untracked_ptr = true;
                 nir_def *addr = effective_global_va(ptr);
                 struct _nir_store_global_indices gidx{};
                 gidx.write_mask = 0x3u;
@@ -6370,6 +6376,7 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
+            if (!ptr.from_direct_buf_arg) meta_.cs_writes_untracked_ptr = true;
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, bs / 8u);
             if (nc <= 4u) {
@@ -6941,6 +6948,10 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
+            if (!ptr.from_direct_buf_arg) {
+                meta_.cs_reads_untracked_ptr = true;
+                meta_.cs_writes_untracked_ptr = true;
+            }
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_indices gidx{};
             gidx.atomic_op = aop;
@@ -7037,6 +7048,10 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
+            if (!ptr.from_direct_buf_arg) {
+                meta_.cs_reads_untracked_ptr = true;
+                meta_.cs_writes_untracked_ptr = true;
+            }
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_swap_indices gidx{};
             gidx.atomic_op = nir_atomic_op_cmpxchg;
@@ -11150,6 +11165,7 @@ private:
                             out_v.ptr.byte_offset = nir_imm_int(&b_, 0);
                             out_v.ptr.null_tex_cond = nullptr;
                             out_v.ptr.is_constant_space = (tval.ptr.is_constant_space && fval.ptr.is_constant_space);
+                            out_v.ptr.from_direct_buf_arg = (tval.ptr.from_direct_buf_arg && fval.ptr.from_direct_buf_arg);
                             return true;
                         }
                         if (tval.ptr.kind == PtrKind::GlobalAddr && fval.ptr.kind == PtrKind::Invalid) {
@@ -14461,6 +14477,7 @@ private:
                 if (out_av.ptr.kind == PtrKind::GlobalAddr && ss.global_va_var) {
                     out_av.ptr.global_va = nir_load_var(&b_, ss.global_va_var);
                     out_av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    out_av.ptr.from_direct_buf_arg = false;
                 } else if (ss.has_const_off && vid != 0u && cross_bb_spills.count(vid)) {
                     out_av.ptr.byte_offset = nir_imm_int(&b_, static_cast<int>(ss.const_off));
                 } else {
