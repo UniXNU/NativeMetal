@@ -96,6 +96,26 @@ extern "C" BOOL nm_v2_test_tier2_smp_slot_in_retire_queue(id devObj, uint32_t sl
 extern "C" BOOL nm_v2_test_tier2_smp_slot_in_free_list(id devObj, uint32_t slot);
 extern "C" uint64_t nm_v2_test_tex_backing_gen(id texObj);
 extern "C" void nm_v2_test_tex_ubwc_vas(id texObj, uint64_t *outRootVa, uint64_t *outPxVa, uint64_t *outFlagVa);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+extern "C" void nm_v2_test_mtl4_flush_render_args(id encObj);
+extern "C" BOOL nm_v2_test_mtl4_render_slot_state(id encObj,
+                                                  uint32_t *outVsBufMask,
+                                                  uint32_t *outFsBufMask,
+                                                  uint64_t *outVsTexMaskLo,
+                                                  uint16_t *outVsSampMask,
+                                                  uint32_t strideSlot,
+                                                  uint32_t *outStride);
+extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
+                                                   uint32_t *outBufMask,
+                                                   uint64_t *outTexMaskLo,
+                                                   uint32_t *outSmpMask);
+extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj);
+extern "C" uint32_t nm_v2_test_mtl4_op_count(id);
+extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj);
+extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
+                                                                     MTLSamplePosition *outPos,
+                                                                     NSUInteger cap);
+#endif
 extern "C" BOOL nm_v2_test_pack_tex_mip_descriptor(id texObj, uint32_t mipLevel,
                                                     uint64_t expectedGen, BOOL checkGen,
                                                     uint32_t outDwords[16]);
@@ -1493,13 +1513,14 @@ static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev
         id rs = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, rsSel, nil, &err);
         assert(rs == nil && err != nil);
     }
-    // An entry point the driver does not implement (MTL4 command queues) is noted once.
-    SEL mtl4QueueSel = sel_registerName("newMTL4CommandQueue");
-    for (int i = 0; i < 3; ++i) assert(((id (*)(id, SEL))objc_msgSend)(dev, mtl4QueueSel) == nil);
+    // Metal 4 queues are implemented. Exercise the still-unsupported resource-state encoder.
+    id<MTLCommandBuffer> probe = [[dev newCommandQueue] commandBuffer];
+    assert(probe != nil);
+    for (int i = 0; i < 3; ++i) assert([probe resourceStateCommandEncoder] == nil);
 
     NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
     const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
-    const NSUInteger noteLines = nmv2_count_containing(msgs, @"newMTL4CommandQueue");
+    const NSUInteger noteLines = nmv2_count_containing(msgs, @"unsupported: -[NMV2CommandBuffer resourceStateCommandEncoder]");
     if (errLines != 1 || noteLines != 1) {
         fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
                 (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
@@ -12057,6 +12078,901 @@ static void test_p2_01_new_function_with_name_arc_ownership(id<MTLDevice> dev) {
     printf("PASS: newFunctionWithName: ARC ownership (0 leaks across both objc_msgSend sites)\n");
 }
 
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static void test_metal4_disabled(id<MTLDevice> dev) {
+    assert(![dev supportsFamily:MTLGPUFamilyMetal4]);
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
+    assert(![dev newMTL4CommandQueue]);
+    assert(![dev newCommandAllocator]);
+    assert(![dev newCommandBuffer]);
+    printf("PASS: Metal 4 frontend disabled\n");
+}
+
+static void test_metal4_tensor_lifecycle_slices_and_copies(id<MTLDevice> dev) {
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsTensors)));
+
+    // 1. Standalone 2D FP32 tensor (dims=[4, 3]: 4 cols x 3 rows)
+    NSInteger dims2d[2] = {4, 3};
+    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+    td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims2d];
+    td.dataType = MTLTensorDataTypeFloat32;
+    td.usage = MTLTensorUsageCompute | MTLTensorUsageMachineLearning;
+    td.resourceOptions = MTLResourceStorageModeShared;
+
+    MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+    assert(sa.size == 48u && sa.align == 64u);
+
+    NSError *err = nil;
+    id<MTLTensor> tA = [dev newTensorWithDescriptor:td error:&err];
+    assert(tA != nil && err == nil);
+    assert(tA.buffer == nil && tA.bufferOffset == 0u && tA.strides == nil);
+    assert(tA.dataType == MTLTensorDataTypeFloat32);
+    assert(tA.dimensions.rank == 2u && [tA.dimensions extentAtDimensionIndex:0] == 4 &&
+           [tA.dimensions extentAtDimensionIndex:1] == 3);
+    assert(tA.gpuResourceID._impl != 0ULL);
+
+    // Replace full slice and read back
+    float srcData[12];
+    for (int i = 0; i < 12; ++i) srcData[i] = (float)(i + 1) * 0.5f;
+    NSInteger orig0[2] = {0, 0}, strides2d[2] = {1, 4};
+    MTLTensorExtents *eOrig0 = [[MTLTensorExtents alloc] initWithRank:2 values:orig0];
+    MTLTensorExtents *eDims = [[MTLTensorExtents alloc] initWithRank:2 values:dims2d];
+    MTLTensorExtents *eStrides = [[MTLTensorExtents alloc] initWithRank:2 values:strides2d];
+    [tA replaceSliceOrigin:eOrig0 sliceDimensions:eDims withBytes:srcData strides:eStrides];
+
+    float readBack[12] = {0};
+    [tA getBytes:readBack strides:eStrides fromSliceOrigin:eOrig0 sliceDimensions:eDims];
+    for (int i = 0; i < 12; ++i) assert(readBack[i] == srcData[i]);
+
+    // 2. Buffer-backed tensor with non-zero offset and padded row stride (stride=[1, 8])
+    NSInteger paddedStrides[2] = {1, 8};
+    MTLTensorDescriptor *tdPad = [MTLTensorDescriptor new];
+    tdPad.dimensions = eDims;
+    tdPad.strides = [[MTLTensorExtents alloc] initWithRank:2 values:paddedStrides];
+    tdPad.dataType = MTLTensorDataTypeFloat32;
+    tdPad.usage = MTLTensorUsageCompute | MTLTensorUsageMachineLearning;
+    tdPad.resourceOptions = MTLResourceStorageModeShared;
+
+    id<MTLBuffer> backing = [dev newBufferWithLength:256u options:MTLResourceStorageModeShared];
+    id<MTLTensor> tB = [backing newTensorWithDescriptor:tdPad offset:16u error:&err];
+    assert(tB != nil && err == nil);
+    assert(tB.buffer == backing && tB.bufferOffset == 16u);
+    assert(tB.strides != nil && [tB.strides extentAtDimensionIndex:1] == 8);
+    assert(tB.gpuResourceID._impl && tB.bufferOffset == 16u);
+    id<MTLTensor> alias = [backing newTensorWithDescriptor:tdPad offset:16u error:&err];
+    assert(alias && alias.gpuResourceID._impl != tB.gpuResourceID._impl);
+
+    // 3. Invalid descriptors rejected cleanly
+    MTLTensorDescriptor *tdBad = [MTLTensorDescriptor new];
+    tdBad.dataType = MTLTensorDataTypeNone;
+    err = nil;
+    assert([dev newTensorWithDescriptor:tdBad error:&err] == nil && err != nil);
+    err = nil;
+    assert([backing newTensorWithDescriptor:tdPad offset:2u error:&err] == nil && err != nil); // unaligned
+
+    // 4. Argument table binding + ResidencySet + GPU blit copyFromTensor (sub-slice [1,1] size [2,2])
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxBufferBindCount = 4u;
+    err = nil;
+    id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(at != nil && err == nil);
+    [at setResource:tA.gpuResourceID atBufferIndex:0u];
+    [at setResource:tB.gpuResourceID atBufferIndex:1u];
+
+    MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rset != nil);
+    [rset addAllocation:tA];
+    [rset addAllocation:tB];
+    [rset commit];
+
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce4 = [cb4 computeCommandEncoder];
+    NSInteger subOrig[2] = {1, 1}, subDims[2] = {2, 2}, dstOrig[2] = {0, 0};
+    MTLTensorExtents *eSubOrig = [[MTLTensorExtents alloc] initWithRank:2 values:subOrig];
+    MTLTensorExtents *eSubDims = [[MTLTensorExtents alloc] initWithRank:2 values:subDims];
+    MTLTensorExtents *eDstOrig = [[MTLTensorExtents alloc] initWithRank:2 values:dstOrig];
+    [ce4 copyFromTensor:tA sourceOrigin:eSubOrig sourceDimensions:eSubDims
+               toTensor:tB destinationOrigin:eDstOrig destinationDimensions:eSubDims];
+    [ce4 endEncoding];
+    [cb4 endCommandBuffer];
+    assert(nm_v2_test_mtl4_op_count(cb4) >= 2u);
+    [q4 commit:&cb4 count:1];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    [q4 signalEvent:ev value:1];
+    assert([ev waitUntilSignaledValue:1 timeoutMS:2000]);
+
+    // Verify strided 2D sub-slice replace + getBytes on buffer-backed padded tensor tB
+    NSInteger subStrides[2] = {1, 2};
+    MTLTensorExtents *eSubStrides = [[MTLTensorExtents alloc] initWithRank:2 values:subStrides];
+    float inSub[4] = {srcData[5], srcData[6], srcData[9], srcData[10]};
+    [tB replaceSliceOrigin:eDstOrig sliceDimensions:eSubDims withBytes:inSub strides:eSubStrides];
+    float outSub[4] = {0};
+    [tB getBytes:outSub strides:eSubStrides fromSliceOrigin:eDstOrig sliceDimensions:eSubDims];
+    assert(outSub[0] == srcData[5] && outSub[1] == srcData[6] &&
+           outSub[2] == srcData[9] && outSub[3] == srcData[10]);
+    // Verify backing buffer layout directly (offset 16 bytes = 4 floats, row stride = 8 floats)
+    const float *rawB = (const float *)((const uint8_t *)[backing contents] + 16u);
+    assert(rawB[0] == srcData[5] && rawB[1] == srcData[6] &&
+           rawB[8] == srcData[9] && rawB[9] == srcData[10]);
+
+    printf("PASS: Metal 4 MTLTensor lifecycle, strided slices, argtable binding, and GPU copyFromTensor\n");
+}
+
+static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
+    assert(![dev supportsFamily:MTLGPUFamilyMetal4]);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandAllocator)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4Compiler)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4ComputeCommandEncoder)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4RenderCommandEncoder)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4Counters)));
+
+    // 1. Queue + feedback queue + residency set
+    __attribute__((objc_precise_lifetime)) dispatch_queue_t fbq = dispatch_queue_create("test.mtl4.feedback", DISPATCH_QUEUE_SERIAL);
+    MTL4CommandQueueDescriptor *qd = [[MTL4CommandQueueDescriptor alloc] init];
+    qd.label = @"test-mtl4-q";
+    qd.feedbackQueue = fbq;
+    NSError *err = nil;
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueueWithDescriptor:qd error:&err];
+    // The SDK declares this property assign. Detach it before descriptor teardown;
+    // the created queue must independently keep the feedback target alive.
+    qd.feedbackQueue = nil;
+    assert(q4 != nil && err == nil);
+    assert(q4.device == dev);
+    assert([q4.label isEqualToString:@"test-mtl4-q"]);
+
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = 8;
+    id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rset != nil && err == nil);
+    [q4 addResidencySet:rset];
+
+    // 2. Allocator + reset
+    MTL4CommandAllocatorDescriptor *ad = [[MTL4CommandAllocatorDescriptor alloc] init];
+    ad.label = @"test-mtl4-alloc";
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocatorWithDescriptor:ad error:&err];
+    assert(alloc != nil && err == nil);
+    assert(alloc.device == dev);
+    assert([alloc allocatedSize] > 0);
+    [alloc reset];
+    assert([alloc allocatedSize] == 0);
+
+    // 3. Buffers, Texture, Sampler, ArgumentTable
+    id<MTLBuffer> bufA = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bufB = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(bufA != nil && bufB != nil && bufA.gpuAddress != 0 && bufB.gpuAddress != 0);
+    memset([bufA contents], 0x5A, 256);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil && tex.gpuResourceID._impl != 0);
+
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    assert(smp != nil && smp.gpuResourceID._impl != 0);
+
+    if (nmv2_bench_enabled()) {
+        const auto t = tex.gpuResourceID._impl;
+        const auto a = smp.gpuResourceID._impl;
+        const double ns = nmv2_bench_median_ns_per_iter(100000, 9, [&]() {
+            assert(tex.gpuResourceID._impl == t && smp.gpuResourceID._impl == a);
+        });
+        printf("BENCH: Metal4 repeated texture+sampler resource ID pair %.2f ns\n", ns);
+    }
+
+    [rset addAllocation:bufA];
+    [rset addAllocation:bufB];
+    [rset addAllocation:tex];
+    [rset commit];
+
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxBufferBindCount = 8;
+    atd.maxTextureBindCount = 8;
+    atd.maxSamplerStateBindCount = 4;
+    atd.supportAttributeStrides = YES;
+    id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(at != nil && err == nil);
+    [at setAddress:bufA.gpuAddress atIndex:0];
+    [at setAddress:(bufB.gpuAddress + 64) attributeStride:16 atIndex:1];
+    [at setTexture:tex.gpuResourceID atIndex:0];
+    [at setSamplerState:smp.gpuResourceID atIndex:0];
+
+    // 4. CounterHeap (timestamps)
+    MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = 8;
+    id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+    assert(ch != nil && err == nil);
+    assert(ch.count == 8 && ch.type == MTL4CounterHeapTypeTimestamp);
+
+    // 5. CommandBuffer + RenderEncoder + unified Compute/Blit Encoder + CounterHeap resolve
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    assert(cb4 != nil && cb4.device == dev);
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    [cb4 useResidencySet:rset];
+    [cb4 writeTimestampIntoHeap:ch atIndex:0];
+
+    MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
+    rp4.colorAttachments[0].texture = tex;
+    rp4.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp4];
+    assert(re != nil);
+    [re setArgumentTable:at atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    [re setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
+    [re setScissorRect:(MTLScissorRect){0, 0, 64, 64}];
+    [re barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [re barrierAfterStages:MTLStageVertex beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [re writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:ch atIndex:1];
+    [re endEncoding];
+
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce setArgumentTable:at];
+    // Queue barrier before any compute dispatch or blit (_computeEnc == nil) must emit directly to batch.
+    [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce fillBuffer:bufB range:NSMakeRange(0, 128) value:0x33];
+    [ce copyFromBuffer:bufA sourceOffset:0 toBuffer:bufB destinationOffset:128 size:128];
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ch atIndex:2];
+    [ce endEncoding];
+
+    MTL4BufferRange tsOutRange = { bufB.gpuAddress + 512, 3 * sizeof(MTL4TimestampHeapEntry) };
+    [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 3) intoBuffer:tsOutRange waitFence:nil updateFence:nil];
+    [cb4 endCommandBuffer];
+
+    NSData *tsData = [ch resolveCounterRange:NSMakeRange(0, 3)];
+    assert(tsData != nil && tsData.length == 3 * sizeof(MTL4TimestampHeapEntry));
+    const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)tsData.bytes;
+    assert(entries[0].timestamp > 0 && entries[1].timestamp >= entries[0].timestamp && entries[2].timestamp >= entries[1].timestamp);
+    const MTL4TimestampHeapEntry *bufEntries = (const MTL4TimestampHeapEntry *)((const uint8_t *)[bufB contents] + 512);
+    assert(bufEntries[0].timestamp == entries[0].timestamp && bufEntries[2].timestamp == entries[2].timestamp);
+
+    // 6. Commit + SharedEvent wait/signal + CommitFeedback verification
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(ev != nil);
+    ev.signaledValue = 1;
+    [q4 waitForEvent:ev value:1];
+    dispatch_semaphore_t fbSem = dispatch_semaphore_create(0);
+    __block BOOL fbFired = NO;
+    __block CFTimeInterval fbEnd = 0.0;
+    MTL4CommitOptions *copts = [[MTL4CommitOptions alloc] init];
+    [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        fbFired = (fb != nil && fb.error == nil);
+        fbEnd = fb.GPUEndTime;
+        dispatch_semaphore_signal(fbSem);
+    }];
+    const id<MTL4CommandBuffer> cbs[1] = { cb4 };
+    [q4 commit:cbs count:1 options:copts];
+    [q4 signalEvent:ev value:2];
+    assert(dispatch_semaphore_wait(fbSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    assert(fbFired && fbEnd > 0.0);
+
+    // 7. Compiler + Archive + Serializer
+    MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+    cd.label = @"test-mtl4-compiler";
+    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+    assert(comp != nil && err == nil && comp.device == dev);
+    id<MTL4PipelineDataSetSerializer> ser = [dev newPipelineDataSetSerializerWithDescriptor:[[MTL4PipelineDataSetSerializerDescriptor alloc] init]];
+    assert(ser != nil);
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    // Refuse phantom success until there is a real writer and reader.
+    assert(![ser serializeAsArchiveAndFlushToURL:url error:&err]);
+    assert(err.code == NSFeatureUnsupportedError);
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:url.path]);
+    err = nil;
+    assert(![dev newArchiveWithURL:url error:&err] && err);
+    err = nil;
+    assert(![ser serializeAsPipelinesScriptWithError:&err] && err);
+
+    [q4 removeResidencySet:rset];
+    printf("PASS: Metal 4 minimal frontend (queue/allocator/argtable/render/compute+blit/counterheap/compiler)\n");
+}
+
+static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    assert(alloc != nil);
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    assert(cb4 != nil);
+    [cb4 beginCommandBufferWithAllocator:alloc];
+
+    id<MTLBuffer> buf0 = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf1 = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
+    assert(buf0 && buf1 && tex && smp);
+
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxBufferBindCount = 4;
+    atd.maxTextureBindCount = 4;
+    atd.maxSamplerStateBindCount = 4;
+    atd.supportAttributeStrides = YES;
+    id<MTL4ArgumentTable> t1 = [dev newArgumentTableWithDescriptor:atd error:&err];
+    id<MTL4ArgumentTable> t2 = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(t1 && t2 && err == nil);
+
+    [t1 setAddress:buf0.gpuAddress atIndex:0];
+    [t1 setAddress:buf1.gpuAddress attributeStride:24 atIndex:1];
+    [t1 setTexture:tex.gpuResourceID atIndex:2];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:1];
+
+    [t2 setAddress:buf0.gpuAddress + 64 atIndex:0];
+
+    // 1. Render encoder: bind t1, reset stride 24->0, clear slot, switch to t2, then clear to nil.
+    MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
+    rp4.colorAttachments[0].texture = tex;
+    rp4.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp4];
+    assert(re != nil);
+    [re setArgumentTable:t1 atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+
+    uint32_t vsBuf = 0, fsBuf = 0, stride = 0;
+    uint64_t vsTex = 0;
+    uint16_t vsSmp = 0;
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x3u && fsBuf == 0x3u && vsTex == (1ULL << 2) && vsSmp == (1u << 1) && stride == 24u);
+
+    // Reset dynamic attribute stride on slot 1 back to 0 (static stride).
+    [t1 setAddress:buf1.gpuAddress atIndex:1];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x3u && stride == 0u);
+
+    // Clear texture slot 2 and sampler slot 1 via zero resourceID.
+    [t1 setTexture:(MTLResourceID){0} atIndex:2];
+    [t1 setSamplerState:(MTLResourceID){0} atIndex:1];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsTex == 0ULL && vsSmp == 0u);
+
+    // Switch to t2 (only binds buffer 0) -> buffer 1 must be unbound.
+    [re setArgumentTable:t2 atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x1u && fsBuf == 0x1u);
+
+    // Unbind table completely -> all slots cleared.
+    [re setArgumentTable:nil atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0u && fsBuf == 0u && vsTex == 0ULL && vsSmp == 0u);
+    [re endEncoding];
+
+    // 2. Compute encoder: bind t1, clear buffer 1, switch to t2, blit-split, and rebind.
+    [t1 setTexture:tex.gpuResourceID atIndex:2];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:1];
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce setArgumentTable:t1];
+    uint32_t csBuf = 0, csSmp = 0;
+    uint64_t csTex = 0;
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x3u && csTex == (1ULL << 2) && csSmp == (1u << 1));
+
+    // Clear buffer 1 in t1.
+    [t1 setAddress:0 atIndex:1];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == (1ULL << 2) && csSmp == (1u << 1));
+
+    // Switch to t2 -> texture 2 & sampler 1 must be unbound.
+    [ce setArgumentTable:t2];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == 0ULL && csSmp == 0u);
+
+    // Blit split must reset cache and rebind t2 on next compute flush.
+    [ce fillBuffer:buf0 range:NSMakeRange(0, 64) value:0xAA];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == 0ULL && csSmp == 0u);
+
+    // An intermediate binding can be replaced without a dispatch. Cache
+    // identity must not alias a recycled object with an equal generation.
+    @autoreleasepool {
+        auto temp = [dev newArgumentTableWithDescriptor:atd error:&err];
+        [temp setAddress:buf1.gpuAddress atIndex:1];
+        [ce setArgumentTable:temp];
+        assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+        assert(csBuf == 2u);
+        [ce setArgumentTable:nil];
+    }
+    auto replacement = [dev newArgumentTableWithDescriptor:atd error:&err];
+    [replacement setAddress:buf0.gpuAddress atIndex:0];
+    [ce setArgumentTable:replacement];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 1u);
+    // Unbind compute argument table.
+    [ce setArgumentTable:nil];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0u && csTex == 0ULL && csSmp == 0u);
+    [ce endEncoding];
+
+    [cb4 endCommandBuffer];
+    printf("PASS: Metal 4 argument table unbinding, stride reset, and compute slot cache\n");
+}
+
+static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    id<MTLFence> fCompute = [dev newFence];
+    id<MTLFence> fBlit = [dev newFence];
+    id<MTLFence> fCounter = [dev newFence];
+    assert(alloc && cb4 && fCompute && fBlit && fCounter);
+
+    // 1. Wait + update on a fresh compute encoder (neither _computeEnc nor _blitEnc active yet).
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    assert(!nm_v2_test_mtl4_cb_has_gpu_commands(cb4));
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce waitForFence:fCompute beforeEncoderStages:MTLStageDispatch];
+    assert(nm_v2_test_mtl4_cb_has_gpu_commands(cb4));
+    [ce updateFence:fCompute afterEncoderStages:MTLStageDispatch];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fCompute) != 0u);
+    [ce updateFence:fBlit afterEncoderStages:MTLStageBlit];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fBlit) != 0u);
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fBlit) != nm_v2_test_mtl4_fence_last_signal_stages(fCompute));
+    [ce endEncoding];
+
+    // 2. CounterHeap resolve with waitFence and updateFence.
+    MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = 4;
+    id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+    assert(ch != nil && err == nil);
+    [cb4 writeTimestampIntoHeap:ch atIndex:0];
+    id<MTLBuffer> outBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(outBuf != nil);
+    MTL4BufferRange outRange = { outBuf.gpuAddress, sizeof(MTL4TimestampHeapEntry) };
+    [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 1) intoBuffer:outRange waitFence:fBlit updateFence:fCounter];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fCounter) == nm_v2_test_mtl4_fence_last_signal_stages(fBlit));
+    [cb4 endCommandBuffer];
+
+    printf("PASS: Metal 4 compute encoder and counter-heap fence synchronization\n");
+}
+
+static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev) {
+    // 1. Device counter heap entry size query.
+    assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(MTL4TimestampHeapEntry));
+    assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeInvalid] == 0u);
+
+    // 2. Command buffer must reject encoder creation after endCommandBuffer.
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    [cb4 endCommandBuffer];
+    assert([cb4 computeCommandEncoder] == nil);
+    assert([cb4 renderCommandEncoderWithDescriptor:[[MTL4RenderPassDescriptor alloc] init]] == nil);
+
+    // 3. Compiler async tasks + dynamicLinkingDescriptor overloads + error handling.
+    NSError *err = nil;
+    MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+    cd.label = @"test-mtl4-async-compiler";
+    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+    assert(comp != nil && err == nil);
+
+    // Sync dynamic-linking overloads must be implemented and return cleanly (nil/error on empty desc).
+    MTL4ComputePipelineDescriptor *cpd = [[MTL4ComputePipelineDescriptor alloc] init];
+    assert([comp newComputePipelineStateWithDescriptor:cpd
+                              dynamicLinkingDescriptor:nil
+                                   compilerTaskOptions:nil
+                                                 error:&err] == nil);
+    MTL4RenderPipelineDescriptor *rpd = [[MTL4RenderPipelineDescriptor alloc] init];
+    assert([comp newRenderPipelineStateWithDescriptor:rpd
+                             dynamicLinkingDescriptor:nil
+                                  compilerTaskOptions:nil
+                                                error:&err] == nil);
+
+    // Async library compilation with missing source should complete with error and Finished status.
+    __block BOOL libDone = NO;
+    __block NSError *libErr = nil;
+    MTL4LibraryDescriptor *ld = [[MTL4LibraryDescriptor alloc] init];
+    id<MTL4CompilerTask> libTask = [comp newLibraryWithDescriptor:ld
+                                                completionHandler:^(id<MTLLibrary> lib, NSError *e) {
+        assert(lib == nil);
+        libErr = e;
+        libDone = YES;
+    }];
+    assert(libTask != nil && libTask.compiler == comp);
+    [libTask waitUntilCompleted];
+    assert(libTask.status == MTL4CompilerTaskStatusFinished && libDone && libErr != nil);
+
+    // Async compute + render + binary-function tasks must complete cleanly without unrecognized selector.
+    __block BOOL csDone = NO, rsDone = NO, bfDone = NO;
+    id<MTL4CompilerTask> csTask = [comp newComputePipelineStateWithDescriptor:cpd
+                                                     dynamicLinkingDescriptor:nil
+                                                          compilerTaskOptions:nil
+                                                            completionHandler:^(id<MTLComputePipelineState> pso, NSError *e) {
+        (void)pso; (void)e;
+        csDone = YES;
+    }];
+    id<MTL4CompilerTask> rsTask = [comp newRenderPipelineStateWithDescriptor:rpd
+                                                    dynamicLinkingDescriptor:nil
+                                                         compilerTaskOptions:nil
+                                                           completionHandler:^(id<MTLRenderPipelineState> pso, NSError *e) {
+        (void)pso; (void)e;
+        rsDone = YES;
+    }];
+    MTL4BinaryFunctionDescriptor *bfd = [[MTL4BinaryFunctionDescriptor alloc] init];
+    id<MTL4CompilerTask> bfTask = [comp newBinaryFunctionWithDescriptor:bfd
+                                                    compilerTaskOptions:nil
+                                                      completionHandler:^(id<MTL4BinaryFunction> fn, NSError *e) {
+        assert(fn == nil && e != nil);
+        bfDone = YES;
+    }];
+    [csTask waitUntilCompleted];
+    [rsTask waitUntilCompleted];
+    [bfTask waitUntilCompleted];
+    assert(csDone && csTask.status == MTL4CompilerTaskStatusFinished);
+    assert(rsDone && rsTask.status == MTL4CompilerTaskStatusFinished);
+    assert(bfDone && bfTask.status == MTL4CompilerTaskStatusFinished);
+
+    printf("PASS: Metal 4 compiler tasks, dynamic-linking overloads, and counter entry size\n");
+}
+
+static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> idxBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    assert(alloc && cb4 && tex && idxBuf);
+
+    [cb4 beginCommandBufferWithAllocator:alloc];
+
+    // Pass 1: custom sample positions forwarded to reused MTLRenderPassDescriptor.
+    MTL4RenderPassDescriptor *rp1 = [[MTL4RenderPassDescriptor alloc] init];
+    rp1.colorAttachments[0].texture = tex;
+    rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
+    const MTLSamplePosition pos[2] = { {0.25f, 0.25f}, {0.75f, 0.75f} };
+    [rp1 setSamplePositions:pos count:2];
+    id<MTL4RenderCommandEncoder> re1 = [cb4 renderCommandEncoderWithDescriptor:rp1];
+    assert(re1 != nil);
+    MTLSamplePosition got[2] = {};
+    assert(nm_v2_test_mtl4_cb_reused_rpd_sample_positions(cb4, got, 2) == 2u);
+    assert(got[0].x == 0.25f && got[1].y == 0.75f);
+
+    const uint32_t before = nm_v2_test_mtl4_op_count(cb4);
+    [re1 barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageFragment
+              visibilityOptions:MTL4VisibilityOptionNone];
+    assert(nm_v2_test_mtl4_op_count(cb4) > before);
+    // Zero-count draws must safely no-op without asserting or crashing.
+    [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:0];
+    [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:0];
+    [re1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:0
+                     indexType:MTLIndexTypeUInt16
+                   indexBuffer:idxBuf.gpuAddress
+             indexBufferLength:64];
+    [re1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:3
+                     indexType:MTLIndexTypeUInt16
+                   indexBuffer:idxBuf.gpuAddress
+             indexBufferLength:64
+                 instanceCount:0];
+    [re1 endEncoding];
+
+    // Pass 2: no custom sample positions -> reused RPD must reset sample position count to 0.
+    MTL4RenderPassDescriptor *rp2 = [[MTL4RenderPassDescriptor alloc] init];
+    rp2.colorAttachments[0].texture = tex;
+    rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re2 = [cb4 renderCommandEncoderWithDescriptor:rp2];
+    assert(re2 != nil);
+    assert(nm_v2_test_mtl4_cb_reused_rpd_sample_positions(cb4, nullptr, 0) == 0u);
+    [re2 endEncoding];
+
+    [cb4 endCommandBuffer];
+    printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
+}
+
+static void test_metal4_drawable_handoff(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto a = [NMV2TestPresentDrawable new];
+    auto b = [NMV2TestPresentDrawable new];
+    [q waitForDrawable:a];
+    [q waitForDrawable:b];
+    [q signalDrawable:b];
+    [q signalDrawable:a];
+    assert(a->_presentCount.load() == 0 && b->_presentCount.load() == 0);
+    [a present];
+    [b presentAfterMinimumDuration:0.01];
+    assert(a->_presentCount.load() == 1 && b->_presentCount.load() == 1);
+    printf("PASS: Metal 4 two drawable handoffs leave presentation to the application\n");
+}
+
+static void test_metal4_rejected_batch_feedback(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto a = [dev newCommandAllocator];
+    auto valid = [dev newCommandBuffer];
+    [valid beginCommandBufferWithAllocator:a];
+    [valid endCommandBuffer];
+    const id<MTL4CommandBuffer> batch[] = {[dev newCommandBuffer], valid};
+    auto sem = dispatch_semaphore_create(0);
+    auto opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        assert([feedback.error.domain isEqual:MTL4CommandQueueErrorDomain]);
+        assert(feedback.error.code == MTL4CommandQueueErrorInternal);
+        dispatch_semaphore_signal(sem);
+    }];
+    [q commit:batch count:2 options:opts];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)) == 0);
+    printf("PASS: Metal 4 rejected batch entry reaches commit feedback\n");
+}
+
+static void test_metal4_queue_prefix_wait(id<MTLDevice> dev) {
+    auto consumer = [dev newMTL4CommandQueue];
+    auto producer = [dev newMTL4CommandQueue];
+    auto gate = [dev newSharedEvent];
+    auto done = [dev newSharedEvent];
+    auto alloc = [dev newCommandAllocator];
+    auto buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    auto enc = [cb computeCommandEncoder];
+    [enc fillBuffer:buf range:NSMakeRange(0, 64) value:7];
+    [enc endEncoding];
+    [cb endCommandBuffer];
+    const id<MTL4CommandBuffer> batch[] = {cb};
+    [consumer waitForEvent:gate value:1];
+    [consumer waitForEvent:gate value:2];
+    [consumer commit:batch count:1];
+    [consumer signalEvent:done value:1];
+    [producer signalEvent:gate value:1];
+    assert([gate waitUntilSignaledValue:1 timeoutMS:2000]);
+    assert(![done waitUntilSignaledValue:1 timeoutMS:20]);
+    [producer signalEvent:gate value:2];
+    assert([done waitUntilSignaledValue:1 timeoutMS:2000]);
+    auto opt = [MTL4CommitOptions new];
+    auto sem = dispatch_semaphore_create(0);
+    [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        assert(fb && !fb.error && gate.signaledValue >= 3);
+        dispatch_semaphore_signal(sem);
+    }];
+    [consumer waitForEvent:gate value:3];
+    [consumer commit:batch count:0 options:opt];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_MSEC)) != 0);
+    [producer signalEvent:gate value:3];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)) == 0);
+    printf("PASS: Metal 4 independent producer, multiple waits and ordered empty feedback\n");
+}
+
+static void test_metal4_multiframe_reuse_and_queue_ordering(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    id<MTL4CommandAllocator> allocs[3] = {
+        [dev newCommandAllocator], [dev newCommandAllocator], [dev newCommandAllocator]
+    };
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(q4 && cb4 && allocs[0] && allocs[1] && allocs[2] && ev);
+
+    // Multi-viewport residency sets (ImGui #9623 pattern).
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = 4;
+    id<MTLResidencySet> rsMain = [dev newResidencySetWithDescriptor:rsd error:&err];
+    id<MTLResidencySet> rsViewport = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rsMain && rsViewport && err == nil);
+    const id<MTLResidencySet> sets[2] = { rsMain, rsViewport };
+    [q4 addResidencySets:sets count:2];
+
+    id<MTLBuffer> buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    [rsMain addAllocation:buf];
+    [rsMain commit];
+    [rsViewport commit];
+
+    // 3 frames-in-flight reuse loop + Pocketcat/ImGui event ordering.
+    for (uint64_t frame = 1; frame <= 3; ++frame) {
+        id<MTL4CommandAllocator> a = allocs[(frame - 1) % 3];
+        [a reset];
+        [cb4 beginCommandBufferWithAllocator:a];
+        [cb4 useResidencySets:sets count:2];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        [ce fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)frame];
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+
+        if (frame > 1) {
+            [q4 waitForEvent:ev value:(frame - 1)];
+        }
+        const id<MTL4CommandBuffer> batch[1] = { cb4 };
+        [q4 commit:batch count:1];
+        // Accidental duplicate commit of the same CB without re-begin must be a safe no-op.
+        [q4 commit:batch count:1];
+        [q4 signalEvent:ev value:frame];
+    }
+
+    // Draining pending wait with count=0 commit + feedback must complete cleanly.
+    [q4 waitForEvent:ev value:3];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL done = NO;
+    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        done = (fb != nil && fb.error == nil);
+        dispatch_semaphore_signal(sem);
+    }];
+    const id<MTL4CommandBuffer> emptyBatch[1] = { cb4 };
+    [q4 commit:emptyBatch count:0 options:opts];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    assert(done);
+
+    [q4 removeResidencySets:sets count:2];
+    printf("PASS: Metal 4 multi-frame command buffer reuse, residency sets, and queue ordering\n");
+}
+
+static void test_metal4_reference_workflows_e2e(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    assert(q4 && alloc && cb4);
+
+    id<MTLBuffer> vtxBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> constBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tsBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> rtTex = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> texA = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> texB = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> texC = [dev newTextureWithDescriptor:td];
+    MTLSamplerDescriptor *sdLin = [[MTLSamplerDescriptor alloc] init];
+    sdLin.minFilter = MTLSamplerMinMagFilterLinear;
+    MTLSamplerDescriptor *sdNear = [[MTLSamplerDescriptor alloc] init];
+    sdNear.minFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> smpLin = [dev newSamplerStateWithDescriptor:sdLin];
+    id<MTLSamplerState> smpNear = [dev newSamplerStateWithDescriptor:sdNear];
+    assert(vtxBuf && constBuf && tsBuf && rtTex && texA && texB && texC && smpLin && smpNear);
+
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = 16;
+    id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rset && err == nil);
+    [rset addAllocation:vtxBuf];
+    [rset addAllocation:constBuf];
+    [rset addAllocation:tsBuf];
+    [rset addAllocation:rtTex];
+    [rset addAllocation:texA];
+    [rset addAllocation:texB];
+    [rset addAllocation:texC];
+    [rset commit];
+    [q4 addResidencySet:rset];
+
+    // 1. Pocketcat-style CounterHeap + compute/blit -> render barrier + timestamp domain check.
+    const NSUInteger entrySize = [dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp];
+    assert(entrySize == sizeof(MTL4TimestampHeapEntry));
+    MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = 4;
+    id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+    assert(ch && err == nil);
+    id<MTLFence> passFence = [dev newFence];
+    id<MTLFence> resolveFence = [dev newFence];
+
+    MTLTimestamp cpuBefore = 0, gpuBefore = 0;
+    [dev sampleTimestamps:&cpuBefore gpuTimestamp:&gpuBefore];
+
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    [cb4 useResidencySet:rset];
+    [cb4 writeTimestampIntoHeap:ch atIndex:0];
+
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    [ce fillBuffer:constBuf range:NSMakeRange(0, 256) value:0x11];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce updateFence:passFence afterEncoderStages:MTLStageBlit];
+    [ce writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ch atIndex:1];
+    [ce endEncoding];
+
+    // 2. metal-4-basics PBR dual vertex/fragment argument tables + ImGui dynamic stride/sampler/scissor pass.
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxBufferBindCount = 8;
+    atd.maxTextureBindCount = 8;
+    atd.maxSamplerStateBindCount = 4;
+    atd.supportAttributeStrides = YES;
+    id<MTL4ArgumentTable> vt = [dev newArgumentTableWithDescriptor:atd error:&err];
+    id<MTL4ArgumentTable> ft = [dev newArgumentTableWithDescriptor:atd error:&err];
+    id<MTL4ArgumentTable> uiTable = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(vt && ft && uiTable && err == nil);
+
+    [vt setAddress:vtxBuf.gpuAddress atIndex:0];
+    [vt setAddress:constBuf.gpuAddress atIndex:1];
+    [ft setAddress:constBuf.gpuAddress + 256 atIndex:0];
+    [ft setAddress:constBuf.gpuAddress + 512 atIndex:1];
+    [ft setTexture:texA.gpuResourceID atIndex:0];
+    [ft setTexture:texB.gpuResourceID atIndex:1];
+    [ft setTexture:texC.gpuResourceID atIndex:2];
+
+    MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
+    rp4.colorAttachments[0].texture = rtTex;
+    rp4.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp4];
+    [re waitForFence:passFence beforeEncoderStages:MTLStageFragment];
+    [re barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [re setArgumentTable:vt atStages:MTLRenderStageVertex];
+    [re setArgumentTable:ft atStages:MTLRenderStageFragment];
+    nm_v2_test_mtl4_flush_render_args(re);
+
+    uint32_t vsBuf = 0, fsBuf = 0, stride = 0;
+    uint64_t vsTex = 0;
+    uint16_t vsSmp = 0;
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 0, &stride));
+    assert(vsBuf == 0x3u && fsBuf == 0x3u && stride == 0u);
+
+    // ImGui overlay sub-pass inside the same render encoder: dynamic stride 20, sampler toggle, scissor.
+    [uiTable setAddress:vtxBuf.gpuAddress + 128 attributeStride:20 atIndex:0];
+    [uiTable setAddress:constBuf.gpuAddress + 1024 atIndex:1];
+    [uiTable setTexture:texA.gpuResourceID atIndex:0];
+    [uiTable setSamplerState:smpLin.gpuResourceID atIndex:0];
+    [re setArgumentTable:uiTable atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    [re setScissorRect:(MTLScissorRect){0, 0, 32, 32}];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 0, &stride));
+    assert(vsBuf == 0x3u && vsTex == 0x1ULL && vsSmp == 0x1u && stride == 20u);
+
+    [uiTable setSamplerState:smpNear.gpuResourceID atIndex:0];
+    [uiTable setTexture:texB.gpuResourceID atIndex:0];
+    [re setScissorRect:(MTLScissorRect){32, 32, 32, 32}];
+    nm_v2_test_mtl4_flush_render_args(re);
+    [re writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:ch atIndex:2];
+    [re endEncoding];
+
+    MTL4BufferRange tsRange = { tsBuf.gpuAddress, 3 * entrySize };
+    [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 3) intoBuffer:tsRange waitFence:passFence updateFence:resolveFence];
+    [cb4 endCommandBuffer];
+
+    // Commit + SharedEvent timeline sync + verify timestamp monotonicity & clock domain.
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    ev.signaledValue = 1;
+    [q4 waitForEvent:ev value:1];
+    const id<MTL4CommandBuffer> batch[1] = { cb4 };
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        ok = (fb != nil && fb.error == nil);
+        dispatch_semaphore_signal(sem);
+    }];
+    [q4 commit:batch count:1 options:opts];
+    [q4 signalEvent:ev value:2];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    assert(ok);
+
+    MTLTimestamp cpuAfter = 0, gpuAfter = 0;
+    [dev sampleTimestamps:&cpuAfter gpuTimestamp:&gpuAfter];
+    const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)[tsBuf contents];
+    assert(entries[0].timestamp >= gpuBefore && entries[1].timestamp >= entries[0].timestamp &&
+           entries[2].timestamp >= entries[1].timestamp && entries[2].timestamp <= gpuAfter);
+
+    [q4 removeResidencySet:rset];
+    printf("PASS: Metal 4 end-to-end reference workflows (ImGui/PBR/Pocketcat)\n");
+}
+#endif
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -12110,6 +13026,25 @@ int main() {
         NMV2_RUN_TEST(test_command_queue_ubwc_shadow, dev);
         NMV2_RUN_TEST(test_command_queue_ycbcr_invalidation, dev);
         NMV2_RUN_TEST(test_command_queue_ycbcr_shadow, dev);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        const char *enable = getenv("NM_V2_ENABLE_METAL4");
+        const char *disable = getenv("NM_V2_DISABLE_METAL4");
+        if (enable && strcmp(enable, "1") == 0 && !(disable && *disable && *disable != '0')) {
+            NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
+            NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
+            NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
+            NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
+            NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
+            NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
+            NMV2_RUN_TEST(test_metal4_drawable_handoff, dev);
+            NMV2_RUN_TEST(test_metal4_rejected_batch_feedback, dev);
+            NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);
+            NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
+            NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);
+        } else {
+            NMV2_RUN_TEST(test_metal4_disabled, dev);
+        }
+#endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
