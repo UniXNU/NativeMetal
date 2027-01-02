@@ -620,8 +620,6 @@ struct DeviceInner {
     pending_fence_bo_free_budget_bytes: u64,
     /// Per-root-BO last_submitted_fence snapshot at registration time (zero submits since creation => immediate free).
     root_created_fence: metal_plan::FxHashMap<u64, u64>,
-    /// Per-root-BO highest submitted fence value that leased this root BO or any of its views.
-    root_last_use_fence: metal_plan::FxHashMap<u64, u64>,
     /// Per-address_space_generation count of unlocked tunnel submits executing outside DeviceInner lock.
     inflight_unlocked_submits: BTreeMap<u32, u32>,
     /// Per-address_space_generation root BOs destroyed while an unlocked tunnel submit was in flight;
@@ -1470,21 +1468,46 @@ impl DeviceInner {
     /// Compute per-resource retire fence for a root BO being destroyed with zero active leases.
     /// - Stale-generation roots (from an older address_space_generation) can never be accessed by
     ///   active-generation GPU work -> returns 0 (immediate free).
-    /// - Live-generation roots created after last_submitted_fence with no explicit GPU use -> returns 0.
+    /// - Live-generation roots created after last_submitted_fence (no GPU submits since creation) -> returns 0.
     /// - Live-generation roots that existed while a GPU submit occurred -> returns
-    ///   max(root_last_use_fence, last_submitted_fence) so both explicit leases and unleased Tier-2
-    ///   bindless gpuAddress/gpuResourceID readers remain safely mapped until completion.
+    ///   last_submitted_fence so both explicit leases and unleased Tier-2 bindless gpuAddress/
+    ///   gpuResourceID readers remain safely mapped until completion.
     fn resolve_root_retire_fence(&self, tok: NmResourceToken) -> u64 {
         if tok.generation != self.registry.address_space_generation() as u32 {
             return 0;
         }
-        let last_use = self.root_last_use_fence.get(&tok.id).copied().unwrap_or(0);
         let created_fence = self.root_created_fence.get(&tok.id).copied().unwrap_or(0);
         if self.last_submitted_fence > created_fence {
-            last_use.max(self.last_submitted_fence)
+            self.last_submitted_fence
         } else {
-            last_use
+            0
         }
+    }
+
+    /// True when the unlocked reclaim pass has actual work to do (over budget,
+    /// fence 0 / already-retired bucket ready, or earliest pending fence retired on the 0-trap
+    /// status page). Avoids taking a second DeviceInner lock on every healthy alloc/destroy/submit
+    /// while deferred BOs are still in flight.
+    fn needs_deferred_bo_free_reclaim(&self) -> bool {
+        if self.pending_fence_bo_free_bytes == 0 {
+            return false;
+        }
+        if self.pending_fence_bo_free_bytes > self.pending_fence_bo_free_budget_bytes {
+            return true;
+        }
+        let Some((&earliest_fence, _)) = self.pending_fence_bo_frees.first_key_value() else {
+            return false;
+        };
+        if earliest_fence <= self.last_completed_fence {
+            return true;
+        }
+        if self.backend.status_page_active() {
+            match self.submitted_fences.get(&earliest_fence) {
+                Some(&ftok) => return self.backend.status_page_fence_retired(ftok),
+                None => return true,
+            }
+        }
+        true
     }
 
     fn capture_root_bo_size(&self, tok: NmResourceToken) -> u64 {
@@ -1658,7 +1681,6 @@ impl DeviceInner {
         self.root_cleaned_cpu_gen.remove(&tok.id);
         self.root_dirty_byte_range.remove(&tok.id);
         self.root_created_fence.remove(&tok.id);
-        self.root_last_use_fence.remove(&tok.id);
         self.cache.remove(tok);
         if mark_ex_receipt {
             let key = ex_root_key(tok);
@@ -1680,7 +1702,6 @@ impl DeviceInner {
             self.flush_stale_pending_submit_bo_frees();
             self.drain_retired_fence_bo_frees(true);
             self.root_created_fence.clear();
-            self.root_last_use_fence.clear();
         }
     }
 }
@@ -2491,7 +2512,6 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_fence_bo_free_bytes: 0,
             pending_fence_bo_free_budget_bytes: PENDING_FENCE_BO_FREE_MAX_BYTES,
             root_created_fence: metal_plan::FxHashMap::default(),
-            root_last_use_fence: metal_plan::FxHashMap::default(),
             inflight_unlocked_submits: BTreeMap::new(),
             pending_submit_bo_frees: BTreeMap::new(),
             inflight_unlocked_bo_frees: BTreeSet::new(),
@@ -3435,7 +3455,7 @@ fn resource_alloc_impl(
                 false,
                 if d.has_unlocked_free_tunnel() { Some(&mut alloc_bg_frees) } else { None },
             );
-            g0.pending_fence_bo_free_bytes > 0
+            g0.needs_deferred_bo_free_reclaim()
         };
         let _ = d.run_unlocked_bo_frees(alloc_bg_frees);
         if needs_reclaim {
@@ -3939,7 +3959,7 @@ fn resource_alloc_impl(
         };
     }
     // Retry drains during allocation can introduce deferred frees after the initial budget check.
-    let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+    let needs_reclaim = g.needs_deferred_bo_free_reclaim();
     drop(g);
     if needs_reclaim {
         reclaim_deferred_bo_free_budget(dev);
@@ -5274,7 +5294,7 @@ fn resource_destroy_impl(
                                 None
                             },
                         );
-                        needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+                        needs_reclaim = g.needs_deferred_bo_free_reclaim();
                     }
                     let _ = d.run_unlocked_bo_frees(unlocked_frees);
                     if needs_reclaim {
@@ -5504,7 +5524,7 @@ fn resource_destroy_impl(
             g.drain_retired_fence_bo_frees_collecting(false, None);
         }
     }
-    let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+    let needs_reclaim = g.needs_deferred_bo_free_reclaim();
     let _ = over_budget;
 
     drop(g);
@@ -13322,7 +13342,7 @@ fn batch_commit_impl(
                         None
                     },
                 );
-                let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+                let needs_reclaim = g.needs_deferred_bo_free_reclaim();
                 let reused_fence = g.last_submitted_fence;
                 drop(g);
                 let _ = d.run_unlocked_bo_frees(empty_unlocked_frees);
@@ -15831,14 +15851,6 @@ fn batch_commit_impl(
             }
             g.managed_roots_phase3.clear();
         }
-        // Record per-resource last_use_fence on every root BO (including views) in this batch.
-        for (tok, _) in prepared_submit.leases().iter() {
-            let root_tok = g.root_bo_token(tok);
-            let slot = g.root_last_use_fence.entry(root_tok.id).or_insert(0);
-            if fence.value > *slot {
-                *slot = fence.value;
-            }
-        }
         // Infallibly bind pre-validated leases & inflight slot to the live kernel fence.
         {
             let DeviceInner {
@@ -15921,7 +15933,7 @@ fn batch_commit_impl(
                 g.linear_fb_adapt.pending = Some((fence.value, fb_adapt_captured.1));
             }
         }
-        let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
+        let needs_reclaim = g.needs_deferred_bo_free_reclaim();
         drop(g);
         if needs_reclaim {
             reclaim_deferred_bo_free_budget(dev);
@@ -26194,11 +26206,10 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         let g = unsafe { &*dev }.inner.lock().unwrap();
         assert!(g.pending_fence_bo_frees.is_empty());
         assert_eq!(g.pending_fence_bo_free_bytes, 0);
-        assert!(!g.root_last_use_fence.contains_key(&buf_used.token_id));
         assert!(!g.root_created_fence.contains_key(&buf_used.token_id));
     }
 
-    // 3. active-lease retirement cleans root_created_fence & root_last_use_fence.
+    // 3. active-lease retirement cleans root_created_fence.
     let buf_active = alloc_buf(4096);
     let f_act = commit_fill(&buf_active);
     assert_eq!(
@@ -26215,7 +26226,6 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
     {
         let g = unsafe { &*dev }.inner.lock().unwrap();
         assert!(!g.root_created_fence.contains_key(&buf_active.token_id));
-        assert!(!g.root_last_use_fence.contains_key(&buf_active.token_id));
     }
 
     // 4. Fence-ordered BTreeMap avoids head-of-line blocking:
@@ -26327,7 +26337,6 @@ fn test_p1_08_per_resource_last_use_fence_and_pending_bo_free_byte_budget() {
         assert!(g.backend.bo_descriptor(g_tok).is_none(), "buf_g must be freed once f_g2 retires");
         assert_eq!(g.pending_fence_bo_free_bytes, 0);
         assert!(!g.root_created_fence.contains_key(&buf_g.token_id));
-        assert!(!g.root_last_use_fence.contains_key(&buf_g.token_id));
     }
 
     // 6b. Initial destroy_ex with zero active leases while a bindless submit is in flight must also
