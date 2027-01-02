@@ -5588,16 +5588,18 @@ bool test_compute_simd32_subgroups(struct ir3_compiler *ir3) {
     size_t reduces = 0;
     for (size_t at = res.nir_text.find("@reduce"); at != std::string::npos; at = res.nir_text.find("@reduce", at + 1))
         ++reduces;
+    const bool has_cluster32 = res.nir_text.find("cluster_size=32") != std::string::npos;
     const bool flags_ok = (res.reflection.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) &&
                           (res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR);
-    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !flags_ok || reduces < 2 ||
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !flags_ok || (!has_cluster32 && reduces < 2) ||
         res.nir_text.find("@elect") != std::string::npos) {
-        std::fprintf(stderr, "[FAIL] compute simd32: st=%d flags=0x%x reduces=%zu err=%s\n", res.status,
-                     res.reflection.flags, reduces, res.error_detail.c_str());
+        std::fprintf(stderr, "[FAIL] compute simd32: st=%d flags=0x%x reduces=%zu cluster32=%d err=%s\n", res.status,
+                     res.reflection.flags, reduces, (int)has_cluster32, res.error_detail.c_str());
         if (std::getenv("NM_AIR_TEST_VERBOSE")) std::fprintf(stderr, "%s\n", res.nir_text.c_str());
         return false;
     }
-    std::printf("[PASS] compute subgroup ops use virtual 32-lane SIMD-groups (%zu reduces)\n", reduces);
+    std::printf("[PASS] compute subgroup ops use virtual 32-lane SIMD-groups (%zu reduces, cluster32=%d)\n",
+                reduces, (int)has_cluster32);
     return true;
 }
 // 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection

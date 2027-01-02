@@ -58,6 +58,10 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
                                     uint32_t matrix,
                                     bool full_range,
                                     bool is_p010);
+
+LoweringResult compile_ycbcr_split_csc_cs(void *mesa_ir3_compiler,
+                                          uint32_t chip_id,
+                                          uint32_t eotf_mode);
 #endif
 
 } // namespace nm::air

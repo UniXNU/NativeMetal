@@ -75,6 +75,9 @@ pub mod params_flags {
     /// `SET_METADATA` accepts explicit UBWC companion validity state tags (`"UBWP"` 36 B,
     /// `"UBWR"` 12 B, `"UBWI"` 12 B, `"UBWQ"` 28 B) on the anchor handle (bit 12; bits 10..11 stay `DPU_UBWC_MODE`).
     pub const UBWC_COMPANION_STATE: u32 = 4096;
+    /// `BO_MAP` accepts `map_flag::PREFER_UNCACHED` (bit 13): maps once without failing `0xe00002c7`
+    /// and returns `reply.iova & 1 == 1` iff the imported RW pages are kernel-verified uncached/WC.
+    pub const IMPORT_PREFER_UNCACHED: u32 = 1 << 13;
 }
 
 pub mod manifest_flags {
@@ -118,6 +121,8 @@ pub mod map_perm {
 pub mod map_flag {
     /// `NativeAdrenoAbiBoMap::reserved` flag requiring kernel-verified `ownerUncached` (WC/NC) RW import.
     pub const REQUIRE_UNCACHED: u32 = 1;
+    /// `NativeAdrenoAbiBoMap::reserved` flag requesting single-call uncached probe (`reply.iova & 1` reports uncached).
+    pub const PREFER_UNCACHED: u32 = 2;
 }
 
 #[repr(C)]

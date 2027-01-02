@@ -54,7 +54,8 @@ bool a740_early_preamble_enabled() {
 bool a740_preamble_consts_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return true;
+        return e[0] != '0';
     }();
     return sEnabled;
 }
@@ -620,7 +621,9 @@ const char *nm_air_compiler_revision(void) {
         // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
         // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
         // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
-        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
+        // v127: native cluster_size=32 reductions, <=32 single-group fast paths, and direct shfl.rdown/rup.
+        // v128: compute reflection flags for indirect/loaded global pointer reads & writes.
+        std::string tag = "air-to-nir-v128-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -3045,6 +3048,42 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
 #endif
     nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
         ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+    if (res.status != NM_AIR_OK) {
+        out_shader->error_detail_utf8 = dup_string(res.error_detail);
+        return res.status;
+    }
+
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+    if (!out_shader->ir3_bytes) {
+        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+    out_shader->ir3_byte_count = res.ir3_bytes.size();
+
+    bool oom = false;
+    out_shader->reflection = res.reflection;
+    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    if (oom) {
+        nm_air_shader_free(out_shader);
+        out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_split_csc_cs(NmAirCompiler *compiler,
+                                              uint32_t eotf_mode,
+                                              NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    nm::air::LoweringResult res = nm::air::compile_ycbcr_split_csc_cs(
+        ir3_handle, compiler->chip_id, eotf_mode);
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;

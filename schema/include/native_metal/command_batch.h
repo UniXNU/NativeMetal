@@ -265,6 +265,12 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_SHIFT 16u
 #define NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_MASK  0xFFFFu
 
+/* High bits of NmRenderPassBeginPayload.stencil_clear_value (bits 0..7 = 8-bit clear value)
+ * explicitly flag trailing depth/stencil MSAA resolve targets after resolve_colors + sep_stencil. */
+#define NM_RP_STENCIL_CLEAR_VALUE_MASK        0xFFu
+#define NM_RP_FLAG_HAS_DEPTH_RESOLVE          (1u << 8)
+#define NM_RP_FLAG_HAS_STENCIL_RESOLVE        (1u << 9)
+
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
 #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
 #define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)

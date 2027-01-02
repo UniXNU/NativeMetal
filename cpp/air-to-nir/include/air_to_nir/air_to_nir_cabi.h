@@ -93,6 +93,8 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_CS_READS_UNTRACKED_PTR  = 1u << 29, /* CS loads via indirect/loaded 64-bit global ptr */
+    NM_AIR_REFL_CS_WRITES_UNTRACKED_PTR = 1u << 30, /* CS stores/atomics via indirect/loaded 64-bit global ptr */
 };
 
 typedef enum NmAirBindingKind {
@@ -647,6 +649,21 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
                                         int full_range,
                                         int is_p010,
                                         NmAirCompiledShader *out_shader);
+
+/* Build and compile a sandbox-free split-plane Video UBWC (FMT6_TP10_Y/UV, FMT6_NV12_Y/UV)
+ * -> RGBA16Float/RGBA8Unorm compute CSC shader directly via nir_builder + ir3_compile_shader_nir
+ * (zero AIR/MTLCompiler dependency; works in WindowServer and strict Seatbelt sandboxes).
+ * Bindless desc_set=0 layout:
+ *   slot 0: Y plane texture (FMT6_TP10_Y_UBWC / FMT6_NV12_Y_UBWC, explicit pixel+flag VA)
+ *   slot 1: UV plane texture (FMT6_TP10_UV_UBWC / FMT6_NV12_UV_UBWC, explicit pixel+flag VA)
+ *   slot 2: linear CLAMP_TO_EDGE sampler
+ *   slot 3: destination RGBA16Float/RGBA8Unorm image (LINEAR or UBWC_4)
+ *   slot 4: params UBO (80B: float4 rowR, rowG, rowB, invSize; uint4 dims{w,h,0,0})
+ * eotf_mode: 0=none, 1=sRGB->linear, 2=ST.2084 PQ->linear, 3=HLG->linear.
+ * Dispatch grid: ceil(width / 16) x ceil(height / 8) x 1, local_size: 16 x 8 x 1. */
+NmAirStatus nm_air_compile_ycbcr_split_csc_cs(NmAirCompiler *compiler,
+                                              uint32_t eotf_mode,
+                                              NmAirCompiledShader *out_shader);
 
 #ifdef __cplusplus
 }
