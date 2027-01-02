@@ -10953,6 +10953,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);   // the time when the work before it is done
+                if (st != NM_EMIT_OK) return st;
 
                 const auto r2m0 = CP_REG_TO_MEM_0(
                     .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
