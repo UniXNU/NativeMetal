@@ -185,6 +185,14 @@ pub struct UbwcFlagInitTarget {
     pub flag_bytes: u64,
     /// True for single-mip, single-slice non-depth color UBWC_4 surfaces eligible for A2D clear(0).
     pub can_clear_color: bool,
+    /// Pixel/data VA to zero-fill via hardware A2D `BlitFillBuffer(0)` when `!can_clear_color`
+    /// (multi-mip/multi-slice `UBWC_4` pixel planes, or non-UBWC `NO_CPU_MAP`/`Private` pooled textures).
+    pub zero_va: u64,
+    /// Byte length of the pixel/data region to zero-fill (`0` if none).
+    pub zero_bytes: u64,
+    /// True when a full-surface `LoadAction::Clear` or full-surface blit overwrite on `owner_token`
+    /// covers 100% of `[zero_va..zero_va+zero_bytes)` (0-command fast path for single-mip/single-slice RTs).
+    pub full_write_skips_zero: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -212,9 +220,12 @@ pub struct ManagedResource {
     /// Allows size-bucketed `NO_CPU_MAP` UBWC 4.0 BOs (larger physical BOs reused for smaller
     /// transient resize targets) to keep exact single-slice `ubwc_flag_init_target` geometry.
     pub logical_size_bytes: u64,
-    /// True for newly sub-allocated `MTLHeap` UBWC_4 textures whose flag plane has not yet been
-    /// initialized on the GPU (or safely on an idle CPU heap).
+    /// True for newly sub-allocated `MTLHeap` UBWC_4 textures or recycled `NO_CPU_MAP`/`Private`
+    /// pooled textures whose flag/pixel planes need lazy GPU initialization on first use.
     pub needs_ubwc_flag_init: bool,
+    /// True when a non-UBWC pooled texture marked `needs_ubwc_flag_init` is single-mip/single-slice
+    /// so a full-surface `LoadAction::Clear` or full-surface blit overwrite safely skips GPU zero-fill.
+    pub zero_init_single_surface: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,11 +339,13 @@ pub struct ResourceLeaseSet {
     tx_active: bool,
     tx_entry_start: usize,
     tx_undo: Vec<(u32, u32)>,
-    /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
-    /// vertex/constant/texture buffer bindings across draws (fits in 4 KiB L1D and handles
-    /// WindowServer's 400+ active leases with minimal collisions).
-    /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 256],
+    /// Direct-mapped 1024-slot `(token_id, token_gen, (epoch << 8) | mask)` fast cache avoiding
+    /// `FxHashMap` probes on repeated vertex/constant/texture buffer bindings across draws (16 KiB
+    /// fits in Cortex-X4 64 KiB L1D and handles WindowServer's 250-400+ active Spotlight leases with
+    /// minimal collisions). Lazily allocated, recycled via `lease_set_pool`, and invalidated in O(1)
+    /// via `recent_epoch` bump (zero 4 KiB memset on `clear()` / `rollback_tx()` / `merge_from()`).
+    recent: Vec<(u64, u32, u32)>,
+    recent_epoch: u32,
     /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
     has_any_write: bool,
     /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
@@ -355,7 +368,8 @@ impl Default for ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::new(),
-            recent: [((0, 0), 0); 256],
+            recent: Vec::new(),
+            recent_epoch: 1,
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -373,7 +387,8 @@ impl ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 256],
+            recent: Vec::new(),
+            recent_epoch: 1,
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -447,16 +462,45 @@ impl ResourceLeaseSet {
         }
     }
 
+    const RECENT_LEN: usize = 1024;
+
     #[inline(always)]
     fn recent_slot(key: (u64, u32)) -> usize {
-        ((key.0 ^ (key.0 >> 8)) as usize) & 255
+        (key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> 54) as usize
+    }
+
+    #[inline(always)]
+    fn invalidate_recent(&mut self) {
+        if !self.recent.is_empty() {
+            self.recent_epoch += 1;
+            if self.recent_epoch > 0x00FF_FFFFu32 {
+                self.recent.fill((0, 0, 0));
+                self.recent_epoch = 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn recent_hit(&self, key: (u64, u32), access_mask: u32) -> bool {
+        if key.0 == 0 || self.recent.is_empty() || (access_mask & !0xFFu32) != 0 {
+            return false;
+        }
+        let (rid, rgen, rpack) = self.recent[Self::recent_slot(key)];
+        rid == key.0
+            && rgen == key.1
+            && (rpack >> 8) == self.recent_epoch
+            && ((rpack & 0xFFu32) & access_mask) == access_mask
     }
 
     #[inline(always)]
     fn record_recent(&mut self, key: (u64, u32), mask: u32) {
-        if key.0 != 0 {
-            let slot = &mut self.recent[Self::recent_slot(key)];
-            *slot = (key, mask);
+        if key.0 != 0 && (mask & !0xFFu32) == 0 {
+            if self.recent.is_empty() {
+                self.recent = vec![(0, 0, 0); Self::RECENT_LEN];
+                self.recent_epoch = 1;
+            }
+            let slot = Self::recent_slot(key);
+            self.recent[slot] = (key.0, key.1, (self.recent_epoch << 8) | (mask & 0xFFu32));
         }
     }
 
@@ -489,11 +533,8 @@ impl ResourceLeaseSet {
     pub fn insert_no_tx_is_new(&mut self, token: NmResourceToken, access_mask: u32) -> bool {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
-        if key.0 != 0 {
-            let (rk, rmask) = self.recent[Self::recent_slot(key)];
-            if rk == key && (rmask & access_mask) == access_mask {
-                return false;
-            }
+        if self.recent_hit(key, access_mask) {
+            return false;
         }
         let (final_mask, is_new) = match self.index.entry(key) {
             std::collections::hash_map::Entry::Occupied(occ) => {
@@ -546,6 +587,7 @@ impl ResourceLeaseSet {
             core::mem::swap(&mut self.entries, &mut other.entries);
             core::mem::swap(&mut self.index, &mut other.index);
             core::mem::swap(&mut self.recent, &mut other.recent);
+            core::mem::swap(&mut self.recent_epoch, &mut other.recent_epoch);
             self.has_any_write = other.has_any_write;
             self.write_bloom = other.write_bloom;
             self.may_contain_imported = other_may_imp;
@@ -584,17 +626,14 @@ impl ResourceLeaseSet {
         if other_may_imp {
             self.may_contain_imported = true;
         }
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         other.clear();
     }
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
-        if key.0 != 0 {
-            let (rk, rmask) = self.recent[Self::recent_slot(key)];
-            if rk == key && (rmask & access_mask) == access_mask {
-                return;
-            }
+        if self.recent_hit(key, access_mask) {
+            return;
         }
         use std::collections::hash_map::Entry;
         let final_mask = match self.index.entry(key) {
@@ -646,7 +685,7 @@ impl ResourceLeaseSet {
         self.tx_active = false;
         self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         self.has_any_write = false;
         self.write_bloom = [0u64; 8];
         self.may_contain_imported = false;
@@ -666,7 +705,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         while self.entries.len() > self.tx_entry_start {
             if let Some((tok, _)) = self.entries.pop() {
                 self.index.remove(&(tok.id, tok.generation));
@@ -943,6 +982,7 @@ impl ResourceRegistry {
                 explicit_ubwc: None,
                 logical_size_bytes: 0,
                 needs_ubwc_flag_init: false,
+                zero_init_single_surface: false,
             },
         );
         if let Some(hr) = effective_heap_range {
@@ -954,16 +994,74 @@ impl ResourceRegistry {
         Ok(token)
     }
 
+    /// Upgrade a zero-BO virtual memoryless resource (`va == 0`, `size_bytes == 0`) in-place
+    /// to a backed GPU BO (`va != 0`, `size_bytes > 0`) when a pass requires `RenderMode::Sysmem`
+    /// (e.g. Chrome Dawn/Graphite `real_self_feedback_loop`). Idempotent if already backed (`va != 0`).
+    pub fn materialize_memoryless(
+        &mut self,
+        token: NmResourceToken,
+        gpu_addr: NmGpuAddress,
+        stride_bytes: u32,
+        visibility: NmVisibilityContract,
+    ) -> Result<bool, ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::InvalidToken);
+        }
+        if entry.descriptor.gpu_addr.va != 0 {
+            return Ok(false);
+        }
+        if gpu_addr.va == 0 || gpu_addr.size_bytes == 0 {
+            return Err(ResourceError::InvalidToken);
+        }
+        if gpu_addr.address_space_generation != self.address_space_generation {
+            return Err(ResourceError::StaleGeneration {
+                expected: self.address_space_generation,
+                got: gpu_addr.address_space_generation,
+            });
+        }
+        if Self::charges_owned_quota(&entry.descriptor, entry.parent_token, entry.heap_range) {
+            let next = self
+                .owned_resident_bytes
+                .checked_add(gpu_addr.size_bytes)
+                .ok_or(ResourceError::QuotaExceeded("resident_bytes overflow"))?;
+            if next > self.limits.max_resident_bytes {
+                return Err(ResourceError::QuotaExceeded("max_resident_bytes"));
+            }
+            self.owned_resident_bytes = next;
+        }
+        entry.descriptor.gpu_addr = gpu_addr;
+        entry.descriptor.stride_bytes = stride_bytes;
+        entry.descriptor.visibility = visibility;
+        self.domain_epoch = self.domain_epoch.wrapping_add(1);
+        Ok(true)
+    }
+
     pub fn set_needs_ubwc_flag_init(&mut self, token_id: u64, needed: bool) {
         if let Some(r) = self.resources.get_mut(&token_id) {
             r.needs_ubwc_flag_init = needed;
             if needed {
                 self.pending_ubwc_flag_inits.insert(token_id);
             } else {
+                r.zero_init_single_surface = false;
                 self.pending_ubwc_flag_inits.remove(&token_id);
             }
         } else if !needed {
             self.pending_ubwc_flag_inits.remove(&token_id);
+        }
+    }
+
+    /// Arm lazy GPU zero-init for a recycled `NO_CPU_MAP`/`Private` non-UBWC pooled texture BO.
+    /// `single_surface == true` (1 mip, 1 slice) enables the 0-command fast path when first GPU
+    /// access is a full-surface `LoadAction::Clear` or full-surface blit overwrite.
+    pub fn set_needs_zero_init(&mut self, token_id: u64, single_surface: bool) {
+        if let Some(r) = self.resources.get_mut(&token_id) {
+            r.needs_ubwc_flag_init = true;
+            r.zero_init_single_surface = single_surface;
+            self.pending_ubwc_flag_inits.insert(token_id);
         }
     }
 
@@ -995,78 +1093,105 @@ impl ResourceRegistry {
         }
         let res = owner?;
         let desc = res.descriptor;
+        let eff_size = if res.logical_size_bytes > 0
+            && res.logical_size_bytes <= desc.gpu_addr.size_bytes
+        {
+            res.logical_size_bytes
+        } else {
+            desc.gpu_addr.size_bytes
+        };
         if desc.layout != ImageLayout::Ubwc4 as u16 {
-            return None;
-        }
-        let (flag_va, flag_bytes, can_clear_color) = if let Some(meta) = res.explicit_ubwc {
-            let fb = meta.pixel_va.saturating_sub(meta.flag_va);
-            if meta.flag_va == 0 || fb == 0 || fb > desc.gpu_addr.size_bytes {
+            if desc.gpu_addr.va == 0 || eff_size == 0 {
                 return None;
             }
-            (meta.flag_va, fb, false)
-        } else {
-            let mut matched: Option<(u32, crate::layout::Ubwc4Layout)> = None;
-            for s in [1u32, 2u32, 4u32] {
-                if let Some(u) = crate::layout::compute_ubwc4_layout(
-                    desc.width,
-                    desc.height,
-                    desc.pixel_format,
-                    s,
-                    1,
-                    1,
-                ) {
-                    if desc.stride_bytes == u.pixel_pitch {
-                        matched = Some((s, u));
-                        break;
-                    }
-                    if s == 1 && matched.is_none() {
-                        matched = Some((1, u));
+            return Some(UbwcFlagInitTarget {
+                owner_token: desc.token,
+                flag_va: 0,
+                flag_bytes: 0,
+                can_clear_color: false,
+                zero_va: desc.gpu_addr.va,
+                zero_bytes: eff_size,
+                full_write_skips_zero: res.zero_init_single_surface,
+            });
+        }
+        let (flag_va, flag_bytes, can_clear_color, zero_va, zero_bytes, full_write_skips_zero) =
+            if let Some(meta) = res.explicit_ubwc {
+                let fb = meta.pixel_va.saturating_sub(meta.flag_va);
+                if meta.flag_va == 0 || fb == 0 || fb > desc.gpu_addr.size_bytes {
+                    return None;
+                }
+                let px_off = meta.pixel_va.saturating_sub(desc.gpu_addr.va);
+                let zbytes = eff_size.saturating_sub(px_off);
+                let (zva, zlen) = if meta.pixel_va != 0 && zbytes > 0 && px_off <= eff_size {
+                    (meta.pixel_va, zbytes)
+                } else {
+                    (0, 0)
+                };
+                (meta.flag_va, fb, false, zva, zlen, false)
+            } else {
+                let mut matched: Option<(u32, crate::layout::Ubwc4Layout)> = None;
+                for s in [1u32, 2u32, 4u32] {
+                    if let Some(u) = crate::layout::compute_ubwc4_layout(
+                        desc.width,
+                        desc.height,
+                        desc.pixel_format,
+                        s,
+                        1,
+                        1,
+                    ) {
+                        if desc.stride_bytes == u.pixel_pitch {
+                            matched = Some((s, u));
+                            break;
+                        }
+                        if s == 1 && matched.is_none() {
+                            matched = Some((1, u));
+                        }
                     }
                 }
-            }
-            let (samples, u) = matched?;
-            let eff_size = if res.logical_size_bytes > 0
-                && res.logical_size_bytes <= desc.gpu_addr.size_bytes
-            {
-                res.logical_size_bytes
-            } else {
-                desc.gpu_addr.size_bytes
+                let (samples, u) = matched?;
+                let nlayers = if samples == 1
+                    && u.total_bo_bytes > 0
+                    && eff_size > u.total_bo_bytes
+                    && eff_size % u.total_bo_bytes == 0
+                {
+                    (eff_size / u.total_bo_bytes).min(2048)
+                } else {
+                    1u64
+                };
+                let flag_bytes = u64::from(u.flag_layer_size).saturating_mul(nlayers);
+                if desc.gpu_addr.va == 0
+                    || flag_bytes == 0
+                    || flag_bytes > eff_size
+                {
+                    return None;
+                }
+                let is_depth = matches!(
+                    desc.pixel_format,
+                    x if x == native_metal_schema::PixelFormat::Depth16Unorm as u16
+                        || x == native_metal_schema::PixelFormat::Depth32Float as u16
+                        || x == native_metal_schema::PixelFormat::Stencil8 as u16
+                        || x == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
+                );
+                let is_single_slice = samples == 1 && eff_size == u.total_bo_bytes;
+                let can_clear = is_single_slice
+                    && !is_depth
+                    && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
+                    && crate::layout::validate_ubwc4_surface(&desc, 1).is_some();
+                let (zva, zlen) = if !can_clear && !is_depth && eff_size > flag_bytes {
+                    (desc.gpu_addr.va.wrapping_add(flag_bytes), eff_size - flag_bytes)
+                } else {
+                    (0, 0)
+                };
+                (desc.gpu_addr.va, flag_bytes, can_clear, zva, zlen, is_single_slice)
             };
-            let nlayers = if samples == 1
-                && u.total_bo_bytes > 0
-                && eff_size > u.total_bo_bytes
-                && eff_size % u.total_bo_bytes == 0
-            {
-                (eff_size / u.total_bo_bytes).min(2048)
-            } else {
-                1u64
-            };
-            let flag_bytes = u64::from(u.flag_layer_size).saturating_mul(nlayers);
-            if desc.gpu_addr.va == 0
-                || flag_bytes == 0
-                || flag_bytes > eff_size
-            {
-                return None;
-            }
-            let is_depth = matches!(
-                desc.pixel_format,
-                x if x == native_metal_schema::PixelFormat::Depth16Unorm as u16
-                    || x == native_metal_schema::PixelFormat::Depth32Float as u16
-                    || x == native_metal_schema::PixelFormat::Stencil8 as u16
-                    || x == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
-            );
-            let is_single_slice = samples == 1 && eff_size == u.total_bo_bytes;
-            let can_clear = is_single_slice
-                && !is_depth
-                && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
-                && crate::layout::validate_ubwc4_surface(&desc, 1).is_some();
-            (desc.gpu_addr.va, flag_bytes, can_clear)
-        };
         Some(UbwcFlagInitTarget {
             owner_token: desc.token,
             flag_va,
             flag_bytes,
             can_clear_color,
+            zero_va,
+            zero_bytes,
+            full_write_skips_zero,
         })
     }
 
