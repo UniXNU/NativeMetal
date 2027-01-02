@@ -667,6 +667,10 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_ETC2_RGB8:
         case NM_FMT_ETC2_RGB8_SRGB:
             base[3] = A6XX_TEX_ONE;
+            // Metal reads depth as (d, d, d, 1).
+            if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                base[1] = base[2] = A6XX_TEX_X;
+            }
             break;
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
@@ -1433,7 +1437,11 @@ NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
         A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
         A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
         A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
+#if NM_A6XX
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_2D); // sam.o on a buffer hangs the GPU
+#else
     out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+#endif
     return NM_EMIT_OK;
 }
 

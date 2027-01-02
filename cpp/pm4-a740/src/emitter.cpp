@@ -889,6 +889,7 @@ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_
         srgb_out = false;
         return FMT6_8_8_UNORM;
     }
+    if (fmt == NM_FMT_RGB9E5_FLOAT) fmt = NM_FMT_R32_UINT; // the 2D engine does not write it, see Turnip's copy_format()
     return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
 }
 
@@ -965,6 +966,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_RGBA8_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA32_UINT:
             return OUTPUT_IFMT_2D_UINT;
         case NM_FMT_R8_SINT:
@@ -1024,6 +1026,7 @@ enum a6xx_tile_mode map_tile_mode(uint16_t layout, bool &ubwc_flags_out) {
 struct B2tA2dPlan {
     bool use_a2d = false;
     bool unaligned_src = false;
+    bool row_by_row = false;
     bool widened = false;
     uint32_t eff_origin_x = 0u;
     uint32_t eff_copy_w = 0u;
@@ -1080,10 +1083,13 @@ bool plan_b2t_t2b_a2d(bool b2t,
         ((cp.tex_va & 0x3FULL) == 0ULL) &&
         ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
     const uint64_t x_off_bytes = static_cast<uint64_t>(cp.origin_x) * static_cast<uint64_t>(bpp);
+    // A6xx has no TPL1_A2D_BLT_CNTL, hence no unaligned source: like Turnip there, copy such a buffer row by row.
+    const bool can_widen =
+        !disable_unaligned_a2d && (!NM_A6XX || ((cp.buf_va | cp.buf_bytes_per_row) & 0x3FULL) == 0ULL);
 
     // 1. LINEAR 16B widening (FMT6_32_32_32_32_UINT): turns e.g. 1920x1088 R8Unorm video uploads
     //    into 120x1088 16B/px hardware A2D blits (~35 GB/s instead of ~0.73 GB/s CP_MEMCPY).
-    if (!disable_unaligned_a2d && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
+    if (can_widen && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
         total_bytes >= unaligned_min_bytes && (bpp <= 2u || !a2d_aligned) &&
         (cp.buf_va & 15ULL) == 0ULL && (x_off_bytes & 15ULL) == 0ULL &&
         (row_bytes & 15ULL) == 0ULL && (cp.buf_bytes_per_row & 15u) == 0u &&
@@ -1109,7 +1115,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
     }
 
     // 2. LINEAR 4B widening (FMT6_32_UINT): covers 4B-aligned R8/RG8/R16 and 4B-unaligned 8B/16B formats.
-    if (!disable_unaligned_a2d && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
+    if (can_widen && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
         total_bytes >= unaligned_min_bytes && (bpp <= 2u || !a2d_aligned) &&
         (cp.buf_va & 3ULL) == 0ULL && (x_off_bytes & 3ULL) == 0ULL &&
         (row_bytes & 3ULL) == 0ULL && (cp.buf_bytes_per_row & 3u) == 0u &&
@@ -1164,7 +1170,8 @@ bool plan_b2t_t2b_a2d(bool b2t,
         (cp.tex_layout != NM_LAYOUT_LINEAR || total_bytes >= unaligned_min_bytes || !cp_m2m_possible)) {
         const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / static_cast<uint64_t>(bpp));
         out.use_a2d = true;
-        out.unaligned_src = true;
+        out.unaligned_src = !NM_A6XX;
+        out.row_by_row = NM_A6XX;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
         out.src_va_aligned = cp.buf_va & ~0x3FULL;
@@ -1685,8 +1692,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint32_t last_vi_off = 0u;
         uint32_t last_vi_len = 0u;
         uint32_t last_vi_attr_count = 0u;
-        uint16_t last_vi_instanced_mask = 0u;
-        NmVertexAttributeDesc last_vi_attrs[16]{};
+        uint32_t last_vi_instanced_mask = 0u;
+        NmVertexAttributeDesc last_vi_attrs[31]{};
         bool last_bl_valid[8]{};
         uint64_t last_bl_va[8]{};
         uint32_t last_bl_seg = 0u;
@@ -2874,9 +2881,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
+#if !NM_A6XX
                     rs = dst_writer.emit_reg32(RB_RENDER_CNTL(
                         A7XX, .fs_disable = false, .raster_mode = TYPE_TILED, .raster_direction = LR_TB));
                     if (rs != NM_EMIT_OK) return rs;
+#endif
                     rs = dst_writer.emit_reg32(GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false));
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(SP_RENDER_CNTL(A7XX, .fs_disable = false));
@@ -3089,13 +3098,23 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (count == 0u || count > 16u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NmViewportScissorPayload vps[16]{};
+                NmViewportScissorPayload vps[16];
                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
+                bool scissor_only = pstate.last_vp_valid && c.payload_bytes == pstate.last_vp_len;
+                for (uint32_t i = 0; scissor_only && i < count; ++i) {
+                    NmViewportScissorPayload prev;
+                    std::memcpy(&prev, payload_base + pstate.last_vp_off + i * sizeof(prev), sizeof(prev));
+                    prev.scissor_x = vps[i].scissor_x;
+                    prev.scissor_y = vps[i].scissor_y;
+                    prev.scissor_w = vps[i].scissor_w;
+                    prev.scissor_h = vps[i].scissor_h;
+                    scissor_only = std::memcmp(&prev, &vps[i], sizeof(prev)) == 0;
+                }
+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h, scissor_only);
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
                     pstate.last_vp_valid = true;
@@ -3129,8 +3148,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 bool attrs_same = false;
-                uint16_t cur_instanced_mask = 0u;
-                if (vi.binding_count <= 16u && vi.attr_count <= 16u) {
+                uint32_t cur_instanced_mask = 0u; // bit 31: some step rate is above 1
+                if (vi.binding_count <= 16u && vi.attr_count <= 31u) {
                     bool attr_bi_ok = true;
                     for (uint32_t i = 0; i < vi.attr_count; ++i) {
                         const uint32_t bi = vi.attrs[i].buffer_index;
@@ -3139,10 +3158,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             break;
                         }
                         if (vi.bindings[bi].step_function != 0u) {
-                            cur_instanced_mask |= static_cast<uint16_t>(1u << i);
+                            cur_instanced_mask |= (1u << i) | (vi.bindings[bi].step_function > 1u ? 1u << 31 : 0u);
                         }
                     }
-                    if (attr_bi_ok &&
+                    if (attr_bi_ok && !(cur_instanced_mask >> 31) &&
                         pstate.last_vi_valid &&
                         vi.attr_count == pstate.last_vi_attr_count &&
                         cur_instanced_mask == pstate.last_vi_instanced_mask &&
@@ -8358,7 +8377,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const uint64_t bindless_va = cmd.inline_args[4];
 
                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
-                    lx > 1024 || ly > 1024 || lz > 64) {
+                    lx > 1024 || ly > 1024 || lz > 1024) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 const uint64_t local_invocations =
@@ -8435,7 +8454,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
 
-                    const auto upd = SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu);
+                    const auto upd = SP_UPDATE_CNTL(A7XX, .cs_bindless = NM_BINDLESS_ALL);
                     st = writer.emit_reg32(upd);
                     if (st != NM_EMIT_OK) return st;
                     writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
@@ -8596,7 +8615,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (indirect_va == 0 || (indirect_va & 3ULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 64u) {
+                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 1024u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
@@ -8740,7 +8759,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                            });
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
+                    st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = NM_BINDLESS_ALL));
                     if (st != NM_EMIT_OK) return st;
                     writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
                 }
@@ -10329,6 +10348,40 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (st != NM_EMIT_OK) return st;
 
                 const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+                if (b2t_plan.row_by_row) {
+                    const uint32_t nx = eff_copy_w - 1u;
+                    for (uint32_t y = 0u; y < cp.copy_height; ++y) {
+                        const uint64_t row_va = cp.buf_va + static_cast<uint64_t>(y) * cp.buf_bytes_per_row;
+                        const uint32_t off = static_cast<uint32_t>(row_va & 0x3FULL) / bpp;
+                        const uint32_t row_src[5] = {
+                            src_regs[0],
+                            static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = off + src_w, .height = 1u).value),
+                            static_cast<uint32_t>(row_va & 0xFFFFFFC0u),
+                            static_cast<uint32_t>(row_va >> 32u),
+                            static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(
+                                A7XX, .pitch = ((off + src_w) * bpp + 63u) & ~63u).value),
+                        };
+                        const uint32_t row_win[4] = {
+                            static_cast<uint32_t>(GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(off)).value),
+                            static_cast<uint32_t>(GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(off + nx)).value),
+                            static_cast<uint32_t>(GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0).value),
+                            static_cast<uint32_t>(GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = 0).value),
+                        };
+                        const uint32_t row_rect[2] = {
+                            static_cast<uint32_t>(GRAS_A2D_DEST_TL(A7XX, .x = dst_x0, .y = dst_y0 + y).value),
+                            static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = dst_x0 + nx, .y = dst_y0 + y).value),
+                        };
+                        const uint32_t seg_before = writer.segment_count();
+                        st = writer.ensure_budget(24, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                        if (st == NM_EMIT_OK && writer.segment_count() != seg_before) st = attach_cmd_refs();
+                        if (st == NM_EMIT_OK) st = writer.emit_pkt4(src_info.reg, row_src, 5);
+                        if (st == NM_EMIT_OK) st = writer.emit_pkt4(sx0.reg, row_win, 4);
+                        if (st == NM_EMIT_OK) st = writer.emit_pkt4(tl.reg, row_rect, 2);
+                        if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+                    break;
+                }
                 st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
                 if (st != NM_EMIT_OK) return st;
                 break;
@@ -10942,6 +10995,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);   // the time when the work before it is done
                 if (st != NM_EMIT_OK) return st;
 
                 const auto r2m0 = CP_REG_TO_MEM_0(
@@ -11591,6 +11646,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
             limits.lrz_tracker = config->lrz_tracker;
             limits.vsc_bo_va = config->vsc_bo_va;
             limits.vsc_bo_bytes = config->vsc_bo_bytes;
+            limits.event_va = config->event_va;
         }
         if (oq_config) {
             limits.oq_scratch_va = oq_config->scratch_va;
@@ -11777,6 +11833,7 @@ NmEmitStatus nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
             limits.lrz_tracker = config->lrz_tracker;
             limits.vsc_bo_va = config->vsc_bo_va;
             limits.vsc_bo_bytes = config->vsc_bo_bytes;
+            limits.event_va = config->event_va;
         }
         if (oq_config) {
             limits.oq_scratch_va = oq_config->scratch_va;

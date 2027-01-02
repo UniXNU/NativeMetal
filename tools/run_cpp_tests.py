@@ -127,6 +127,10 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             str(bin_path),
         ]
         subprocess.run(cmd, check=True)
+        # The expected streams below are of A7xx. The A6xx build is only compiled.
+        subprocess.run(
+            [*(c for c in cmd[:-3] if "sanitize" not in c), "-DNM_A6XX=1", "-fsyntax-only"], check=True
+        )
         subprocess.run(
             [str(bin_path), str(full_rd), str(split_rd), str(rd_3d), str(rd_gmem), str(rd_ubwc), str(rd_msaa_vp16), str(rd_layer67), str(rd_layer8a), str(rd_fusion), str(rd_p01)],
             check=True,

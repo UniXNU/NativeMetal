@@ -69,6 +69,7 @@ typedef struct NmPm4EmitConfig {
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
     uint32_t reserved_vsc;
+    uint64_t event_va;          /* A6xx: 4 bytes the cache events may write */
 } NmPm4EmitConfig;
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points

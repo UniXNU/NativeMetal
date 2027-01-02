@@ -13,7 +13,14 @@ extern "C" {
 /* Locked Adreno 740 / 750 hardware constants */
 #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
 #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
-#define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
+#define NM_ADRENO690_CHIP_ID              UINT32_C(0x06090000)
+/* The PM4 generation is chosen at compile time: A7xx, or A6xx (Adreno 690) with -DNM_A6XX=1. The Rust crates take the
+ * environment variable NM_A6XX=1; scripts that build both set the two together. */
+#define NM_A690_GMEM_CCU_OFFSET           UINT32_C(0x3e0000) /* 4 MiB less 8 CCUs of 16 KiB */
+#ifndef NM_A6XX
+#define NM_A6XX 0
+#endif
+#define NM_ADRENO740_GMEM_BASE            (NM_A6XX ? UINT64_C(0) : UINT64_C(0x0000000001000000))
 #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
 #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)
 #define NM_ADRENO740_VA_SIZE              UINT64_C(0x0000ffff00000000)

@@ -3,10 +3,19 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+pub const ADRENO690_CHIP_ID: u32 = 0x0609_0000;
+/// NM_A6XX of resource_contract.h: set in the environment of the build.
+pub const A6XX: bool = matches!(option_env!("NM_A6XX"), Some(v) if v.len() == 1 && v.as_bytes()[0] == b'1');
+/// The chip that this build takes when nothing else names one.
+pub const DEFAULT_CHIP_ID: u32 = if A6XX { ADRENO690_CHIP_ID } else { ADRENO740_CHIP_ID };
 
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    if A6XX {
+        chip_id == ADRENO690_CHIP_ID
+    } else {
+        chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    }
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;

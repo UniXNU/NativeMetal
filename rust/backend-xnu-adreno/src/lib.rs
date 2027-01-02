@@ -6622,7 +6622,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
 mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
-    use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+    use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, DEFAULT_CHIP_ID};
 
     #[test]
     fn transport_rejects_calls_from_first_close_attempt() {
@@ -6867,7 +6867,7 @@ mod tests {
     #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {
         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
-        assert_eq!(backend.device_info().chip_id, ADRENO740_CHIP_ID);
+        assert_eq!(backend.device_info().chip_id, DEFAULT_CHIP_ID);
         assert!(backend.owned_is_coherent());
 
         // 1. Owned BO -> OwnedCoherent -> ZERO cache maintenance!

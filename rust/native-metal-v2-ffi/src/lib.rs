@@ -30,7 +30,7 @@ use native_metal_schema::{
     NmIbSegmentDesc, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
     NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
     RenderMode, ResourceKind, StoreAction, VertexFormat, VisibilityResultMode,
-    VisibilityResultType, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+    VisibilityResultType, DEFAULT_CHIP_ID, ADRENO740_GMEM_BYTES,
 };
 
 const MAX_BINDLESS_REFS: u32 = 4096;
@@ -156,6 +156,7 @@ struct NmPm4EmitConfig {
     vsc_bo_va: u64,
     vsc_bo_bytes: u32,
     reserved_vsc: u32,
+    event_va: u64,
 }
 
 #[repr(C)]
@@ -644,6 +645,8 @@ struct DeviceInner {
     /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     lrz_scratch_bo: Option<(u64, NmResourceToken, u64, u32)>,
+    /// A6xx cache events write a sequence number nobody reads: (address space, address).
+    event_bo: Option<(u64, u64)>,
     lrz_last_used: Option<std::time::Instant>,
     /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
     lrz_commit_pins: u32,
@@ -2318,6 +2321,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             root_dirty_byte_range: metal_plan::FxHashMap::default(),
             managed_roots_phase3: metal_plan::FxHashSet::default(),
             lrz_scratch_bo: None,
+            event_bo: None,
             lrz_last_used: None,
             lrz_commit_pins: 0,
             pending_lrz_bo_frees: Vec::new(),
@@ -2492,7 +2496,7 @@ pub extern "C" fn nm_v2_device_get_info(
         let params = g.backend.params();
         unsafe {
             *out_info = NmV2DeviceInfo {
-                chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
+                chip_id: if di.chip_id != 0 { di.chip_id } else { DEFAULT_CHIP_ID },
                 gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
                 gpu_core_count: 8,
                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
@@ -6972,6 +6976,7 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
         49 => Some(VertexFormat::UChar4NormBgra),
         50 => Some(VertexFormat::UInt1010102Norm),
         51 => Some(VertexFormat::Int1010102Norm),
+        54 => Some(VertexFormat::Rg11b10Float),
         _ => None,
     }
 }
@@ -7631,11 +7636,11 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
 }
 
 /// Vertex bindings and attributes copied from the FFI arrays into fixed-size storage (at most
-/// 16 of each), so recording them needs no heap list.
+/// 16 bindings and 31 attributes), so recording them needs no heap list.
 struct VertexInput {
     bindings: [VertexBufferBindingSpec; 16],
     sizes: [u64; 16],
-    attrs: [VertexAttributeSpec; 16],
+    attrs: [VertexAttributeSpec; 31],
     binding_count: usize,
     has_sizes: bool,
     attr_count: usize,
@@ -7650,7 +7655,7 @@ impl VertexInput {
         attr_count: u32,
     ) -> Result<Self, i32> {
         if binding_count > 16
-            || attr_count > 16
+            || attr_count > 31
             || (binding_count > 0 && bindings.is_null())
             || (attr_count > 0 && attrs.is_null())
         {
@@ -7661,7 +7666,7 @@ impl VertexInput {
                 buffer: token_from_raw(0, 0, 0, 0),
                 offset: 0,
                 stride: 0,
-                per_instance: false,
+                per_instance: 0,
             }; 16],
             sizes: [0; 16],
             attrs: [VertexAttributeSpec {
@@ -7669,7 +7674,7 @@ impl VertexInput {
                 offset: 0,
                 format: VertexFormat::Float4,
                 dst_regid: 0,
-            }; 16],
+            }; 31],
             binding_count: binding_count as usize,
             has_sizes: !binding_sizes.is_null(),
             attr_count: attr_count as usize,
@@ -7683,7 +7688,7 @@ impl VertexInput {
                 buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
                 offset: v.offset,
                 stride: v.stride,
-                per_instance: v.per_instance != 0,
+                per_instance: v.per_instance,
             };
             if vi.has_sizes {
                 vi.sizes[i] = unsafe { *binding_sizes.add(i) };
@@ -7732,7 +7737,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
     attr_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || binding_count > 16 || attr_count > 16 {
+        if batch.is_null() || binding_count > 16 || attr_count > 31 {
             return NM_V2_ERR_INVALID_ARG;
         }
         if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
@@ -8784,7 +8789,7 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
             Vec::new()
         };
         let key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id: DEFAULT_CHIP_ID,
             compiler_rev: rev_str.to_string(),
             shader_abi,
             shader_content_hash: sh,
@@ -11341,7 +11346,7 @@ fn commit_draw_bundle_slow(batch: *mut NmV2CommandBatch, bnd: &NmV2DrawBundle) -
 
         let vb_args = if (f & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0 {
             if bnd.vertex_binding_count > 16
-                || bnd.vertex_attr_count > 16
+                || bnd.vertex_attr_count > 31
                 || (bnd.vertex_binding_count > 0 && bnd.vertex_bindings.is_null())
                 || (bnd.vertex_attr_count > 0 && bnd.vertex_attrs.is_null())
             {
@@ -12144,7 +12149,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win) = {
+        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, event_va, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -12382,6 +12387,8 @@ fn batch_commit_impl(
             let mut lrz_reset = false;
             let mut vsc_va = 0u64;
             let mut vsc_bytes = 0u32;
+            #[allow(unused_mut)]
+            let mut event_va = 0u64;
             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
                 Vec::new()
             } else {
@@ -12389,6 +12396,30 @@ fn batch_commit_impl(
             };
             #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             {
+                if g.event_bo.map(|e| e.0) != Some(as_gen) {
+                    let req = ResourceAllocRequest {
+                        kind: ResourceKind::Buffer as u16,
+                        size_bytes: 4096,
+                        align_bytes: 4096,
+                        layout: ImageLayout::Linear as u16,
+                        pixel_format: 0,
+                        width: 4096,
+                        height: 1,
+                        stride_bytes: 4096,
+                        visibility: NmVisibilityContract {
+                            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                            cpu_access_mask: 3,
+                            gpu_access_mask: 3,
+                            capability_flags: 0,
+                        },
+                        external_handle: None,
+                    };
+                    if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                        let _ = g.backend.make_gpu_visible(desc.token);
+                        g.event_bo = Some((as_gen, desc.gpu_addr.va));
+                    }
+                }
+                event_va = g.event_bo.map_or(0, |e| e.1);
                 static LRZ_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
@@ -12808,7 +12839,7 @@ fn batch_commit_impl(
             };
             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let direct_ring_win: Option<()> = None;
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, event_va, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
         };
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         struct DirectRingPinGuard<'a> {
@@ -13042,6 +13073,7 @@ fn batch_commit_impl(
             lrz_invals,
             vsc_bo_va,
             vsc_bo_bytes,
+            event_va,
             build_nm_pm4_oq_config(oq_scratch),
         );
 
@@ -13178,6 +13210,7 @@ fn batch_commit_impl(
                 vsc_bo_va,
                 vsc_bo_bytes,
                 reserved_vsc: 0,
+                event_va,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -15434,7 +15467,7 @@ mod tests {
 
         let mut info = NmV2DeviceInfo::default();
         assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
-        assert_eq!(info.chip_id, ADRENO740_CHIP_ID);
+        assert_eq!(info.chip_id, DEFAULT_CHIP_ID);
         assert_eq!(info.gpu_core_count, 8);
 
         let mut buf = NmV2ResourceInfo::default();
