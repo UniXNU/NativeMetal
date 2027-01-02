@@ -2315,8 +2315,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > NM_MAX_BRANCHSTACK_HW ||
         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2884,7 +2884,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
         .linehalfwidth = 0.5f,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
@@ -3310,7 +3310,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -3478,7 +3478,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
         .linehalfwidth = 0.5f,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
@@ -3933,7 +3933,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -3943,6 +3943,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
+        // Integer storage may feed a floating-point AIR input (legacy GL).
+        // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
+        is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
@@ -4148,7 +4151,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         .front_cw = eff_front_cw,
         .linehalfwidth = 0.5f,
         .poly_offset = poly_en,
-        .line_mode = RECTANGULAR,
+        .line_mode = BRESENHAM, // Metal lines follow the diamond rule
     );
 
     // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).

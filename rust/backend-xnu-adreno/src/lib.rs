@@ -13,6 +13,7 @@ pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
@@ -44,6 +45,10 @@ use crate::abi::{
 };
 use crate::transport::XnuAdrenoTransport;
 
+/// `kIOReturnAborted` (`0xe000_02eb`): returned from Methods 19/21 strictly on a pre-submission
+/// scanout-protection / system-sleep display-cancel rejection when `SCANOUT_CANCEL_RETURN` is set.
+pub const K_IORETURN_ABORTED: i32 = 0xe000_02ebu32 as i32;
+
 /// Host-imported BO access metadata for kernel Method 19 `SubmitManifest` (`OPT-A1` + `P0-B1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopedImportAccess {
@@ -71,6 +76,20 @@ pub struct IbSubmitSegment<'a> {
     pub ib2_words: &'a [u32],
     pub ib2_patches: &'a [Ib2Patch],
 }
+
+/// P2: Pre-reserved contiguous window inside `Pm4RingArena` for zero-copy C++ direct emission.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectRingWindow {
+    pub slice_start: usize,
+    pub cpu_ptr: *mut u8,
+    pub gpu_iova: u64,
+    pub capacity_bytes: usize,
+    pub as_generation: u64,
+}
+
+// SAFETY: Exclusively owned by the single thread that set `pm4_ring_direct_pinned == true`
+// under `DeviceInner`; no concurrent submit, retire-reset, or purge mutates `pm4_ring` while pinned.
+unsafe impl Send for DirectRingWindow {}
 
 /// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
 pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
@@ -150,6 +169,7 @@ unsafe impl Send for SharedStatusPagePtr {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuAdrenoError {
+    ConnectionClosed,
     InvalidArgument(&'static str),
     AbiMismatch(&'static str),
     UnsupportedChip(u32),
@@ -215,6 +235,10 @@ struct QuarantinedRawBo {
     iova_range: Option<(u64, u64)>,
     cpu_token: u32,
     cpu_ptr: *mut u8,
+    /// True when the FFI layer tracks this token in `pending_bo_free_retries` (and possibly
+    /// `pending_ex_roots`) for retirement-receipt accounting. Generic `retry_quarantined_raw_bos`
+    /// skips tracked entries so `retry_pending_bo_frees` retains exclusive ownership.
+    tracked: bool,
 }
 
 unsafe impl Send for QuarantinedRawBo {}
@@ -494,11 +518,31 @@ pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreparedSegRange {
+    ib1_byte_len: usize,
+    total_bytes: usize,
+    aligned_64: usize,
+    placed_start: usize,
+    placed_end: usize,
+    patch_start: usize,
+    patch_end: usize,
+}
+
+// A connection name, queue ID or generation can be reused. Outstanding
+// preparations keep this identity unique across backend moves and drops.
+struct BackendOwner {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    tunnel: Option<(u32, u32)>,
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
+    owner: Arc<BackendOwner>,
     params: NativeAdrenoAbiParams,
     dev_info: NativeAdrenoAbiDeviceInfo,
     queue_id: u64,
+    shutdown_started: bool,
     address_space_generation: u64,
     next_token_id: u64,
     iova_alloc: IovaAllocator,
@@ -527,6 +571,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// True while an unlocked tunnel submit ioctl has reserved a slice in `pm4_ring`,
     /// preventing concurrent idle-sweep/purge calls from freeing the ring while in flight.
     pm4_ring_submit_pinned: bool,
+    /// True while an unlocked Phase-2 C++ direct emitter owns a free window in `pm4_ring`
+    /// without holding `submit_ioctl_lock` (concurrent Phase-3 submits cleanly use pooled IB BOs).
+    pm4_ring_direct_pinned: bool,
     is_ws_process: bool,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
@@ -543,6 +590,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub manifest_flex_submit_count: u64,
     /// Cleared when a kernel that advertises Method 21 refuses it; Method 19 is used from then on.
     manifest_flex_supported: bool,
+    /// Latch set when any QUERY advertised `UBWC_COMPANION_STATE` (bit 12), so `"UBWI"` cleanup of
+    /// already-accepted transactions remains allowed even if a later refresh clears live readiness.
+    ubwc_companion_state_ever_supported: bool,
     manifest_seq: u64,
     scoped_submit_supported: bool,
     status_page: Option<SharedStatusPagePtr>,
@@ -554,6 +604,10 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// O(N^2) IB2 patch scans and per-submit heap allocations while holding `d.inner`).
     submit_used_spans: Vec<(usize, usize)>,
     submit_ib2_place_map: metal_plan::FxHashMap<(u32, u32), usize>,
+    submit_resolved_imports: Vec<(u64, u32, bool, u64)>,
+    submit_placed_ib2: Vec<(u32, u32, usize)>,
+    submit_patch_entries: Vec<(usize, usize)>,
+    submit_prepared_segs: Vec<PreparedSegRange>,
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
@@ -655,6 +709,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 _ => (0, 0, 0, false),
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
+        let ubwc_companion_state_ever_supported =
+            (params.flags & params_flags::UBWC_COMPANION_STATE) != 0;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
@@ -670,10 +726,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
         Ok(Self {
+            owner: Arc::new(BackendOwner {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                tunnel: transport.direct_tunnel(),
+            }),
             transport,
             params,
             dev_info,
             queue_id: q_rep.queue,
+            shutdown_started: false,
             address_space_generation,
             next_token_id: 1,
             iova_alloc,
@@ -696,6 +757,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pm4_ring_initial_bytes,
             pm4_ring_promoted: false,
             pm4_ring_submit_pinned: false,
+            pm4_ring_direct_pinned: false,
             is_ws_process,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
@@ -710,6 +772,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_submit_supported,
             manifest_flex_submit_count: 0,
             manifest_flex_supported: true,
+            ubwc_companion_state_ever_supported,
             manifest_seq: 0,
             scoped_submit_supported: true,
             status_page,
@@ -719,11 +782,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             status_epoch_valid,
             submit_used_spans: Vec::new(),
             submit_ib2_place_map: metal_plan::FxHashMap::default(),
+            submit_resolved_imports: Vec::new(),
+            submit_placed_ib2: Vec::new(),
+            submit_patch_entries: Vec::new(),
+            submit_prepared_segs: Vec::new(),
         })
     }
 
     pub fn status_page_active(&self) -> bool {
-        self.status_page.is_some() && self.status_epoch_valid
+        !self.shutdown_started() && self.status_page.is_some() && self.status_epoch_valid
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
@@ -735,6 +802,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         byte_offset: u64,
         byte_len: u64,
     ) -> Result<Option<(usize, usize)>, XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -782,13 +850,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
-    /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
+    /// Raw read-only mapping for lock-free pre-wait peeks. Expires at the first close attempt.
     pub fn status_page_raw_ptr(&self) -> Option<usize> {
+        self.ensure_open().ok()?;
         self.status_page.map(|p| p.0 as usize)
     }
 
     /// Lock-free peek of `(flags, submitted, global_retired, max_ring_retired)` from the RO shared status page.
-    pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
+    ///
+    /// # Safety
+    /// A nonzero `ptr` must come from `status_page_raw_ptr` on a live backend.
+    /// Exclude close, drop and non-atomic writes for the entire read.
+    /// Never reuse the address after a close attempt, even if it failed.
+    pub unsafe fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
         if ptr == 0 {
             return None;
         }
@@ -805,6 +879,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
     /// Returns `false` conservatively if status page is unavailable, poisoned, or epoch/gen mismatched.
     pub fn status_page_fence_retired(&self, fence: NmFenceToken) -> bool {
+        if self.shutdown_started() {
+            return false;
+        }
         if !self.status_epoch_valid
             || fence.generation != self.address_space_generation
             || fence.value == 0
@@ -829,6 +906,35 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn manifest_submit_active(&self) -> bool {
         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
+    }
+
+    /// Whether the connected kernel advertises `NativeAdrenoParamsScanoutCancelReturn` (bit 9).
+    pub fn scanout_cancel_return_supported(&self) -> bool {
+        (self.params.flags & params_flags::SCANOUT_CANCEL_RETURN) != 0
+    }
+
+    /// Whether the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState` (bit 12).
+    pub fn ubwc_companion_state_supported(&self) -> bool {
+        (self.params.flags & params_flags::UBWC_COMPANION_STATE) != 0
+    }
+
+    fn note_params_flags(&mut self, flags: u32) {
+        if (flags & params_flags::UBWC_COMPANION_STATE) != 0 {
+            self.ubwc_companion_state_ever_supported = true;
+        }
+    }
+
+    /// True strictly when `err` is a pre-submit display-cancel rejection (`kIOReturnAborted` from
+    /// Method 19 or 21) AND the connected backend advertised `SCANOUT_CANCEL_RETURN` (bit 9).
+    pub fn is_scanout_display_cancel_error(&self, err: &XnuAdrenoError) -> bool {
+        self.scanout_cancel_return_supported()
+            && matches!(
+                err,
+                XnuAdrenoError::IoKitError {
+                    method: method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX,
+                    status: K_IORETURN_ABORTED,
+                }
+            )
     }
 
     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
@@ -930,6 +1036,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// - `Some(false)`: `non_blocking` poll confirmed fence is still in-flight while IRQ retire is active.
     /// - `None`: caller must fall through to kernel `WAIT_FENCE`.
     pub fn try_fast_wait_fence(&mut self, fence_value: u64, non_blocking: bool) -> Option<bool> {
+        self.ensure_open().ok()?;
         if fence_value == 0 || fence_value > u32::MAX as u64 || !self.status_epoch_valid {
             return None;
         }
@@ -981,8 +1088,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &self.transport
     }
 
-    pub fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
+    #[cfg(test)]
+    fn transport_mut(&mut self) -> Result<&mut T, XnuAdrenoError> {
+        self.ensure_open()?;
+        Ok(&mut self.transport)
+    }
+
+    pub fn bo_kernel_handle(&self, token_id: u64) -> Option<u64> {
+        self.ensure_open().ok()?;
+        self.bos.get(&token_id).map(|b| b.handle)
     }
 
     pub fn owned_is_coherent(&self) -> bool {
@@ -1038,6 +1152,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
+        self.note_params_flags(p.flags);
         let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
         if pressure {
             self.purge_ib_pool();
@@ -1049,6 +1164,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
+        self.note_params_flags(p.flags);
         let mode = (p.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK;
         Ok(if mode <= 2 { mode } else { 0 })
     }
@@ -1197,7 +1313,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// PERF-2 + R5: Lazy adaptive persistent coherent PM4 ring arena (`256 KiB` initial for light
     /// clients, promoted on demand to `4 MiB`; `4 MiB` immediate for WindowServer).
     fn ensure_pm4_ring_for_bytes(&mut self, needed_bytes: usize) -> bool {
-        if !self.pm4_ring_enabled {
+        if !self.pm4_ring_enabled || self.pm4_ring_direct_pinned {
             return false;
         }
         let target_bytes = if self.pm4_ring_promoted || needed_bytes > (self.pm4_ring_initial_bytes / 2) {
@@ -1353,6 +1469,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// Reclaims idle `retired_ib_bos` older than `idle_ttl` and (for non-WindowServer clients)
     /// idle `pm4_ring` arenas with zero in-flight spans after `max(idle_ttl, 5s)`.
     pub fn sweep_idle_pools(&mut self, idle_ttl: Duration) -> usize {
+        if self.shutdown_started() {
+            return 0;
+        }
         self.retire_pm4_ring_from_status_page();
         self.retry_quarantined_ibs();
         let now = Instant::now();
@@ -1415,7 +1534,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             let rem = idle_ttl.saturating_sub(now.saturating_duration_since(b.retired_at));
             fold(rem.as_millis() as u64);
         }
-        if !self.quarantined_ibs.is_empty() {
+        if !self.quarantined_ibs.is_empty() || !self.quarantined_raw_bos.is_empty() {
             fold(500);
         }
         if !self.is_ws_process {
@@ -1442,7 +1561,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let should_free = match self.pm4_ring.as_mut() {
             Some(r) => {
-                if self.pm4_ring_submit_pinned {
+                if self.pm4_ring_submit_pinned || self.pm4_ring_direct_pinned {
                     r.pending_purge = true;
                     false
                 } else if force || r.in_flight.is_empty() {
@@ -1525,7 +1644,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     break;
                 }
             }
-            if ring.in_flight.is_empty() {
+            if ring.in_flight.is_empty()
+                && !self.pm4_ring_direct_pinned
+                && !self.pm4_ring_submit_pinned
+            {
                 ring.tail = 0;
                 if ring.pending_purge {
                     free_now = true;
@@ -1537,7 +1659,209 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
+    /// P2: Retire completed spans, ensure `pm4_ring` exists, pin it against concurrent idle sweeps,
+    /// and return the largest contiguous 64B-aligned free window for zero-copy C++ direct emission.
+    pub fn begin_direct_ring_window(&mut self) -> Option<DirectRingWindow> {
+        self.ensure_open().ok()?;
+        if !self.pm4_ring_enabled || self.pm4_ring_submit_pinned || self.pm4_ring_direct_pinned {
+            return None;
+        }
+        self.retire_completed_ibs_from_status_page();
+        if !self.ensure_pm4_ring_for_bytes(64 * 1024) {
+            return None;
+        }
+        let ring = self.pm4_ring.as_ref()?;
+        if ring.pending_purge || ring.as_generation != self.address_space_generation {
+            return None;
+        }
+        let cap = ring.size_bytes;
+        let (slice_start, raw_avail) = if ring.in_flight.is_empty() {
+            (0usize, cap.saturating_sub(IB2_BLOCK_ALIGN_BYTES))
+        } else {
+            let head = ring.in_flight.front()?.start;
+            if ring.tail >= head {
+                let tail_space = cap.saturating_sub(ring.tail);
+                let head_space = head.saturating_sub(IB2_BLOCK_ALIGN_BYTES);
+                if tail_space >= head_space {
+                    (ring.tail, tail_space)
+                } else {
+                    (0usize, head_space)
+                }
+            } else {
+                (ring.tail, head.saturating_sub(ring.tail).saturating_sub(IB2_BLOCK_ALIGN_BYTES))
+            }
+        };
+        let avail = (raw_avail.min(PM4_RING_MAX_SUBMIT_BYTES)) & !(IB2_BLOCK_ALIGN_BYTES - 1);
+        if avail < 4096 || slice_start.checked_add(avail).is_none_or(|e| e > cap) {
+            return None;
+        }
+        let cpu_ptr = unsafe { ring.cpu_ptr.add(slice_start) };
+        let gpu_iova = ring.iova.wrapping_add(slice_start as u64);
+        let as_generation = ring.as_generation;
+        self.pm4_ring_direct_pinned = true;
+        Some(DirectRingWindow {
+            slice_start,
+            cpu_ptr,
+            gpu_iova,
+            capacity_bytes: avail,
+            as_generation,
+        })
+    }
+
+    /// Release a reserved direct-ring window without advancing `ring.tail` (used on fallback/error).
+    pub fn abort_direct_ring_window(&mut self) {
+        self.pm4_ring_direct_pinned = false;
+    }
+
+    /// P2: Commit a single-segment PM4 submission already written & patched directly into
+    /// `Pm4RingArena` at `slice_start` (zero IB1 copy, zero IB2 re-validation, zero Vec allocs).
+    pub fn prepare_submit_direct_ring_with_manifest(
+        &mut self,
+        slice_start: usize,
+        used_bytes: usize,
+        ib1_bytes: usize,
+        scoped_imports: &[ScopedImportAccess],
+        wait_fence: Option<NmFenceToken>,
+        wait_timeout_ns: u64,
+    ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
+        self.ensure_open()?;
+        self.pm4_ring_direct_pinned = false;
+        if used_bytes == 0
+            || ib1_bytes == 0
+            || ib1_bytes > used_bytes
+            || (used_bytes & (IB2_BLOCK_ALIGN_BYTES - 1)) != 0
+        {
+            return Err(XnuAdrenoError::InvalidArgument("invalid direct ring submit bounds"));
+        }
+        if let Some(wf) = wait_fence {
+            self.validate_wait_fence(wf)?;
+        }
+        let (ring_handle, ring_iova, ring_ptr, ring_cap) = match self.pm4_ring.as_ref() {
+            Some(r) if r.as_generation == self.address_space_generation => {
+                (r.handle, r.iova, r.cpu_ptr, r.size_bytes)
+            }
+            _ => {
+                return Err(XnuAdrenoError::InvalidArgument("direct ring invalidated before commit"));
+            }
+        };
+        let Some(new_tail) = slice_start.checked_add(used_bytes) else {
+            return Err(XnuAdrenoError::InvalidArgument("direct ring tail overflow"));
+        };
+        if new_tail > ring_cap {
+            return Err(XnuAdrenoError::InvalidArgument("direct ring slice out of bounds"));
+        }
+
+        let coherent = self.owned_is_coherent();
+        if coherent {
+            arm64_release_store_barrier();
+        } else {
+            arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, used_bytes);
+            self.cpu_clean_count += 1;
+        }
+
+        let use_manifest = self.manifest_submit_active();
+        let manifest_flex_active = self.manifest_flex_active();
+        let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
+        let mut resolved_imports = core::mem::take(&mut self.submit_resolved_imports);
+        resolved_imports.clear();
+        let mut imports_all_valid = true;
+        if use_manifest || self.scoped_submit_supported {
+            for entry in scoped_imports {
+                if let Some(bo) = self.bos.get(&entry.token.id) {
+                    if bo.token != entry.token || bo.as_generation != self.address_space_generation {
+                        imports_all_valid = false;
+                        break;
+                    }
+                    let needs_manifest = bo.is_imported
+                        && (bo.descriptor.visibility.coherency_mode
+                            != CoherencyMode::OwnedCoherent as u32
+                            || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE) != 0
+                            || entry.is_write);
+                    if needs_manifest {
+                        let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
+                        if pages_u64 == 0
+                            || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
+                        {
+                            imports_all_valid = false;
+                            break;
+                        }
+                        let pages = pages_u64 as u32;
+                        if let Some(existing) =
+                            resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
+                        {
+                            existing.2 |= entry.is_write;
+                            if existing.3 != entry.cpu_tag {
+                                existing.3 = 0;
+                            }
+                        } else {
+                            resolved_imports.push((
+                                bo.handle,
+                                pages,
+                                entry.is_write,
+                                entry.cpu_tag,
+                            ));
+                        }
+                    }
+                } else {
+                    imports_all_valid = false;
+                    break;
+                }
+            }
+        }
+        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
+            && self.scoped_submit_supported
+            && imports_all_valid
+            && 1 + resolved_imports.len() <= NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS
+        {
+            Some(
+                resolved_imports
+                    .iter()
+                    .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 }))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut sub = NativeAdrenoAbiSubmit {
+            buffer_count: 1,
+            reserved: 0,
+            queue: self.queue_id,
+            wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
+            wait_timeout_ns,
+            ..NativeAdrenoAbiSubmit::default()
+        };
+        sub.buffers[0] = NativeAdrenoAbiSubmitBuffer {
+            handle: ring_handle,
+            iova: ring_iova.wrapping_add(slice_start as u64),
+            bytes: ib1_bytes as u64,
+        };
+        let manifest_seq = if use_manifest && imports_all_valid {
+            self.manifest_seq = self.manifest_seq.wrapping_add(1);
+            self.manifest_seq
+        } else {
+            0
+        };
+        self.pm4_ring_submit_pinned = true;
+        Ok(PreparedKernelSubmit {
+            owner: Arc::clone(&self.owner),
+            sub,
+            resolved_imports,
+            imports_all_valid,
+            use_manifest,
+            manifest_flex_active,
+            kernel_has_seed,
+            manifest_seq,
+            scoped_entries,
+            ring_commit: Some((slice_start, used_bytes, new_tail)),
+            uploaded: Vec::new(),
+        })
+    }
+
     fn reserve_pm4_ring_slice(&self, req_bytes: usize) -> Option<(usize, usize)> {
+        if self.pm4_ring_direct_pinned || self.pm4_ring_submit_pinned {
+            return None;
+        }
         let ring = self.pm4_ring.as_ref()?;
         if ring.pending_purge
             || ring.as_generation != self.address_space_generation
@@ -1578,6 +1902,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         sample_count: u32,
         stride_bytes: u32,
     ) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -1643,6 +1968,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         sample_count: u32,
         stride_bytes: u32,
     ) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -1867,6 +2193,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     iova_range,
                     cpu_token: rem_tok,
                     cpu_ptr: rem_ptr,
+                    tracked: false,
                 },
             );
             self.last_failed_rollback_token = Some(tok);
@@ -1874,7 +2201,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn take_last_failed_rollback_token(&mut self) -> Option<NmResourceToken> {
-        self.last_failed_rollback_token.take()
+        let tok = self.last_failed_rollback_token.take()?;
+        if let Some(q) = self.quarantined_raw_bos.get_mut(&tok.id) {
+            if q.token == tok {
+                q.tracked = true;
+            }
+        }
+        Some(tok)
     }
 
     /// Step 1 of unlocked owned-BO allocation (macOS Tunnel mode): validates layout/alignment and
@@ -1884,6 +2217,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<PreparedOwnedBoAlloc, XnuAdrenoError> {
+        self.ensure_open()?;
         self.last_failed_rollback_token = None;
         if req.external_handle.is_some() {
             return Err(XnuAdrenoError::InvalidArgument(
@@ -1952,6 +2286,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && !(private_noncoh && req.visibility.cpu_access_mask == 0 && aligned_sz >= 65536);
         let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
         Ok(PreparedOwnedBoAlloc {
+            owner: Arc::clone(&self.owner),
             req: *req,
             iova,
             aligned_sz,
@@ -1971,16 +2306,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         prep: PreparedOwnedBoAlloc,
         outcome: PreparedOwnedBoAllocOutcome,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
+        let iova_rng = Some((prep.iova, prep.aligned_sz));
         let mapped = match outcome.result {
             Ok(m) => m,
             Err(e) => {
+                // self.iova_alloc is never reset across address_space_generation bumps,
+                // so the reserved (prep.iova, prep.aligned_sz) range MUST always be reclaimed
+                // (or quarantined with iova_rng until BO_FREE succeeds) even if generation changed.
                 if let Some((handle, rem_tok, rem_ptr)) = outcome.failed_cleanup {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
-                        Some((prep.iova, prep.aligned_sz))
-                    } else {
-                        None
-                    };
                     self.cleanup_or_quarantine_alloc_bo(
                         prep.req.kind,
                         handle,
@@ -1988,7 +2323,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         if !rem_ptr.is_null() { Some(rem_ptr) } else { None },
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2000,7 +2335,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 mapped.handle,
                 if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
                 if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
-                None,
+                iova_rng,
             );
             return Err(XnuAdrenoError::InvalidArgument(
                 "address_space_generation changed during unlocked BO alloc",
@@ -2086,6 +2421,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<PreparedHostImport, XnuAdrenoError> {
+        self.ensure_open()?;
         self.last_failed_rollback_token = None;
         let Some(host_addr) = req.external_handle else {
             return Err(XnuAdrenoError::InvalidArgument(
@@ -2161,13 +2497,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
                 || (is_iosurface_import && self.import_rw_coherent_supported()));
         Ok(PreparedHostImport {
+            owner: Arc::clone(&self.owner),
             req: *req,
             host_addr,
             iova,
             aligned_sz,
             align,
             as_generation: self.address_space_generation,
-            owned_is_coherent: self.owned_is_coherent(),
             want_gpu_ro,
             want_rw_coherent_import,
             import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
@@ -2183,16 +2519,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         prep: PreparedHostImport,
         outcome: PreparedHostImportOutcome,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.check_owner(&prep.owner)?;
         self.last_failed_rollback_token = None;
+        let iova_rng = Some((prep.iova, prep.aligned_sz));
         let mapped = match outcome.result {
             Ok(m) => m,
             Err(e) => {
+                // Always reclaim (or quarantine until BO_FREE succeeds) the reserved IOVA
+                // range even if address_space_generation changed while unlocked.
                 if let Some(handle) = outcome.failed_cleanup_handle {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
-                        Some((prep.iova, prep.aligned_sz))
-                    } else {
-                        None
-                    };
                     self.cleanup_or_quarantine_alloc_bo(
                         prep.req.kind,
                         handle,
@@ -2200,7 +2535,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         Some(prep.host_addr as *mut u8),
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2212,7 +2547,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 mapped.handle,
                 None,
                 Some(prep.host_addr as *mut u8),
-                None,
+                iova_rng,
             );
             return Err(XnuAdrenoError::InvalidArgument(
                 "address_space_generation changed during unlocked host import",
@@ -2317,12 +2652,20 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(descriptor)
     }
 
-    pub fn retry_quarantined_raw_bos(&mut self) {
+    pub fn has_quarantined_raw_bos(&self) -> bool {
+        !self.quarantined_raw_bos.is_empty()
+    }
+
+    fn retry_quarantined_raw_bos_impl(&mut self, include_tracked: bool) {
         if self.quarantined_raw_bos.is_empty() {
             return;
         }
         let entries = core::mem::take(&mut self.quarantined_raw_bos);
         for (id, q) in entries {
+            if !include_tracked && q.tracked {
+                self.quarantined_raw_bos.insert(id, q);
+                continue;
+            }
             let tok = if q.cpu_token != 0 { Some(q.cpu_token) } else { None };
             let ptr = if !q.cpu_ptr.is_null() { Some(q.cpu_ptr) } else { None };
             if let Some((rem_tok, rem_ptr)) =
@@ -2340,7 +2683,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
+    /// Retries untracked internal/temporary quarantined BOs (e.g. scanout query anchors).
+    /// Entries claimed by FFI (`take_last_failed_rollback_token` or `finish_free_bo`) remain
+    /// exclusively owned by `free_bo(tok)` / `prepare_free_bo(tok)` so FFI retirement receipts
+    /// are never lost.
+    pub fn retry_quarantined_raw_bos(&mut self) {
+        self.retry_quarantined_raw_bos_impl(false);
+    }
+
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        self.ensure_open()?;
         // M4.9 R2-1: Capture RO status-page snapshot BEFORE any GET_STATUS call.
         // If fault_epoch and suspends are unchanged and page is not poisoned, return in 0 traps.
         let snap_before = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0));
@@ -2379,6 +2731,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &mut self,
         st: NativeAdrenoAbiStatus,
     ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        self.ensure_open()?;
         if st.faults != self.last_faults {
             let before = self.last_faults;
             self.last_faults = st.faults;
@@ -2433,6 +2786,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn bo_cpu_ptr(&self, token: NmResourceToken) -> Option<(*mut u8, usize)> {
+        self.ensure_open().ok()?;
         self.bos.get(&token.id).and_then(|b| {
             if b.token == token {
                 b.cpu_ptr.map(|p| (p, b.size_bytes as usize))
@@ -2443,6 +2797,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn write_bo(&mut self, token: NmResourceToken, offset: u64, data: &[u8]) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -2462,6 +2817,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn read_bo(&mut self, token: NmResourceToken, offset: u64, len: usize) -> Result<Vec<u8>, XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -2482,6 +2838,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
+        self.free_bo_impl(token)
+    }
+
+    fn free_bo_impl(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
         // Also support retrying a quarantined mid-alloc rollback BO via its minted token!
         if let Some(q) = self
             .quarantined_raw_bos
@@ -2516,20 +2877,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .ok_or(XnuAdrenoError::InvalidBoHandle)?;
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
-        if let Some(tok) = cpu_token {
-            if let Some(ptr) = cpu_ptr {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+        if let Some(tok) = cpu_token.filter(|&t| t != 0) {
+            if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
+                self.transport.unmap_cpu_view(tok, ptr)?;
+                if let Some(bo) = self.bos.get_mut(&token.id) {
+                    bo.cpu_ptr = None;
+                }
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
-                .transport
-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+            self.transport
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
             if let Some(bo) = self.bos.get_mut(&token.id) {
-                bo.cpu_ptr = None;
                 bo.cpu_token = None;
             }
         }
@@ -2548,18 +2910,37 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
+    fn resolve_imported_handle(&self, tok: NmResourceToken) -> Result<u64, XnuAdrenoError> {
+        self.ensure_open()?;
+        self.bos
+            .get(&tok.id)
+            .filter(|b| b.token == tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)
+    }
+
+    fn resolve_live_imported_handle(&self, tok: NmResourceToken) -> Result<u64, XnuAdrenoError> {
+        self.ensure_open()?;
+        let bo = self
+            .bos
+            .get(&tok.id)
+            .filter(|b| b.token == tok && b.is_imported)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.as_generation != self.address_space_generation {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "BO belongs to lost address-space generation",
+            ));
+        }
+        Ok(bo.handle)
+    }
+
     /// v352: Query whether a host-imported IOSurface BO's physical backing is currently registered
     /// as an active SM8650 DPU scanout slot (`NativeLegacyDisplay::directSlots[]`).
     pub fn is_dpu_scanout_surface(
         &mut self,
         ios_tok: NmResourceToken,
     ) -> Result<(), XnuAdrenoError> {
-        let ios_handle = self
-            .bos
-            .get(&ios_tok.id)
-            .filter(|b| b.token == ios_tok && b.is_imported)
-            .map(|b| b.handle)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let ios_handle = self.resolve_live_imported_handle(ios_tok)?;
         self.send_scanout_link(ios_handle, None, [0; 4])
     }
 
@@ -2575,17 +2956,90 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         flag_pitch: u32,
         total_bytes: u32,
     ) -> Result<(), XnuAdrenoError> {
-        let ios_handle = self
-            .bos
-            .get(&ios_tok.id)
-            .filter(|b| b.token == ios_tok && b.is_imported)
-            .map(|b| b.handle)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let ios_handle = self.resolve_live_imported_handle(ios_tok)?;
         self.send_scanout_link(
             ios_handle,
             Some(comp_tok),
             [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
         )
+    }
+
+    /// Pair a host-imported swapchain anchor (`ios_tok`) with a WC UBWC 4.0 companion (`comp_tok`)
+    /// in `Pending` state via `"UBWP"` (36 B). The companion stays invisible to DPU until
+    /// `commit_ubwc_companion(ios_tok, ubwc_gen)` sends `"UBWR"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_ubwc_companion_pending(
+        &mut self,
+        ios_tok: NmResourceToken,
+        comp_tok: NmResourceToken,
+        pixel_offset: u32,
+        pixel_pitch: u32,
+        flag_pitch: u32,
+        total_bytes: u32,
+        ubwc_gen: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if ubwc_gen == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("ubwc companion gen must be nonzero"));
+        }
+        if !self.ubwc_companion_state_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA));
+        }
+        let ios_handle = self.resolve_live_imported_handle(ios_tok)?;
+        let comp_handle = self.resolve_live_imported_handle(comp_tok)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBWP");
+        text[4..12].copy_from_slice(&comp_handle.to_le_bytes());
+        let layout = [pixel_offset, pixel_pitch, flag_pitch, total_bytes];
+        for (word, value) in text[12..28].chunks_exact_mut(4).zip(layout) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        text[28..36].copy_from_slice(&ubwc_gen.to_le_bytes());
+        self.send_scanout_meta(ios_handle, 36, text)
+    }
+
+    /// Commit a matching `(ios_tok, ubwc_gen)` companion from `Pending` to `Ready` via `"UBWR"` (12 B).
+    pub fn commit_ubwc_companion(
+        &mut self,
+        ios_tok: NmResourceToken,
+        ubwc_gen: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if ubwc_gen == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("ubwc companion gen must be nonzero"));
+        }
+        if !self.ubwc_companion_state_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA));
+        }
+        let ios_handle = self.resolve_live_imported_handle(ios_tok)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBWR");
+        text[4..12].copy_from_slice(&ubwc_gen.to_le_bytes());
+        self.send_scanout_meta(ios_handle, 12, text)
+    }
+
+    /// Whether `"UBWI"` invalidation is allowed for previously accepted companion transactions.
+    pub fn ubwc_companion_invalidate_allowed(&self) -> bool {
+        self.ubwc_companion_state_supported() || self.ubwc_companion_state_ever_supported
+    }
+
+    /// Invalidate a matching `(ios_tok, ubwc_gen)` companion via `"UBWI"` (12 B). Stale generations
+    /// never remove a newer successor. Remains permitted during shutdown even if live operational
+    /// readiness changed after the kernel advertised `UBWC_COMPANION_STATE` (bit 12).
+    pub fn invalidate_ubwc_companion(
+        &mut self,
+        ios_tok: NmResourceToken,
+        ubwc_gen: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if ubwc_gen == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("ubwc companion gen must be nonzero"));
+        }
+        if !self.ubwc_companion_invalidate_allowed() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA));
+        }
+        let ios_handle = self.resolve_imported_handle(ios_tok)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBWI");
+        text[4..12].copy_from_slice(&ubwc_gen.to_le_bytes());
+        self.send_scanout_meta(ios_handle, 12, text)
     }
 
     /// Identify an IOSurface before a Metal root exists. The display needs
@@ -2625,29 +3079,115 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         result
     }
 
-    fn send_scanout_link(
+    /// Unpair any kernel `gUbwcEntries[]` UBWC4 companion mapped to the imported anchor BO
+    /// (`ios_tok`) by sending the 4-byte ASCII `"UBW0"` `SET_METADATA` payload on the anchor handle.
+    pub fn unpair_ubwc_anchor(
         &mut self,
-        ios_handle: u64,
-        companion: Option<NmResourceToken>,
+        ios_tok: NmResourceToken,
+    ) -> Result<(), XnuAdrenoError> {
+        let ios_handle = self
+            .bos
+            .get(&ios_tok.id)
+            .filter(|b| b.token == ios_tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        self.send_unpair_ubwc_anchor(ios_handle)
+    }
+
+    /// Unpair any kernel `gUbwcEntries[]` UBWC4 companion mapped to an anchor IOSurface address
+    /// when no Metal root BO exists yet (1-page unmapped `BO_IMPORT` -> `SET_METADATA("UBW0")`
+    /// -> `BO_FREE`, mirroring `link_scanout_address`).
+    pub fn unpair_ubwc_anchor_address(
+        &mut self,
+        address: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let bytes = u64::from(ADRENO740_PAGE_BYTES);
+        if address == 0 || address % bytes != 0 || address.checked_add(bytes).is_none() {
+            return Err(XnuAdrenoError::InvalidArgument("scanout anchor"));
+        }
+        if self.params.flags & params_flags::HOST_IMPORT == 0 {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+        }
+        let mut reply = NativeAdrenoAbiBoAllocReply::default();
+        self.transport.call_tunnel(
+            method::BO_IMPORT,
+            as_bytes(&NativeAdrenoAbiBoImport { address, bytes }),
+            as_bytes_mut(&mut reply),
+        )?;
+        let result = self.send_unpair_ubwc_anchor(reply.handle);
+        let previous = self.last_failed_rollback_token.take();
+        self.cleanup_or_quarantine_alloc_bo(
+            native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+            reply.handle,
+            None,
+            None,
+            None,
+        );
+        self.last_failed_rollback_token = previous;
+        result
+    }
+
+    /// Read-only authoritative companion validation (`"UBWQ"`, 28 B): verifies that `(address,
+    /// companion, layout)` matches a live `Ready` DPU companion registration without mutating BO
+    /// state. Read-only imported `companion` BOs are allowed.
+    pub fn query_ubwc_companion_address(
+        &mut self,
+        address: u64,
+        companion: NmResourceToken,
         layout: [u32; 4],
     ) -> Result<(), XnuAdrenoError> {
+        let bytes = u64::from(ADRENO740_PAGE_BYTES);
+        if address == 0 || address % bytes != 0 || address.checked_add(bytes).is_none() {
+            return Err(XnuAdrenoError::InvalidArgument("scanout anchor"));
+        }
+        if self.params.flags & params_flags::HOST_IMPORT == 0 {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+        }
+        if !self.ubwc_companion_state_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA));
+        }
+        let comp_handle = self.resolve_live_imported_handle(companion)?;
+        let mut reply = NativeAdrenoAbiBoAllocReply::default();
+        self.transport.call_tunnel(
+            method::BO_IMPORT,
+            as_bytes(&NativeAdrenoAbiBoImport { address, bytes }),
+            as_bytes_mut(&mut reply),
+        )?;
         let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
-        let bytes = if let Some(token) = companion {
-            let bo = self.bos.get(&token.id)
-                .filter(|b| b.token == token && b.is_imported)
-                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-            text[..4].copy_from_slice(b"UBWC");
-            text[4..12].copy_from_slice(&bo.handle.to_le_bytes());
-            for (word, value) in text[12..28].chunks_exact_mut(4).zip(layout) {
-                word.copy_from_slice(&value.to_le_bytes());
+        text[..4].copy_from_slice(b"UBWQ");
+        text[4..12].copy_from_slice(&comp_handle.to_le_bytes());
+        for (word, value) in text[12..28].chunks_exact_mut(4).zip(layout) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        let result = match self.send_scanout_meta(reply.handle, 28, text) {
+            Err(XnuAdrenoError::IoKitError {
+                method: method::SET_METADATA,
+                status,
+            }) if status == (0xe000_02c7u32 as i32) => {
+                Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA))
             }
-            28
-        } else {
-            text[..4].copy_from_slice(b"DPUQ");
-            4
+            other => other,
         };
+        let previous = self.last_failed_rollback_token.take();
+        self.cleanup_or_quarantine_alloc_bo(
+            native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+            reply.handle,
+            None,
+            None,
+            None,
+        );
+        self.last_failed_rollback_token = previous;
+        result
+    }
+
+    fn send_scanout_meta(
+        &mut self,
+        handle: u64,
+        bytes: u32,
+        text: [u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
+    ) -> Result<(), XnuAdrenoError> {
         let meta_req = NativeAdrenoAbiMetadata {
-            handle: ios_handle,
+            handle,
             bytes,
             reserved: 0,
             text,
@@ -2657,10 +3197,47 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .map(|_| ())
     }
 
+    fn send_unpair_ubwc_anchor(&mut self, ios_handle: u64) -> Result<(), XnuAdrenoError> {
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBW0");
+        self.send_scanout_meta(ios_handle, 4, text)
+    }
+
+    fn send_scanout_link(
+        &mut self,
+        ios_handle: u64,
+        companion: Option<NmResourceToken>,
+        layout: [u32; 4],
+    ) -> Result<(), XnuAdrenoError> {
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        let bytes = if let Some(token) = companion {
+            let comp_handle = self.resolve_live_imported_handle(token)?;
+            text[..4].copy_from_slice(b"UBWC");
+            text[4..12].copy_from_slice(&comp_handle.to_le_bytes());
+            for (word, value) in text[12..28].chunks_exact_mut(4).zip(layout) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            28
+        } else {
+            text[..4].copy_from_slice(b"DPUQ");
+            4
+        };
+        self.send_scanout_meta(ios_handle, bytes, text)
+    }
+
+    fn check_owner(&self, owner: &Arc<BackendOwner>) -> Result<(), XnuAdrenoError> {
+        self.ensure_open()?;
+        if !Arc::ptr_eq(&self.owner, owner) {
+            return Err(XnuAdrenoError::InvalidArgument("foreign prepared operation"));
+        }
+        Ok(())
+    }
+
     /// Step 1 of unlocked kernel BO free: extracts BO kernel handle & CPU mapping state under
     /// `DeviceInner` while keeping `(iova, size_bytes)` reserved in `iova_alloc` until kernel
     /// `BO_FREE` confirms success in `finish_free_bo`.
     pub fn prepare_free_bo(&mut self, token: NmResourceToken) -> Result<PreparedBoFree, XnuAdrenoError> {
+        self.ensure_open()?;
         if let Some(q) = self
             .quarantined_raw_bos
             .get(&token.id)
@@ -2669,6 +3246,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         {
             self.quarantined_raw_bos.remove(&token.id);
             return Ok(PreparedBoFree {
+                owner: Arc::clone(&self.owner),
                 token,
                 handle: q.handle,
                 cpu_token: if q.cpu_token != 0 { Some(q.cpu_token) } else { None },
@@ -2689,6 +3267,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.refresh_imported_inline();
         }
         Ok(PreparedBoFree {
+            owner: Arc::clone(&self.owner),
             token,
             handle,
             cpu_token,
@@ -2699,11 +3278,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     /// Step 3 of unlocked kernel BO free: releases the reserved IOVA range on success, or
     /// quarantines the raw kernel handle (preserving remaining CPU unmap state) for retry.
-    pub fn finish_free_bo(
-        &mut self,
-        prep: PreparedBoFree,
-        outcome: PreparedBoFreeOutcome,
-    ) -> Result<(), XnuAdrenoError> {
+    pub fn finish_free_bo(&mut self, outcome: PreparedBoFreeOutcome) -> Result<(), XnuAdrenoError> {
+        let prep = outcome.prep;
+        self.check_owner(&prep.owner)?;
         if outcome.result.is_ok() {
             if let Some((va, sz)) = prep.iova_range {
                 self.iova_alloc.free(va, sz);
@@ -2716,8 +3293,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     token: prep.token,
                     handle: prep.handle,
                     iova_range: prep.iova_range,
-                    cpu_token: outcome.rem_cpu_token,
-                    cpu_ptr: outcome.rem_cpu_ptr,
+                    cpu_token: prep.cpu_token.unwrap_or(0),
+                    cpu_ptr: prep.cpu_ptr.unwrap_or_default(),
+                    tracked: true,
                 },
             );
             outcome.result
@@ -2825,6 +3403,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
+        self.ensure_open()?;
         if segments.is_empty() {
             return Err(XnuAdrenoError::EmptySubmission);
         }
@@ -2922,9 +3501,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ..NativeAdrenoAbiSubmit::default()
         };
 
-        // (handle, cpu_token, cpu_ptr, iova, bo_sz)
-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(segments.len());
+        // (handle, cpu_token, cpu_ptr, iova, bo_sz) — zero alloc on PM4 ring fast path
+        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> = Vec::new();
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
 
@@ -3221,6 +3799,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if ring_commit.is_none() {
+        uploaded.reserve(segments.len());
         for (idx, (seg, prep)) in segments.iter().zip(prepared_segs.iter()).enumerate() {
             let ib1_words = seg.ib1_words;
             let ib1_byte_len = prep.ib1_byte_len;
@@ -3593,6 +4172,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         wait_fence: Option<NmFenceToken>,
         wait_timeout_ns: u64,
     ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
+        self.ensure_open()?;
         if segments.is_empty() {
             return Err(XnuAdrenoError::EmptySubmission);
         }
@@ -3607,7 +4187,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let use_manifest = self.manifest_submit_active();
         let manifest_flex_active = self.manifest_flex_active();
         let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
-        let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut resolved_imports = core::mem::take(&mut self.submit_resolved_imports);
+        resolved_imports.clear();
         let mut imports_all_valid = true;
         if use_manifest || self.scoped_submit_supported {
             for entry in scoped_imports {
@@ -3675,19 +4256,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             wait_timeout_ns,
             ..NativeAdrenoAbiSubmit::default()
         };
-        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(segments.len());
+        let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> = Vec::new();
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
 
-        struct PreparedSeg {
-            ib1_byte_len: usize,
-            total_bytes: usize,
-            aligned_64: usize,
-            placed_ib2: Vec<(u32, u32, usize)>,
-            patch_entries: Vec<(usize, usize)>,
-        }
-        let mut prepared_segs: Vec<PreparedSeg> = Vec::with_capacity(segments.len());
+        let mut prepared_segs = core::mem::take(&mut self.submit_prepared_segs);
+        prepared_segs.clear();
+        let mut placed_ib2_all = core::mem::take(&mut self.submit_placed_ib2);
+        placed_ib2_all.clear();
+        let mut patch_entries_all = core::mem::take(&mut self.submit_patch_entries);
+        patch_entries_all.clear();
         let mut total_ring_bytes: usize = 0;
         let mut used_spans = core::mem::take(&mut self.submit_used_spans);
         let mut ib2_place_map = core::mem::take(&mut self.submit_ib2_place_map);
@@ -3698,14 +4276,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     Some(n) if n > 0 => n,
                     _ => return Err(XnuAdrenoError::EmptySubmission),
                 };
-                let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
-                let mut patch_entries: Vec<(usize, usize)> = Vec::new();
+                let placed_start = placed_ib2_all.len();
+                let patch_start = patch_entries_all.len();
                 let mut total_bytes = ib1_byte_len;
                 if !seg.ib2_patches.is_empty() {
                     let mut cursor = ib1_byte_len;
                     used_spans.clear();
                     ib2_place_map.clear();
-                    patch_entries.reserve(seg.ib2_patches.len());
+                    patch_entries_all.reserve(seg.ib2_patches.len());
                     let mut max_pkt_end: usize = 0;
                     let mut last_parent_idx: usize = 0;
                     for p in seg.ib2_patches {
@@ -3747,8 +4325,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 ));
                             }
                             in_ib2_needs_align64 = valid_fs_tex || valid_fs_tex_base;
+                            let seg_placed = &placed_ib2_all[placed_start..];
                             let mut found_bo: Option<usize> = None;
-                            if let Some(&(b_off, b_cnt, b_bo)) = placed_ib2.get(last_parent_idx) {
+                            if let Some(&(b_off, b_cnt, b_bo)) = seg_placed.get(last_parent_idx) {
                                 let bo_s = b_off as usize;
                                 let bo_e = bo_s + (b_cnt as usize);
                                 if dst_w >= bo_s && dst_w + 2 <= bo_e {
@@ -3756,7 +4335,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 }
                             }
                             if found_bo.is_none() {
-                                for (pi, &(b_off, b_cnt, b_bo)) in placed_ib2.iter().enumerate() {
+                                for (pi, &(b_off, b_cnt, b_bo)) in seg_placed.iter().enumerate() {
                                     let bo_s = b_off as usize;
                                     let bo_e = bo_s + (b_cnt as usize);
                                     if dst_w >= bo_s && dst_w + 2 <= bo_e {
@@ -3831,7 +4410,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             let ib2_bytes = ib2_cnt
                                 .checked_mul(4)
                                 .ok_or(XnuAdrenoError::InvalidArgument("IB2 byte overflow"))?;
-                            if let Some(last) = placed_ib2.last_mut() {
+                            let seg_last = if placed_ib2_all.len() > placed_start {
+                                placed_ib2_all.last_mut()
+                            } else {
+                                None
+                            };
+                            if let Some(last) = seg_last {
                                 if last.0.checked_add(last.1) == Some(p.ib2_word_offset)
                                     && last.2 + (last.1 as usize) * 4 == cursor
                                 {
@@ -3845,7 +4429,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 } else {
                                     let next_cur = cursor.checked_add(ib2_bytes)
                                         .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                                    placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, cursor));
+                                    placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, cursor));
                                     ib2_place_map.insert(key, cursor);
                                     let off_here = cursor;
                                     cursor = next_cur;
@@ -3854,7 +4438,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             } else {
                                 let next_cur = cursor.checked_add(ib2_bytes)
                                     .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                                placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, cursor));
+                                placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, cursor));
                                 ib2_place_map.insert(key, cursor);
                                 let off_here = cursor;
                                 cursor = next_cur;
@@ -3871,12 +4455,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             let next_cur = aligned_cur
                                 .checked_add(ib2_bytes)
                                 .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
-                            placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
+                            placed_ib2_all.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
                             ib2_place_map.insert(key, aligned_cur);
                             cursor = next_cur;
                             aligned_cur
                         };
-                        patch_entries.push((dst_bo_off, bo_off));
+                        patch_entries_all.push((dst_bo_off, bo_off));
                     }
                     total_bytes = cursor;
                 }
@@ -3887,12 +4471,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 total_ring_bytes = total_ring_bytes
                     .checked_add(aligned_64)
                     .ok_or(XnuAdrenoError::InvalidArgument("IB total size overflow"))?;
-                prepared_segs.push(PreparedSeg {
+                prepared_segs.push(PreparedSegRange {
                     ib1_byte_len,
                     total_bytes,
                     aligned_64,
-                    placed_ib2,
-                    patch_entries,
+                    placed_start,
+                    placed_end: placed_ib2_all.len(),
+                    patch_start,
+                    patch_end: patch_entries_all.len(),
                 });
             }
             Ok(())
@@ -3905,7 +4491,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if ib2_place_map.capacity() <= 4096 {
             self.submit_ib2_place_map = ib2_place_map;
         }
-        prep_res?;
+        if let Err(e) = prep_res {
+            placed_ib2_all.clear();
+            if placed_ib2_all.capacity() <= 4096 {
+                self.submit_placed_ib2 = placed_ib2_all;
+            }
+            patch_entries_all.clear();
+            if patch_entries_all.capacity() <= 4096 {
+                self.submit_patch_entries = patch_entries_all;
+            }
+            prepared_segs.clear();
+            if prepared_segs.capacity() <= 256 {
+                self.submit_prepared_segs = prepared_segs;
+            }
+            resolved_imports.clear();
+            if resolved_imports.capacity() <= 256 {
+                self.submit_resolved_imports = resolved_imports;
+            }
+            return Err(e);
+        }
 
         let mut ring_commit: Option<(usize, usize, usize)> = None;
         if total_ring_bytes <= PM4_RING_MAX_SUBMIT_BYTES
@@ -3926,7 +4530,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             seg_ptr,
                             prep.ib1_byte_len,
                         );
-                        for &(src_off, word_cnt, bo_off) in &prep.placed_ib2 {
+                        for &(src_off, word_cnt, bo_off) in &placed_ib2_all[prep.placed_start..prep.placed_end] {
                             let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
                             core::ptr::copy_nonoverlapping(
                                 src_ptr,
@@ -3934,7 +4538,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 (word_cnt as usize) * 4,
                             );
                         }
-                        for &(dst_bo_off, target_bo_off) in &prep.patch_entries {
+                        for &(dst_bo_off, target_bo_off) in &patch_entries_all[prep.patch_start..prep.patch_end] {
                             let target_iova = seg_iova.wrapping_add(target_bo_off as u64);
                             let lo = (target_iova as u32).to_le_bytes();
                             let hi = ((target_iova >> 32) as u32).to_le_bytes();
@@ -3972,10 +4576,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if ring_commit.is_none() {
+            uploaded.reserve(segments.len());
             for (idx, (seg, prep)) in segments.iter().zip(prepared_segs.iter()).enumerate() {
                 let ib1_words = seg.ib1_words;
                 let ib1_byte_len = prep.ib1_byte_len;
-                let placed_ib2 = &prep.placed_ib2;
+                let placed_ib2 = &placed_ib2_all[prep.placed_start..prep.placed_end];
+                let patch_entries = &patch_entries_all[prep.patch_start..prep.patch_end];
                 let total_bytes = prep.total_bytes;
                 let page_sz = u64::from(ADRENO740_PAGE_BYTES);
                 let aligned_sz = match (total_bytes as u64).checked_add(page_sz - 1) {
@@ -4125,7 +4731,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
                         core::ptr::copy_nonoverlapping(src_ptr, ptr.add(bo_off), (word_cnt as usize) * 4);
                     }
-                    for &(dst_bo_off, target_bo_off) in &prep.patch_entries {
+                    for &(dst_bo_off, target_bo_off) in patch_entries {
                         let target_iova = iova.wrapping_add(target_bo_off as u64);
                         let lo = (target_iova as u32).to_le_bytes();
                         let hi = ((target_iova >> 32) as u32).to_le_bytes();
@@ -4147,6 +4753,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
 
+        placed_ib2_all.clear();
+        if placed_ib2_all.capacity() <= 4096 {
+            self.submit_placed_ib2 = placed_ib2_all;
+        }
+        patch_entries_all.clear();
+        if patch_entries_all.capacity() <= 4096 {
+            self.submit_patch_entries = patch_entries_all;
+        }
+        prepared_segs.clear();
+        if prepared_segs.capacity() <= 256 {
+            self.submit_prepared_segs = prepared_segs;
+        }
+
         let manifest_seq = if use_manifest {
             self.manifest_seq = self.manifest_seq.wrapping_add(1);
             self.manifest_seq
@@ -4154,6 +4773,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             0
         };
         Ok(PreparedKernelSubmit {
+            owner: Arc::clone(&self.owner),
             sub,
             resolved_imports,
             imports_all_valid,
@@ -4171,10 +4791,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// commit the retired fence span (or release uploaded IBs on error).
     pub fn finish_prepared_submit(
         &mut self,
-        prep: PreparedKernelSubmit,
+        mut prep: PreparedKernelSubmit,
         outcome: RawSubmitOutcome,
     ) -> Result<NmFenceToken, XnuAdrenoError> {
+        self.check_owner(&prep.owner)?;
         self.pm4_ring_submit_pinned = false;
+        prep.resolved_imports.clear();
+        if prep.resolved_imports.capacity() <= 256 {
+            self.submit_resolved_imports = prep.resolved_imports;
+        }
         if outcome.disable_manifest_flex {
             self.manifest_flex_supported = false;
         }
@@ -4236,33 +4861,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
 /// Prepared owned-BO allocation payload handed across the unlocked kernel alloc/map window.
 pub struct PreparedOwnedBoAlloc {
-    pub req: ResourceAllocRequest,
-    pub iova: u64,
-    pub aligned_sz: u64,
-    pub align: u64,
-    pub as_generation: u64,
-    pub owned_is_coherent: bool,
-    pub is_ubwc: bool,
-    pub no_cpu_map: bool,
-    pub ubwc_flag_bytes: usize,
+    owner: Arc<BackendOwner>,
+    req: ResourceAllocRequest,
+    iova: u64,
+    aligned_sz: u64,
+    align: u64,
+    as_generation: u64,
+    owned_is_coherent: bool,
+    is_ubwc: bool,
+    no_cpu_map: bool,
+    ubwc_flag_bytes: usize,
 }
 
 unsafe impl Send for PreparedOwnedBoAlloc {}
 
 /// Mapped kernel BO handles returned on success by `execute_prepared_owned_alloc_tunnel_raw`.
 pub struct PreparedOwnedBoAllocMapped {
-    pub handle: u64,
-    pub cpu_ptr: *mut u8,
-    pub cpu_token: u32,
-    pub mapped_iova: u64,
+    handle: u64,
+    cpu_ptr: *mut u8,
+    cpu_token: u32,
+    mapped_iova: u64,
 }
 
 unsafe impl Send for PreparedOwnedBoAllocMapped {}
 
 /// Result of Step 2 (`execute_prepared_owned_alloc_tunnel_raw`) returned to `finish_prepared_owned_alloc`.
 pub struct PreparedOwnedBoAllocOutcome {
-    pub result: Result<PreparedOwnedBoAllocMapped, XnuAdrenoError>,
-    pub failed_cleanup: Option<(u64, u32, *mut u8)>,
+    result: Result<PreparedOwnedBoAllocMapped, XnuAdrenoError>,
+    failed_cleanup: Option<(u64, u32, *mut u8)>,
 }
 
 unsafe impl Send for PreparedOwnedBoAllocOutcome {}
@@ -4270,8 +4896,13 @@ unsafe impl Send for PreparedOwnedBoAllocOutcome {}
 /// Step 2 of unlocked owned-BO allocation (macOS Tunnel mode): executes `BO_ALLOC`, `BO_CPU_MAP`,
 /// `IOConnectMapMemory64`, UBWC 4.0 flag-plane init (0xFF), and `BO_MAP` directly on `(connect, selector)`
 /// WITHOUT holding `DeviceInner`, preventing 1-14 ms streaming-thread lock stalls on GPU submit threads.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_owned_alloc_tunnel_raw(
+pub unsafe fn execute_prepared_owned_alloc_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedOwnedBoAlloc,
@@ -4281,7 +4912,8 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
         let mut rem_ptr = cpu_ptr;
         if rem_tok != 0 {
             if !rem_ptr.is_null() {
-                if crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr).is_err() {
+                // SAFETY: this allocation has not yet published its new CPU view.
+                if unsafe { crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr) }.is_err() {
                     return Some((handle, rem_tok, rem_ptr));
                 }
                 rem_ptr = core::ptr::null_mut();
@@ -4435,35 +5067,35 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
 
 /// Prepared state for Step 2 of unlocked host/IOSurface import (`BO_IMPORT` + `BO_MAP` outside `DeviceInner`).
 pub struct PreparedHostImport {
-    pub req: ResourceAllocRequest,
-    pub host_addr: u64,
-    pub iova: u64,
-    pub aligned_sz: u64,
-    pub align: u64,
-    pub as_generation: u64,
-    pub owned_is_coherent: bool,
-    pub want_gpu_ro: bool,
-    pub want_rw_coherent_import: bool,
-    pub import_uncached_probe: bool,
-    pub base_vis_flags: u32,
-    pub import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
+    owner: Arc<BackendOwner>,
+    req: ResourceAllocRequest,
+    host_addr: u64,
+    iova: u64,
+    aligned_sz: u64,
+    align: u64,
+    as_generation: u64,
+    want_gpu_ro: bool,
+    want_rw_coherent_import: bool,
+    import_uncached_probe: bool,
+    base_vis_flags: u32,
+    import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
 }
 
 unsafe impl Send for PreparedHostImport {}
 
 pub struct PreparedHostImportMapped {
-    pub handle: u64,
-    pub mapped_iova: u64,
-    pub mapped_permissions: u32,
-    pub effective_rw_coherent_import: bool,
-    pub effective_uncached_import: bool,
+    handle: u64,
+    mapped_iova: u64,
+    mapped_permissions: u32,
+    effective_rw_coherent_import: bool,
+    effective_uncached_import: bool,
 }
 
 unsafe impl Send for PreparedHostImportMapped {}
 
 pub struct PreparedHostImportOutcome {
-    pub result: Result<PreparedHostImportMapped, XnuAdrenoError>,
-    pub failed_cleanup_handle: Option<u64>,
+    result: Result<PreparedHostImportMapped, XnuAdrenoError>,
+    failed_cleanup_handle: Option<u64>,
 }
 
 unsafe impl Send for PreparedHostImportOutcome {}
@@ -4472,8 +5104,13 @@ unsafe impl Send for PreparedHostImportOutcome {}
 /// (with RO->RW and REQUIRE_UNCACHED fallbacks), and `SET_METADATA` (UBW4) directly on
 /// `(connect, selector)` WITHOUT holding `DeviceInner`, preventing WindowServer IOSurface imports
 /// from blocking `rt-submit` and `nm_v2_resource_alloc_in_heap` on `d.inner.lock()`.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_host_import_tunnel_raw(
+pub unsafe fn execute_prepared_host_import_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedHostImport,
@@ -4719,73 +5356,60 @@ pub fn execute_prepared_host_import_tunnel_raw(
 
 /// Prepared kernel BO free payload handed across the unlocked `BO_CPU_UNMAP`/`BO_FREE` window.
 pub struct PreparedBoFree {
-    pub token: NmResourceToken,
-    pub handle: u64,
-    pub cpu_token: Option<u32>,
-    pub cpu_ptr: Option<*mut u8>,
-    pub iova_range: Option<(u64, u64)>,
+    owner: Arc<BackendOwner>,
+    token: NmResourceToken,
+    handle: u64,
+    cpu_token: Option<u32>,
+    cpu_ptr: Option<*mut u8>,
+    iova_range: Option<(u64, u64)>,
 }
 
 unsafe impl Send for PreparedBoFree {}
 
 /// Result of Step 2 (`execute_prepared_free_bo_tunnel_raw`) returned to `finish_free_bo`.
 pub struct PreparedBoFreeOutcome {
-    pub result: Result<(), XnuAdrenoError>,
-    pub rem_cpu_token: u32,
-    pub rem_cpu_ptr: *mut u8,
+    prep: PreparedBoFree,
+    result: Result<(), XnuAdrenoError>,
 }
 
-unsafe impl Send for PreparedBoFreeOutcome {}
+impl PreparedBoFreeOutcome {
+    pub fn token(&self) -> NmResourceToken {
+        self.prep.token
+    }
+}
 
 /// Step 2 of unlocked kernel BO free (macOS Tunnel mode): executes `IOConnectUnmapMemory64`,
 /// `BO_CPU_UNMAP`, and `BO_FREE` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+///
+/// # Safety
+/// The caller must keep the originating connection open until completion.
+/// This operation must exclusively own the detached BO and mapping, with
+/// all CPU readers and GPU uses retired.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_free_bo_tunnel_raw(
-    connect: u32,
-    selector: u32,
-    prep: &PreparedBoFree,
-) -> PreparedBoFreeOutcome {
-    let mut rem_tok = prep.cpu_token.unwrap_or(0);
-    let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
-    if rem_tok != 0 {
-        if !rem_ptr.is_null() {
-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
-            rem_ptr = core::ptr::null_mut();
+pub unsafe fn execute_prepared_free_bo_tunnel_raw(mut prep: PreparedBoFree) -> PreparedBoFreeOutcome {
+    use crate::transport::iokit::{call_tunnel_raw, unmap_cpu_view_raw};
+
+    let result = (|| {
+        let (connect, selector) = prep.owner.tunnel.ok_or(XnuAdrenoError::ConnectionClosed)?;
+        if let Some(token) = prep.cpu_token.filter(|&t| t != 0) {
+            if let Some(ptr) = prep.cpu_ptr.filter(|p| !p.is_null()) {
+                // SAFETY: preparation removed this mapping from the owning backend.
+                unsafe { unmap_cpu_view_raw(connect, token, ptr)? };
+                prep.cpu_ptr = None;
+            }
+            let req = NativeAdrenoAbiBoCpuUnmap { handle: prep.handle, token, reserved: 0 };
+            call_tunnel_raw(connect, selector, method::BO_CPU_UNMAP, as_bytes(&req), &mut [])?;
+            prep.cpu_token = None;
         }
-        let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-            handle: prep.handle,
-            token: rem_tok,
-            reserved: 0,
-        };
-        let _ = crate::transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::BO_CPU_UNMAP,
-            as_bytes(&unmap_req),
-            &mut [],
-        );
-        rem_tok = 0;
-    }
-    let free_req = NativeAdrenoAbiBoFree {
-        handle: prep.handle,
-    };
-    let result = crate::transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::BO_FREE,
-        as_bytes(&free_req),
-        &mut [],
-    )
-    .map(|_| ());
-    PreparedBoFreeOutcome {
-        result,
-        rem_cpu_token: rem_tok,
-        rem_cpu_ptr: rem_ptr,
-    }
+        let req = NativeAdrenoAbiBoFree { handle: prep.handle };
+        call_tunnel_raw(connect, selector, method::BO_FREE, as_bytes(&req), &mut []).map(|_| ())
+    })();
+    PreparedBoFreeOutcome { prep, result }
 }
 
 /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
 pub struct PreparedKernelSubmit {
+    owner: Arc<BackendOwner>,
     sub: NativeAdrenoAbiSubmit,
     resolved_imports: Vec<(u64, u32, bool, u64)>,
     imports_all_valid: bool,
@@ -4800,18 +5424,23 @@ pub struct PreparedKernelSubmit {
 
 /// Result of Step 2 (`execute_prepared_submit_tunnel_raw`) returned to `finish_prepared_submit`.
 pub struct RawSubmitOutcome {
-    pub res: Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError>,
-    pub disable_manifest_flex: bool,
-    pub disable_manifest: bool,
-    pub disable_scoped: bool,
-    pub manifest_flex_used: bool,
-    pub manifest_used: bool,
+    res: Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError>,
+    disable_manifest_flex: bool,
+    disable_manifest: bool,
+    disable_scoped: bool,
+    manifest_flex_used: bool,
+    manifest_used: bool,
 }
 
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
 /// `SUBMIT_MANIFEST` / `SUBMIT` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+///
+/// # Safety
+/// Use the originating backend's live tunnel exactly once and return the result
+/// with this same preparation. Exclude close and conflicting mapping changes
+/// until the backend has consumed the result.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn execute_prepared_submit_tunnel_raw(
+pub unsafe fn execute_prepared_submit_tunnel_raw(
     connect: u32,
     selector: u32,
     prep: &PreparedKernelSubmit,
@@ -5064,6 +5693,7 @@ pub fn execute_prepared_submit_tunnel_raw(
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn bo_descriptor(&self, token: NmResourceToken) -> Option<&NmResourceDescriptor> {
+        self.ensure_open().ok()?;
         self.bos.get(&token.id).and_then(|b| {
             // C2-P0.3: Never return stale BO descriptors from a lost address-space generation.
             if b.token == token && b.as_generation == self.address_space_generation {
@@ -5074,6 +5704,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         })
     }
     pub fn map_gpu_va(&mut self, token: NmResourceToken) -> Result<NmGpuAddress, XnuAdrenoError> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -5145,12 +5776,129 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 }
 
-impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
-    fn drop(&mut self) {
-        // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
-        // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
-        // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
-        let mut queue_closed_ok = true;
+/// Only mock inputs and observations are mutable outside the backend.
+/// The connection, BOs and status-page allocation remain exclusively owned.
+pub struct MockControls<'a> {
+    pub params_flags: &'a mut u32,
+    pub fail_method: &'a mut Option<u32>,
+    pub force_submit_status: &'a mut Option<i32>,
+    pub enforce_import_alias_class: &'a mut bool,
+    pub faults: &'a mut u64,
+    pub auto_retire_status_page: &'a mut bool,
+    pub mock_dpu_ubwc_ready: &'a mut bool,
+    pub ubwc_pair_no_resources_remaining: &'a mut u32,
+    pub ubw0_unsupported: &'a mut bool,
+    pub ubwc_meta_events: &'a mut Vec<([u8; 4], u64, u64)>,
+    pub ubwc_companions: &'a mut BTreeMap<u64, transport::MockUbwcCompanion>,
+    pub ubwc_comp_by_anchor: &'a mut BTreeMap<usize, u64>,
+}
+
+impl XnuAdrenoBackend<crate::transport::MockXnuTransport> {
+    /// Simulate a failed free before the mock transport has consumed the mapping.
+    pub fn mock_failed_free(&mut self, prep: PreparedBoFree) -> Result<(), XnuAdrenoError> {
+        self.finish_free_bo(PreparedBoFreeOutcome {
+            prep,
+            result: Err(XnuAdrenoError::IoKitError { method: method::BO_FREE, status: -1 }),
+        })
+    }
+
+    pub fn mock_controls(&mut self) -> Result<MockControls<'_>, XnuAdrenoError> {
+        self.ensure_open()?;
+        let tr = &mut self.transport;
+        Ok(MockControls {
+            params_flags: &mut tr.params_flags,
+            fail_method: &mut tr.fail_method,
+            force_submit_status: &mut tr.force_submit_status,
+            enforce_import_alias_class: &mut tr.enforce_import_alias_class,
+            faults: &mut tr.faults,
+            auto_retire_status_page: &mut tr.auto_retire_status_page,
+            mock_dpu_ubwc_ready: &mut tr.mock_dpu_ubwc_ready,
+            ubwc_pair_no_resources_remaining: &mut tr.ubwc_pair_no_resources_remaining,
+            ubw0_unsupported: &mut tr.ubw0_unsupported,
+            ubwc_meta_events: &mut tr.ubwc_meta_events,
+            ubwc_companions: &mut tr.ubwc_companions,
+            ubwc_comp_by_anchor: &mut tr.ubwc_comp_by_anchor,
+        })
+    }
+
+    pub fn publish_mock_status_page(
+        &mut self,
+        flags: u32,
+        submitted: u32,
+        global_retired: u32,
+        ring_retired: [u32; 2],
+        fault_epoch: u32,
+        suspends: u32,
+    ) {
+        if !self.shutdown_started() {
+            self.transport.publish_mock_status_page(
+                flags, submitted, global_retired, ring_retired, fault_epoch, suspends,
+            );
+        }
+    }
+
+    /// Allow host tests to change only the result of a pending close retry.
+    pub fn set_mock_close_failures(&mut self, failures: u32) {
+        self.transport.close_failures = failures;
+    }
+
+    pub fn set_test_params_flags(&mut self, flags: u32) {
+        if self.shutdown_started() {
+            return;
+        }
+        self.params.flags = flags;
+        self.transport.params_flags = flags;
+        self.note_params_flags(flags);
+        self.manifest_submit_supported = (flags & params_flags::SUBMIT_MANIFEST) != 0;
+        self.manifest_flex_supported = (flags & params_flags::SUBMIT_MANIFEST_FLEX) != 0;
+    }
+}
+
+impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    pub fn shutdown_started(&self) -> bool {
+        self.shutdown_started || self.transport.is_closed()
+    }
+
+    fn ensure_open(&self) -> Result<(), XnuAdrenoError> {
+        if self.shutdown_started() {
+            return Err(XnuAdrenoError::ConnectionClosed);
+        }
+        Ok(())
+    }
+
+    /// Terminal operation. On failure only another checked close is allowed.
+    pub fn close_connection(&mut self) -> Result<(), i32> {
+        if !self.shutdown_started {
+            self.shutdown_started = true;
+            if !self.transport.is_closed() {
+                self.shutdown_queue();
+            }
+            // After failed queue teardown the user client still owns the mappings.
+            // Forget every local alias before closing it, including pinned ring windows
+            // and partially freed BOs. A close retry needs only the transport.
+            self.queue_id = 0;
+            self.status_page = None;
+            self.status_epoch_valid = false;
+            self.bos.clear();
+            self.imported_ids.clear();
+            self.refresh_imported_inline();
+            self.pending_ibs.clear();
+            self.retired_ib_bos.clear();
+            self.retired_ib_bytes = 0;
+            self.quarantined_ibs.clear();
+            self.quarantined_raw_bos.clear();
+            self.last_failed_rollback_token = None;
+            self.pm4_ring = None;
+            self.pm4_ring_direct_pinned = false;
+            self.pm4_ring_submit_pinned = false;
+        }
+        // Even a failed queue teardown can be superseded by user-client close.
+        self.transport.close_connection()
+    }
+
+    fn shutdown_queue(&mut self) {
+        // Without a confirmed queue close, leave all backing mappings for
+        // user-client teardown, even if no pending IB is tracked locally.
         if self.queue_id != 0 {
             let q = NativeAdrenoAbiQueue {
                 queue: self.queue_id,
@@ -5158,31 +5906,35 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             if self
                 .transport
                 .call_tunnel(method::CLOSE_QUEUE, as_bytes(&q), &mut [])
-                .is_ok()
+                .is_err()
             {
-                self.queue_id = 0;
-            } else {
-                queue_closed_ok = false;
+                if let Some(sp) = self.status_page.take() {
+                    self.transport.unmap_status_page(sp.0);
+                }
+                return;
             }
-        }
-        if !queue_closed_ok && self.pending_ib_count() > 0 {
-            if let Some(sp) = self.status_page.take() {
-                self.transport.unmap_status_page(sp.0);
-            }
-            return;
+            self.queue_id = 0;
         }
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
         for t in tokens {
-            let _ = self.free_bo(t);
+            let _ = self.free_bo_impl(t);
         }
         while let Some(ib) = self.pending_ibs.pop_front() {
             self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
         }
         self.purge_pm4_ring(true);
         self.purge_ib_pool();
-        self.retry_quarantined_raw_bos();
+        self.retry_quarantined_raw_bos_impl(true);
         if let Some(sp) = self.status_page.take() {
             self.transport.unmap_status_page(sp.0);
+        }
+    }
+}
+
+impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
+    fn drop(&mut self) {
+        if !self.shutdown_started {
+            let _ = self.close_connection();
         }
     }
 }
@@ -5202,6 +5954,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<NmResourceDescriptor, Self::Error> {
+        self.ensure_open()?;
         self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
         let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
@@ -5756,6 +6509,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn make_cpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
+        self.ensure_open()?;
         let bo = self
             .bos
             .get(&token.id)
@@ -5798,6 +6552,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn wait(&mut self, fence: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {
+        self.ensure_open()?;
         self.validate_wait_fence(fence)?;
         // M4.9 R2-1: 0-trap userspace fast path via RO shared status page.
         if let Some(done) = self.try_fast_wait_fence(fence.value, timeout_ns == 0) {
@@ -5814,6 +6569,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
     }
 
     fn retire(&mut self, completed_fence: NmFenceToken) -> Result<Vec<NmResourceToken>, Self::Error> {
+        self.ensure_open()?;
         self.retry_quarantined_ibs();
         let mut free_ring_now = false;
         if let Some(ref mut ring) = self.pm4_ring {
@@ -5869,25 +6625,243 @@ mod tests {
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
 
     #[test]
+    fn transport_rejects_calls_from_first_close_attempt() {
+        let mut tr = MockXnuTransport::default();
+        tr.close_failures = 1;
+        for failed in [true, false] {
+            assert_eq!(tr.close_connection().is_err(), failed);
+            assert!(tr.is_closed() && !tr.supports_submit());
+            assert_eq!(tr.call_tunnel(method::QUERY, &[], &mut []), Err(XnuAdrenoError::ConnectionClosed));
+            assert_eq!(tr.map_cpu_view(1), Err(XnuAdrenoError::ConnectionClosed));
+            assert_eq!(tr.unmap_cpu_view(1, core::ptr::null_mut()), Err(XnuAdrenoError::ConnectionClosed));
+            assert!(tr.map_status_page().is_none());
+        }
+    }
+
+    #[test]
+    fn prepared_free_cannot_quarantine_another_backends_mapping() {
+        let mut a = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let token = a.allocate_or_import(&req).unwrap().token;
+        assert_eq!(token, b.allocate_or_import(&req).unwrap().token);
+        b.write_bo(token, 0, &[42]).unwrap();
+        let prep = a.prepare_free_bo(token).unwrap();
+        assert!(a.read_bo(token, 0, 1).is_err());
+        assert!(matches!(b.mock_failed_free(prep), Err(XnuAdrenoError::InvalidArgument(_))));
+        assert!(!b.has_quarantined_raw_bos());
+        assert_eq!(b.read_bo(token, 0, 1).unwrap(), [42]);
+    }
+
+    #[test]
+    fn failed_queue_teardown_revokes_all_backend_mapping_access() {
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::STATUS_PAGE;
+        tr.fail_method = Some(method::CLOSE_QUEUE);
+        tr.close_failures = 1;
+        let mut backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let token = backend.allocate_or_import(&req).unwrap().token;
+        backend.write_bo(token, 0, &[42]).unwrap();
+        assert_eq!(backend.read_bo(token, 0, 1).unwrap(), [42]);
+        assert!(backend.bo_cpu_ptr(token).is_some() && backend.status_page_raw_ptr().is_some());
+        backend.set_pm4_ring_enabled(true);
+        assert!(backend.begin_direct_ring_window().is_some());
+        for failed in [true, false] {
+            assert_eq!(backend.close_connection().is_err(), failed);
+            assert_eq!(backend.transport().live_bo_count() != 0, failed);
+            assert!(backend.shutdown_started() && backend.queue_id() == 0);
+            assert!(backend.bos.is_empty() && backend.pm4_ring.is_none());
+            assert!(matches!(backend.mock_controls(), Err(XnuAdrenoError::ConnectionClosed)));
+            assert_eq!(backend.read_bo(token, 0, 1), Err(XnuAdrenoError::ConnectionClosed));
+            assert_eq!(backend.write_bo(token, 0, &[1]), Err(XnuAdrenoError::ConnectionClosed));
+            assert!(backend.bo_cpu_ptr(token).is_none() && backend.status_page_raw_ptr().is_none());
+            assert!(backend.bo_descriptor(token).is_none() && backend.map_gpu_va(token).is_err());
+            assert!(backend.make_gpu_visible(token).is_err() && backend.make_cpu_visible(token).is_err());
+            assert!(backend.begin_direct_ring_window().is_none() && backend.poll_status().is_err());
+            assert!(backend.submit_ibs(&[&[0x7010_0001, 0]], None, 0).is_err());
+            assert!(backend.allocate_or_import(&req).is_err() && backend.prepare_owned_alloc(&req).is_err());
+        }
+    }
+
+    #[test]
     fn dpu_anchor_never_maps_and_releases_failed_queries() {
         let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
         let free = b.free_iova_bytes();
         let bos = b.transport().live_bo_count();
-        b.transport_mut().fail_method = Some(method::BO_MAP);
+        b.transport_mut().unwrap().fail_method = Some(method::BO_MAP);
         b.link_scanout_address(0x4000, None, [0; 4]).unwrap();
         assert_eq!(b.transport().live_bo_count(), bos);
         assert!(b.link_scanout_address(0x4001, None, [0; 4]).is_err());
-        b.transport_mut().fail_method = Some(method::SET_METADATA);
+        b.transport_mut().unwrap().fail_method = Some(method::SET_METADATA);
         assert!(b.link_scanout_address(0x4000, None, [0; 4]).is_err());
         assert_eq!(b.transport().live_bo_count(), bos);
-        b.transport_mut().fail_method = Some(method::BO_FREE);
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
         b.link_scanout_address(0x4000, None, [0; 4]).unwrap();
         assert_eq!(b.transport().live_bo_count(), bos+1);
         assert!(b.take_last_failed_rollback_token().is_none());
-        b.transport_mut().fail_method = None;
+        b.transport_mut().unwrap().fail_method = None;
         b.retry_quarantined_raw_bos();
         assert_eq!(b.transport().live_bo_count(), bos);
         assert_eq!(b.free_iova_bytes(), free);
+    }
+
+    #[test]
+    fn ubw0_unpair_wire_format_and_re_pair_recovery() {
+        let u = metal_plan::compute_ubwc4_layout(
+            64,
+            64,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .expect("valid 64x64 BGRA8 UBWC4 layout");
+        let comp_bytes = ((u.total_bo_bytes as usize) + 4095) & !4095;
+        #[repr(align(4096))]
+        #[allow(dead_code)]
+        struct AlignedPage([u8; 4096]);
+        let mut anchor_mem: Vec<AlignedPage> = (0..4).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp1_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let mut comp2_mem: Vec<AlignedPage> =
+            (0..(comp_bytes / 4096)).map(|_| AlignedPage([0u8; 4096])).collect();
+        let anchor_addr = anchor_mem.as_mut_ptr() as u64;
+        let comp1_addr = comp1_mem.as_mut_ptr() as u64;
+        let comp2_addr = comp2_mem.as_mut_ptr() as u64;
+
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let anchor_req = ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 16384,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Linear as u16,
+            width: 64,
+            height: 64,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: Some(anchor_addr),
+        };
+        let comp1_req = ResourceAllocRequest {
+            size_bytes: comp_bytes as u64,
+            layout: ImageLayout::Ubwc4 as u16,
+            stride_bytes: u.pixel_pitch,
+            external_handle: Some(comp1_addr),
+            ..anchor_req
+        };
+        let comp2_req = ResourceAllocRequest {
+            size_bytes: comp_bytes as u64,
+            layout: ImageLayout::Ubwc4 as u16,
+            stride_bytes: u.pixel_pitch,
+            external_handle: Some(comp2_addr),
+            ..anchor_req
+        };
+        let anchor = b.allocate_or_import(&anchor_req).unwrap().token;
+        let comp1 = b.allocate_or_import(&comp1_req).unwrap().token;
+        let comp2 = b.allocate_or_import(&comp2_req).unwrap().token;
+        let anchor_handle = b.bo_kernel_handle(anchor.id).unwrap();
+
+        b.pair_ubwc_companion(
+            anchor,
+            comp1,
+            u.pixel_offset as u32,
+            u.pixel_pitch,
+            u.flag_pitch,
+            u.total_bo_bytes as u32,
+        )
+        .unwrap();
+        assert!(b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Attempting to pair a second live companion against the still-paired anchor returns kIOReturnNoResources.
+        let err = b
+            .pair_ubwc_companion(
+                anchor,
+                comp2,
+                u.pixel_offset as u32,
+                u.pixel_pitch,
+                u.flag_pitch,
+                u.total_bo_bytes as u32,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }
+                if status == (0xe000_02beu32 as i32)
+        ));
+
+        // Sending "UBW0" on the anchor clears the pairing and matches the exact 4-byte wire format.
+        b.unpair_ubwc_anchor(anchor).unwrap();
+        let req = b.transport().last_metadata_request.expect("UBW0 metadata recorded");
+        assert_eq!(req.handle, anchor_handle);
+        assert_eq!(req.bytes, 4);
+        assert_eq!(req.reserved, 0);
+        assert_eq!(&req.text[..4], b"UBW0");
+        assert!(req.text[4..].iter().all(|&byte| byte == 0));
+        assert_eq!(b.transport().ubwc_unpair_handles, vec![anchor_handle]);
+        assert!(!b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Pairing comp2 now succeeds cleanly.
+        b.pair_ubwc_companion(
+            anchor,
+            comp2,
+            u.pixel_offset as u32,
+            u.pixel_pitch,
+            u.flag_pitch,
+            u.total_bo_bytes as u32,
+        )
+        .unwrap();
+        assert!(b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Address-based unpair works without mapping into the GPU VM.
+        b.unpair_ubwc_anchor_address(anchor_addr).unwrap();
+        assert!(!b.transport().ubwc_comp_by_anchor.contains_key(&(anchor_addr as usize)));
+
+        // Older kernel returning kIOReturnUnsupported surfaces cleanly without panicking.
+        b.transport_mut().unwrap().ubw0_unsupported = true;
+        let unsup = b.unpair_ubwc_anchor(anchor).unwrap_err();
+        assert!(matches!(
+            unsup,
+            XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }
+                if status == (0xe000_02c7u32 as i32)
+        ));
     }
 
     #[test]
@@ -5925,6 +6899,7 @@ mod tests {
 
         // 2. Imported IOSurface (host-pinned page-aligned buffer) -> explicit cache maintenance!
         #[repr(align(4096))]
+        #[allow(dead_code)]
         struct AlignedPage([u8; 4096]);
         let mut page = Box::new(AlignedPage([0u8; 4096]));
         let imp_req = ResourceAllocRequest {
@@ -5959,7 +6934,7 @@ mod tests {
         assert_eq!(backend.transport().last_priority, Some((1, 2)));
 
         // 5. Fault detection bumps address_space_generation!
-        backend.transport_mut().faults += 1;
+        backend.transport_mut().unwrap().faults += 1;
         assert!(matches!(
             backend.poll_status(),
             Err(XnuAdrenoError::GpuFault { faults_before: 0, faults_after: 1 })
@@ -6063,30 +7038,30 @@ mod tests {
         };
 
         // Fail BO_CPU_MAP inside allocate_or_import
-        backend.transport_mut().fail_method = Some(method::BO_CPU_MAP);
+        backend.transport_mut().unwrap().fail_method = Some(method::BO_CPU_MAP);
         assert!(backend.allocate_or_import(&req).is_err());
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend.transport().live_cpu_token_count(), 0);
         assert_eq!(backend.free_iova_bytes(), 64 * 1024);
 
         // Fail map_cpu_view inside allocate_or_import
-        backend.transport_mut().fail_method = None;
-        backend.transport_mut().fail_map_cpu_view = true;
+        backend.transport_mut().unwrap().fail_method = None;
+        backend.transport_mut().unwrap().fail_map_cpu_view = true;
         assert!(backend.allocate_or_import(&req).is_err());
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend.transport().live_cpu_token_count(), 0);
         assert_eq!(backend.free_iova_bytes(), 64 * 1024);
 
         // Fail BO_MAP inside allocate_or_import
-        backend.transport_mut().fail_map_cpu_view = false;
-        backend.transport_mut().fail_method = Some(method::BO_MAP);
+        backend.transport_mut().unwrap().fail_map_cpu_view = false;
+        backend.transport_mut().unwrap().fail_method = Some(method::BO_MAP);
         assert!(backend.allocate_or_import(&req).is_err());
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend.transport().live_cpu_token_count(), 0);
         assert_eq!(backend.free_iova_bytes(), 64 * 1024);
 
         // Fail SUBMIT inside multi-IB submit_ibs -> ALL temporary IB BOs + IOVA must unwind!
-        backend.transport_mut().fail_method = Some(method::SUBMIT);
+        backend.transport_mut().unwrap().fail_method = Some(method::SUBMIT);
         let ib = [0x7010_0001u32, 0u32];
         assert!(backend.submit_ibs(&[&ib, &ib, &ib], None, 1_000_000).is_err());
         assert_eq!(backend.transport().live_bo_count(), 0);
@@ -6122,12 +7097,12 @@ mod tests {
         assert_eq!(free_after_alloc, 60 * 1024);
 
         // Simulate kernel BO_FREE failure: IOVA MUST remain quarantined (never recycled)!
-        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        backend.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
         assert!(backend.free_bo(a.token).is_err());
         assert_eq!(backend.free_iova_bytes(), free_after_alloc);
 
         // Next allocation MUST receive a non-overlapping IOVA, never aliasing `a.gpu_addr.va`!
-        backend.transport_mut().fail_method = None;
+        backend.transport_mut().unwrap().fail_method = None;
         let b = backend.allocate_or_import(&req).unwrap();
         assert_ne!(b.gpu_addr.va, a.gpu_addr.va);
         assert_eq!(backend.free_iova_bytes(), 56 * 1024);
@@ -6169,14 +7144,14 @@ mod tests {
         assert!(backend.submit(&nop_ib_bytes, &[bad_fence]).is_err());
 
         // 2. C2-P0.4: Failing BO_FREE retains BO in map so a subsequent retry succeeds cleanly!
-        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        backend.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
         assert!(backend.free_bo(bo.token).is_err());
-        backend.transport_mut().fail_method = None;
+        backend.transport_mut().unwrap().fail_method = None;
         assert!(backend.free_bo(bo.token).is_ok());
 
         // 3. C2-P0.3: Context loss bumps address_space_generation and rejects stale-generation BO GPU use!
         let bo2 = backend.allocate_or_import(&req).unwrap();
-        backend.transport_mut().faults += 1;
+        backend.transport_mut().unwrap().faults += 1;
         assert!(backend.poll_status().is_err());
         assert!(backend.map_gpu_va(bo2.token).is_err());
         assert!(backend.bo_descriptor(bo2.token).is_none());
@@ -6212,7 +7187,7 @@ mod tests {
         assert_eq!(backend.ib_pool_hits, 8);
 
         // 3. GPU fault bumps address_space_generation and purges all stale-generation pooled IBs!
-        backend.transport_mut().faults += 1;
+        backend.transport_mut().unwrap().faults += 1;
         assert!(backend.poll_status().is_err());
         assert_eq!(backend.pooled_ib_count(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
@@ -6222,7 +7197,7 @@ mod tests {
         assert!(backend.wait(f3, 1_000_000).unwrap());
         let _ = backend.retire(f3).unwrap();
         assert_eq!(backend.pooled_ib_count(), 1);
-        backend.transport_mut().params_flags |= params_flags::MEMORY_PRESSURE;
+        backend.transport_mut().unwrap().params_flags |= params_flags::MEMORY_PRESSURE;
         assert!(backend.has_memory_pressure().unwrap());
         assert_eq!(backend.pooled_ib_count(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
@@ -6231,19 +7206,19 @@ mod tests {
         //    reclaims it cleanly once BO_FREE succeeds again!
         let f4 = backend.submit_ibs(&[&ib], None, 1_000_000).unwrap();
         assert!(backend.wait(f4, 1_000_000).unwrap());
-        backend.transport_mut().fail_method = Some(method::BO_FREE);
+        backend.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
         let _ = backend.retire(f4).unwrap();
         assert_eq!(backend.pooled_ib_count(), 0);
         assert_eq!(backend.quarantined_ibs.len(), 1);
         assert_eq!(backend.transport().live_bo_count(), 1);
-        backend.transport_mut().fail_method = None;
+        backend.transport_mut().unwrap().fail_method = None;
         let _ = backend.retire(f4).unwrap();
         assert_eq!(backend.quarantined_ibs.len(), 0);
         assert_eq!(backend.transport().live_bo_count(), 0);
 
         // 6. Phase 5 120Hz IB pool caps: 632 KiB & 1 MiB IBs pool & reuse, while 1 MiB + 4 KiB
         //    does NOT pool, and total pooled bytes cap strictly at 8 MiB!
-        backend.transport_mut().params_flags &= !params_flags::MEMORY_PRESSURE;
+        backend.transport_mut().unwrap().params_flags &= !params_flags::MEMORY_PRESSURE;
         assert!(!backend.has_memory_pressure().unwrap());
         let ib_632k = vec![0x7010_0001u32; (632 * 1024) / 4];
         let f632_1 = backend.submit_ibs(&[&ib_632k], None, 1_000_000).unwrap();
@@ -6287,11 +7262,11 @@ mod tests {
         tiny_tr.va_size_override = Some(1024 * 1024); // fits 1× 632K (1 MiB bucket), not 2×
         let mut tiny_be = XnuAdrenoBackend::new(tiny_tr, 1).unwrap();
         tiny_be.set_pm4_ring_enabled(false);
-        tiny_be.transport_mut().fail_method = Some(method::BO_FREE);
+        tiny_be.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
         assert!(tiny_be.submit_ibs(&[&ib_632k, &ib_632k], None, 1_000_000).is_err());
         assert_eq!(tiny_be.quarantined_ibs.len(), 2);
         assert_eq!(tiny_be.transport().live_bo_count(), 2);
-        tiny_be.transport_mut().fail_method = None;
+        tiny_be.transport_mut().unwrap().fail_method = None;
         tiny_be.purge_ib_pool();
         assert_eq!(tiny_be.quarantined_ibs.len(), 0);
         assert_eq!(tiny_be.transport().live_bo_count(), 0);
@@ -6537,7 +7512,7 @@ mod tests {
         let ib = [0x7010_0001u32, 0u32];
         let f1 = backend.submit_ibs(&[&ib], None, 5_000_000_000).unwrap();
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 0, [0, 0], 0, 0);
         assert_eq!(backend.wait(f1, 0).unwrap(), false);
         assert_eq!(backend.transport().wait_fence_calls, 0);
@@ -6546,7 +7521,7 @@ mod tests {
         // 3. Once kernel software-retires fence 1 (global_retired=1), blocking wait returns Ok(true)
         //    with 0 WAIT_FENCE traps and 0 GET_STATUS traps!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 0, 0);
         assert_eq!(backend.wait(f1, 5_000_000_000).unwrap(), true);
         assert_eq!(backend.transport().wait_fence_calls, 0);
@@ -6556,10 +7531,10 @@ mod tests {
         // 4. Simultaneous fault + suspend epoch bump forces fallback to real GET_STATUS,
         //    increments address_space_generation, AND synchronizes last_suspends so a subsequent
         //    0-trap fast-path poll_status() never returns a stale suspend count!
-        backend.transport_mut().faults = 1;
-        backend.transport_mut().suspends = 2;
+        backend.transport_mut().unwrap().faults = 1;
+        backend.transport_mut().unwrap().suspends = 2;
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 1, 2);
         assert!(matches!(
             backend.poll_status(),
@@ -6574,7 +7549,7 @@ mod tests {
 
         // 5. FLAG_POISONED forces fallback to GET_STATUS even when fault_epoch matches.
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_POISONED, 1, 1, [1, 0], 1, 2);
         backend.poll_status().unwrap();
         assert_eq!(backend.transport().get_status_calls, 3);
@@ -6855,7 +7830,7 @@ mod tests {
         // 2. G4-1: Kernel retires fence 1 on status page -> next 28 KiB submit proactively retires
         //    fence 1 in 0 traps and hits the 32 KiB bucket with ZERO new BO_ALLOC!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 2, 1, [1, 0], 0, 0);
         let ib_28k = vec![0x7010_0001u32; (28 * 1024) / 4];
         let _f3 = backend.submit_ibs(&[&ib_28k], None, 1_000_000).unwrap();
@@ -6865,14 +7840,14 @@ mod tests {
 
         // 3. G4-1 safety: poisoned status page MUST NOT retire pending IBs!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_POISONED, 3, 3, [3, 0], 0, 0);
         let _f4 = backend.submit_ibs(&[&ib_18k], None, 1_000_000).unwrap();
         assert_eq!(backend.pending_ib_count(), 3); // f2, f3, f4 all retained safely
 
         // 4. Restore healthy status page and test G4-2 oldest-evict + exact IOVA reclamation!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 4, 4, [4, 0], 0, 0);
         // Submit a 1 MiB IB (proactively retires f2, f3, f4 -> 3x 32K in pool).
         let ib_1m = vec![0x7010_0001u32; (1024 * 1024) / 4];
@@ -6940,9 +7915,9 @@ mod tests {
 
         // 2. Submit failure rolls back ONLY the unsubmitted tail, preserving f1 in flight!
         let tail_before_fail = backend.pm4_ring.as_ref().unwrap().tail;
-        backend.transport_mut().fail_method = Some(method::SUBMIT);
+        backend.transport_mut().unwrap().fail_method = Some(method::SUBMIT);
         assert!(backend.submit_ibs(&[&ib1_b], None, 1_000_000).is_err());
-        backend.transport_mut().fail_method = None;
+        backend.transport_mut().unwrap().fail_method = None;
         assert_eq!(backend.pm4_ring.as_ref().unwrap().tail, tail_before_fail);
         assert_eq!(backend.pm4_ring_in_flight_count(), 1);
 
@@ -6961,7 +7936,7 @@ mod tests {
 
         // 4. Poisoned status page MUST NOT retire ring spans!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_POISONED, f7.value as u32, f7.value as u32, [f7.value as u32, 0], 0, 0);
         let f8 = backend.submit_ibs(&[&ib_768k], None, 1_000_000).unwrap();
         assert_eq!(backend.pm4_ring_in_flight_count(), 6, "poisoned status page must never retire");
@@ -6969,7 +7944,7 @@ mod tests {
 
         // 5. Healthy status page retires f1..f5 in 0 traps -> wraparound space opens at offset 0!
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, f8.value as u32, f5.value as u32, [f5.value as u32, 0], 0, 0);
         let f9 = backend.submit_ibs(&[&ib_768k], None, 1_000_000).unwrap();
         assert_eq!(backend.ib_pool_misses, 2, "retired ring wraps to offset 0 with 0 pool misses");
@@ -6977,9 +7952,9 @@ mod tests {
         let _ = (f1, f2, f3, f4, f6, f9);
 
         // 6. GPU fault purges ring + IB pool cleanly and reclaims 100% IOVA!
-        backend.transport_mut().faults += 1;
+        backend.transport_mut().unwrap().faults += 1;
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_POISONED, f9.value as u32, f5.value as u32, [f5.value as u32, 0], 1, 0);
         assert!(backend.poll_status().is_err());
         assert!(!backend.pm4_ring_active());
@@ -7254,7 +8229,7 @@ mod tests {
         assert!(backend.pm4_ring_active());
         assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, f1.value as u32, f1.value as u32, [f1.value as u32, 0], 0, 0);
         backend.retire_pm4_ring_from_status_page();
         assert_eq!(backend.pm4_ring_in_flight_count(), 0);
@@ -7264,7 +8239,7 @@ mod tests {
         let f2 = backend.submit_ibs(&[&big_ib], None, 1_000_000).unwrap();
         assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_BYTES);
         backend
-            .transport_mut()
+            .transport_mut().unwrap()
             .publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, f2.value as u32, f2.value as u32, [f2.value as u32, 0], 0, 0);
 
         // 3. Idle sweep reclaims non-WS ring and resets promotion back to compact 256 KiB.
@@ -7465,5 +8440,782 @@ mod tests {
         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
         assert_eq!(va_64k_4k, PAGE);
     }
-}
 
+    #[test]
+    fn p3_scanout_cancel_flag_and_error_classification() {
+        let mut tr_on = MockXnuTransport::default();
+        tr_on.params_flags |= params_flags::SCANOUT_CANCEL_RETURN;
+        let b_on = XnuAdrenoBackend::new(tr_on, 1).unwrap();
+        assert!(b_on.scanout_cancel_return_supported());
+        assert!(b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
+            method: method::SUBMIT_MANIFEST,
+            status: K_IORETURN_ABORTED,
+        }));
+        assert!(b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
+            method: method::SUBMIT_MANIFEST_FLEX,
+            status: K_IORETURN_ABORTED,
+        }));
+        // Method 5 (legacy SUBMIT) or non-aborted status must NOT classify as display-cancel.
+        assert!(!b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
+            method: method::SUBMIT,
+            status: K_IORETURN_ABORTED,
+        }));
+        assert!(!b_on.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
+            method: method::SUBMIT_MANIFEST_FLEX,
+            status: -536_870_186, // kIOReturnTimeout
+        }));
+
+        // Flag 512 absent -> never classify as display-cancel.
+        let b_off = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert!(!b_off.scanout_cancel_return_supported());
+        assert!(!b_off.is_scanout_display_cancel_error(&XnuAdrenoError::IoKitError {
+            method: method::SUBMIT_MANIFEST_FLEX,
+            status: K_IORETURN_ABORTED,
+        }));
+    }
+
+    #[test]
+    fn p4_ubwc_companion_state_protocol_and_bit_separation() {
+        // Bit 12 must not collide with bits 10..11 (DPU_UBWC_MODE).
+        assert_eq!(params_flags::SCANOUT_CANCEL_RETURN, 512);
+        assert_eq!(params_flags::UBWC_COMPANION_STATE, 4096);
+        assert_eq!(
+            params_flags::UBWC_COMPANION_STATE
+                & (params_flags::DPU_UBWC_MODE_MASK << params_flags::DPU_UBWC_MODE_SHIFT),
+            0
+        );
+
+        let anchor_pages = vec![0u8; 8192];
+        let comp1_pages = vec![0u8; 16384];
+        let comp2_pages = vec![0u8; 16384];
+        let align4k = |p: *const u8| -> u64 { ((p as u64) + 4095) & !4095 };
+        let mk_req = |addr: u64, sz: u64| ResourceAllocRequest {
+            kind: native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+            size_bytes: sz,
+            align_bytes: 4096,
+            pixel_format: 0,
+            layout: 0,
+            width: 64,
+            height: 64,
+            stride_bytes: 256,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                capability_flags: 0,
+            },
+            external_handle: Some(addr),
+        };
+
+        // Flag 4096 enabled: UBWP -> UBWR / UBWI state machine + stale-gen protection.
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::UBWC_COMPANION_STATE;
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(b.ubwc_companion_state_supported());
+        assert_eq!(b.query_dpu_ubwc_scanout_mode().unwrap(), 0);
+        let anchor = b.allocate_or_import(&mk_req(align4k(anchor_pages.as_ptr()), 4096)).unwrap().token;
+        let comp1 = b.allocate_or_import(&mk_req(align4k(comp1_pages.as_ptr()), 8192)).unwrap().token;
+        let comp2 = b.allocate_or_import(&mk_req(align4k(comp2_pages.as_ptr()), 8192)).unwrap().token;
+
+        // Zero generation rejected locally before wire call.
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(anchor, comp1, 4096, 256, 64, 8192, 0),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
+        b.pair_ubwc_companion_pending(anchor, comp1, 4096, 256, 64, 8192, 11).unwrap();
+        let entry = b.transport().ubwc_companions.values().next().unwrap();
+        assert_eq!(entry.comp_gen, 11);
+        assert!(!entry.ready);
+        // Stale gen commit rejected.
+        assert!(b.commit_ubwc_companion(anchor, 99).is_err());
+        assert!(!b.transport().ubwc_companions.values().next().unwrap().ready);
+        // Matching gen commits to Ready.
+        b.commit_ubwc_companion(anchor, 11).unwrap();
+        assert!(b.transport().ubwc_companions.values().next().unwrap().ready);
+        // Replace with successor gen 22; stale UBWI(11) must leave gen 22 intact!
+        b.pair_ubwc_companion_pending(anchor, comp2, 4096, 256, 64, 8192, 22).unwrap();
+        assert!(b.invalidate_ubwc_companion(anchor, 11).is_err());
+        let entry2 = b.transport().ubwc_companions.values().next().unwrap();
+        assert_eq!(entry2.comp_gen, 22);
+        assert!(!entry2.ready);
+        b.invalidate_ubwc_companion(anchor, 22).unwrap();
+        assert!(b.transport().ubwc_companions.is_empty());
+
+        // Shutdown clearing operational readiness (or client flag 4096) after prior advertisement
+        // must still allow UBWI cleanup while kernel companion-state protocol remains present,
+        // whereas a kernel lacking the protocol returns kIOReturnUnsupported on raw UBWI.
+        b.pair_ubwc_companion_pending(anchor, comp1, 4096, 256, 64, 8192, 33).unwrap();
+        b.transport_mut().unwrap().mock_dpu_ubwc_ready = false;
+        b.transport_mut().unwrap().mock_ubwc_state_ready = Some(true);
+        b.set_test_params_flags(params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT);
+        assert!(!b.ubwc_companion_state_supported());
+        assert!(b.ubwc_companion_invalidate_allowed());
+        b.invalidate_ubwc_companion(anchor, 33).unwrap();
+        assert!(b.transport().ubwc_companions.is_empty());
+        // Raw UBWI with protocol capability disabled returns kIOReturnUnsupported.
+        b.transport_mut().unwrap().mock_ubwc_state_ready = None;
+        let mut raw_ubwi = crate::abi::NativeAdrenoAbiMetadata {
+            handle: b.resolve_imported_handle(anchor).unwrap(),
+            bytes: 12,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        raw_ubwi.text[0..4].copy_from_slice(b"UBWI");
+        raw_ubwi.text[4..12].copy_from_slice(&33u64.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap()
+                .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&raw_ubwi), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+
+        // BO_FREE removes companion registrations referencing either endpoint.
+        b.set_test_params_flags(params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT | params_flags::UBWC_COMPANION_STATE);
+        b.transport_mut().unwrap().mock_dpu_ubwc_ready = true;
+        b.pair_ubwc_companion_pending(anchor, comp1, 4096, 256, 64, 8192, 44).unwrap();
+        assert_eq!(b.transport().ubwc_companions.len(), 1);
+        b.free_bo(comp1).unwrap();
+        assert!(b.transport().ubwc_companions.is_empty());
+        b.pair_ubwc_companion_pending(anchor, comp2, 4096, 256, 64, 8192, 55).unwrap();
+        assert_eq!(b.transport().ubwc_companions.len(), 1);
+        b.free_bo(anchor).unwrap();
+        assert!(b.transport().ubwc_companions.is_empty());
+
+        // "UBWQ" authoritative read-only companion query verifies (anchor_addr, comp_addr, layout)
+        // and Ready state, allows host-RO-imported companion BOs (including distinct VA aliasing
+        // the same PA), and rejects Pending/mismatched/freed/legacy.
+        let a_addr = align4k(anchor_pages.as_ptr());
+        let c1_addr = align4k(comp1_pages.as_ptr());
+        let c2_addr = align4k(comp2_pages.as_ptr());
+        let c1_ro_alias_pages = vec![0u8; 16384];
+        let c1_ro_alias_va = align4k(c1_ro_alias_pages.as_ptr());
+        b.transport_mut().unwrap().mock_import_pa_overrides.insert(c1_ro_alias_va, c1_addr);
+        b.transport_mut().unwrap().mock_read_only_import_addrs.insert(c1_ro_alias_va);
+        let a_q = b.allocate_or_import(&mk_req(a_addr, 4096)).unwrap().token;
+        let c1_q = b.allocate_or_import(&mk_req(c1_addr, 8192)).unwrap().token;
+        let mut c1_ro_req = mk_req(c1_ro_alias_va, 8192);
+        c1_ro_req.visibility.gpu_access_mask = map_perm::READ;
+        let c1_ro = b.allocate_or_import(&c1_ro_req).unwrap().token;
+        let c2_q = b.allocate_or_import(&mk_req(c2_addr, 8192)).unwrap().token;
+        let good_layout = [4096u32, 256, 64, 8192];
+        let base_live_bos = b.transport().live_bo_count();
+        // Host read-only companion is rejected on UBWP/UBWC with kIOReturnBadArgument.
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c1_ro, 4096, 256, 64, 8192, 60),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion(a_q, c1_ro, 4096, 256, 64, 8192),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        // Pending must NOT satisfy UBWQ, and temp BO must be freed cleanly on failure.
+        b.pair_ubwc_companion_pending(a_q, c1_q, 4096, 256, 64, 8192, 66).unwrap();
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_q, good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+        assert_eq!(b.transport().live_bo_count(), base_live_bos);
+        // Operational DPUQ respects configured scanout slot membership.
+        b.transport_mut().unwrap().mock_scanout_slots = Some(std::collections::BTreeSet::new());
+        assert!(matches!(
+            b.is_dpu_scanout_surface(a_q),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+        b.transport_mut().unwrap().mock_scanout_slots = Some([a_addr].into_iter().collect());
+        b.is_dpu_scanout_surface(a_q).unwrap();
+        b.transport_mut().unwrap().mock_scanout_slots = None;
+        // Ready matches both RW and distinct-VA host-RO-imported companion BOs sharing c1_addr.
+        b.commit_ubwc_companion(a_q, 66).unwrap();
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        assert_eq!(b.transport().live_bo_count(), base_live_bos);
+        b.query_ubwc_companion_address(a_addr, c1_ro, good_layout).unwrap();
+        assert_eq!(b.transport().live_bo_count(), base_live_bos);
+        // Exact idempotent same-gen UBWP preserves Ready; incompatible same-gen, older gen,
+        // same-descriptor layout-changing higher gen, and reused owned gen return NoResources;
+        // anchor alias handle returns Busy; cross-anchor PA alias (distinct VA) returns NoResources.
+        b.pair_ubwc_companion_pending(a_q, c1_q, 4096, 256, 64, 8192, 66).unwrap();
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c1_q, 4096, 512, 64, 8192, 66),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c1_q, 4096, 512, 64, 8192, 67),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        assert_eq!(b.transport().ubwc_companions.values().next().unwrap().comp_gen, 66);
+        assert!(b.transport().ubwc_companions.values().next().unwrap().ready);
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c2_q, 4096, 256, 64, 8192, 65),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        let a_alias_pages = vec![0u8; 8192];
+        let a_alias_va = align4k(a_alias_pages.as_ptr());
+        b.transport_mut().unwrap().mock_import_pa_overrides.insert(a_alias_va, a_addr);
+        let a_alias = b.allocate_or_import(&mk_req(a_alias_va, 4096)).unwrap().token;
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_alias, c1_q, 4096, 256, 64, 8192, 66),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02d5u32 as i32)
+        ));
+        b.free_bo(a_alias).unwrap();
+        let anchor2_pages = vec![0u8; 8192];
+        let a2_q = b.allocate_or_import(&mk_req(align4k(anchor2_pages.as_ptr()), 4096)).unwrap().token;
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a2_q, c2_q, 4096, 256, 64, 8192, 66),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        // Distinct RW VA sharing c1_addr PA cannot pair with another anchor (PA collision).
+        let c1_rw_alias_pages = vec![0u8; 16384];
+        let c1_rw_alias_va = align4k(c1_rw_alias_pages.as_ptr());
+        b.transport_mut().unwrap().mock_import_pa_overrides.insert(c1_rw_alias_va, c1_addr);
+        let c1_rw_alias = b.allocate_or_import(&mk_req(c1_rw_alias_va, 8192)).unwrap().token;
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a2_q, c1_rw_alias, 4096, 256, 64, 8192, 99),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        b.free_bo(c1_rw_alias).unwrap();
+        // Companion already bound to a_q returns Busy when paired to a2_q with same handle.
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a2_q, c1_q, 4096, 256, 64, 8192, 98),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02d5u32 as i32)
+        ));
+        b.free_bo(a2_q).unwrap();
+        // Legacy UBWC via alias temp handle hits anchorAliasPaired (Busy), while owning handle
+        // hits DPU refusal (NoResources); alias UBW0 leaves the owned pair intact, while
+        // owning-handle UBW0 invalidates its own pair.
+        assert!(matches!(
+            b.link_scanout_address(a_addr, Some(c2_q), good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02d5u32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion(a_q, c2_q, 4096, 256, 64, 8192),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        let a_alias2 = b.allocate_or_import(&mk_req(a_addr, 4096)).unwrap().token;
+        let mut ubw0_alias = crate::abi::NativeAdrenoAbiMetadata {
+            handle: b.resolve_imported_handle(a_alias2).unwrap(),
+            bytes: 4,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        ubw0_alias.text[..4].copy_from_slice(b"UBW0");
+        b.transport_mut().unwrap()
+            .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw0_alias), &mut [])
+            .unwrap();
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        b.free_bo(a_alias2).unwrap();
+        let mut ubw0_owner = crate::abi::NativeAdrenoAbiMetadata {
+            handle: b.resolve_imported_handle(a_q).unwrap(),
+            bytes: 4,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        ubw0_owner.text[..4].copy_from_slice(b"UBW0");
+        b.transport_mut().unwrap()
+            .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw0_owner), &mut [])
+            .unwrap();
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_q, good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+        // Re-register & commit gen 66 so subsequent readiness/quarantine checks exercise a Ready pair.
+        b.pair_ubwc_companion_pending(a_q, c1_q, 4096, 256, 64, 8192, 66).unwrap();
+        b.commit_ubwc_companion(a_q, 66).unwrap();
+        // Owned anchor refuses UBW4 with kIOReturnNoResources and preserves Ready state.
+        let mut ubw4_meta = crate::abi::NativeAdrenoAbiMetadata {
+            handle: b.resolve_imported_handle(a_q).unwrap(),
+            bytes: 20,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        ubw4_meta.text[0..4].copy_from_slice(b"UBW4");
+        ubw4_meta.text[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        ubw4_meta.text[8..12].copy_from_slice(&256u32.to_le_bytes());
+        ubw4_meta.text[12..16].copy_from_slice(&64u32.to_le_bytes());
+        ubw4_meta.text[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap()
+                .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw4_meta), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        // Independent anchors test UBW4 undersized BadArgument, invalid ubwcCovers NoResources,
+        // and valid direct-surface registration.
+        let indep_pages = vec![0u8; 16384];
+        let indep_short_pages = vec![0u8; 8192];
+        let indep_short = b.allocate_or_import(&mk_req(align4k(indep_short_pages.as_ptr()), 4096)).unwrap().token;
+        let indep_ok = b.allocate_or_import(&mk_req(align4k(indep_pages.as_ptr()), 8192)).unwrap().token;
+        ubw4_meta.handle = b.resolve_imported_handle(indep_short).unwrap();
+        ubw4_meta.text[16..20].copy_from_slice(&8192u32.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap()
+                .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw4_meta), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        ubw4_meta.handle = b.resolve_imported_handle(indep_ok).unwrap();
+        ubw4_meta.text[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap()
+                .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw4_meta), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        ubw4_meta.text[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        b.transport_mut().unwrap()
+            .call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&ubw4_meta), &mut [])
+            .unwrap();
+        b.free_bo(indep_ok).unwrap();
+        b.free_bo(indep_short).unwrap();
+        // Undersized companion import (4096 < total_bytes 8192) or same-PA rejected as BadArgument.
+        let c1_short = b.allocate_or_import(&mk_req(c1_addr, 4096)).unwrap().token;
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_short, good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, a_q, [0, 256, 64, 4096]),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        b.free_bo(c1_short).unwrap();
+        // Wrong layout or wrong companion address rejected with NotFound.
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_q, [4096, 512, 64, 8192]),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c2_q, good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+        // Malformed UBWQ length returns BadArgument before readiness; readiness loss
+        // returns kIOReturnUnsupported on DPUQ/UBWC/UBWP/UBWR and UnsupportedMethod on UBWQ.
+        b.transport_mut().unwrap().mock_dpu_ubwc_ready = false;
+        let mut bad_meta = crate::abi::NativeAdrenoAbiMetadata {
+            handle: b.resolve_imported_handle(a_q).unwrap(),
+            bytes: 12,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        bad_meta.text[..4].copy_from_slice(b"UBWQ");
+        assert!(matches!(
+            b.transport_mut().unwrap().call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&bad_meta), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        assert!(matches!(
+            b.is_dpu_scanout_surface(a_q),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion(a_q, c2_q, 4096, 256, 64, 8192),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c2_q, 4096, 256, 64, 8192, 67),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        assert!(matches!(
+            b.commit_ubwc_companion(a_q, 66),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        // Operational readiness loss (native kIOReturnUnsupported) normalizes to UnsupportedMethod.
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_q, good_layout),
+            Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA))
+        ));
+        // Combined shutdown (UBWC_COMPANION_STATE cleared + mock_dpu_ubwc_ready == false)
+        // still returns native kIOReturnUnsupported for raw UBWP/UBWR/UBWQ while keeping UBWI allowed.
+        b.set_test_params_flags(params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT);
+        let a_q_handle = b.resolve_imported_handle(a_q).unwrap();
+        let c2_q_handle = b.resolve_imported_handle(c2_q).unwrap();
+        let mut raw_ubwp = crate::abi::NativeAdrenoAbiMetadata {
+            handle: a_q_handle,
+            bytes: 36,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        raw_ubwp.text[0..4].copy_from_slice(b"UBWP");
+        raw_ubwp.text[4..12].copy_from_slice(&c2_q_handle.to_le_bytes());
+        raw_ubwp.text[28..36].copy_from_slice(&67u64.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap().call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&raw_ubwp), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        let mut raw_ubwr = crate::abi::NativeAdrenoAbiMetadata {
+            handle: a_q_handle,
+            bytes: 12,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        raw_ubwr.text[0..4].copy_from_slice(b"UBWR");
+        raw_ubwr.text[4..12].copy_from_slice(&66u64.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap().call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&raw_ubwr), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        let mut raw_ubwq = crate::abi::NativeAdrenoAbiMetadata {
+            handle: a_q_handle,
+            bytes: 28,
+            reserved: 0,
+            text: [0u8; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        raw_ubwq.text[0..4].copy_from_slice(b"UBWQ");
+        raw_ubwq.text[4..12].copy_from_slice(&c2_q_handle.to_le_bytes());
+        assert!(matches!(
+            b.transport_mut().unwrap().call_tunnel(method::SET_METADATA, crate::abi::as_bytes(&raw_ubwq), &mut []),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c7u32 as i32)
+        ));
+        b.set_test_params_flags(
+            params_flags::HOST_IMPORT
+                | params_flags::OWNED_COHERENT
+                | params_flags::UBWC_COMPANION_STATE,
+        );
+        b.transport_mut().unwrap().mock_dpu_ubwc_ready = true;
+        // Failed temp-BO free enters quarantined_raw_bos, exposes 500ms retry deadline, and drains cleanly.
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        assert!(b.has_quarantined_raw_bos());
+        assert_eq!(b.transport().live_bo_count(), base_live_bos + 1);
+        assert_eq!(b.next_idle_sweep_retry_ms(Duration::from_secs(3)), Some(500));
+        b.transport_mut().unwrap().fail_method = None;
+        b.retry_quarantined_raw_bos();
+        assert!(!b.has_quarantined_raw_bos());
+        assert_eq!(b.transport().live_bo_count(), base_live_bos);
+        assert_eq!(b.next_idle_sweep_retry_ms(Duration::from_secs(3)), None);
+        // Invalidated / freed rejected.
+        b.invalidate_ubwc_companion(a_q, 66).unwrap();
+        assert!(b.query_ubwc_companion_address(a_addr, c1_q, good_layout).is_err());
+        // Legacy link_scanout_address survives temp-anchor BO_FREE, accepts only exact
+        // (comp_handle, comp_addr, layout) idempotent re-registration, rejects conflicting legacy
+        // replacements (different addr, handle, or layout) without mutating the map, blocks owned
+        // UBWP overwrite, and clears cleanly once companion BO is freed.
+        b.link_scanout_address(a_addr, Some(c1_q), good_layout).unwrap();
+        assert_eq!(b.transport().live_bo_count(), base_live_bos);
+        b.link_scanout_address(a_addr, Some(c1_q), good_layout).unwrap();
+        assert!(matches!(
+            b.link_scanout_address(a_addr, Some(c2_q), good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        assert!(matches!(
+            b.link_scanout_address(a_addr, Some(c1_ro), good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02c2u32 as i32)
+        ));
+        assert!(matches!(
+            b.link_scanout_address(a_addr, Some(c1_q), [4096, 512, 64, 8192]),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c2_q, 4096, 256, 64, 8192, 68),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        b.query_ubwc_companion_address(a_addr, c1_q, good_layout).unwrap();
+        b.free_bo(c1_q).unwrap();
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_ro, good_layout),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02f0u32 as i32)
+        ));
+
+        // 64-entry registry exhaustion returns kIOReturnNoResources.
+        let mut cap_pages: Vec<Vec<u8>> = Vec::with_capacity(64);
+        let mut cap_anchors = Vec::with_capacity(64);
+        let mut cap_comps = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let ap = vec![0u8; 8192];
+            let cp = vec![0u8; 16384];
+            let a_tok = b.allocate_or_import(&mk_req(align4k(ap.as_ptr()), 4096)).unwrap().token;
+            let c_tok = b.allocate_or_import(&mk_req(align4k(cp.as_ptr()), 8192)).unwrap().token;
+            b.pair_ubwc_companion_pending(a_tok, c_tok, 4096, 256, 64, 8192, 1000 + i).unwrap();
+            cap_pages.push(ap);
+            cap_pages.push(cp);
+            cap_anchors.push(a_tok);
+            cap_comps.push(c_tok);
+        }
+        let extra_ap = vec![0u8; 8192];
+        let extra_cp = vec![0u8; 16384];
+        let extra_a = b.allocate_or_import(&mk_req(align4k(extra_ap.as_ptr()), 4096)).unwrap().token;
+        let extra_c = b.allocate_or_import(&mk_req(align4k(extra_cp.as_ptr()), 8192)).unwrap().token;
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(extra_a, extra_c, 4096, 256, 64, 8192, 2000),
+            Err(XnuAdrenoError::IoKitError { method: method::SET_METADATA, status }) if status == (0xe000_02beu32 as i32)
+        ));
+        b.free_bo(extra_c).unwrap();
+        b.free_bo(extra_a).unwrap();
+        for (a_tok, c_tok) in cap_anchors.into_iter().zip(cap_comps) {
+            b.free_bo(c_tok).unwrap();
+            b.free_bo(a_tok).unwrap();
+        }
+
+        // Tracked finish_free_bo quarantine entry is NOT stolen by generic retry_quarantined_raw_bos,
+        // and frees cleanly through explicit free_bo(tok).
+        let prep_c2 = b.prepare_free_bo(c2_q).unwrap();
+        assert!(b.mock_failed_free(prep_c2).is_err());
+        assert!(b.has_quarantined_raw_bos());
+        b.retry_quarantined_raw_bos();
+        assert!(b.has_quarantined_raw_bos());
+        b.free_bo(c2_q).unwrap();
+        assert!(!b.has_quarantined_raw_bos());
+
+        // M1: Fault bumping address_space_generation rejects live metadata ops (UBWP/UBWR/UBWQ/UBWC/DPUQ)
+        // while keeping cleanup-only UBWI/UBW0 allowed.
+        let c1_fault = b.allocate_or_import(&mk_req(c1_addr, 8192)).unwrap().token;
+        let c2_fault = b.allocate_or_import(&mk_req(c2_addr, 8192)).unwrap().token;
+        b.pair_ubwc_companion_pending(a_q, c1_fault, 4096, 256, 64, 8192, 3001).unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(matches!(b.commit_ubwc_companion(a_q, 3001), Err(XnuAdrenoError::InvalidArgument(_))));
+        assert!(matches!(
+            b.pair_ubwc_companion_pending(a_q, c2_fault, 4096, 256, 64, 8192, 3002),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            b.query_ubwc_companion_address(a_addr, c1_fault, good_layout),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
+        assert!(matches!(b.is_dpu_scanout_surface(a_q), Err(XnuAdrenoError::InvalidArgument(_))));
+        assert!(matches!(
+            b.pair_ubwc_companion(a_q, c2_fault, 4096, 256, 64, 8192),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
+        b.invalidate_ubwc_companion(a_q, 3001).unwrap();
+        assert!(b.transport().ubwc_companions.is_empty());
+        b.unpair_ubwc_anchor(a_q).unwrap();
+        b.free_bo(c2_fault).unwrap();
+        b.free_bo(c1_fault).unwrap();
+
+        // Legacy kernel (flag 4096 absent): new API rejected, legacy UBWC works immediately.
+        let mut b_leg = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert!(!b_leg.ubwc_companion_state_supported());
+        let a_leg = b_leg.allocate_or_import(&mk_req(align4k(anchor_pages.as_ptr()), 4096)).unwrap().token;
+        let c_leg = b_leg.allocate_or_import(&mk_req(align4k(comp1_pages.as_ptr()), 8192)).unwrap().token;
+        assert!(matches!(
+            b_leg.pair_ubwc_companion_pending(a_leg, c_leg, 4096, 256, 64, 8192, 1),
+            Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA))
+        ));
+        assert!(matches!(
+            b_leg.query_ubwc_companion_address(a_addr, c_leg, good_layout),
+            Err(XnuAdrenoError::UnsupportedMethod(method::SET_METADATA))
+        ));
+        b_leg.pair_ubwc_companion(a_leg, c_leg, 4096, 256, 64, 8192).unwrap();
+        let leg_entry = b_leg.transport().ubwc_companions.values().next().unwrap();
+        assert_eq!(leg_entry.comp_gen, 0);
+        assert!(leg_entry.ready);
+    }
+
+    #[test]
+    fn test_free_bo_staged_cpu_unmap_retry() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let initial_free = b.iova_alloc.free_bytes();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let desc = b.allocate_or_import(&req).unwrap();
+        let tok = desc.token;
+        assert!(b.iova_alloc.free_bytes() < initial_free);
+        assert_eq!(b.transport().live_cpu_token_count(), 1);
+        assert_eq!(b.transport().live_bo_count(), 1);
+
+        // Stage 1: unmap_cpu_view failure keeps both cpu_ptr and cpu_token intact, skips BO_CPU_UNMAP and BO_FREE.
+        b.transport_mut().unwrap().fail_unmap_cpu_view = true;
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 1);
+        assert_eq!(b.transport().live_cpu_token_count(), 1, "BO_CPU_UNMAP must not run when unmap_cpu_view fails");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE must not run when unmap_cpu_view fails");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_ptr.is_some());
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_some());
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must stay quarantined");
+
+        // Stage 2: unmap_cpu_view succeeds (clears cpu_ptr), then BO_CPU_UNMAP fails (keeps cpu_token, skips BO_FREE).
+        b.transport_mut().unwrap().fail_unmap_cpu_view = false;
+        b.transport_mut().unwrap().fail_method = Some(method::BO_CPU_UNMAP);
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2);
+        assert_eq!(b.transport().live_cpu_token_count(), 1, "CPU token must remain registered until BO_CPU_UNMAP succeeds");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE must not run when BO_CPU_UNMAP fails");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_ptr.is_none(), "cpu_ptr must be cleared after unmap_cpu_view succeeds");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_some(), "cpu_token must remain for BO_CPU_UNMAP retry");
+
+        // Stage 3: BO_CPU_UNMAP retry succeeds (does NOT re-call unmap_cpu_view), then BO_FREE fails.
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
+        assert!(b.free_bo(tok).is_err());
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2, "must not double-call unmap_cpu_view");
+        assert_eq!(b.transport().live_cpu_token_count(), 0, "BO_CPU_UNMAP retry must release kernel CPU token");
+        assert_eq!(b.transport().live_bo_count(), 1, "BO_FREE failure must retain BO handle");
+        assert!(b.bos.get(&tok.id).unwrap().cpu_token.is_none(), "cpu_token must be cleared after BO_CPU_UNMAP succeeds");
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must remain quarantined until BO_FREE succeeds");
+
+        // Stage 4: Final retry runs only BO_FREE and reclaims IOVA.
+        b.transport_mut().unwrap().fail_method = None;
+        b.free_bo(tok).unwrap();
+        assert_eq!(b.transport().unmap_cpu_view_calls, 2);
+        assert_eq!(b.transport().live_bo_count(), 0);
+        assert!(b.bos.is_empty());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+    }
+
+    #[test]
+    fn test_p1_06_iova_reclaimed_across_address_space_generation_bump() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let initial_free = b.iova_alloc.free_bytes();
+        let owned_req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 8192,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 8192,
+            height: 1,
+            stride_bytes: 8192,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+
+        // Case 1: Owned alloc Err (no failed_cleanup) after generation bump -> IOVA immediately freed.
+        let prep1 = b.prepare_owned_alloc(&owned_req).unwrap();
+        assert!(b.iova_alloc.free_bytes() < initial_free);
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep1,
+                PreparedOwnedBoAllocOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_ALLOC, status: -1 }),
+                    failed_cleanup: None,
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 2: Owned alloc Ok(mapped) after generation bump, with BO_FREE failing then succeeding on retry.
+        let prep2 = b.prepare_owned_alloc(&owned_req).unwrap();
+        let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
+        let alloc_req = NativeAdrenoAbiBoAlloc { bytes: prep2.aligned_sz, align_log2: 12, contiguous: 0 };
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep))
+            .unwrap();
+        let handle2 = alloc_rep.handle;
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        b.transport_mut().unwrap().fail_method = Some(method::BO_FREE);
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep2,
+                PreparedOwnedBoAllocOutcome {
+                    result: Ok(PreparedOwnedBoAllocMapped {
+                        handle: handle2,
+                        cpu_ptr: core::ptr::null_mut(),
+                        cpu_token: 0,
+                        mapped_iova: 0,
+                    }),
+                    failed_cleanup: None,
+                },
+            )
+            .is_err());
+        let q_tok = b.take_last_failed_rollback_token().expect("failed rollback must mint quarantine token");
+        assert!(b.iova_alloc.free_bytes() < initial_free, "IOVA must stay quarantined while BO_FREE fails");
+        b.transport_mut().unwrap().fail_method = None;
+        b.free_bo(q_tok).unwrap();
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 3: Owned alloc Err with failed_cleanup after generation bump -> cleans handle and frees IOVA.
+        let prep3 = b.prepare_owned_alloc(&owned_req).unwrap();
+        let mut alloc_rep3 = NativeAdrenoAbiBoAllocReply::default();
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep3))
+            .unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_owned_alloc(
+                prep3,
+                PreparedOwnedBoAllocOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_MAP, status: -1 }),
+                    failed_cleanup: Some((alloc_rep3.handle, 0, core::ptr::null_mut())),
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        // Case 4: Host import Err & Ok(mapped) after generation bump -> IOVA always reclaimed.
+        let host_pages = vec![0u8; 8192];
+        let host_addr = ((host_pages.as_ptr() as usize + 4095) & !4095) as u64;
+        let import_req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::NonCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: Some(host_addr),
+        };
+        let prep_i1 = b.prepare_host_import(&import_req).unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_host_import(
+                prep_i1,
+                PreparedHostImportOutcome {
+                    result: Err(XnuAdrenoError::IoKitError { method: method::BO_IMPORT, status: -1 }),
+                    failed_cleanup_handle: None,
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+
+        let prep_i2 = b.prepare_host_import(&import_req).unwrap();
+        let mut alloc_rep4 = NativeAdrenoAbiBoAllocReply::default();
+        b.transport_mut()
+            .unwrap()
+            .call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep4))
+            .unwrap();
+        b.transport_mut().unwrap().faults += 1;
+        assert!(b.poll_status().is_err());
+        assert!(b
+            .finish_prepared_host_import(
+                prep_i2,
+                PreparedHostImportOutcome {
+                    result: Ok(PreparedHostImportMapped {
+                        handle: alloc_rep4.handle,
+                        mapped_iova: 0,
+                        mapped_permissions: 3,
+                        effective_rw_coherent_import: false,
+                        effective_uncached_import: false,
+                    }),
+                    failed_cleanup_handle: None,
+                },
+            )
+            .is_err());
+        assert_eq!(b.iova_alloc.free_bytes(), initial_free);
+        assert_eq!(b.iova_alloc.free_interval_count(), 1);
+    }
+}
