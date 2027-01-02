@@ -1935,6 +1935,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
         default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
     }
+    out_refl->patch_info = entry->patch_domain | entry->patch_control_points << 2;
 
     bool oom = false;
     out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
@@ -2098,6 +2099,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    lopts.tess = req->tess;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -3034,20 +3036,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     return NM_AIR_OK;
 }
 
-NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
-                                        uint32_t matrix,
-                                        int full_range,
-                                        int is_p010,
-                                        NmAirCompiledShader *out_shader) {
-    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
-    std::memset(out_shader, 0, sizeof(*out_shader));
-#ifdef NM_AIR_HAS_MESA
-    void *ir3_handle = compiler->ir3;
-#else
-    void *ir3_handle = nullptr;
-#endif
-    nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
-        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+static NmAirStatus return_internal_shader(const nm::air::LoweringResult &res, NmAirCompiledShader *out_shader) {
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;
@@ -3070,6 +3059,35 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    return return_internal_shader(nm::air::compile_ycbcr_csc_cs(
+        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0), out_shader);
+}
+
+NmAirStatus nm_air_compile_tess_stage(NmAirCompiler *compiler, int hull, uint32_t domain,
+                                      NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3_gfx ? compiler->ir3_gfx : compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    return return_internal_shader(
+        nm::air::compile_tess_stage(ir3_handle, compiler->chip_id, hull != 0, domain), out_shader);
 }
 
 } // extern "C"

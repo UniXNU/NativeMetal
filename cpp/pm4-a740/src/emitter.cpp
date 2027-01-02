@@ -1702,6 +1702,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
     };
     struct PassInnerState {
         bool pipe_bound = false;
+        bool tess = false; // the vertex function runs as the domain shader
         uint32_t cull_mode = NM_CULL_NONE;
         bool front_cw = true;
         uint32_t vs_dp_offset = 0u;
@@ -2360,7 +2361,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint64_t first_fs_va, first_fb_fs_va;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, fb_overlap;
         bool unsafe_multitile_gmem;
-        bool icb;
+        bool icb, tess;
         bool empty_pass_has_other_cmd;
         bool sc_clip_ok;
     };
@@ -2539,6 +2540,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
                     if (!fused) f.sys_words += 32u;
                     f.indirect = true;
+                    if (static_cast<uint32_t>(c.inline_args[1]) >= NM_PRIM_PATCH_TRIANGLE) f.tess = true;
                     if (static_cast<uint32_t>(c.inline_args[2]) == NM_ICB_STRIDE) f.icb = true;
                     goto draw_common;
                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
@@ -2547,6 +2549,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     goto draw_common;
                 case NM_CMD_DRAW_PRIMITIVES:
                     if (!fused) f.sys_words += 38u;
+                    if (static_cast<uint32_t>(c.inline_args[0]) >= NM_PRIM_PATCH_TRIANGLE) f.tess = true;
                     goto draw_common;
                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
                     if (!fused) f.sys_words += 46u;
@@ -2853,7 +2856,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (!record_only) {
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
-                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL && !mask_unbound) ? 96u : 418u) + fb_load_budget + oq_z_budget;
+                    const uint32_t tess_budget = (ext2_ptr && ext2_ptr->reserved1) ? 320u : 0u;
+                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL && !mask_unbound) ? 96u : 418u) + tess_budget + fb_load_budget + oq_z_budget;
                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
@@ -3052,6 +3056,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 pstate.pipe_bound = true;
+                pstate.tess = ext2_ptr && ext2_ptr->reserved1 != 0u;
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
                 pstate.vs_dp_offset = bin_ext_ptr
@@ -3488,7 +3493,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         pstate.gfx_bindless_dirty_mask = 0u;
                     }
                     if (prof_is_armed()) pstate.dstat.const_ind++;
-                    return emit_graphics_constants_indirect(dst_writer, stage, dst_off, src_va, num_vec4s);
+                    return emit_graphics_constants_indirect(dst_writer, pstate.tess && stage == 0u ? 2u : stage, dst_off, src_va, num_vec4s);
                 }
                 const uint32_t vec4s = (c.payload_bytes + 15u) / 16u;
                 if (!record_only) {
@@ -3525,7 +3530,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     pstate.gfx_bindless_dirty_mask = 0u;
                 }
                 if (prof_is_armed()) pstate.dstat.const_dir++;
-                return emit_graphics_constants(dst_writer, stage, dst_off,
+                return emit_graphics_constants(dst_writer, pstate.tess && stage == 0u ? 2u : stage, dst_off,
                                                payload_base + c.payload_offset,
                                                c.payload_bytes);
             }
@@ -3649,7 +3654,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     return NM_EMIT_OK;
                 }
                 if (prof_is_armed()) pstate.dstat.ubo_emitted++;
-                return emit_shader_ubo_state(dst_writer, stage, ubo_idx, ubo_va, ubo_bytes);
+                return emit_shader_ubo_state(dst_writer, pstate.tess && stage == 0u ? 2u : stage, ubo_idx, ubo_va, ubo_bytes);
             }
             case NM_CMD_SET_FS_PREFETCH: {
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmFsPrefetchPayload)) {
@@ -4594,7 +4599,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     const uint32_t gmem_end_ci = facts.end;
                     uint64_t pending_fb_probe_sig = 0ULL;
                     // Indirect commands run as IB2 and bring draw states, so the pass body has to stay in IB1.
-                    if (facts.icb && can_fallback_to_sysmem(rp)) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                    // Tessellated passes have no binning variant.
+                    if ((facts.icb || facts.tess) && can_fallback_to_sysmem(rp)) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                    if (facts.tess && rp.render_mode != NM_RENDER_MODE_SYSMEM) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -12241,6 +12248,10 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
     st.open_probe_idx = -1;
     st.probe_count = 0u;
     return valid_n;
+}
+
+NmEmitStatus nm_pm4_a740_set_tess(uint32_t domain, uint64_t buffer_va, const NmTessStage *vertex, const NmTessStage *hull) {
+    return nm::pm4::set_tess_stages(domain, buffer_va, vertex, hull);
 }
 
 NmEmitStatus nm_pm4_a740_compile_icb_pipeline(

@@ -989,7 +989,7 @@ NmEmitStatus IbWriter::emit_a6xx_shader_load(enum a6xx_state_block block, uint64
             CP_LOAD_STATE6_0_NUM_UNIT(std::min(std::max(instrlen, 1u), 127u)), // instr_cache_size
         static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u),
     };
-    return emit_pkt7(block == SB6_VS_SHADER ? CP_LOAD_STATE6_GEOM : CP_LOAD_STATE6_FRAG, load, 3u);
+    return emit_pkt7(block <= SB6_GS_SHADER && block >= SB6_VS_SHADER ? CP_LOAD_STATE6_GEOM : CP_LOAD_STATE6_FRAG, load, 3u);
 }
 #endif
 

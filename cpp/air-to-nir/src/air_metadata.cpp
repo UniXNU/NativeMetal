@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/air_to_nir_cabi.h"
 
 #include <cstring>
 #include <unordered_set>
@@ -195,6 +196,26 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool me
             arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
+        } else if (key == "air.patch_control_point_input") {
+            arg.kind = AirArgKind::PatchControlPoints;
+            for (; i < node.operands.size(); ++i) {
+                const AirMetadata *sub = get_md(mod, node.operands[i]);
+                if (!sub || sub->kind != MdKind::Node || sub->operands.empty()) break;
+                std::string tag;
+                if (md_is_string(mod, sub->operands[0], tag) && tag == "air.patch_control_point_function") {
+                    const AirMetadata *f = sub->operands.size() > 1u ? get_md(mod, sub->operands[1]) : nullptr;
+                    const AirFunction *fn = f && f->kind == MdKind::Value ? mod.lookup_function(f->val_id) : nullptr;
+                    if (fn) arg.control_point_fn = fn->name;
+                } else {
+                    arg.control_point_fields.push_back(parse_arg_node(mod, *sub, true));
+                }
+            }
+        } else if (key == "air.patch_input") {
+            arg.kind = AirArgKind::PatchInput;
+        } else if (key == "air.position_in_patch") {
+            arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_id") {
+            arg.kind = AirArgKind::PatchId;
         } else if (key == "air.vertex_input") {
             arg.kind = AirArgKind::VertexInput;
             uint32_t gvid = UINT32_MAX;
@@ -263,6 +284,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool me
             arg.kind = AirArgKind::ThreadsPerQuadgroup;
         } else if (key == "air.quadgroups_per_threadgroup") {
             arg.kind = AirArgKind::QuadgroupsPerThreadgroup;
+        } else if (key == "air.stage_in") {
+            arg.kind = AirArgKind::VertexInput;
+        } else if (key == "air.stage_in_grid_origin") {
+            arg.kind = AirArgKind::StageInOrigin;
+        } else if (key == "air.stage_in_grid_size") {
+            arg.kind = AirArgKind::StageInSize;
         } else if (key == "air.threads_per_grid") {
             arg.kind = AirArgKind::GridSize;
         } else if (key == "air.render_target_array_index") {
@@ -515,6 +542,18 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[0] = static_cast<uint32_t>(x);
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+                    }
+                } else if (tag == "air.patch") {
+                    for (size_t o = 1; o < extra->operands.size(); ++o) {
+                        std::string s;
+                        uint64_t n = 0;
+                        if (!md_is_string(mod, extra->operands[o], s)) continue;
+                        if (s == "triangle") ep.patch_domain = NM_AIR_PATCH_TRIANGLE;
+                        else if (s == "quad") ep.patch_domain = NM_AIR_PATCH_QUAD;
+                        else if (s == "air.patch_control_point" && o + 1 < extra->operands.size() &&
+                                 md_is_uint(mod, extra->operands[o + 1], n)) {
+                            ep.patch_control_points = static_cast<uint32_t>(n);
+                        }
                     }
                 } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
                     uint64_t max_t = 0;

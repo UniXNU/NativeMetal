@@ -227,6 +227,21 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* The two stages in front of a tessellated pipeline's vertex function. They and the buffer the tessellator
+ * works from are the same for every pipeline of a domain, so they are set once per process. */
+typedef struct NmTessStage {
+    uint64_t va;
+    uint32_t instrlen, full_regs, half_regs, branchstack, early_preamble, constlen;
+    uint32_t param_vec4, map_vec4, map_vec4s;   /* 0 if unused */
+    uint32_t imm_vec4, imm_vec4s;
+    uint32_t imm[32];
+    uint32_t patch_regid, header_regid;         /* hull */
+    uint32_t output_size, output_loc;           /* dwords; location of the only varying */
+} NmTessStage;
+#define NM_TESS_FACTOR_BYTES UINT32_C(8192)
+#define NM_TESS_PARAM_BYTES  UINT32_C(131072)
+NmEmitStatus nm_pm4_a740_set_tess(uint32_t domain, uint64_t buffer_va, const NmTessStage *vertex, const NmTessStage *hull);
+
 /* What a pipeline needs besides its registers to be bound from an indirect command (icb_layout.h). */
 typedef struct NmIcbPipelineExtra {
     NmFsPrefetchPayload prefetch;

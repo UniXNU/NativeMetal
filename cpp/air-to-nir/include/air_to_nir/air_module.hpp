@@ -235,6 +235,8 @@ enum class AirArgKind : uint8_t {
     ThreadsPerQuadgroup,
     QuadgroupsPerThreadgroup,
     GridSize,
+    StageInOrigin,
+    StageInSize,
     LayerId,
     ViewportIndex,
     PrimitiveId,
@@ -243,6 +245,10 @@ enum class AirArgKind : uint8_t {
     VisibleFunctionTable,
     Imageblock,
     BarycentricCoord,
+    PatchControlPoints,
+    PatchInput,
+    PositionInPatch,
+    PatchId,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -300,6 +306,9 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    // air.patch_control_point_input: the function fetching a control point, its members' attributes
+    std::string control_point_fn;
+    std::vector<AirArgMeta> control_point_fields;
 };
 
 enum class AirOutputKind : uint8_t {
@@ -352,6 +361,8 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    uint32_t patch_domain = 0;         // NmAirPatchDomain of a post-tessellation vertex function
+    uint32_t patch_control_points = 0;
 };
 
 struct AirModule {

@@ -104,6 +104,8 @@ enum NmPrimitiveType {
     NM_PRIM_TRIANGLE_STRIP = 4,
     NM_PRIM_LINE_LOOP      = 5,
     NM_PRIM_TRIANGLE_FAN   = 6,
+    NM_PRIM_PATCH_TRIANGLE = 7, /* one index per patch; needs a pipeline with NmRenderPipelineExt2Payload.tess */
+    NM_PRIM_PATCH_QUAD     = 8,
 };
 
 enum NmCullMode {
@@ -603,8 +605,13 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t clip_dist_47_loc;
     uint32_t ext2_flags;
     uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t reserved1; /* NM_EXT2_TESS(), 0 without tessellation: the VS is the domain shader then */
 } NmRenderPipelineExt2Payload;
+
+/* domain 1 triangle, 2 quad; spacing a6xx_tess_spacing; param is the vec4 of IR3_CONST_ALLOC_PRIMITIVE_PARAM, ~0 if unused */
+#define NM_EXT2_TESS(domain, spacing, ccw, coord_regid, patch_regid, param) \
+    ((uint32_t)(domain) | (uint32_t)(spacing) << 2 | (uint32_t)(ccw) << 4 | (uint32_t)(coord_regid) << 5 | \
+     (uint32_t)(patch_regid) << 13 | ((uint32_t)(param) + 1u) << 21)
 
 /* Optional position-only VSC binning VS override appended after NmRenderPipelineExt2Payload. */
 typedef struct NmRenderPipelineBinningExtPayload {

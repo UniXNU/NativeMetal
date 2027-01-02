@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "native_metal/command_batch.h"
 #include "native_metal/icb_layout.h"
 #include "air_to_nir_internal.hpp"
 
@@ -579,11 +580,22 @@ public:
         }
 
         mesa_shader_stage stage = MESA_SHADER_COMPUTE;
-        if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
+        if (entry_.stage == AirStage::Vertex) {
+            stage = entry_.patch_domain ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
+        }
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+        if (stage == MESA_SHADER_TESS_EVAL && !opts_.tess) {
+            out.status = NM_AIR_ERR_UNSUPPORTED_STAGE;
+            out.error_detail = "post-tessellation vertex function compiled without a pipeline: " + entry_.func_name;
+            return out;
+        }
 
         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
                                             "%s", entry_.func_name.c_str());
+        if (stage == MESA_SHADER_TESS_EVAL) {
+            b_.shader->info.tess._primitive_mode = entry_.patch_domain == NM_AIR_PATCH_QUAD
+                ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+        }
         b_.shader->info.internal = false;
         b_.shader->info.use_legacy_math_rules = false;
         b_.shader->info.num_ubos = 0;
@@ -777,7 +789,7 @@ public:
             // The imageblock dispatch metadata follows the buffer addresses
             // and dynamic threadgroup offsets. Non-imageblock kernels keep
             // the original 384-byte constant layout.
-            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            vb.buffer_size = stage_in_region_ ? NM_AIR_STAGE_IN_REGION_END : (imageblock_stride_ ? 400u : 384u);
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -812,6 +824,7 @@ private:
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
+    bool stage_in_region_ = false;
     int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
@@ -3849,8 +3862,21 @@ private:
                 av.ssa = cast_sysval_to_type(nir_load_vertex_id(&b_), tid);
                 break;
             case AirArgKind::InstanceId:
-                av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
+                av.ssa = cast_sysval_to_type(entry_.patch_domain ? tess_patch_input(1) : nir_load_instance_id(&b_), tid);
                 break;
+            case AirArgKind::PatchId:
+                av.ssa = cast_sysval_to_type(tess_patch_input(0), tid);
+                break;
+            case AirArgKind::PositionInPatch: {
+                nir_def *uvw = nir_load_tess_coord(&b_);
+                av.ssa = cast_sysval_to_type(entry_.patch_domain == NM_AIR_PATCH_QUAD ? nir_trim_vector(&b_, uvw, 2) : uvw, tid);
+                break;
+            }
+            case AirArgKind::PatchInput:
+                if (!tess_attribute(arg, tid, nullptr, av)) return false;
+                break;
+            case AirArgKind::PatchControlPoints:
+                break; // only passed on to tess_control_point()
             case AirArgKind::BaseVertex:
                 av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);
                 break;
@@ -4106,7 +4132,15 @@ private:
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
                 break;
             }
+            case AirArgKind::StageInOrigin:
+            case AirArgKind::StageInSize:
+                av.ssa = cast_sysval_to_type(stage_in_region(arg.kind == AirArgKind::StageInSize), tid);
+                break;
             case AirArgKind::VertexInput: {
+                if (entry_.stage == AirStage::Compute) {
+                    if (!tess_attribute(arg, tid, nullptr, av)) return false;
+                    break;
+                }
                 uint32_t nc = 1, bs = 32;
                 bool fp = false;
                 get_vec_info(tid, nc, bs, fp);
@@ -8295,6 +8329,8 @@ private:
 
 #include "air_indirect_command.inc"
 
+#include "air_tess.inc"
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
@@ -11820,6 +11856,11 @@ private:
                     if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
+                        return true;
+                    }
+                    if (const AirArgMeta *cp = tess_control_point_arg(callee->name)) {
+                        if (!tess_control_point(*cp, inst.type_id, cargs, res)) return false;
+                        vals[inst.value_id] = std::move(res);
                         return true;
                     }
                     // Direct external / MTLLinkedFunctions / MTLFunctionStitchingGraph call

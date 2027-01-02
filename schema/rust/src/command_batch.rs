@@ -103,6 +103,8 @@ pub enum PrimitiveType {
     TriangleStrip = 4,
     LineLoop = 5,
     TriangleFan = 6,
+    PatchTriangle = 7,
+    PatchQuad = 8,
 }
 
 #[repr(u32)]

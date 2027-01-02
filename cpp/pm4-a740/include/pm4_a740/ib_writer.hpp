@@ -1173,6 +1173,8 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload 
 constexpr uint32_t NM_PRIM_RESTART_FLAG_DISABLE      = 1u << 0;
 constexpr uint32_t NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1;
 
+NmEmitStatus set_tess_stages(uint32_t domain, uint64_t buffer_va, const struct NmTessStage *vertex,
+                             const struct NmTessStage *hull);
 NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,

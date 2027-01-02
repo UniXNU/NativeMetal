@@ -6962,6 +6962,8 @@ fn map_prim_type(v: u32) -> Option<PrimitiveType> {
         4 => Some(PrimitiveType::TriangleStrip),
         5 => Some(PrimitiveType::LineLoop),
         6 => Some(PrimitiveType::TriangleFan),
+        7 => Some(PrimitiveType::PatchTriangle),
+        8 => Some(PrimitiveType::PatchQuad),
         _ => None,
     }
 }
@@ -22302,7 +22304,8 @@ mod tests {
     fn gles_line_loop_and_triangle_fan_emit() {
         assert_eq!(map_prim_type(5), Some(PrimitiveType::LineLoop));
         assert_eq!(map_prim_type(6), Some(PrimitiveType::TriangleFan));
-        assert_eq!(map_prim_type(7), None);
+        assert_eq!(map_prim_type(7), Some(PrimitiveType::PatchTriangle));
+        assert_eq!(map_prim_type(9), None);
 
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
