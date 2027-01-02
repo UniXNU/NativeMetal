@@ -8404,9 +8404,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     // before TPL1 MSAA resolve!
                     BarrierOriginScope origin_resolve(writer, NmBarrierOrigin::SysmemPass);
                     const uint32_t src_stages =
-                        (active_sysmem_resolve_mask != 0u ? NM_STAGE_COLOR_OUTPUT : 0u) |
+                        (active_sysmem_resolve_mask != 0u
+                             ? static_cast<uint32_t>(NM_STAGE_COLOR_OUTPUT)
+                             : 0u) |
                         ((active_sysmem_depth_resolve || active_sysmem_stencil_resolve)
-                             ? NM_STAGE_DEPTH_STENCIL
+                             ? static_cast<uint32_t>(NM_STAGE_DEPTH_STENCIL)
                              : 0u);
                     st = writer.emit_a740_barrier_ex(true, true, true,
                                                      src_stages, NM_STAGE_BLIT, 1u);
