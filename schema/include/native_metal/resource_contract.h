@@ -206,6 +206,11 @@ enum NmPixelFormat {
     NM_FMT_YCBCR_420V             = 500,
     NM_FMT_YCBCR_420F             = 501,
     NM_FMT_YCBCR_P010             = 502,
+    NM_FMT_YCBCR_TP10             = 503,
+    NM_FMT_NV12_Y_UBWC            = 504,
+    NM_FMT_NV12_UV_UBWC           = 505,
+    NM_FMT_TP10_Y_UBWC            = 506,
+    NM_FMT_TP10_UV_UBWC           = 507,
 };
 
 typedef struct NmResourceToken {

@@ -1577,7 +1577,12 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         (!sDisableHazardSpFastSync && !is_explicit_untracked &&
          (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
     const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
-    const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+    // Tracked (`!is_explicit_untracked`), non-UBWC (`ubwc_ok`), non-heap-aliased (`(hints & 8)==0`)
+    // SP->SP (`sp_buffer_stages`) texture barriers are proven by metal-plan's HazardTracker to have
+    // strictly shader-only writers (zero CCU/Blit writes on this resource or any overlapping heap
+    // range). Unrelated dirty CCU state from earlier SYSMEM render passes must not force full
+    // A750 CACHE_CLEAN + WMW + WFI + CACHE_INVALIDATE7 + WFI L2 UCHE wipes on pure CS->CS/FS steps.
+    const bool tex_ccu_ok_for_sp = ccu_ok_for_sp;
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&

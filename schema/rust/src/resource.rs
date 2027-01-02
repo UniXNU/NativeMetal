@@ -222,6 +222,11 @@ pub enum PixelFormat {
     YCbCr420v = 500,
     YCbCr420f = 501,
     YCbCrP010 = 502,
+    YCbCrTp10 = 503,
+    Nv12YUbwc = 504,
+    Nv12UvUbwc = 505,
+    Tp10YUbwc = 506,
+    Tp10UvUbwc = 507,
 }
 
 #[repr(C)]

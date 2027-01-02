@@ -335,6 +335,22 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
             hw_fmt = FMT6_P010;
             is_ycbcr_2plane = true;
             return true;
+        case NM_FMT_YCBCR_TP10:
+            hw_fmt = FMT6_TP10;
+            is_ycbcr_2plane = true;
+            return true;
+        case NM_FMT_NV12_Y_UBWC:
+            hw_fmt = FMT6_NV12_Y;
+            return true;
+        case NM_FMT_NV12_UV_UBWC:
+            hw_fmt = FMT6_NV12_UV;
+            return true;
+        case NM_FMT_TP10_Y_UBWC:
+            hw_fmt = FMT6_TP10_Y;
+            return true;
+        case NM_FMT_TP10_UV_UBWC:
+            hw_fmt = FMT6_TP10_UV;
+            return true;
         default:
             hw_fmt = FMT6_NONE;
             return false;
@@ -613,6 +629,7 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
         case NM_FMT_YCBCR_P010:
+        case NM_FMT_YCBCR_TP10:
             // Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:46-68):
             // Adreno TPL1 2-plane YCbCr returns (Cb, Y, Cr, 1); swizzle {Z, X, Y, W} yields
             // (Cr, Y, Cb, 1) matching Vulkan VK_FORMAT_G8_B8R8_2PLANE_420_UNORM.
@@ -621,6 +638,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
             base[2] = A6XX_TEX_Y;
             base[3] = A6XX_TEX_W;
             return;
+        case NM_FMT_NV12_Y_UBWC:
+        case NM_FMT_NV12_UV_UBWC:
+        case NM_FMT_TP10_Y_UBWC:
+        case NM_FMT_TP10_UV_UBWC:
+            base[3] = A6XX_TEX_ONE;
+            break;
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
@@ -1086,11 +1109,30 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     }
     if (is_ycbcr_2plane) {
         if (is_ubwc) {
-            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-        }
-        if (params->plane1_gpu_va == 0 || (params->plane1_gpu_va & 0x3FULL) != 0 ||
-            params->plane1_stride_bytes == 0 || (params->plane1_stride_bytes & 0x3Fu) != 0) {
-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            // Adreno A7xx supports 2-plane UBWC 4.0 on NV12 (FMT6_R8_G8B8_2PLANE_420_UNORM)
+            // and TP10 (FMT6_TP10) per Mesa fd6_view.cc:281-315: BASE = Y flag/meta VA (4 KiB),
+            // BASE_U = UV flag/meta VA (4 KiB), pixel plane immediately follows each flag plane.
+            if (params->pixel_format != NM_FMT_YCBCR_420V &&
+                params->pixel_format != NM_FMT_YCBCR_420F &&
+                params->pixel_format != NM_FMT_YCBCR_TP10) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            }
+            const uint32_t pitch_align = (params->pixel_format == NM_FMT_YCBCR_TP10) ? 256u : 128u;
+            if ((params->gpu_va & 0xFFFULL) != 0ULL ||
+                params->plane1_gpu_va == 0ULL || (params->plane1_gpu_va & 0xFFFULL) != 0ULL ||
+                (params->stride_bytes & (pitch_align - 1u)) != 0u ||
+                params->plane1_stride_bytes == 0u ||
+                (params->plane1_stride_bytes & (pitch_align - 1u)) != 0u) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+        } else {
+            if (params->pixel_format == NM_FMT_YCBCR_TP10) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            }
+            if (params->plane1_gpu_va == 0 || (params->plane1_gpu_va & 0x3FULL) != 0 ||
+                params->plane1_stride_bytes == 0 || (params->plane1_stride_bytes & 0x3Fu) != 0) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
         }
         if (params->tex_type == NM_A740_TEX_3D) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -1146,7 +1188,25 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     uint32_t pitchalign_rel = 0u;
     uint64_t pixel_va = params->gpu_va;
     uint64_t ubwc_flag_va = params->gpu_va;
-    if (is_ubwc) {
+    if (is_ubwc && is_ycbcr_2plane) {
+        if (samples != 1u || mips != 1u || total_layers != 1u) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+        const bool is_tp10 = (params->pixel_format == NM_FMT_YCBCR_TP10);
+        const uint32_t h_al = is_tp10 ? 16u : 32u;
+        const uint32_t y_h_aligned = ((params->height + h_al - 1u) / h_al) * h_al;
+        const uint64_t def_y_lay =
+            ((static_cast<uint64_t>(y_h_aligned) * params->stride_bytes) + 4095ULL) & ~4095ULL;
+        const uint32_t eff_y_lay =
+            (params->array_pitch_bytes != 0u && (params->array_pitch_bytes & 0xFFFu) == 0u)
+                ? params->array_pitch_bytes
+                : static_cast<uint32_t>(std::min<uint64_t>(def_y_lay, 0xFFFFF000ULL));
+        pitchalign_rel = is_tp10 ? 2u : 1u; // 256B for TP10, 128B for NV12
+        ubwc.pixel_layer_size = eff_y_lay;
+        // Multi-plane UBWC: BASE = Y flag/meta VA (params->gpu_va), BASE_U = UV flag/meta VA.
+        pixel_va = params->gpu_va;
+        ubwc_flag_va = params->gpu_va;
+    } else if (is_ubwc) {
         // Mesa fd6_layout.c:140-144: Adreno A6xx/A7xx supports UBWC 4.0 on single-mip 3D textures
         // (`depth` slices with 4 KiB-aligned pixel_layer_size & flag_layer_size), but rejects 3D+mips.
         if (params->tex_type == NM_A740_TEX_1D ||
@@ -1172,8 +1232,18 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                 return fst;
             }
             const uint32_t pa_bytes = 1u << (pa_rel + 6u);
-            const uint64_t min_pitch =
-                ((static_cast<uint64_t>(params->width) * cpp) + pa_bytes - 1ULL) / pa_bytes * pa_bytes;
+            uint64_t min_pitch = 0ULL;
+            if (params->pixel_format == NM_FMT_TP10_Y_UBWC ||
+                params->pixel_format == NM_FMT_TP10_UV_UBWC) {
+                const uint64_t w_samples = (params->pixel_format == NM_FMT_TP10_UV_UBWC)
+                    ? (static_cast<uint64_t>(params->width) * 2ULL)
+                    : static_cast<uint64_t>(params->width);
+                const uint64_t w192 = ((w_samples + 191ULL) / 192ULL) * 192ULL;
+                min_pitch = (((w192 / 3ULL) * 4ULL) + pa_bytes - 1ULL) / pa_bytes * pa_bytes;
+            } else {
+                min_pitch =
+                    ((static_cast<uint64_t>(params->width) * cpp) + pa_bytes - 1ULL) / pa_bytes * pa_bytes;
+            }
             if (params->stride_bytes < min_pitch || (params->stride_bytes % pa_bytes) != 0u) {
                 return NM_EMIT_ERR_INVALID_ALIGNMENT;
             }
@@ -1385,7 +1455,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
          params->pixel_format == NM_FMT_STENCIL8 ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     if (is_tiled63 ||
-        (is_ubwc && (is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
+        (is_ubwc && (is_ycbcr_2plane || is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
                      params->tex_type == NM_A740_TEX_3D))) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
     }

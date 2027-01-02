@@ -363,6 +363,40 @@ NmEmitStatus nm_a740_ubwc4_format_info(uint16_t pixel_format,
     if (samples != 1u && samples != 2u && samples != 4u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
+    if (samples == 1u) {
+        if (pixel_format == NM_FMT_NV12_Y_UBWC) {
+            if (out_bw) *out_bw = 32u;
+            if (out_bh) *out_bh = 8u;
+            if (out_cpp) *out_cpp = 1u;
+            if (out_pitchalign_rel) *out_pitchalign_rel = 1u; // 128B
+            if (out_height_align) *out_height_align = 32u;
+            return NM_EMIT_OK;
+        }
+        if (pixel_format == NM_FMT_NV12_UV_UBWC) {
+            if (out_bw) *out_bw = 16u;
+            if (out_bh) *out_bh = 8u;
+            if (out_cpp) *out_cpp = 2u;
+            if (out_pitchalign_rel) *out_pitchalign_rel = 1u; // 128B
+            if (out_height_align) *out_height_align = 32u;
+            return NM_EMIT_OK;
+        }
+        if (pixel_format == NM_FMT_TP10_Y_UBWC) {
+            if (out_bw) *out_bw = 48u;
+            if (out_bh) *out_bh = 4u;
+            if (out_cpp) *out_cpp = 1u;
+            if (out_pitchalign_rel) *out_pitchalign_rel = 2u; // 256B
+            if (out_height_align) *out_height_align = 16u;
+            return NM_EMIT_OK;
+        }
+        if (pixel_format == NM_FMT_TP10_UV_UBWC) {
+            if (out_bw) *out_bw = 24u;
+            if (out_bh) *out_bh = 4u;
+            if (out_cpp) *out_cpp = 2u;
+            if (out_pitchalign_rel) *out_pitchalign_rel = 2u; // 256B
+            if (out_height_align) *out_height_align = 16u;
+            return NM_EMIT_OK;
+        }
+    }
     const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
     if (base_cpp == 0u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
