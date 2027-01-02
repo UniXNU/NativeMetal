@@ -659,10 +659,15 @@ pub const USE_RESOURCE_STAGE_VERTEX: u32 = 1 << 16;
 pub const USE_RESOURCE_STAGE_FRAGMENT: u32 = 1 << 17;
 pub const USE_RESOURCE_STAGE_COMPUTE: u32 = 1 << 18;
 pub const USE_RESOURCE_LEASE_ONLY: u32 = 1 << 19;
+/// Read by the CP itself, past the UCHE: indirect command ranges.
+pub const USE_RESOURCE_STAGE_INDIRECT: u32 = 1 << 20;
 
 #[inline]
 fn decode_use_resource_stages(uacc: u32) -> (u32, u32) {
     let acc = uacc & 0xFFFF;
+    if (uacc & USE_RESOURCE_STAGE_INDIRECT) != 0 {
+        return (acc, stage_mask::ALL_COMMANDS);
+    }
     let stg_bits = uacc & (USE_RESOURCE_STAGE_VERTEX | USE_RESOURCE_STAGE_FRAGMENT);
     let stages = if stg_bits == 0 {
         stage_mask::VERTEX | stage_mask::FRAGMENT
@@ -2032,7 +2037,7 @@ impl CommandPlan {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if bindings.len() > 16 || attrs.len() > 16 {
+        if bindings.len() > 16 || attrs.len() > 31 {
             return Err(EmitStatus::InvalidArgument.into());
         }
         if !binding_sizes.is_empty() && binding_sizes.len() != bindings.len() {
@@ -5978,7 +5983,7 @@ impl CommandPlan {
                                 rp.render_width,
                                 rp.render_height,
                                 samples,
-                                allow_gmem_batch,
+                                allow_gmem_batch && array_len <= 1, // GMEM holds one layer,
                                 has_feedback,
                             );
                             let has_uav_write =
@@ -6878,7 +6883,7 @@ impl CommandPlan {
                             va,
                             size_bytes: clamped_sz,
                             stride: b.stride,
-                            step_function: u32::from(b.per_instance),
+                            step_function: b.per_instance,
                         };
                         vb_relocs.push((ridx, b.offset, va));
                     }
@@ -12525,7 +12530,7 @@ mod plan_arena_tests {
     /// only through the slice / iterator entry points.
     fn record(plan: &mut CommandPlan, t: &Toks, draws: u32) {
         let pso = pso(t);
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: 0 }];
         let attrs = [
             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float2, dst_regid: 0 },
             VertexAttributeSpec { buffer_index: 0, offset: 8, format: VertexFormat::Float2, dst_regid: 4 },
@@ -12642,7 +12647,7 @@ mod plan_arena_tests {
             .unwrap();
         let ops_before = plan.ops.len();
         let mark = plan.arenas.mark();
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: 0 }];
         let res: Result<(), PlanError> = plan.run_transactional(|p| {
             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
             p.set_vertex_buffers_slice(&vb, &[], &[])?;

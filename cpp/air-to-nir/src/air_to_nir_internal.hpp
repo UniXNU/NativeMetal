@@ -58,6 +58,8 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
                                     uint32_t matrix,
                                     bool full_range,
                                     bool is_p010);
+
+LoweringResult compile_tess_stage(void *mesa_ir3_compiler, uint32_t chip_id, bool hull, uint32_t domain);
 #endif
 
 } // namespace nm::air

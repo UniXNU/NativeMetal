@@ -104,6 +104,8 @@ enum NmPrimitiveType {
     NM_PRIM_TRIANGLE_STRIP = 4,
     NM_PRIM_LINE_LOOP      = 5,
     NM_PRIM_TRIANGLE_FAN   = 6,
+    NM_PRIM_PATCH_TRIANGLE = 7, /* one index per patch; needs a pipeline with NmRenderPipelineExt2Payload.tess */
+    NM_PRIM_PATCH_QUAD     = 8,
 };
 
 enum NmCullMode {
@@ -181,6 +183,7 @@ enum NmVertexFormat {
     NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
     NM_VTX_FMT_UINT1010102_NORM  = 50,
     NM_VTX_FMT_INT1010102_NORM   = 51,
+    NM_VTX_FMT_RG11B10_FLOAT     = 54,
 };
 
 enum NmBlendFactor {
@@ -469,7 +472,7 @@ typedef struct NmVertexInputPayload {
     uint32_t reserved0;
     uint32_t reserved1;
     NmVertexBufferBinding bindings[16];
-    NmVertexAttributeDesc attrs[16];
+    NmVertexAttributeDesc attrs[31];
 } NmVertexInputPayload;
 
 typedef struct NmDepthStencilPayload {
@@ -602,8 +605,13 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t clip_dist_47_loc;
     uint32_t ext2_flags;
     uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t reserved1; /* NM_EXT2_TESS(), 0 without tessellation: the VS is the domain shader then */
 } NmRenderPipelineExt2Payload;
+
+/* domain 1 triangle, 2 quad; spacing a6xx_tess_spacing; param is the vec4 of IR3_CONST_ALLOC_PRIMITIVE_PARAM, ~0 if unused */
+#define NM_EXT2_TESS(domain, spacing, ccw, coord_regid, patch_regid, param) \
+    ((uint32_t)(domain) | (uint32_t)(spacing) << 2 | (uint32_t)(ccw) << 4 | (uint32_t)(coord_regid) << 5 | \
+     (uint32_t)(patch_regid) << 13 | ((uint32_t)(param) + 1u) << 21)
 
 /* Optional position-only VSC binning VS override appended after NmRenderPipelineExt2Payload. */
 typedef struct NmRenderPipelineBinningExtPayload {
@@ -656,7 +664,7 @@ NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayloa
 NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
+NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 896, "NmVertexInputPayload must be 896 bytes");
 NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
 NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");

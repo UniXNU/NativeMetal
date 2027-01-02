@@ -166,7 +166,7 @@ fn main() {
         0,
     ).unwrap();
     plan.set_vertex_buffers(
-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
+        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: 0 }],
         vec![
             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
             VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },

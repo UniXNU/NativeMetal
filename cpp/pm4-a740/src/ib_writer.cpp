@@ -335,6 +335,10 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
         if (st != NM_EMIT_OK) {
             return st;
         }
+        if (NM_A6XX) {   // CP_MEMCPY and indirect arguments read what the previous submission wrote
+            st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
         st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
         if (st != NM_EMIT_OK) {
@@ -385,7 +389,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 }
             }
             if (restored_any_bl) {
-                st = emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
+                st = emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = NM_BINDLESS_ALL));
                 if (st != NM_EMIT_OK) return st;
             }
         }
@@ -408,7 +412,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
         }
         if (restored_gfx_bl) {
             batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
-            st = emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
+            st = emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = NM_BINDLESS_ALL));
             if (st != NM_EMIT_OK) return st;
         }
     }
@@ -884,6 +888,22 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+#if NM_A6XX
+    // Ordinary writes, neighbours together: some registers are not here, and the bunch is stricter about which it takes.
+    for (size_t i = 0; i < count;) {
+        const uint32_t reg = reg_vals[i].first;
+        const uint32_t mirror = a6xx_hlsq_bindless(reg & ~1u);
+        uint32_t run[32];
+        uint32_t n = 0;
+        do run[n++] = reg_vals[i++].second;
+        while (!mirror && reg != 0u && n < 32u && i < count && reg_vals[i].first == reg + n &&
+               !a6xx_hlsq_bindless(reg_vals[i].first & ~1u));
+        NmEmitStatus st = emit_pkt4(reg, run, n);
+        if (st == NM_EMIT_OK && mirror) st = emit_pkt4(mirror | (reg & 1u), run, 1u);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+#endif
     const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
     auto &seg = batch_.segments.back();
     if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
@@ -917,6 +937,61 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
 }
 
 
+
+#if NM_A6XX
+NmEmitStatus IbWriter::emit_a6xx_event(uint32_t event) {
+    bool seqno = true;
+    bool invalidate = false;
+    // The numbers overlap between the generations, so this maps A7xx names (Mesa freedreno_gpu_event.h).
+    switch (event) {
+        case CACHE_FLUSH7: invalidate = true; [[fallthrough]];
+        case CACHE_CLEAN: event = CACHE_FLUSH_TS; break;
+        case CCU_CLEAN_DEPTH: event = PC_CCU_FLUSH_DEPTH_TS; break;
+        case CCU_CLEAN_COLOR: event = PC_CCU_FLUSH_COLOR_TS; break;
+        case CACHE_INVALIDATE7: event = CACHE_INVALIDATE; seqno = false; break;
+        // Blits need no cleaning of their own here, and LRZ has no separate caches.
+        case CCU_RESOLVE_CLEAN:
+        case CCU_END_RESOLVE_GROUP:
+        case LRZ_CACHE_INVALIDATE:
+        case LRZ_Q_CACHE_INVALIDATE:
+        case SUBPASS_FENCE:
+        case DUMMY_EVENT: return NM_EMIT_OK;
+        default: seqno = false; break;
+    }
+    if (seqno && limits_.event_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const uint32_t count = seqno ? 4u : 1u;
+    const uint32_t words[7] = {
+        pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), static_cast<uint16_t>(count)),
+        CP_EVENT_WRITE_0_EVENT(static_cast<enum vgt_event_type>(event)),
+        static_cast<uint32_t>(limits_.event_va), static_cast<uint32_t>(limits_.event_va >> 32u), 0u,
+        pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 1u), CP_EVENT_WRITE_0_EVENT(CACHE_INVALIDATE),
+    };
+    const uint32_t total = 1u + count + (invalidate ? 2u : 0u);
+    const NmEmitStatus st = claim_ib1_words(total);
+    if (st == NM_EMIT_OK) append_claimed_words(words, total);
+    return st;
+}
+
+// The color cache lives at the end of GMEM: small while GMEM holds tiles, as large as it gets otherwise
+// (Mesa emit_rb_ccu_cntl). Needs an idle GPU and clean, invalidated CCUs.
+NmEmitStatus IbWriter::emit_a6xx_ccu_cntl(bool gmem) {
+    return emit_reg32(RB_CCU_CNTL(A6XX,
+        .color_offset_hi = gmem ? NM_A690_GMEM_CCU_OFFSET >> 21 : 0u,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL,
+        .color_cache_size = gmem ? CCU_CACHE_SIZE_QUARTER : CCU_CACHE_SIZE_FULL,
+        .color_offset = gmem ? NM_A690_GMEM_CCU_OFFSET & 0x1fffffu : 8u * 64u * 1024u));
+}
+
+NmEmitStatus IbWriter::emit_a6xx_shader_load(enum a6xx_state_block block, uint64_t va, uint32_t instrlen) {
+    const uint32_t load[3] = {
+        CP_LOAD_STATE6_0_STATE_TYPE(ST6_SHADER) | CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+            CP_LOAD_STATE6_0_STATE_BLOCK(block) |
+            CP_LOAD_STATE6_0_NUM_UNIT(std::min(std::max(instrlen, 1u), 127u)), // instr_cache_size
+        static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u),
+    };
+    return emit_pkt7(block <= SB6_GS_SHADER && block >= SB6_VS_SHADER ? CP_LOAD_STATE6_GEOM : CP_LOAD_STATE6_FRAG, load, 3u);
+}
+#endif
 
 NmEmitStatus IbWriter::emit_a750_bv_wait_for_br(bool force) {
     if (!concurrent_bin_active_) {
@@ -1088,7 +1163,8 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
     if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
-        return NM_EMIT_OK;
+        // CP_MEMCPY starts before the wait for idle is over
+        return NM_A6XX ? emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0) : NM_EMIT_OK;
     }
     struct ScopedBarrierEmit {
         bool &flag;
@@ -1100,7 +1176,9 @@ NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
         if (st != NM_EMIT_OK) return st;
         barrier_wfi_done_ = true;
     }
-    return emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st == NM_EMIT_OK && NM_A6XX) st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    return st;
 }
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_post_sync() {
@@ -1603,7 +1681,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         // bits 2/3/4): textures are NEVER read through Adreno's Constant Cache (CCHE), only via
         // TP L1 -> UCHE L2, so WFI alone ensures coherency without flushing CCHE!
         const bool pure_tex_no_cche =
-            !is_explicit_untracked &&
+            !NM_A6XX && !is_explicit_untracked &&
             ((resource_hints & 32u) != 0u) && ((resource_hints & (4u | 8u | 16u)) == 0u);
         if (barrier_wfi_done_ && (pure_tex_no_cche || barrier_cche_invalidated_)) {
             return maybe_emit_bv_wait_for_br(dst_stages);
@@ -2407,8 +2485,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         .gfx_uav = true,
         .cs_shared_const = true,
         .gfx_shared_const = true,
-        .cs_bindless = 0xFFu,
-        .gfx_bindless = 0xFFu,
+        .cs_bindless = NM_BINDLESS_ALL,
+        .gfx_bindless = NM_BINDLESS_ALL,
     ));
     if (st != NM_EMIT_OK) return st;
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -2420,6 +2498,55 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         barrier_wfi_done_ = true;
     }
 
+#if NM_A6XX
+    // Mesa tu6_init_static_regs with the FD690 values (freedreno_devices.py).
+    const bool a750 = false;
+    const struct fd_reg_pair static_pkt4[] = {
+        {.reg = REG_A6XX_SP_UNKNOWN_AAF2, .value = 0x00c00000u},
+        {.reg = REG_A6XX_PC_MODE_CNTL, .value = 0x1fu},
+        {.reg = REG_A6XX_PC_POWER_CNTL, .value = 7u},
+        {.reg = REG_A6XX_VFD_POWER_CNTL, .value = 7u},
+        {.reg = REG_A6XX_TPL1_DBG_ECO_CNTL, .value = 0x04c00000u},
+        {.reg = REG_A6XX_GRAS_DBG_ECO_CNTL, .value = 0u},
+        {.reg = REG_A6XX_SP_CHICKEN_BITS, .value = 0x00001400u},
+        {.reg = REG_A6XX_SP_DBG_ECO_CNTL, .value = 0x01200000u},
+        {.reg = REG_A6XX_HLSQ_DBG_ECO_CNTL, .value = 0u},
+        {.reg = REG_A6XX_VPC_DBG_ECO_CNTL, .value = 0x02000400u},
+        {.reg = REG_A6XX_UCHE_UNKNOWN_0E12, .value = 1u},
+        {.reg = REG_A6XX_RB_DBG_ECO_CNTL, .value = 0x00100000u},
+        A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
+        A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+        A6XX_RB_RBP_CNTL(.dword = 0u),
+        TPL1_UNKNOWN_B605(A6XX, .dword = 0x44u),
+        HLSQ_UNKNOWN_BE00(A6XX, .dword = 0x80u),
+        HLSQ_UNKNOWN_BE01(A6XX, .dword = 0u),
+        HLSQ_SHARED_CONSTS(A6XX, .dword = 0u),
+        {.reg = REG_A6XX_RB_UNKNOWN_8819, .value = 0u},
+        {.reg = REG_A6XX_RB_UNKNOWN_881A, .value = 0u},
+        {.reg = REG_A6XX_RB_UNKNOWN_881B, .value = 0u},
+        {.reg = REG_A6XX_RB_UNKNOWN_881C, .value = 0u},
+        {.reg = REG_A6XX_RB_UNKNOWN_881D, .value = 0u},
+        {.reg = REG_A6XX_RB_UNKNOWN_881E, .value = 0u},
+        RB_UNKNOWN_88F0(A6XX, .dword = 0u),
+        VPC_UNKNOWN_9210(A6XX, .dword = 0u),
+        VPC_UNKNOWN_9211(A6XX, .dword = 0u),
+        VPC_UNKNOWN_9107(A6XX, .dword = 0u),
+        VPC_GS_PARAM(A6XX, .dword = 0xffu),
+        VPC_LB_MODE_CNTL(A6XX, .dword = 0u),
+        PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE(A6XX, .dword = 0u),
+        GRAS_SC_SCREEN_SCISSOR_CNTL(A6XX, .dword = 0u),
+        RB_UNKNOWN_8A00(A6XX, .dword = 0u),
+        RB_UNKNOWN_8A10(A6XX, .dword = 0u),
+        RB_UNKNOWN_8A20(A6XX, .dword = 0u),
+        RB_UNKNOWN_8A30(A6XX, .dword = 0u),
+    };
+    for (const auto &r : static_pkt4) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    st = emit_a6xx_ccu_cntl(false);
+    if (st != NM_EMIT_OK) return st;
+#else
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
     const bool a750 = is_a750();
@@ -2505,6 +2632,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     };
     st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
     if (st != NM_EMIT_OK) return st;
+
+#endif
 
     // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
     //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
@@ -2891,6 +3020,18 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     };
     NmEmitStatus st = emit_context_reg_bunch(bunch, 20);
     if (st != NM_EMIT_OK) return st;
+#if NM_A6XX
+    // has_lpac: the graphics-side copies of the same settings (Mesa tu6_emit_cs_config).
+    st = emit_reg32(HLSQ_CS_CTRL_REG1(A6XX, .shared_size = state.shared_size_blocks, .constantrammode = ram_mode));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_reg32(SP_CS_CONST_CONFIG_0(A6XX, .wgidconstid = state.wgid_constid,
+                                         .wgsizeconstid = state.wgsize_constid,
+                                         .wgoffsetconstid = state.wgoffset_constid,
+                                         .localidregid = state.local_id_regid));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_a6xx_shader_load(SB6_CS_SHADER, state.shader_va, state.instrlen);
+    if (st != NM_EMIT_OK) return st;
+#endif
     return emit_reg32(ps_wave_cs);
 }
 

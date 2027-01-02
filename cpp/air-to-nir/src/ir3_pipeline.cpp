@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "native_metal/icb_layout.h"
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -9,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <queue>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1384,7 +1387,7 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
 // store_global_ir3 with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
 // Unlocks hardware ldg/stg imm13, ldg.a/stg.a g[base + off32 + imm8], and ldg.k bulk copies.
-bool lower_global_to_ir3_base_offset(nir_shader *nir) {
+bool lower_global_to_ir3_base_offset(nir_shader *nir, uint32_t gen) {
     if (legacy_v34_mode()) return false;
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_GLOBAL_IR3_ADDR");
@@ -1564,7 +1567,11 @@ bool lower_global_to_ir3_base_offset(nir_shader *nir) {
                         eff_base = nir_iadd_imm(&b, base64, hi);
                     }
                     eff_off = off32;
-                    eff_base_imm = static_cast<int32_t>(rem);
+                    if (gen < 7u) { // .base is in elements there, and Mesa scales the offset source only
+                        eff_off = nir_iadd_imm(&b, off32, rem);
+                    } else {
+                        eff_base_imm = static_cast<int32_t>(rem);
+                    }
                 }
 
                 const uint32_t orig_align = nir_combined_align(
@@ -5325,6 +5332,22 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
         return true;
     };
 
+    // The software grid clip around an A6xx kernel: !any(base_workgroup_id - 1 < thread position).
+    std::function<bool(nir_def *)> is_past_grid = [&](nir_def *d) -> bool {
+        if (nir_def_instr(d)->type != nir_instr_type_alu) return false;
+        const nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(d));
+        if (alu->op == nir_op_ult) {
+            nir_instr *last = nir_def_instr(alu->src[0].src.ssa);
+            if (last->type != nir_instr_type_alu || nir_instr_as_alu(last)->op != nir_op_iadd) return false;
+            nir_instr *base = nir_def_instr(nir_instr_as_alu(last)->src[0].src.ssa);
+            return base->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(base)->intrinsic == nir_intrinsic_load_base_workgroup_id;
+        }
+        if (alu->op == nir_op_ior) return is_past_grid(alu->src[0].src.ssa) && is_past_grid(alu->src[1].src.ssa);
+        return (alu->op == nir_op_bany_inequal3 || alu->op == nir_op_mov) && is_past_grid(alu->src[0].src.ssa);
+    };
+    bool grid_clip = false;
+
     struct MatchedImgblkWrite {
         CanonicalAxisLoop y_axis;
         CanonicalAxisLoop x_axis;
@@ -5351,6 +5374,15 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
                 if (is_wg_uniform(nif->condition.ssa, 0)) {
                     scan_uniform_cf(&nif->then_list);
                     scan_uniform_cf(&nif->else_list);
+                    continue;
+                }
+
+                // The threads left by the grid clip are a box at the group's origin, thread 0 among them.
+                nir_instr *ci = nir_def_instr(nif->condition.ssa);
+                if (ci->type == nir_instr_type_alu && nir_instr_as_alu(ci)->op == nir_op_inot &&
+                    is_past_grid(nir_instr_as_alu(ci)->src[0].src.ssa)) {
+                    grid_clip = true;
+                    scan_uniform_cf(&nif->then_list);
                     continue;
                 }
 
@@ -5610,6 +5642,11 @@ bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {
             b.cursor = nir_before_cf_node(&cand.nif->cf_node);
             nir_def *lid = nir_load_local_invocation_id(&b);
             nir_def *wgs = nir_load_workgroup_size(&b);
+            if (grid_clip) { // a partial group shares the texels among the threads it has
+                nir_def *left = nir_isub(&b, nir_iadd_imm(&b, nir_load_base_workgroup_id(&b, 32), -1),
+                                         nir_imul(&b, nir_load_workgroup_id(&b), wgs));
+                wgs = nir_iadd_imm(&b, nir_umin(&b, nir_iadd_imm(&b, wgs, -1), left), 1);
+            }
             nir_def *lid_x = nir_channel(&b, lid, 0);
             nir_def *lid_y = nir_channel(&b, lid, 1);
             nir_def *lid_z = nir_channel(&b, lid, 2);
@@ -5782,6 +5819,193 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
     return changed;
 }
 
+// Drops the workgroup barrier of a kernel whose threads only touch their own imageblock texel.
+// parallelize_single_lane_imageblock_writes() leaves "store own texel, barrier, load own texel, write it out".
+// The barrier then orders nothing, but it makes all 1024 threads of a 32x32 tile live at once: that leaves
+// 8 vec4 registers per thread, and the spills cost a downsampling pass a hundred times its run time.
+// A repeated loop step reads past the group's threads, where nobody stores.
+static bool drop_own_texel_barrier(nir_shader *nir) {
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    using Term = std::pair<nir_scalar, nir_scalar>; // a product; an unused factor has a null def
+    auto less = [](const Term &a, const Term &b) {
+        return std::tie(a.first.def, a.first.comp, a.second.def, a.second.comp) <
+               std::tie(b.first.def, b.first.comp, b.second.def, b.second.comp);
+    };
+    using Sum = std::map<Term, int64_t, decltype(less)>;
+    auto strip = [](nir_scalar v) {
+        v = nir_scalar_chase_movs(v);
+        while (nir_scalar_is_alu(v) && (nir_scalar_alu_op(v) == nir_op_u2u16 || nir_scalar_alu_op(v) == nir_op_u2u32))
+            v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(v, 0));
+        return v;
+    };
+    auto same = [](nir_scalar a, nir_scalar b) { return a.def == b.def && a.comp == b.comp; };
+    auto sysval = [&](nir_scalar v, nir_intrinsic_op op, unsigned comp) {
+        return nir_scalar_is_intrinsic(v) && nir_scalar_intrinsic_op(v) == op && v.comp == comp;
+    };
+    auto minus_one = [&](nir_scalar v) { // X of X - 1
+        v = strip(v);
+        if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_iadd) return nir_scalar{};
+        nir_scalar c = strip(nir_scalar_chase_alu_src(v, 1));
+        return nir_scalar_is_const(c) && nir_scalar_as_int(c) == -1 ? strip(nir_scalar_chase_alu_src(v, 0)) : nir_scalar{};
+    };
+    auto handle = [](nir_def *d) -> int64_t { // the number of a resource, or -1; every branch loads its own copy of the handle
+        nir_scalar v = nir_scalar_chase_movs(nir_get_scalar(d, 0));
+        if (!nir_scalar_is_intrinsic(v) || nir_scalar_intrinsic_op(v) != nir_intrinsic_bindless_resource_ir3) return -1;
+        nir_intrinsic_instr *io = nir_def_as_intrinsic(v.def);
+        return nir_src_is_const(io->src[0]) ? int64_t(nir_intrinsic_desc_set(io)) << 32 | nir_src_as_uint(io->src[0]) : -1;
+    };
+    int64_t tile = -1; // the uniform buffer that holds the tile's width, height and address, in this order
+    auto word = [&](nir_scalar v) -> int64_t { // the offset of a word of it, or -1
+        if (!nir_scalar_is_intrinsic(v) || nir_scalar_intrinsic_op(v) != nir_intrinsic_load_ubo) return -1;
+        nir_intrinsic_instr *io = nir_def_as_intrinsic(v.def);
+        const int64_t from = handle(io->src[0].ssa);
+        if (from < 0 || !nir_src_is_const(io->src[1]) || (tile >= 0 && tile != from)) return -1;
+        tile = from;
+        return nir_src_as_uint(io->src[1]) + 4 * v.comp;
+    };
+    // Whether some branch tests v >= limit: both the tile's store and its write-out loop do.
+    auto clipped = [&](nir_scalar v, int64_t limit) {
+        nir_foreach_use(use, v.def) {
+            nir_instr *in = nir_src_use_instr(use);
+            if (in->type != nir_instr_type_alu || nir_instr_as_alu(in)->op != nir_op_uge) continue;
+            nir_def *d = &nir_instr_as_alu(in)->def;
+            for (unsigned c = 0; c < d->num_components; ++c) {
+                nir_scalar test = nir_get_scalar(d, c), b = strip(nir_scalar_chase_alu_src(test, 1));
+                if (!same(strip(nir_scalar_chase_alu_src(test, 0)), strip(v))) continue;
+                if (word(b) == limit) return true;
+                if (nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_umin &&
+                    (word(strip(nir_scalar_chase_alu_src(b, 0))) == limit || word(strip(nir_scalar_chase_alu_src(b, 1))) == limit))
+                    return true;
+            }
+        }
+        return false;
+    };
+    std::vector<nir_scalar> counters;
+    std::function<bool(nir_scalar, int64_t, Sum &, int)> add = [&](nir_scalar v, int64_t k, Sum &out, int depth) -> bool {
+        v = strip(v);
+        if (depth > 16) return false;
+        if (nir_scalar_is_const(v)) { out[Term{}] += k * nir_scalar_as_int(v); return true; }
+        if (nir_scalar_is_alu(v)) {
+            nir_scalar a = nir_scalar_chase_alu_src(v, 0), b = nir_op_infos[nir_scalar_alu_op(v)].num_inputs > 1 ? strip(nir_scalar_chase_alu_src(v, 1)) : a;
+            switch (nir_scalar_alu_op(v)) {
+            case nir_op_iadd: return add(a, k, out, depth + 1) && add(b, k, out, depth + 1);
+            case nir_op_ishl: return nir_scalar_is_const(b) && add(a, k << (nir_scalar_as_uint(b) & 31), out, depth + 1);
+            case nir_op_umin: { // min(position, size - 1)
+                nir_scalar size = minus_one(b);
+                if (!size.def || word(size) < 0 || !clipped(a, word(size))) return false;
+                return add(a, k, out, depth + 1);
+            }
+            case nir_op_imul: {
+                Sum x(less), y(less);
+                if (!add(a, 1, x, depth + 1) || !add(b, 1, y, depth + 1)) return false;
+                for (const auto &[tx, kx] : x) for (const auto &[ty, ky] : y) {
+                    if (tx.second.def || ty.second.def) return false;
+                    nir_scalar f = tx.first, g = ty.first;
+                    if (!f.def || (g.def && std::tie(g.def, g.comp) < std::tie(f.def, f.comp))) std::swap(f, g);
+                    out[Term{f, g}] += k * kx * ky;
+                }
+                return true;
+            }
+            default: return false;
+            }
+        }
+        nir_instr *in = nir_def_instr(v.def);
+        if (in->type == nir_instr_type_phi) { // a counter that starts at the thread's own position and steps by the group's size
+            nir_block *hdr = in->block;
+            if (hdr->cf_node.parent->type != nir_cf_node_loop || nir_loop_first_block(nir_cf_node_as_loop(hdr->cf_node.parent)) != hdr) return false;
+            nir_scalar init{}, step{};
+            nir_foreach_phi_src(ps, nir_instr_as_phi(in)) {
+                if (ps->pred->index < hdr->index) { init = strip(nir_get_scalar(ps->src.ssa, v.comp)); continue; }
+                nir_scalar next = strip(nir_get_scalar(ps->src.ssa, v.comp));
+                if (step.def || !nir_scalar_is_alu(next) || nir_scalar_alu_op(next) != nir_op_iadd) return false;
+                nir_scalar p = strip(nir_scalar_chase_alu_src(next, 0)), q = strip(nir_scalar_chase_alu_src(next, 1));
+                step = same(p, v) ? q : p;
+                if (!same(p, v) && !same(q, v)) return false;
+            }
+            if (!init.def || !step.def || init.comp > 1 || !sysval(init, nir_intrinsic_load_local_invocation_id, init.comp)) return false;
+            if (nir_scalar_is_alu(step) && nir_scalar_alu_op(step) == nir_op_iadd) { // min(size - 1, threads left) + 1
+                nir_scalar one = strip(nir_scalar_chase_alu_src(step, 1)), m = strip(nir_scalar_chase_alu_src(step, 0));
+                if (!nir_scalar_is_const(one) || nir_scalar_as_int(one) != 1 || !nir_scalar_is_alu(m) || nir_scalar_alu_op(m) != nir_op_umin) return false;
+                step = strip(nir_scalar_chase_alu_src(m, 0));
+                if (nir_scalar_is_const(step) ? nir->info.workgroup_size_variable || nir_scalar_as_int(step) + 1 != nir->info.workgroup_size[init.comp]
+                                              : !sysval(minus_one(step), nir_intrinsic_load_workgroup_size, init.comp)) return false;
+            } else if (!sysval(step, nir_intrinsic_load_workgroup_size, init.comp)) return false;
+            counters.push_back(v);
+            v = init;
+        }
+        out[Term{v, nir_scalar{}}] += k;
+        return true;
+    };
+
+    // base + texel_size * (x + y * width) + field
+    int64_t texel = 0, width = 0;
+    auto own_texel = [&](nir_intrinsic_instr *io, nir_def *addr, unsigned bytes) {
+        Sum s(less);
+        counters.clear();
+        if (!add(nir_get_scalar(addr, 0), 1, s, 0)) return false;
+        int64_t field = nir_intrinsic_base(io), cx = 0, cy = 0, w = -1, at = -1;
+        for (const auto &[t, k] : s) {
+            const nir_scalar a = t.first, b = t.second;
+            if (!a.def) field += k;
+            else if (!b.def && sysval(a, nir_intrinsic_load_local_invocation_id, 0)) cx = k;
+            else if (!b.def && k == 1 && at < 0) at = word(a);
+            else if (b.def && sysval(a, nir_intrinsic_load_local_invocation_id, 1)) { cy = k; w = word(b); }
+            else if (b.def && sysval(b, nir_intrinsic_load_local_invocation_id, 1)) { cy = k; w = word(a); }
+            else return false;
+        }
+        if (w < 0 || at != w + 8 || cx <= 0 || cx != cy || field < 0 || field + bytes > cx) return false;
+        for (nir_scalar c : counters) if (!clipped(c, w) && !clipped(c, w + 4)) return false;
+        if (texel && (texel != cx || width != w)) return false;
+        texel = cx; width = w;
+        return true;
+    };
+
+    nir_metadata_require(impl, nir_metadata_block_index);
+    std::vector<nir_instr *> barriers;
+    std::vector<nir_intrinsic_instr *> reads, writes;
+    bool ok = true;
+    nir_foreach_block(blk, impl) nir_foreach_instr(ins, blk) {
+        if (ins->type != nir_instr_type_intrinsic) continue;
+        nir_intrinsic_instr *io = nir_instr_as_intrinsic(ins);
+        switch (io->intrinsic) {
+        case nir_intrinsic_barrier: barriers.push_back(ins); break;
+        case nir_intrinsic_load_shared: ok = ok && own_texel(io, io->src[0].ssa, io->def.num_components * io->def.bit_size / 8); break;
+        case nir_intrinsic_store_shared: ok = ok && own_texel(io, io->src[1].ssa, io->src[0].ssa->num_components * io->src[0].ssa->bit_size / 8); break;
+        case nir_intrinsic_bindless_image_load: ok = ok && writes.empty(); reads.push_back(io); break;
+        case nir_intrinsic_bindless_image_store: writes.push_back(io); break;
+        case nir_intrinsic_store_deref: ok = ok && nir_deref_mode_is(nir_src_as_deref(io->src[0]), nir_var_function_temp); break;
+        default: // any other write or atomic
+            if (!(nir_intrinsic_infos[io->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)) ok = false;
+            break;
+        }
+    }
+    if (!ok || !texel || barriers.empty()) return false;
+    // A thread may also read back the pixel it is about to overwrite, but no other. The groups lie side by side in the picture, so whatever
+    // the group's number is multiplied by is the group's size.
+    auto place = [&](nir_def *d, unsigned c, Sum &out) {
+        Sum s(less);
+        if (!add(nir_get_scalar(d, c), 1, s, 0)) return false;
+        for (const auto &[t, k] : s) {
+            const bool first = t.first.def && sysval(t.first, nir_intrinsic_load_workgroup_id, c), second = t.second.def && sysval(t.second, nir_intrinsic_load_workgroup_id, c);
+            if (first || second) out[Term{first ? t.first : t.second, nir_scalar{}}] = 1;
+            else if (k) out[t] += k;
+        }
+        return true;
+    };
+    for (nir_intrinsic_instr *r : reads) for (nir_intrinsic_instr *w : writes) {
+        if (const int64_t a = handle(r->src[0].ssa), b = handle(w->src[0].ssa); a >= 0 && b >= 0 && a != b) continue;
+        for (unsigned c = 0; c < 2; ++c) {
+            Sum a(less), b(less);
+            if (!place(r->src[1].ssa, c, a) || !place(w->src[1].ssa, c, b) ||
+                a.size() != b.size() || !std::equal(a.begin(), a.end(), b.begin(), [&](const auto &x, const auto &y) {
+                    return !less(x.first, y.first) && !less(y.first, x.first) && x.second == y.second; })) return false;
+        }
+    }
+    for (nir_instr *bar : barriers) nir_instr_remove(bar);
+    nir->info.uses_control_barrier = false; // gathering only ever sets it
+    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
@@ -5801,10 +6025,12 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
 
+    bool own_texels = false;
     if (has_imageblock_write && nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
-        if (parallelize_single_lane_imageblock_writes(nir)) {
+        own_texels = parallelize_single_lane_imageblock_writes(nir);
+        if (own_texels) {
             nir_opt_copy_prop(nir);
             nir_opt_dce(nir);
         }
@@ -6044,6 +6270,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         }
     }
 
+    if (own_texels) drop_own_texel_barrier(nir);
     opt_bitpack_peepholes(nir);
     opt_loop_redundant_keyed_cache(nir);
     mark_readonly_global_loads(nir);
@@ -11175,6 +11402,25 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
 } // namespace
 #endif
 
+#ifdef NM_AIR_HAS_MESA
+static void reflect_tess(struct ir3_shader_variant *v, NmAirReflection &refl) {
+    refl.tess_coord_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_TESS_COORD);
+    refl.tess_patch_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+    refl.tess_header_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_TCS_HEADER_IR3);
+    const struct ir3_const_allocations &a = ir3_const_state(v)->allocs;
+    refl.tess_param_offset_vec4 = UINT32_MAX;
+    if (ir3_const_can_upload(&a, IR3_CONST_ALLOC_PRIMITIVE_PARAM, v->constlen)) {
+        refl.tess_param_offset_vec4 = a.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM].offset_vec4;
+    }
+    if (ir3_const_can_upload(&a, IR3_CONST_ALLOC_PRIMITIVE_MAP, v->constlen)) {
+        refl.tess_map_offset_vec4 = a.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP].offset_vec4;
+        refl.tess_map_vec4s = a.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP].size_vec4;
+    }
+    refl.tess_output_size = v->output_size;
+    refl.tess_output_loc = v->output_loc[13]; // VARYING_SLOT_VAR0, see shader_io_get_unique_index()
+}
+#endif
+
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
@@ -11434,7 +11680,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir);
+    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir, compiler->gen);
     if (!initial_global_ir3_changed && pre_global_ir3_nir) {
         ralloc_free(pre_global_ir3_nir);
         pre_global_ir3_nir = nullptr;
@@ -11623,7 +11869,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return !e || !e[0] || e[0] != '0';
     }();
     struct ir3_shader_options sh_opts{};
+    if ((opts.global_addr_buffer_mask & NM_ICB_GLOBAL_ADDR_MODE) != 0u && entry.stage != AirStage::Fragment) {
+        // An indirect command loads its parameters without knowing the pipeline: keep them at c4, used or not.
+        sh_opts.const_allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 = 4u;
+        sh_opts.const_allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4 = 4u;
+        sh_opts.const_allocs.max_const_offset_vec4 = 8u;
+    }
     if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+        // The parameters hold the subgroup size too.
+        ((opts.global_addr_buffer_mask & NM_ICB_GLOBAL_ADDR_MODE) != 0u && entry.stage == AirStage::Compute) ||
         (s_small_tpg_single && cs_wg_size >= 1ULL && cs_wg_size <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
@@ -11736,6 +11990,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
     struct ir3_shader_key key{};
+    if (entry.patch_domain != 0u) {
+        key.tessellation = entry.patch_domain == NM_AIR_PATCH_QUAD ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    }
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
@@ -11873,7 +12130,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_speculatable_global_const_loads(mid_nir);
                 hoist_uniform_if_const_loads(mid_nir, /*aggressive=*/true, scalar_cap);
                 mark_speculatable_global_const_loads(mid_nir);
-                lower_global_to_ir3_base_offset(mid_nir);
+                lower_global_to_ir3_base_offset(mid_nir, compiler->gen);
                 lower_ssbo_aligned_offset_shift(mid_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(mid_nir);
                 mark_nonuniform_bindless_accesses(mid_nir);
@@ -11936,7 +12193,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (pre_hoist_nir && check_cons) {
             hoist_uniform_if_const_loads(pre_hoist_nir, /*aggressive=*/false);
             mark_speculatable_global_const_loads(pre_hoist_nir);
-            lower_global_to_ir3_base_offset(pre_hoist_nir);
+            lower_global_to_ir3_base_offset(pre_hoist_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(pre_hoist_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(pre_hoist_nir);
             mark_nonuniform_bindless_accesses(pre_hoist_nir);
@@ -12029,7 +12286,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 mark_speculatable_global_const_loads(fb_nir);
                 hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
                 mark_speculatable_global_const_loads(fb_nir);
-                lower_global_to_ir3_base_offset(fb_nir);
+                lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
                 lower_ssbo_aligned_offset_shift(fb_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
                 mark_nonuniform_bindless_accesses(fb_nir);
@@ -12112,7 +12369,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             mark_speculatable_global_const_loads(fb_nir);
             hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
             mark_speculatable_global_const_loads(fb_nir);
-            lower_global_to_ir3_base_offset(fb_nir);
+            lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(fb_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
@@ -12198,7 +12455,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             mark_speculatable_global_const_loads(fb_nir);
             hoist_uniform_if_const_loads(fb_nir, /*aggressive=*/true);
             mark_speculatable_global_const_loads(fb_nir);
-            lower_global_to_ir3_base_offset(fb_nir);
+            lower_global_to_ir3_base_offset(fb_nir, compiler->gen);
             lower_ssbo_aligned_offset_shift(fb_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
@@ -12405,7 +12662,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     mark_speculatable_global_const_loads(base_nir);
                     hoist_uniform_if_const_loads(base_nir, /*aggressive=*/true);
                     mark_speculatable_global_const_loads(base_nir);
-                    lower_global_to_ir3_base_offset(base_nir);
+                    lower_global_to_ir3_base_offset(base_nir, compiler->gen);
                     lower_ssbo_aligned_offset_shift(base_nir);
                     if (!legacy_v34_mode()) loop_iv_strength_reduce(base_nir);
                     mark_nonuniform_bindless_accesses(base_nir);
@@ -12577,7 +12834,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     mark_speculatable_global_const_loads(base_nir);
                     hoist_uniform_if_const_loads(base_nir, /*aggressive=*/true);
                     mark_speculatable_global_const_loads(base_nir);
-                    lower_global_to_ir3_base_offset(base_nir);
+                    lower_global_to_ir3_base_offset(base_nir, compiler->gen);
                     lower_ssbo_aligned_offset_shift(base_nir);
                     if (!legacy_v34_mode()) loop_iv_strength_reduce(base_nir);
                     mark_nonuniform_bindless_accesses(base_nir);
@@ -12863,6 +13120,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
         }
     } else if (entry.stage == AirStage::Vertex) {
+        refl.patch_domain = entry.patch_domain;
+        reflect_tess(v, refl);
         refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
         refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
         // Skip zero-initialized output holes (slot==0 == VARYING_SLOT_POS, regid==0xFC)
@@ -13153,6 +13412,154 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    ir3_shader_destroy(shader);
+    res.status = NM_AIR_OK;
+    return res;
+#endif
+}
+
+LoweringResult compile_tess_stage(void *mesa_ir3_compiler, uint32_t chip_id, bool hull, uint32_t domain) {
+    LoweringResult res;
+#ifndef NM_AIR_HAS_MESA
+    (void)mesa_ir3_compiler; (void)chip_id; (void)hull; (void)domain;
+    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    return res;
+#else
+    struct ir3_compiler *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
+    if (!compiler) {
+        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        return res;
+    }
+    nir_builder b = nir_builder_init_simple_shader(hull ? MESA_SHADER_TESS_CTRL : MESA_SHADER_VERTEX,
+                                                   ir3_get_compiler_options(compiler),
+                                                   hull ? "nm_tess_hull" : "nm_tess_vertex");
+    nir_def *zero = nir_imm_int(&b, 0);
+    auto store = [&](nir_def *v, gl_varying_slot slot) {
+        struct _nir_store_output_indices idx{};
+        idx.range = 1;
+        idx.write_mask = (1u << v->num_components) - 1u;
+        idx.src_type = nir_type_uint32;
+        idx.io_semantics.location = slot;
+        idx.io_semantics.num_slots = 1;
+        _nir_build_store_output(&b, v, zero, idx);
+    };
+    if (!hull) {
+        // One vertex per patch; its index counts from the draw's patchStart.
+        store(nir_vec2(&b, nir_load_vertex_id(&b), nir_load_instance_id(&b)), VARYING_SLOT_VAR0);
+        b.shader->num_outputs = 1;
+    } else {
+        const uint32_t edges = domain == NM_AIR_PATCH_QUAD ? 4u : 3u, insides = domain == NM_AIR_PATCH_QUAD ? 2u : 1u;
+        b.shader->info.tess.tcs_vertices_out = 1;
+        b.shader->info.tess._primitive_mode = edges == 4u ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+        struct _nir_load_per_vertex_input_indices in{};
+        in.range = 1;
+        in.dest_type = nir_type_uint32;
+        in.io_semantics.location = VARYING_SLOT_VAR0;
+        in.io_semantics.num_slots = 1;
+        nir_def *patch = _nir_build_load_per_vertex_input(&b, 2, 32, zero, zero, in);
+        nir_def *position = nir_channel(&b, patch, 0), *instance = nir_channel(&b, patch, 1);
+
+        struct _nir_bindless_resource_ir3_indices bi{};
+        nir_def *table = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 31), bi);
+        auto param = [&](size_t field, unsigned comps) {
+            struct _nir_load_ubo_indices idx{};
+            field += NM_AIR_TESS_PARAMS_OFFSET;
+            idx.align_mul = 16u;
+            idx.align_offset = field & 15u;
+            idx.range = NM_AIR_TESS_PARAMS_OFFSET + sizeof(NmAirTessParams);
+            return _nir_build_load_ubo(&b, comps, 32, table, nir_imm_int(&b, static_cast<int>(field)), idx);
+        };
+        auto load = [&](nir_def *va, unsigned comps, unsigned bits) {
+            struct _nir_load_global_indices idx{};
+            idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            idx.align_mul = bits / 8u;
+            return _nir_build_load_global(&b, comps, bits, va, idx);
+        };
+
+        // Without a patch index buffer a patch is its position; the factors always go by the position.
+        nir_def *list = nir_pack_64_2x32(&b, param(offsetof(NmAirTessParams, patch_index), 2));
+        nir_push_if(&b, nir_ine_imm(&b, list, 0));
+        nir_def *listed = load(nir_iadd(&b, list, nir_u2u64(&b, nir_ishl_imm(&b, position, 2))), 1, 32);
+        nir_pop_if(&b, nullptr);
+        nir_def *index = nir_if_phi(&b, listed, position);
+        store(nir_vec2(&b, index, instance), VARYING_SLOT_PATCH0);
+
+        nir_def *stride = param(offsetof(NmAirTessParams, patch_stride), 2);
+        nir_def *off = nir_iadd(&b, nir_imul(&b, position, nir_channel(&b, stride, 0)),
+                                nir_imul(&b, instance, nir_channel(&b, stride, 1)));
+        nir_def *va = nir_iadd(&b, nir_pack_64_2x32(&b, param(offsetof(NmAirTessParams, factors), 2)), nir_u2u64(&b, off));
+        nir_def *limits = param(offsetof(NmAirTessParams, scale), 3), *mode = param(offsetof(NmAirTessParams, mode), 1);
+        nir_def *raw = load(va, 4, 16);
+        nir_def *raw2 = edges == 4u ? load(nir_iadd_imm(&b, va, 8), 2, 16) : nullptr;
+        nir_def *level[6], *cull = nir_imm_false(&b);
+        for (uint32_t i = 0; i < edges + insides; ++i) {
+            nir_def *f = nir_f2f32(&b, i < 4u ? nir_channel(&b, raw, i) : nir_channel(&b, raw2, i - 4u));
+            if (i < edges) cull = nir_ior(&b, cull, nir_inot(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), f)));
+            f = nir_bcsel(&b, nir_test_mask(&b, mode, NM_AIR_TESS_SCALE_FACTORS),
+                          nir_fmul(&b, f, nir_channel(&b, limits, 0)), f);
+            f = nir_fmin(&b, nir_fmax(&b, f, nir_channel(&b, limits, 1)), nir_channel(&b, limits, 2));
+            // Partition mode 0 rounds up to a power of two, the others are the tessellator's own.
+            nir_def *below = nir_iadd_imm(&b, nir_f2u32(&b, nir_fceil(&b, f)), -1);
+            nir_def *pow2 = nir_u2f32(&b, nir_ishl(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_ufind_msb(&b, below), 1)));
+            level[i] = nir_bcsel(&b, nir_test_mask(&b, mode, 3), f, pow2);
+        }
+        for (nir_def *&l : level) {
+            if (&l < level + edges + insides) l = nir_bcsel(&b, cull, nir_imm_float(&b, 0.0f), l);
+        }
+        store(nir_vec(&b, level, edges), VARYING_SLOT_TESS_LEVEL_OUTER);
+        store(nir_vec(&b, level + edges, insides), VARYING_SLOT_TESS_LEVEL_INNER);
+        b.shader->num_inputs = 1;
+        b.shader->num_outputs = 3;
+    }
+
+    nir_shader *nir = b.shader;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    struct ir3_shader_nir_options ir3_nir_opts{};
+    ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    struct ir3_shader_options sh_opts{};
+    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+    struct ir3_shader_key key{};
+    key.tessellation = domain == NM_AIR_PATCH_QUAD ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    struct ir3_shader_variant *v =
+        shader ? ir3_shader_get_variant(shader, &key, false, false, nullptr, nullptr) : nullptr;
+    if (!v || !v->bin || v->info.size == 0) {
+        if (shader) ir3_shader_destroy(shader);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "ir3 failed for a tessellation stage";
+        return res;
+    }
+    res.ir3_bytes.resize(v->info.size);
+    std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+    NmAirReflection &refl = res.reflection;
+    std::memset(&refl, 0, sizeof(refl));
+    refl.chip_id = chip_id;
+    refl.stage = NM_AIR_STAGE_VERTEX;
+    refl.binary_bytes = v->info.size;
+    refl.constlen_vec4s = v->constlen;
+    refl.instrlen_blocks = v->instrlen;
+    refl.max_full_reg = v->info.max_reg;
+    refl.full_reg_footprint = static_cast<uint32_t>(v->info.max_reg + 1);
+    refl.half_reg_footprint = static_cast<uint32_t>(v->info.max_half_reg + 1);
+    refl.branchstack = ir3_shader_branchstack_hw(v);
+    refl.pvtmem_size_bytes = v->pvtmem_size;
+    if (v->early_preamble) refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
+    if (v->mergedregs) refl.flags |= NM_AIR_REFL_MERGED_REGS;
+    refl.patch_domain = domain;
+    reflect_tess(v, refl);
+    refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
+    refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
+    const struct ir3_const_state *cs = ir3_const_state(v);
+    if (cs->num_driver_params > 0 && ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, v->constlen)) {
+        refl.vs_driver_param_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+        refl.vs_driver_param_dwords = cs->num_driver_params;
+    }
+    refl.imm_const_offset_vec4 = cs->allocs.max_const_offset_vec4;
+    if (v->constlen > refl.imm_const_offset_vec4) {
+        res.imm_words.assign(std::min<size_t>((v->imm_state.count + 3u) / 4u, v->constlen - refl.imm_const_offset_vec4) * 4u, 0u);
+        std::memcpy(res.imm_words.data(), v->imm_state.values,
+                    std::min<size_t>(res.imm_words.size(), v->imm_state.count) * sizeof(uint32_t));
+    }
     ir3_shader_destroy(shader);
     res.status = NM_AIR_OK;
     return res;

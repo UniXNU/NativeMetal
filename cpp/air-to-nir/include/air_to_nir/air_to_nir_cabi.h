@@ -14,7 +14,8 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
-#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: vertex input numeric class in NmAirIoSlot */
+#define NM_AIR_CHIP_ADRENO_690      UINT32_C(0x06090000)
+#define NM_AIR_CABI_VERSION         UINT32_C(8) /* v8: tessellation */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -188,6 +189,45 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
+typedef enum NmAirPatchDomain {
+    NM_AIR_PATCH_NONE     = 0,
+    NM_AIR_PATCH_TRIANGLE = 1,
+    NM_AIR_PATCH_QUAD     = 2,
+} NmAirPatchDomain;
+
+/* How a post-tessellation vertex function or a kernel fetches its attributes: there is no vertex fetch in those stages. */
+typedef struct NmAirTessAttr {
+    uint32_t offset;
+    uint16_t rate;    /* instances per element, 0 = constant */
+    uint8_t  format;  /* NM_VTX_FMT_* */
+    uint8_t  buffer;
+    uint8_t  step;    /* MTLVertexStepFunction, MTLStepFunction */
+    uint8_t  pad[3];
+    uint32_t stride;  /* kernels only */
+} NmAirTessAttr;
+
+typedef struct NmAirTessInfo {
+    NmAirTessAttr attrs[31];
+    uint32_t      control_point_index; /* MTLTessellationControlPointIndexType, of a kernel's index buffer too */
+    uint32_t      index_buffer;        /* kernels only */
+} NmAirTessInfo;
+
+/* Per draw parameters of a tessellated draw, NM_AIR_TESS_PARAMS_OFFSET bytes into the buffer address table. */
+#define NM_AIR_TESS_PARAMS_OFFSET UINT32_C(384)
+#define NM_AIR_TESS_SCALE_FACTORS UINT32_C(4) /* NmAirTessParams::mode, above the MTLTessellationPartitionMode */
+typedef struct NmAirTessParams {
+    uint64_t factors, patch_index, control_point_index;
+    uint32_t patch_stride, instance_stride; /* of the factors */
+    float    scale, min_factor, max_factor;
+    uint32_t mode;
+    uint32_t vertex_strides[31];
+    uint32_t pad;
+} NmAirTessParams;
+
+/* The stage-in region of a kernel, in the same table behind the imageblock layout. */
+#define NM_AIR_STAGE_IN_REGION_OFFSET UINT32_C(400)
+#define NM_AIR_STAGE_IN_REGION_END    UINT32_C(432)
+
 typedef struct NmAirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
@@ -226,6 +266,9 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Required by a post-tessellation vertex function. */
+    const NmAirTessInfo             *tess;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -445,6 +488,17 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Tessellation stages; regids 0xFC if unused. */
+    uint32_t            patch_domain;                /* NmAirPatchDomain */
+    uint32_t            tess_coord_regid;
+    uint32_t            tess_patch_regid;            /* patch index relative to the subdraw */
+    uint32_t            tess_header_regid;
+    uint32_t            tess_param_offset_vec4;      /* IR3_CONST_ALLOC_PRIMITIVE_PARAM, ~0 if unused */
+    uint32_t            tess_map_offset_vec4;        /* IR3_CONST_ALLOC_PRIMITIVE_MAP, 0 if unused */
+    uint32_t            tess_map_vec4s;
+    uint32_t            tess_output_size;
+    uint32_t            tess_output_loc;             /* of varying 0 */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
@@ -549,6 +603,7 @@ typedef struct NmAirReflArgument {
 
 typedef struct NmAirInspectedReflection {
     uint32_t                stage;        /* NmAirShaderStage */
+    uint32_t                patch_info;   /* NmAirPatchDomain | control points << 2 */
     NmAirReflArgument      *arguments;
     uint32_t                argument_count;
     NmAirReflTypeNode      *types;
@@ -647,6 +702,13 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
                                         int full_range,
                                         int is_p010,
                                         NmAirCompiledShader *out_shader);
+
+/* The stages in front of a post-tessellation vertex function: the vertex shader passes on the patch and
+ * instance index, the hull shader turns Metal's factors into tessellation levels. */
+NmAirStatus nm_air_compile_tess_stage(NmAirCompiler *compiler,
+                                      int hull,
+                                      uint32_t domain,
+                                      NmAirCompiledShader *out_shader);
 
 #ifdef __cplusplus
 }

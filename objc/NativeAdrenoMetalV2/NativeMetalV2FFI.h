@@ -1073,6 +1073,15 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+int32_t nm_v2_compile_icb_pipeline(NmV2Device *dev,
+                                   const NmV2RenderPipelineDesc *desc,
+                                   const NmV2RenderPipelineMrtExt *mrt_ext,
+                                   const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                   const NmV2RenderPipelineExt2 *ext2,
+                                   void *icb_extra, /* NmIcbPipelineExtra */
+                                   uint32_t *out_dwords,
+                                   uint32_t max_dwords,
+                                   uint32_t *out_written_dwords);
 int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
                                              const NmV2RenderPipelineDesc *desc,
                                              const NmV2RenderPipelineMrtExt *mrt_ext,

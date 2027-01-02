@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 &&
+        chip_id != NM_AIR_CHIP_ADRENO_690) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,7 +277,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != (chip_id == NM_AIR_CHIP_ADRENO_690 ? 6 : 7)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -620,7 +621,8 @@ const char *nm_air_compiler_revision(void) {
         // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
         // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
         // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
-        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
+        // v127: more AIR intrinsics; no barrier between threads that keep to their own imageblock texel.
+        std::string tag = "air-to-nir-v127-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -1567,7 +1569,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table") {
+                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
+                                   ik == "air.render_pipeline_state" || ik == "air.compute_pipeline_state") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
@@ -1932,6 +1935,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
         default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
     }
+    out_refl->patch_info = entry->patch_domain | entry->patch_control_points << 2;
 
     bool oom = false;
     out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
@@ -2095,6 +2099,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    lopts.tess = req->tess;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -3031,20 +3036,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     return NM_AIR_OK;
 }
 
-NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
-                                        uint32_t matrix,
-                                        int full_range,
-                                        int is_p010,
-                                        NmAirCompiledShader *out_shader) {
-    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
-    std::memset(out_shader, 0, sizeof(*out_shader));
-#ifdef NM_AIR_HAS_MESA
-    void *ir3_handle = compiler->ir3;
-#else
-    void *ir3_handle = nullptr;
-#endif
-    nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
-        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+static NmAirStatus return_internal_shader(const nm::air::LoweringResult &res, NmAirCompiledShader *out_shader) {
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;
@@ -3067,6 +3059,35 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    return return_internal_shader(nm::air::compile_ycbcr_csc_cs(
+        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0), out_shader);
+}
+
+NmAirStatus nm_air_compile_tess_stage(NmAirCompiler *compiler, int hull, uint32_t domain,
+                                      NmAirCompiledShader *out_shader) {
+    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3_gfx ? compiler->ir3_gfx : compiler->ir3;
+#else
+    void *ir3_handle = nullptr;
+#endif
+    return return_internal_shader(
+        nm::air::compile_tess_stage(ir3_handle, compiler->chip_id, hull != 0, domain), out_shader);
 }
 
 } // extern "C"

@@ -353,6 +353,11 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
         put_u32(b, r.idiv_ubo_slots[i]);
         put_u32(b, r.idiv_ubo_offsets[i]);
     }
+    for (uint32_t v : {r.patch_domain, r.tess_coord_regid, r.tess_patch_regid, r.tess_header_regid,
+                       r.tess_param_offset_vec4, r.tess_map_offset_vec4, r.tess_map_vec4s,
+                       r.tess_output_size, r.tess_output_loc}) {
+        put_u32(b, v);
+    }
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -410,6 +415,11 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
     if (!ok || r.idiv_ubo_count > NM_AIR_MAX_UBO_DIV_SPECS) return false;
     for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS && ok; ++i) {
         ok = rd.get_u32(r.idiv_ubo_slots[i]) && rd.get_u32(r.idiv_ubo_offsets[i]);
+    }
+    for (uint32_t *v : {&r.patch_domain, &r.tess_coord_regid, &r.tess_patch_regid, &r.tess_header_regid,
+                        &r.tess_param_offset_vec4, &r.tess_map_offset_vec4, &r.tess_map_vec4s,
+                        &r.tess_output_size, &r.tess_output_loc}) {
+        ok = ok && rd.get_u32(*v);
     }
     return ok;
 }
@@ -499,11 +509,12 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);
-    if (req->global_addr_buffer_mask != 0u) put_u8(buf, 1u); // v504: RO GlobalAddr ACCESS_CAN_REORDER
+    if (req->global_addr_buffer_mask != 0u) put_u8(buf, 2u); // v504: RO GlobalAddr ACCESS_CAN_REORDER; 2: ICB buffer descriptors
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
     put_u32(buf, req->ubo_spec_count);
+    if (req->tess) put_bytes(buf, req->tess, sizeof(*req->tess));
     if (req->ubo_spec_count > 0u) {
         struct CanonUbo { uint32_t s, o, v; };
         std::vector<CanonUbo> cu;

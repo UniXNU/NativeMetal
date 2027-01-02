@@ -66,6 +66,7 @@ struct LoweringOptions {
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
+    const NmAirTessInfo *tess = nullptr;
     uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)
 };
 
