@@ -3386,7 +3386,7 @@ struct NMV2SampleArgs {
     pid_t pid;
 };
 
-static inline uintptr_t nm_v2_strip_pac(uintptr_t ptr) noexcept {
+[[maybe_unused]] static inline uintptr_t nm_v2_strip_pac(uintptr_t ptr) noexcept {
 #if defined(__arm64__)
     // Pure bitmask strip (zero `xpaci` instructions, 47-bit macOS user VA).
     return ptr & 0x0000007fffffffffULL;
@@ -26319,6 +26319,12 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_stitchReturnType = src->_stitchReturnType;
         fn->_airReflectionArguments = src->_airReflectionArguments;
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+#if NM_V2_HAS_AIR_COMPILER
+        if (src->_binningVariant) {
+            fn->_binningVariant = src->_binningVariant;
+            fn->_binningVariantAttempted = YES;
+        }
+#endif
     }
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
@@ -51948,7 +51954,7 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
     return sDir;
 }
 
-static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
+[[maybe_unused]] static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
     static NSString *sWritableDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
