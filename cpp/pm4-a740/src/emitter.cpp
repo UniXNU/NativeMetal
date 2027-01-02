@@ -9269,6 +9269,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     return !v || !v[0] || v[0] != '0';
                 }();
                 if (!enable_a2d_fill || size_bytes < 512u) {
+                    st = writer.ensure_budget(4, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                    if (st != NM_EMIT_OK) return st;
+                    st = writer.emit_a740_cp_blit_pre_sync();
+                    if (st != NM_EMIT_OK) return st;
                     st = emit_mem_write_span(dst_va, size_bytes);
                     if (st != NM_EMIT_OK) return st;
                     break;
@@ -9619,6 +9623,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 }
                 const uint64_t total_dwords = size_bytes / 4u;
                 auto emit_m2m_span = [&](uint64_t s_va, uint64_t d_va, uint64_t span_bytes) -> NmEmitStatus {
+                    if (span_bytes == 0u) return NM_EMIT_OK;
+                    NmEmitStatus pre_st = writer.ensure_budget(4, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                    if (pre_st != NM_EMIT_OK) return pre_st;
+                    pre_st = writer.emit_a740_cp_blit_pre_sync();
+                    if (pre_st != NM_EMIT_OK) return pre_st;
                     uint64_t copied = 0;
                     while (copied < span_bytes) {
                         const bool use_64 = ((s_va + copied) & 7u) == 0 &&
@@ -9886,6 +9895,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
                             if (st != NM_EMIT_OK) return st;
                             st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                            if (st != NM_EMIT_OK) return st;
+                            st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
                             if (st != NM_EMIT_OK) return st;
                         } else {
                             st = writer.emit_a740_cp_blit_pre_sync();
@@ -10286,6 +10297,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 if (st != NM_EMIT_OK) return st;
                                 st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
                                 if (st != NM_EMIT_OK) return st;
+                                st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                                if (st != NM_EMIT_OK) return st;
                             } else {
                                 st = writer.emit_a740_cp_blit_pre_sync();
                                 if (st != NM_EMIT_OK) return st;
@@ -10355,6 +10368,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         break;
                     }
 
+                    st = writer.ensure_budget(4, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                    if (st != NM_EMIT_OK) return st;
+                    st = writer.emit_a740_cp_blit_pre_sync();
+                    if (st != NM_EMIT_OK) return st;
                     bool attached_once = false;
                     for (uint32_t y = 0; y < cp.copy_height; ++y) {
                         const uint64_t row_buf = cp.buf_va + static_cast<uint64_t>(y) * cp.buf_bytes_per_row;

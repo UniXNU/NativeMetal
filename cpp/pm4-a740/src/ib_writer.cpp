@@ -1087,7 +1087,10 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
 }
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
-    if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
+    const bool need_wfi = !barrier_wfi_done_;
+    const bool need_wmw = need_wfi || ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u);
+    const bool need_me = pending_me_wait_ || need_wfi || need_wmw;
+    if (!need_wfi && !need_wmw && !need_me) {
         return NM_EMIT_OK;
     }
     struct ScopedBarrierEmit {
@@ -1095,12 +1098,23 @@ NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
         explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
         ~ScopedBarrierEmit() { flag = false; }
     } scoped_guard(in_barrier_emit_);
-    if (!barrier_wfi_done_) {
+    if (need_wfi) {
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         barrier_wfi_done_ = true;
     }
-    return emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (need_wmw) {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (need_me) {
+        // Adreno 7xx CP_MEMCPY / CP_MEM_TO_MEM / CP_MEM_WRITE execute ahead of ME on the PFP/SQE
+        // front-end: drain ME so preceding CCU/UCHE cleans + WMW/WFI have landed in DDR before
+        // CP DMA reads or overwrites the target buffer.
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_a740_cp_blit_post_sync() {
@@ -1311,6 +1325,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
     // still invalidates stale UCHE lines on the next read barrier.
     barrier_uche_invalidated_ = false;
+    pending_me_wait_ = true;
     barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
@@ -1334,13 +1349,16 @@ void IbWriter::mark_a2d_clear_dirty(bool color_cleared, bool ds_cleared) {
 
 NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool ds_cleared) {
     // Mesa Turnip tu_clear_blit.cc:4467-4470, 5221-5234:
-    // A750 generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) bypasses CCU, so any dirty
-    // or stale lines in the cleared CCU partition(s) must be cleaned + invalidated beforehand.
+    // A750 generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) bypasses CCU and L2 UCHE,
+    // writing directly to DDR. Clean + invalidate any dirty/stale CCU partition(s) and clean
+    // any dirty L2 UCHE lines beforehand so a later CACHE_CLEAN (e.g. emit_a740_fb_fetch_barrier
+    // or submit-end) can never evict stale aliased UCHE lines back over the cleared surface.
     const bool need_clean_c = color_cleared && ((dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u);
     const bool need_clean_d = ds_cleared && ((dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+    const bool need_clean_u = (dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u;
     const bool need_inv_c = color_cleared && (!barrier_color_ccu_invalidated_ || need_clean_c);
     const bool need_inv_d = ds_cleared && (!barrier_depth_ccu_invalidated_ || need_clean_d);
-    if (!need_clean_c && !need_clean_d && !need_inv_c && !need_inv_d && barrier_wfi_done_) {
+    if (!need_clean_c && !need_clean_d && !need_clean_u && !need_inv_c && !need_inv_d && barrier_wfi_done_) {
         return NM_EMIT_OK;
     }
     struct ScopedBarrierEmit {
@@ -1367,7 +1385,11 @@ NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
-    const bool did_clean = need_clean_c || need_clean_d;
+    if (need_clean_u) {
+        st = emit_ev(CACHE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const bool did_clean = need_clean_c || need_clean_d || need_clean_u;
     const bool did_inv = need_inv_c || need_inv_d;
     if ((sSplitAllBarriersGenClr || is_a750()) && did_clean && did_inv) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
@@ -1397,6 +1419,10 @@ NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool
     if (need_clean_d) {
         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
     }
+    if (need_clean_u) {
+        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+        barrier_uche_flushed_ = true;
+    }
     if (need_inv_c) barrier_color_ccu_invalidated_ = true;
     if (need_inv_d) barrier_depth_ccu_invalidated_ = true;
     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
@@ -1404,6 +1430,7 @@ NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool
     }
     if (did_clean) {
         barrier_uche_invalidated_ = false;
+        pending_me_wait_ = true;
     }
     barrier_wfi_done_ = true;
     return NM_EMIT_OK;
@@ -1454,6 +1481,7 @@ NmEmitStatus IbWriter::emit_a750_post_generic_clear_sync() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
+    pending_me_wait_ = true;
     barrier_wfi_done_ = true;
     barrier_uche_invalidated_ = false;
     return NM_EMIT_OK;
