@@ -50713,6 +50713,21 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+#if !TARGET_OS_OSX
+// ANGLE exposes OpenGL ES 3.0 (WebGL 2) from Apple4 up (DisplayMtl::getMaxSupportedESVersion) and WebKit's
+// WebGPU has no hardware capabilities below Apple4 (HardwareCapabilities.mm). Both run in WebKit.GPU/WebContent.
+static inline BOOL nm_v2_is_webkit_gpu_proc(void) {
+    static const BOOL sIsWebKitGpu = []() {
+        const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE4");
+        if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
+        const char *pn = getprogname();
+        return (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
+                       strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
+    }();
+    return sIsWebKitGpu;
+}
+#endif
+
 // Mesh and tile pipelines need hardware the GPU does not have: fail with an error, the default of Metal.framework throws.
 #define NM_V2_NO_PIPELINE(kind, Desc) \
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWith##kind##Descriptor:(Desc *)descriptor options:(MTLPipelineOption)options \
@@ -50778,6 +50793,8 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
                 }
                 return YES;
             }
+        case MTLGPUFamilyApple4:
+            return nm_v2_is_webkit_gpu_proc();
 #else
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2: {
@@ -60477,6 +60494,12 @@ static Class nm_v2_metal_device_class(void) {
                         (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
         objc_registerClassPair(cls);
         deviceCls = cls;
+#if !TARGET_OS_OSX
+        // UniXNU exposes kern.hv_vmm_present=1, which causes WebKit's WebGPU::Metal::isSupportedEnvironment()
+        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Register an in-memory
+        // default (zero disk I/O, never overrides explicit user settings) so WebGPU adapters & devices succeed.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
+#endif
     });
     return deviceCls;
 }
