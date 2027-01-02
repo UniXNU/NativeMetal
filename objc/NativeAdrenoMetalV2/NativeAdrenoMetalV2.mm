@@ -1967,6 +1967,8 @@ static std::atomic<bool> gNmV2TestFailPublishUbwcTag{false};
 static std::atomic<bool> gNmV2TestFailUbwcChildView{false};
 static std::atomic<bool> gNmV2TestFailFenceState{false};
 static std::atomic<int> gNmV2TestFailUbwiCount{0};
+static std::atomic<int> gNmV2TestPendingDestroys{0}; // surface roots whose destroy answers PENDING first
+extern "C" void nm_v2_host_test_pending_destroys(int n) { gNmV2TestPendingDestroys.store(n, std::memory_order_release); }
 static void (*gNmV2TestMidSyncCopyHook)(void) = nullptr;
 #endif
 
@@ -4803,6 +4805,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
 - (void)_scheduleRustQuarantineRetryIfNeeded;
 - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots;
 - (void)_reapPendingDestroyIoSurfaceRoots;
+- (BOOL)_retryPendingDestroyIoSurfaceRoots:(uint32_t *)attempts deadline:(uint64_t *)deadlineNs;
 - (void)_sweepExpiredIoSurfaceRoots;
 - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted bumpEpoch:(BOOL)bumpEpoch;
 - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted
@@ -5983,6 +5986,13 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
         }
         NmV2Device *dev = r->_backendBox ? r->_backendBox->_dev : _dev;
         uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+#ifdef NM_V2_HOST_TEST
+        if (gNmV2TestPendingDestroys.load(std::memory_order_acquire) > 0 &&
+            gNmV2TestPendingDestroys.fetch_sub(1, std::memory_order_acq_rel) > 0) {
+            [pendingRoots addObject:r];
+            continue;
+        }
+#endif
         if (r->_res.token_id != 0 && dev) {
             (void)nm_v2_resource_destroy_ex(dev, r->_res.token_id, r->_res.token_generation,
                                             r->_res.token_kind, r->_res.token_flags,
@@ -6068,6 +6078,27 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     freedRoots = nil;
     pendingRoots = nil;
     failedRoots = nil;
+}
+
+// Called with `_ioSurfaceRootCond` locked by an import that overlaps a root whose destroy answered PENDING. That answer does
+// not only stand for work the GPU has yet to finish: while another thread submits or frees memory, a destroy is put off to
+// a fence that did not exist when this thread waited for the GPU, so it can come again right after the wait. Nothing
+// signals the condition when it ends. Retry until the deadline, and return NO once it has passed.
+- (BOOL)_retryPendingDestroyIoSurfaceRoots:(uint32_t *)attempts deadline:(uint64_t *)deadlineNs {
+    static constexpr uint64_t kLimitNs = 2000ULL * 1000ULL * 1000ULL;
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    if (*attempts == 0u) *deadlineNs = nowNs + kLimitNs;
+    if (nowNs >= *deadlineNs) return NO;
+    const uint64_t remainingNs = *deadlineNs - nowNs;
+    const uint32_t attempt = (*attempts)++;
+    [_ioSurfaceRootCond unlock];
+    if (attempt > 0u) {
+        if (attempt > 1u) usleep(attempt < 10u ? 100u : 1000u);
+        if (_dev) (void)nm_v2_device_wait_idle(_dev, remainingNs);
+    }
+    [self _reapPendingDestroyIoSurfaceRoots];
+    [_ioSurfaceRootCond lock];
+    return YES;
 }
 
 - (void)_reapPendingDestroyIoSurfaceRoots {
@@ -6250,8 +6281,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     uint64_t reqVmObjOff = 0ULL;
     (void)nm_v2_query_vm_object_identity(base, bytes, &reqVmObjId, &reqVmObjOff);
     BOOL retriedFailedDestroy = NO;
-    BOOL reapedPendingLease = NO;
-    BOOL waitedIdleForPendingLease = NO;
+    uint32_t destroyRetries = 0u;
+    uint64_t destroyDeadlineNs = 0ULL;
     BOOL disabledAnyCpuTag = NO;
 
     [_ioSurfaceRootCond lock];
@@ -6315,22 +6346,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
         }
         if (mustWait) {
             if (hasIdlePendingLease) {
-                if (!reapedPendingLease) {
-                    reapedPendingLease = YES;
-                    [_ioSurfaceRootCond unlock];
-                    [self _reapPendingDestroyIoSurfaceRoots];
-                    [_ioSurfaceRootCond lock];
-                    continue;
-                }
-                if (!waitedIdleForPendingLease && _dev) {
-                    waitedIdleForPendingLease = YES;
-                    NmV2Device *dev = _dev;
-                    [_ioSurfaceRootCond unlock];
-                    (void)nm_v2_device_wait_idle(dev, 2000000000ULL);
-                    [self _reapPendingDestroyIoSurfaceRoots];
-                    [_ioSurfaceRootCond lock];
-                    continue;
-                }
+                if ([self _retryPendingDestroyIoSurfaceRoots:&destroyRetries deadline:&destroyDeadlineNs]) continue;
                 [_ioSurfaceRootCond unlock];
                 if (outRc) *outRc = NM_V2_ERR_TIMEOUT;
                 return nil;
@@ -8252,8 +8268,8 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     uint64_t importEpoch = 0ULL;
     BOOL hadIdleBeforeImport = NO;
     BOOL retriedFailedDestroy = NO;
-    BOOL reapedPendingLease = NO;
-    BOOL waitedIdleForPendingLease = NO;
+    uint32_t destroyRetries = 0u;
+    uint64_t destroyDeadlineNs = 0ULL;
     BOOL queriedVmObjId = NO;
     uint64_t reqVmObjId = 0ULL;
     uint64_t reqVmObjOff = 0ULL;
@@ -8435,22 +8451,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         if (mustWait) {
             waitedSincePurgeCheck = YES;
             if (hasIdlePendingLease) {
-                if (!reapedPendingLease) {
-                    reapedPendingLease = YES;
-                    [_ioSurfaceRootCond unlock];
-                    [self _reapPendingDestroyIoSurfaceRoots];
-                    [_ioSurfaceRootCond lock];
-                    continue;
-                }
-                if (!waitedIdleForPendingLease && _dev) {
-                    waitedIdleForPendingLease = YES;
-                    NmV2Device *dev = _dev;
-                    [_ioSurfaceRootCond unlock];
-                    (void)nm_v2_device_wait_idle(dev, 2000000000ULL);
-                    [self _reapPendingDestroyIoSurfaceRoots];
-                    [_ioSurfaceRootCond lock];
-                    continue;
-                }
+                if ([self _retryPendingDestroyIoSurfaceRoots:&destroyRetries deadline:&destroyDeadlineNs]) continue;
                 [_ioSurfaceRootCond unlock];
                 if (outRc) *outRc = NM_V2_ERR_TIMEOUT;
                 return nil;
