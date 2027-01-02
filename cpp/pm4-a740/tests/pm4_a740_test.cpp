@@ -14222,9 +14222,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         lim.chip_id = NM_ADRENO740_CHIP_ID;
 
         const char *fcs_env = std::getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
-        const bool fast_clear_disabled = !fcs_env || fcs_env[0] != '0';
+        const bool fast_clear_disabled = fcs_env && fcs_env[0] != '\0' && fcs_env[0] != '0';
 
-        // 1a. A740 SYSMEM A2D color clears use the full barrier unless fast clear sync is opted in.
+        // 1a. A740 SYSMEM A2D color clears use fast clear sync for non-WindowServer processes
+        //     unless explicitly disabled via NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -17506,7 +17507,7 @@ int main(int argc, char **argv) {
             assert(w.finish(out) == NM_EMIT_OK);
             const char *cs_tex_env = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
             const bool a740_cs_tex_disabled =
-                (cs_tex_env && cs_tex_env[0] != '\0') ? (cs_tex_env[0] != '0') : true;
+                (cs_tex_env && cs_tex_env[0] != '\0') ? (cs_tex_env[0] != '0') : false;
             if (!fast_sync_disabled && !shader_uche_disabled && !a740_cs_tex_disabled) {
                 assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
                 assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 1u);
@@ -17613,10 +17614,11 @@ int main(int argc, char **argv) {
 
         const char *cs_tex_env_bs = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         const bool a740_cs_tex_disabled_bs =
-            (cs_tex_env_bs && cs_tex_env_bs[0] != '\0') ? (cs_tex_env_bs[0] != '0') : true;
+            (cs_tex_env_bs && cs_tex_env_bs[0] != '\0') ? (cs_tex_env_bs[0] != '0') : false;
         // 1. A740 UBWC4 COMPUTE -> COMPUTE (res_hints = 1u | 2u) after pure SP UCHE/image write:
-        //    defaults to full CACHE_CLEAN/INVALIDATE7 on A740 (CS texture Fast Path A opt-in via
-        //    NATIVE_METAL_DISABLE_CS_TEX_UCHE=0).
+        //    defaults to CS texture Fast Path A for non-WindowServer processes on A740
+        //    (full CACHE_CLEAN/INVALIDATE7 default is scoped to WindowServer or opt-in via
+        //    NATIVE_METAL_DISABLE_CS_TEX_UCHE=1).
         {
             nm::pm4::IbLimits lim{};
             lim.emit_ib1_preamble = false;
