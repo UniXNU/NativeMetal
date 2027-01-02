@@ -10998,8 +10998,7 @@ fn single_draw_load_store_prefers_sysmem(
     // StoreAction::Store, LoadAction::DontCare/Load) writes each pixel at most once.
     // Direct SYSMEM avoids N tile loops, the full-screen GMEM->DRAM resolve pass, and
     // CCU SYSMEM<->GMEM mode-switch flushes between post-processing & compute passes.
-    if chip_id == ADRENO750_CHIP_ID
-        && draw_count == 1
+    if draw_count == 1
         && tiles > 1
         && !has_fb_fetch_barrier
         && rp.depth_stencil_attachment.is_none()
@@ -11077,10 +11076,11 @@ fn single_draw_load_store_prefers_sysmem(
     //   mid-batch SYSMEM<->GMEM double CCU flushes while pm4-a740 handles 1x single-RT
     //   SYSMEM FB-fetch via SB6_FS_TEX + warm-CCU single-WFI barrier.
     let pass_pixels = (rp.render_width as u64).saturating_mul(rp.render_height as u64);
+    let ccu_small_multi_px: u64 = if chip_id == ADRENO750_CHIP_ID { 262_144 } else { 131_072 };
+    let ccu_small_single_px: u64 = if chip_id == ADRENO750_CHIP_ID { 393_216 } else { 196_608 };
     if rp.depth_stencil_attachment.is_none() {
         if !has_fb_fetch_barrier {
-            if chip_id == ADRENO750_CHIP_ID
-                && (pass_pixels <= 262_144 || (tiles == 1 && pass_pixels <= 393_216))
+            if (pass_pixels <= ccu_small_multi_px || (tiles == 1 && pass_pixels <= ccu_small_single_px))
                 && draw_count >= 1
                 && draw_count <= 8
             {
@@ -11094,9 +11094,8 @@ fn single_draw_load_store_prefers_sysmem(
             {
                 return true;
             }
-        } else if chip_id == ADRENO750_CHIP_ID
-            && tiles == 1
-            && pass_pixels <= 393_216
+        } else if tiles == 1
+            && pass_pixels <= ccu_small_single_px
             && draw_count >= 1
             && draw_count <= 6
         {

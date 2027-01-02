@@ -54,7 +54,8 @@ bool a740_early_preamble_enabled() {
 bool a740_preamble_consts_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return true;
+        return e[0] != '0';
     }();
     return sEnabled;
 }
