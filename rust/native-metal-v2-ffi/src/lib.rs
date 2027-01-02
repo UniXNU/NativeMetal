@@ -1620,19 +1620,15 @@ impl DeviceInner {
     /// pending_fence_bo_frees[0] so reset drain frees them without touching any newer generation.
     fn flush_stale_pending_submit_bo_frees(&mut self) {
         let cur_gen = self.registry.address_space_generation() as u32;
-        let stale_gens: Vec<u32> = self
-            .pending_submit_bo_frees
-            .keys()
-            .copied()
-            .filter(|&g| g < cur_gen)
-            .collect();
-        for g in stale_gens {
-            if let Some(pending) = self.pending_submit_bo_frees.remove(&g) {
-                self.pending_fence_bo_frees
-                    .entry(0)
-                    .or_default()
-                    .extend(pending);
+        while let Some(entry) = self.pending_submit_bo_frees.first_entry() {
+            if *entry.key() >= cur_gen {
+                break;
             }
+            let pending = entry.remove();
+            self.pending_fence_bo_frees
+                .entry(0)
+                .or_default()
+                .extend(pending);
         }
     }
 
@@ -1664,28 +1660,27 @@ impl DeviceInner {
         force_all: bool,
         mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
     ) {
-        while let Some(&retire_fence) = self.pending_fence_bo_frees.keys().next() {
-            if !force_all && retire_fence > self.last_completed_fence {
+        while let Some(entry) = self.pending_fence_bo_frees.first_entry() {
+            if !force_all && *entry.key() > self.last_completed_fence {
                 break;
             }
-            if let Some(entries) = self.pending_fence_bo_frees.remove(&retire_fence) {
-                for (tok, size_bytes) in entries {
-                    self.pending_fence_bo_free_bytes = self
-                        .pending_fence_bo_free_bytes
-                        .saturating_sub(size_bytes);
-                    self.note_lrz_bo_freed(tok);
-                    if let Some(ref mut out) = unlocked_frees {
-                        if let Ok(prep) = self.backend.prepare_free_bo(tok) {
-                            self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
-                            out.push((prep, true));
-                        } else {
-                            self.queue_failed_bo_free(tok);
-                        }
-                    } else if self.backend.free_bo(tok).is_ok() {
-                        self.cleanup_freed_root_metadata(tok, true);
+            let entries = entry.remove();
+            for (tok, size_bytes) in entries {
+                self.pending_fence_bo_free_bytes = self
+                    .pending_fence_bo_free_bytes
+                    .saturating_sub(size_bytes);
+                self.note_lrz_bo_freed(tok);
+                if let Some(ref mut out) = unlocked_frees {
+                    if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                        self.inflight_unlocked_bo_frees.insert(ex_root_key(tok));
+                        out.push((prep, true));
                     } else {
                         self.queue_failed_bo_free(tok);
                     }
+                } else if self.backend.free_bo(tok).is_ok() {
+                    self.cleanup_freed_root_metadata(tok, true);
+                } else {
+                    self.queue_failed_bo_free(tok);
                 }
             }
         }
