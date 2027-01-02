@@ -50083,7 +50083,41 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+#if defined(__MAC_13_0) || defined(__IPHONE_16_0)
+#include "IOQueue.inc"
+#endif
+
 @implementation NMV2DeviceMethods
+#if defined(__MAC_13_0) || defined(__IPHONE_16_0)
+- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)d error:(NSError **)error {
+    if (!d) { if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Missing I/O descriptor"); return nil; }
+    NMIOQueue *q=[NMIOQueue new];
+    q->_worker=dispatch_queue_create("org.unixnu.metal.io",d.type==MTLIOCommandQueueTypeConcurrent ?
+                                    DISPATCH_QUEUE_CONCURRENT : DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
+    if (!url.isFileURL) { if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected file URL"); return nil; }
+    NSFileHandle *file=[NSFileHandle fileHandleForReadingFromURL:url error:error];
+    if (!file) return nil;
+    NMIOFile *h=[NMIOFile new]; h.file=file; return h;
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error {
+    if (method!=MTLIOCompressionMethodLZFSE) {
+        if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported I/O compression");
+        return nil;
+    }
+    NMIOFile *h=(NMIOFile *)[self newIOFileHandleWithURL:url error:error];
+    h.lzfse=YES;
+    return h;
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url compressionMethod:method error:error];
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url error:error];
+}
+#endif
 
 - (BOOL)respondsToSelector:(SEL)selector {
     if (selector == sel_registerName("targetDeviceInfo")) return NO;
