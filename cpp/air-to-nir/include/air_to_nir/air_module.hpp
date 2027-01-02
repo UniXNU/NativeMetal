@@ -223,6 +223,7 @@ enum class AirArgKind : uint8_t {
     ThreadPosInThreadgroup,
     ThreadgroupPosInGrid,
     ThreadsPerThreadgroup,
+    DispatchThreadsPerThreadgroup,
     ThreadgroupsPerGrid,
     ThreadIndexInThreadgroup,
     ThreadIndexInSimdgroup,
@@ -241,6 +242,7 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    BarycentricCoord,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -285,6 +287,7 @@ struct AirArgMeta {
     bool is_by_val_constant = false;
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
+    bool interpolant = false;    // read through interpolate_at_*() only
     bool centroid_interp = false;
     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
     std::string type_name;

@@ -6972,6 +6972,7 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
         49 => Some(VertexFormat::UChar4NormBgra),
         50 => Some(VertexFormat::UInt1010102Norm),
         51 => Some(VertexFormat::Int1010102Norm),
+        54 => Some(VertexFormat::Rg11b10Float),
         _ => None,
     }
 }
@@ -7631,11 +7632,11 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
 }
 
 /// Vertex bindings and attributes copied from the FFI arrays into fixed-size storage (at most
-/// 16 of each), so recording them needs no heap list.
+/// 16 bindings and 31 attributes), so recording them needs no heap list.
 struct VertexInput {
     bindings: [VertexBufferBindingSpec; 16],
     sizes: [u64; 16],
-    attrs: [VertexAttributeSpec; 16],
+    attrs: [VertexAttributeSpec; 31],
     binding_count: usize,
     has_sizes: bool,
     attr_count: usize,
@@ -7650,7 +7651,7 @@ impl VertexInput {
         attr_count: u32,
     ) -> Result<Self, i32> {
         if binding_count > 16
-            || attr_count > 16
+            || attr_count > 31
             || (binding_count > 0 && bindings.is_null())
             || (attr_count > 0 && attrs.is_null())
         {
@@ -7661,7 +7662,7 @@ impl VertexInput {
                 buffer: token_from_raw(0, 0, 0, 0),
                 offset: 0,
                 stride: 0,
-                per_instance: false,
+                per_instance: 0,
             }; 16],
             sizes: [0; 16],
             attrs: [VertexAttributeSpec {
@@ -7669,7 +7670,7 @@ impl VertexInput {
                 offset: 0,
                 format: VertexFormat::Float4,
                 dst_regid: 0,
-            }; 16],
+            }; 31],
             binding_count: binding_count as usize,
             has_sizes: !binding_sizes.is_null(),
             attr_count: attr_count as usize,
@@ -7683,7 +7684,7 @@ impl VertexInput {
                 buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
                 offset: v.offset,
                 stride: v.stride,
-                per_instance: v.per_instance != 0,
+                per_instance: v.per_instance,
             };
             if vi.has_sizes {
                 vi.sizes[i] = unsafe { *binding_sizes.add(i) };
@@ -7732,7 +7733,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
     attr_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || binding_count > 16 || attr_count > 16 {
+        if batch.is_null() || binding_count > 16 || attr_count > 31 {
             return NM_V2_ERR_INVALID_ARG;
         }
         if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
@@ -11341,7 +11342,7 @@ fn commit_draw_bundle_slow(batch: *mut NmV2CommandBatch, bnd: &NmV2DrawBundle) -
 
         let vb_args = if (f & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0 {
             if bnd.vertex_binding_count > 16
-                || bnd.vertex_attr_count > 16
+                || bnd.vertex_attr_count > 31
                 || (bnd.vertex_binding_count > 0 && bnd.vertex_bindings.is_null())
                 || (bnd.vertex_attr_count > 0 && bnd.vertex_attrs.is_null())
             {

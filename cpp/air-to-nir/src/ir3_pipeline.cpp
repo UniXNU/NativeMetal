@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <queue>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -5782,6 +5784,193 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
     return changed;
 }
 
+// Drops the workgroup barrier of a kernel whose threads only touch their own imageblock texel.
+// parallelize_single_lane_imageblock_writes() leaves "store own texel, barrier, load own texel, write it out".
+// The barrier then orders nothing, but it makes all 1024 threads of a 32x32 tile live at once: that leaves
+// 8 vec4 registers per thread, and the spills cost a downsampling pass a hundred times its run time.
+// A repeated loop step reads past the group's threads, where nobody stores.
+static bool drop_own_texel_barrier(nir_shader *nir) {
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    using Term = std::pair<nir_scalar, nir_scalar>; // a product; an unused factor has a null def
+    auto less = [](const Term &a, const Term &b) {
+        return std::tie(a.first.def, a.first.comp, a.second.def, a.second.comp) <
+               std::tie(b.first.def, b.first.comp, b.second.def, b.second.comp);
+    };
+    using Sum = std::map<Term, int64_t, decltype(less)>;
+    auto strip = [](nir_scalar v) {
+        v = nir_scalar_chase_movs(v);
+        while (nir_scalar_is_alu(v) && (nir_scalar_alu_op(v) == nir_op_u2u16 || nir_scalar_alu_op(v) == nir_op_u2u32))
+            v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(v, 0));
+        return v;
+    };
+    auto same = [](nir_scalar a, nir_scalar b) { return a.def == b.def && a.comp == b.comp; };
+    auto sysval = [&](nir_scalar v, nir_intrinsic_op op, unsigned comp) {
+        return nir_scalar_is_intrinsic(v) && nir_scalar_intrinsic_op(v) == op && v.comp == comp;
+    };
+    auto minus_one = [&](nir_scalar v) { // X of X - 1
+        v = strip(v);
+        if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_iadd) return nir_scalar{};
+        nir_scalar c = strip(nir_scalar_chase_alu_src(v, 1));
+        return nir_scalar_is_const(c) && nir_scalar_as_int(c) == -1 ? strip(nir_scalar_chase_alu_src(v, 0)) : nir_scalar{};
+    };
+    auto handle = [](nir_def *d) -> int64_t { // the number of a resource, or -1; every branch loads its own copy of the handle
+        nir_scalar v = nir_scalar_chase_movs(nir_get_scalar(d, 0));
+        if (!nir_scalar_is_intrinsic(v) || nir_scalar_intrinsic_op(v) != nir_intrinsic_bindless_resource_ir3) return -1;
+        nir_intrinsic_instr *io = nir_def_as_intrinsic(v.def);
+        return nir_src_is_const(io->src[0]) ? int64_t(nir_intrinsic_desc_set(io)) << 32 | nir_src_as_uint(io->src[0]) : -1;
+    };
+    int64_t tile = -1; // the uniform buffer that holds the tile's width, height and address, in this order
+    auto word = [&](nir_scalar v) -> int64_t { // the offset of a word of it, or -1
+        if (!nir_scalar_is_intrinsic(v) || nir_scalar_intrinsic_op(v) != nir_intrinsic_load_ubo) return -1;
+        nir_intrinsic_instr *io = nir_def_as_intrinsic(v.def);
+        const int64_t from = handle(io->src[0].ssa);
+        if (from < 0 || !nir_src_is_const(io->src[1]) || (tile >= 0 && tile != from)) return -1;
+        tile = from;
+        return nir_src_as_uint(io->src[1]) + 4 * v.comp;
+    };
+    // Whether some branch tests v >= limit: both the tile's store and its write-out loop do.
+    auto clipped = [&](nir_scalar v, int64_t limit) {
+        nir_foreach_use(use, v.def) {
+            nir_instr *in = nir_src_use_instr(use);
+            if (in->type != nir_instr_type_alu || nir_instr_as_alu(in)->op != nir_op_uge) continue;
+            nir_def *d = &nir_instr_as_alu(in)->def;
+            for (unsigned c = 0; c < d->num_components; ++c) {
+                nir_scalar test = nir_get_scalar(d, c), b = strip(nir_scalar_chase_alu_src(test, 1));
+                if (!same(strip(nir_scalar_chase_alu_src(test, 0)), strip(v))) continue;
+                if (word(b) == limit) return true;
+                if (nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_umin &&
+                    (word(strip(nir_scalar_chase_alu_src(b, 0))) == limit || word(strip(nir_scalar_chase_alu_src(b, 1))) == limit))
+                    return true;
+            }
+        }
+        return false;
+    };
+    std::vector<nir_scalar> counters;
+    std::function<bool(nir_scalar, int64_t, Sum &, int)> add = [&](nir_scalar v, int64_t k, Sum &out, int depth) -> bool {
+        v = strip(v);
+        if (depth > 16) return false;
+        if (nir_scalar_is_const(v)) { out[Term{}] += k * nir_scalar_as_int(v); return true; }
+        if (nir_scalar_is_alu(v)) {
+            nir_scalar a = nir_scalar_chase_alu_src(v, 0), b = nir_op_infos[nir_scalar_alu_op(v)].num_inputs > 1 ? strip(nir_scalar_chase_alu_src(v, 1)) : a;
+            switch (nir_scalar_alu_op(v)) {
+            case nir_op_iadd: return add(a, k, out, depth + 1) && add(b, k, out, depth + 1);
+            case nir_op_ishl: return nir_scalar_is_const(b) && add(a, k << (nir_scalar_as_uint(b) & 31), out, depth + 1);
+            case nir_op_umin: { // min(position, size - 1)
+                nir_scalar size = minus_one(b);
+                if (!size.def || word(size) < 0 || !clipped(a, word(size))) return false;
+                return add(a, k, out, depth + 1);
+            }
+            case nir_op_imul: {
+                Sum x(less), y(less);
+                if (!add(a, 1, x, depth + 1) || !add(b, 1, y, depth + 1)) return false;
+                for (const auto &[tx, kx] : x) for (const auto &[ty, ky] : y) {
+                    if (tx.second.def || ty.second.def) return false;
+                    nir_scalar f = tx.first, g = ty.first;
+                    if (!f.def || (g.def && std::tie(g.def, g.comp) < std::tie(f.def, f.comp))) std::swap(f, g);
+                    out[Term{f, g}] += k * kx * ky;
+                }
+                return true;
+            }
+            default: return false;
+            }
+        }
+        nir_instr *in = nir_def_instr(v.def);
+        if (in->type == nir_instr_type_phi) { // a counter that starts at the thread's own position and steps by the group's size
+            nir_block *hdr = in->block;
+            if (hdr->cf_node.parent->type != nir_cf_node_loop || nir_loop_first_block(nir_cf_node_as_loop(hdr->cf_node.parent)) != hdr) return false;
+            nir_scalar init{}, step{};
+            nir_foreach_phi_src(ps, nir_instr_as_phi(in)) {
+                if (ps->pred->index < hdr->index) { init = strip(nir_get_scalar(ps->src.ssa, v.comp)); continue; }
+                nir_scalar next = strip(nir_get_scalar(ps->src.ssa, v.comp));
+                if (step.def || !nir_scalar_is_alu(next) || nir_scalar_alu_op(next) != nir_op_iadd) return false;
+                nir_scalar p = strip(nir_scalar_chase_alu_src(next, 0)), q = strip(nir_scalar_chase_alu_src(next, 1));
+                step = same(p, v) ? q : p;
+                if (!same(p, v) && !same(q, v)) return false;
+            }
+            if (!init.def || !step.def || init.comp > 1 || !sysval(init, nir_intrinsic_load_local_invocation_id, init.comp)) return false;
+            if (nir_scalar_is_alu(step) && nir_scalar_alu_op(step) == nir_op_iadd) { // min(size - 1, threads left) + 1
+                nir_scalar one = strip(nir_scalar_chase_alu_src(step, 1)), m = strip(nir_scalar_chase_alu_src(step, 0));
+                if (!nir_scalar_is_const(one) || nir_scalar_as_int(one) != 1 || !nir_scalar_is_alu(m) || nir_scalar_alu_op(m) != nir_op_umin) return false;
+                step = strip(nir_scalar_chase_alu_src(m, 0));
+                if (nir_scalar_is_const(step) ? nir->info.workgroup_size_variable || nir_scalar_as_int(step) + 1 != nir->info.workgroup_size[init.comp]
+                                              : !sysval(minus_one(step), nir_intrinsic_load_workgroup_size, init.comp)) return false;
+            } else if (!sysval(step, nir_intrinsic_load_workgroup_size, init.comp)) return false;
+            counters.push_back(v);
+            v = init;
+        }
+        out[Term{v, nir_scalar{}}] += k;
+        return true;
+    };
+
+    // base + texel_size * (x + y * width) + field
+    int64_t texel = 0, width = 0;
+    auto own_texel = [&](nir_intrinsic_instr *io, nir_def *addr, unsigned bytes) {
+        Sum s(less);
+        counters.clear();
+        if (!add(nir_get_scalar(addr, 0), 1, s, 0)) return false;
+        int64_t field = nir_intrinsic_base(io), cx = 0, cy = 0, w = -1, at = -1;
+        for (const auto &[t, k] : s) {
+            const nir_scalar a = t.first, b = t.second;
+            if (!a.def) field += k;
+            else if (!b.def && sysval(a, nir_intrinsic_load_local_invocation_id, 0)) cx = k;
+            else if (!b.def && k == 1 && at < 0) at = word(a);
+            else if (b.def && sysval(a, nir_intrinsic_load_local_invocation_id, 1)) { cy = k; w = word(b); }
+            else if (b.def && sysval(b, nir_intrinsic_load_local_invocation_id, 1)) { cy = k; w = word(a); }
+            else return false;
+        }
+        if (w < 0 || at != w + 8 || cx <= 0 || cx != cy || field < 0 || field + bytes > cx) return false;
+        for (nir_scalar c : counters) if (!clipped(c, w) && !clipped(c, w + 4)) return false;
+        if (texel && (texel != cx || width != w)) return false;
+        texel = cx; width = w;
+        return true;
+    };
+
+    nir_metadata_require(impl, nir_metadata_block_index);
+    std::vector<nir_instr *> barriers;
+    std::vector<nir_intrinsic_instr *> reads, writes;
+    bool ok = true;
+    nir_foreach_block(blk, impl) nir_foreach_instr(ins, blk) {
+        if (ins->type != nir_instr_type_intrinsic) continue;
+        nir_intrinsic_instr *io = nir_instr_as_intrinsic(ins);
+        switch (io->intrinsic) {
+        case nir_intrinsic_barrier: barriers.push_back(ins); break;
+        case nir_intrinsic_load_shared: ok = ok && own_texel(io, io->src[0].ssa, io->def.num_components * io->def.bit_size / 8); break;
+        case nir_intrinsic_store_shared: ok = ok && own_texel(io, io->src[1].ssa, io->src[0].ssa->num_components * io->src[0].ssa->bit_size / 8); break;
+        case nir_intrinsic_bindless_image_load: ok = ok && writes.empty(); reads.push_back(io); break;
+        case nir_intrinsic_bindless_image_store: writes.push_back(io); break;
+        case nir_intrinsic_store_deref: ok = ok && nir_deref_mode_is(nir_src_as_deref(io->src[0]), nir_var_function_temp); break;
+        default: // any other write or atomic
+            if (!(nir_intrinsic_infos[io->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)) ok = false;
+            break;
+        }
+    }
+    if (!ok || !texel || barriers.empty()) return false;
+    // A thread may also read back the pixel it is about to overwrite, but no other. The groups lie side by side in the picture, so whatever
+    // the group's number is multiplied by is the group's size.
+    auto place = [&](nir_def *d, unsigned c, Sum &out) {
+        Sum s(less);
+        if (!add(nir_get_scalar(d, c), 1, s, 0)) return false;
+        for (const auto &[t, k] : s) {
+            const bool first = t.first.def && sysval(t.first, nir_intrinsic_load_workgroup_id, c), second = t.second.def && sysval(t.second, nir_intrinsic_load_workgroup_id, c);
+            if (first || second) out[Term{first ? t.first : t.second, nir_scalar{}}] = 1;
+            else if (k) out[t] += k;
+        }
+        return true;
+    };
+    for (nir_intrinsic_instr *r : reads) for (nir_intrinsic_instr *w : writes) {
+        if (const int64_t a = handle(r->src[0].ssa), b = handle(w->src[0].ssa); a >= 0 && b >= 0 && a != b) continue;
+        for (unsigned c = 0; c < 2; ++c) {
+            Sum a(less), b(less);
+            if (!place(r->src[1].ssa, c, a) || !place(w->src[1].ssa, c, b) ||
+                a.size() != b.size() || !std::equal(a.begin(), a.end(), b.begin(), [&](const auto &x, const auto &y) {
+                    return !less(x.first, y.first) && !less(y.first, x.first) && x.second == y.second; })) return false;
+        }
+    }
+    for (nir_instr *bar : barriers) nir_instr_remove(bar);
+    nir->info.uses_control_barrier = false; // gathering only ever sets it
+    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
@@ -5801,10 +5990,12 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
 
+    bool own_texels = false;
     if (has_imageblock_write && nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
-        if (parallelize_single_lane_imageblock_writes(nir)) {
+        own_texels = parallelize_single_lane_imageblock_writes(nir);
+        if (own_texels) {
             nir_opt_copy_prop(nir);
             nir_opt_dce(nir);
         }
@@ -6044,6 +6235,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         }
     }
 
+    if (own_texels) drop_own_texel_barrier(nir);
     opt_bitpack_peepholes(nir);
     opt_loop_redundant_keyed_cache(nir);
     mark_readonly_global_loads(nir);

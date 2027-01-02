@@ -188,6 +188,7 @@ pub enum VertexFormat {
     UChar4NormBgra = 49,
     UInt1010102Norm = 50,
     Int1010102Norm = 51,
+    Rg11b10Float = 54,
 }
 
 #[repr(u32)]
@@ -535,7 +536,7 @@ pub struct NmVertexInputPayload {
     pub reserved0: u32,
     pub reserved1: u32,
     pub bindings: [NmVertexBufferBinding; 16],
-    pub attrs: [NmVertexAttributeDesc; 16],
+    pub attrs: [NmVertexAttributeDesc; 31],
 }
 
 #[repr(C)]
@@ -825,7 +826,7 @@ const _: () = {
     assert!(size_of::<NmViewportScissorPayload>() == 64 && align_of::<NmViewportScissorPayload>() == 4);
     assert!(size_of::<NmVertexBufferBinding>() == 24 && align_of::<NmVertexBufferBinding>() == 8);
     assert!(size_of::<NmVertexAttributeDesc>() == 16 && align_of::<NmVertexAttributeDesc>() == 4);
-    assert!(size_of::<NmVertexInputPayload>() == 656 && align_of::<NmVertexInputPayload>() == 8);
+    assert!(size_of::<NmVertexInputPayload>() == 896 && align_of::<NmVertexInputPayload>() == 8);
     assert!(size_of::<NmDepthStencilPayload>() == 32 && align_of::<NmDepthStencilPayload>() == 4);
     assert!(size_of::<NmFsPrefetchCmd>() == 16 && align_of::<NmFsPrefetchCmd>() == 4);
     assert!(size_of::<NmFsPrefetchPayload>() == 80 && align_of::<NmFsPrefetchPayload>() == 4);

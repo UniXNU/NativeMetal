@@ -1321,7 +1321,7 @@ pub fn build_frame2_batch(
             buffer: bos.vtx_tok,
             offset: vtx_offset,
             stride: 40,
-            per_instance: false,
+            per_instance: 0,
         }],
         vec![
             VertexAttributeSpec {
@@ -1469,7 +1469,7 @@ pub fn build_frame2_batch(
                 buffer: bos.vtx_tok,
                 offset: 17 * 40,
                 stride: 40,
-                per_instance: false,
+                per_instance: 0,
             }],
             vec![
                 VertexAttributeSpec {

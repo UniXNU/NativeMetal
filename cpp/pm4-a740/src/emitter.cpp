@@ -889,6 +889,7 @@ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_
         srgb_out = false;
         return FMT6_8_8_UNORM;
     }
+    if (fmt == NM_FMT_RGB9E5_FLOAT) fmt = NM_FMT_R32_UINT; // the 2D engine does not write it, see Turnip's copy_format()
     return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
 }
 
@@ -965,6 +966,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_RGBA8_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA32_UINT:
             return OUTPUT_IFMT_2D_UINT;
         case NM_FMT_R8_SINT:
@@ -1685,8 +1687,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint32_t last_vi_off = 0u;
         uint32_t last_vi_len = 0u;
         uint32_t last_vi_attr_count = 0u;
-        uint16_t last_vi_instanced_mask = 0u;
-        NmVertexAttributeDesc last_vi_attrs[16]{};
+        uint32_t last_vi_instanced_mask = 0u;
+        NmVertexAttributeDesc last_vi_attrs[31]{};
         bool last_bl_valid[8]{};
         uint64_t last_bl_va[8]{};
         uint32_t last_bl_seg = 0u;
@@ -3089,13 +3091,23 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (count == 0u || count > 16u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NmViewportScissorPayload vps[16]{};
+                NmViewportScissorPayload vps[16];
                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
+                bool scissor_only = pstate.last_vp_valid && c.payload_bytes == pstate.last_vp_len;
+                for (uint32_t i = 0; scissor_only && i < count; ++i) {
+                    NmViewportScissorPayload prev;
+                    std::memcpy(&prev, payload_base + pstate.last_vp_off + i * sizeof(prev), sizeof(prev));
+                    prev.scissor_x = vps[i].scissor_x;
+                    prev.scissor_y = vps[i].scissor_y;
+                    prev.scissor_w = vps[i].scissor_w;
+                    prev.scissor_h = vps[i].scissor_h;
+                    scissor_only = std::memcmp(&prev, &vps[i], sizeof(prev)) == 0;
+                }
+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h, scissor_only);
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
                     pstate.last_vp_valid = true;
@@ -3129,8 +3141,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 bool attrs_same = false;
-                uint16_t cur_instanced_mask = 0u;
-                if (vi.binding_count <= 16u && vi.attr_count <= 16u) {
+                uint32_t cur_instanced_mask = 0u; // bit 31: some step rate is above 1
+                if (vi.binding_count <= 16u && vi.attr_count <= 31u) {
                     bool attr_bi_ok = true;
                     for (uint32_t i = 0; i < vi.attr_count; ++i) {
                         const uint32_t bi = vi.attrs[i].buffer_index;
@@ -3139,10 +3151,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             break;
                         }
                         if (vi.bindings[bi].step_function != 0u) {
-                            cur_instanced_mask |= static_cast<uint16_t>(1u << i);
+                            cur_instanced_mask |= (1u << i) | (vi.bindings[bi].step_function > 1u ? 1u << 31 : 0u);
                         }
                     }
-                    if (attr_bi_ok &&
+                    if (attr_bi_ok && !(cur_instanced_mask >> 31) &&
                         pstate.last_vi_valid &&
                         vi.attr_count == pstate.last_vi_attr_count &&
                         cur_instanced_mask == pstate.last_vi_instanced_mask &&
@@ -8358,7 +8370,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const uint64_t bindless_va = cmd.inline_args[4];
 
                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
-                    lx > 1024 || ly > 1024 || lz > 64) {
+                    lx > 1024 || ly > 1024 || lz > 1024) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 const uint64_t local_invocations =
@@ -8596,7 +8608,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (indirect_va == 0 || (indirect_va & 3ULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 64u) {
+                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 1024u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
@@ -10942,6 +10954,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);   // the time when the work before it is done
                 if (st != NM_EMIT_OK) return st;
 
                 const auto r2m0 = CP_REG_TO_MEM_0(

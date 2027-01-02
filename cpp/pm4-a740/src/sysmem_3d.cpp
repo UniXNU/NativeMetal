@@ -111,6 +111,7 @@ bool is_pure_uint_format(uint16_t fmt) {
         case NM_FMT_R32_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
@@ -557,6 +558,7 @@ enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &
         case NM_VTX_FMT_UINT3:             is_float_out = false; writemask_out = 0x7u; return FMT6_32_32_32_UINT;
         case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
         case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
+        case NM_VTX_FMT_RG11B10_FLOAT:    writemask_out = 0x7u; return FMT6_11_11_10_FLOAT;
         case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
         default:
             writemask_out = 0u;
@@ -3713,7 +3715,8 @@ uint32_t calc_guardband_a740(float offset, float scale) {
 //      + GRAS_CL_VIEWPORT_ZCLAMP[idx] + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GRAS_CL_GUARDBAND_CLIP_ADJ
 //   2. Contiguous PKT4 (or per-slot PKT4): GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
-                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {
+                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h,
+                                           bool scissor_only) {
     if (!pls || count == 0u || count > 16u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -3751,7 +3754,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             contiguous_from_zero = false;
         }
         const bool empty_vp = (pl.width == 0.0f || pl.height == 0.0f);
-        if (!empty_vp) {
+        if (!empty_vp && !scissor_only) {
             const float xscale = pl.width * 0.5f;
             const float xoffset = pl.origin_x + xscale;
             const float yscale = -pl.height * 0.5f;
@@ -3780,6 +3783,43 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             }
         }
     }
+
+    auto emit_screen_scissors = [&]() -> NmEmitStatus {
+        // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
+        //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
+        auto encode_screen_scissor = [](const NmViewportScissorPayload &pl, uint32_t idx,
+                                        uint32_t &out_reg, uint32_t &out_tl, uint32_t &out_br) {
+            const bool empty = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+            const uint32_t sx0 = empty ? 1u : pl.scissor_x;
+            const uint32_t sy0 = empty ? 1u : pl.scissor_y;
+            const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
+            const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
+            const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
+            const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
+            out_reg = sc_tl.reg;
+            out_tl = static_cast<uint32_t>(sc_tl.value);
+            out_br = static_cast<uint32_t>(sc_br.value);
+        };
+        if (contiguous_from_zero) {
+            uint32_t sc_words[32]{};
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t reg = 0u;
+                encode_screen_scissor(pls[i], i, reg, sc_words[i * 2u], sc_words[i * 2u + 1u]);
+            }
+            const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
+            return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t reg = 0u;
+            uint32_t pair[2] = {};
+            encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
+            const NmEmitStatus st = writer.emit_pkt4(reg, pair, 2u);
+            if (st != NM_EMIT_OK) return st;
+        }
+        return NM_EMIT_OK;
+    };
+    // The scissor alone is what changes between the draws of Core Animation.
+    if (scissor_only) return emit_screen_scissors();
 
     std::pair<uint32_t, uint32_t> bunch[164];
     size_t bunch_n = 0;
@@ -3873,38 +3913,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
     NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
-    //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
-    auto encode_screen_scissor = [](const NmViewportScissorPayload &pl, uint32_t idx,
-                                    uint32_t &out_reg, uint32_t &out_tl, uint32_t &out_br) {
-        const bool empty = (pl.scissor_w == 0u || pl.scissor_h == 0u);
-        const uint32_t sx0 = empty ? 1u : pl.scissor_x;
-        const uint32_t sy0 = empty ? 1u : pl.scissor_y;
-        const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
-        const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
-        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
-        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
-        out_reg = sc_tl.reg;
-        out_tl = static_cast<uint32_t>(sc_tl.value);
-        out_br = static_cast<uint32_t>(sc_br.value);
-    };
-    if (contiguous_from_zero) {
-        uint32_t sc_words[32]{};
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t reg = 0u;
-            encode_screen_scissor(pls[i], i, reg, sc_words[i * 2u], sc_words[i * 2u + 1u]);
-        }
-        const auto sc0 = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, 0, .x = 0, .y = 0);
-        return writer.emit_pkt4(sc0.reg, sc_words, count * 2u);
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t reg = 0u;
-        uint32_t pair[2] = {};
-        encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
-        st = writer.emit_pkt4(reg, pair, 2u);
-        if (st != NM_EMIT_OK) return st;
-    }
-    return NM_EMIT_OK;
+    return emit_screen_scissors();
 }
 
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl) {
@@ -3912,7 +3921,7 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
 }
 
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 16 || pl.attr_count > 16) {
+    if (pl.binding_count > 16 || pl.attr_count > 31) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     // Validate all bindings and attributes before emitting any PM4 words.
@@ -3928,7 +3937,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         uint32_t step_val;
         uint32_t dest_reg;
         uint32_t dest_val;
-    } attrs[16]{};
+    } attrs[31]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
@@ -3946,20 +3955,20 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         // Integer storage may feed a floating-point AIR input (legacy GL).
         // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
         is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
-        const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+        const uint32_t step_rate = pl.bindings[a.buffer_index].step_function; // 0 = per vertex
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
             i,
             .idx = a.buffer_index,
             .offset = a.offset,
-            .instanced = instanced,
+            .instanced = step_rate != 0u,
             .format = hw_vfmt,
             .swap = vswap,
             .unk30 = true,
             ._float = is_float,
         );
-        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
+        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = step_rate ? step_rate : 1u);
         // Match Mesa Turnip tu_shader.cc:2294-2299: VFD_DEST_CNTL_INSTR.WRITEMASK must be the VS
         // shader input's compmask so VFD writes hardware-expanded default (0,0,0,1) components
         // when the vertex format has fewer channels than the shader input, never clobbers adjacent
@@ -4002,10 +4011,10 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     }
 
     // All VFD_FETCH_INSTR(i) regs are contiguous at REG_A6XX_VFD_FETCH_INSTR_INSTR(0) + 2*i
-    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 32 dwords < 127 PKT4 limit).
+    // (INSTR, STEP_RATE). Coalesce into one PKT4 (max 62 dwords < 127 PKT4 limit).
     if (pl.attr_count > 0) {
-        uint32_t fi_all[16 * 2];
-        uint32_t dest_vals[16];
+        uint32_t fi_all[31 * 2];
+        uint32_t dest_vals[31];
         for (uint32_t i = 0; i < pl.attr_count; ++i) {
             fi_all[i * 2u + 0u] = attrs[i].instr_val;
             fi_all[i * 2u + 1u] = attrs[i].step_val;
@@ -4020,7 +4029,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
 }
 
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl) {
-    if (pl.binding_count > 16 || pl.attr_count > 16) {
+    if (pl.binding_count > 16 || pl.attr_count > 31) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     for (uint32_t i = 0; i < pl.binding_count; ++i) {
@@ -4589,8 +4598,8 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
             want_z_mode = A6XX_LATE_Z;
         } else if (fs_kill) {
             const bool z_always_or_never =
-                z_test && (ds.depth_compare_func == NM_COMPARE_ALWAYS ||
-                           ds.depth_compare_func == NM_COMPARE_NEVER);
+                !z_test || ds.depth_compare_func == NM_COMPARE_ALWAYS ||
+                ds.depth_compare_func == NM_COMPARE_NEVER;
             if (!lrz.has_depth_plane || !ds_test_enable || f_on_dfail || b_on_dfail ||
                 lrz.pipe_sample_shading || (!z_write && !sten_writes && z_always_or_never)) {
                 want_z_mode = A6XX_LATE_Z;

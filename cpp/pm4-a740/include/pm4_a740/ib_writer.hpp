@@ -1037,7 +1037,8 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
-                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
+                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0,
+                                           bool scissor_only = false);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
