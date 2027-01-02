@@ -36301,6 +36301,22 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         rp.stencil_flags |= depthUbwcSliceFlags;
     }
 
+    if (activeColorCount == 0 && rp.has_depth_stencil == 0 && explicitWidth && explicitHeight) {
+        // The planner wants an attachment: render into a scratch one nobody loads or stores.
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                      width:rtW height:rtH mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        if (desc.defaultRasterSampleCount > 1) {
+            td.textureType = MTLTextureType2DMultisample;
+            td.sampleCount = desc.defaultRasterSampleCount;
+        }
+        MTLRenderPassDescriptor *scratch = [desc copy];
+        scratch.colorAttachments[0].texture = [_device newTextureWithDescriptor:td];
+        scratch.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        scratch.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        return scratch.colorAttachments[0].texture ? [self renderCommandEncoderWithDescriptor:scratch] : nil;
+    }
     if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
         NMV2_LOCK(self) {
             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -47523,8 +47539,8 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (NSUInteger)maxBufferLength {
     NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.max_bo_bytes)
-        ? (NSUInteger)st->_devInfo.max_bo_bytes
+    return (st && st->_devInfo.max_bo_bytes) // of the address space, the kernel says; memory runs out first
+        ? (NSUInteger)MIN(st->_devInfo.max_bo_bytes, [self recommendedMaxWorkingSetSize])
         : (512u * 1024u * 1024u);
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }

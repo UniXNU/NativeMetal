@@ -8370,7 +8370,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 const uint64_t bindless_va = cmd.inline_args[4];
 
                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
-                    lx > 1024 || ly > 1024 || lz > 64) {
+                    lx > 1024 || ly > 1024 || lz > 1024) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 const uint64_t local_invocations =
@@ -8608,7 +8608,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (indirect_va == 0 || (indirect_va & 3ULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 64u) {
+                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 1024u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {

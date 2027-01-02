@@ -5978,7 +5978,7 @@ impl CommandPlan {
                                 rp.render_width,
                                 rp.render_height,
                                 samples,
-                                allow_gmem_batch,
+                                allow_gmem_batch && array_len <= 1, // GMEM holds one layer,
                                 has_feedback,
                             );
                             let has_uav_write =
