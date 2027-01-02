@@ -620,7 +620,8 @@ const char *nm_air_compiler_revision(void) {
         // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
         // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
         // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
-        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
+        // v127: native cluster_size=32 reductions, <=32 single-group fast paths, and direct shfl.rdown/rup.
+        std::string tag = "air-to-nir-v127-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
