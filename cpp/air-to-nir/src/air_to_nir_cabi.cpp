@@ -154,7 +154,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -617,7 +617,10 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
+        // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
+        // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
+        // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
+        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -635,6 +638,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
@@ -2703,6 +2707,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         nm_air_shader_free(out_shader);
         out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
         return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+
+    if (!lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        maybe_log_fc_harvest(req, arc, target_fn);
     }
 
     return NM_AIR_OK;

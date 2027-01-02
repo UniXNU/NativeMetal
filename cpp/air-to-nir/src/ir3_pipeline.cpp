@@ -3598,9 +3598,12 @@ bool opt_loop_strength_reduction(nir_shader *nir) {
                     } else {
                         if (new_phi_count >= 2u) continue;
                         b.cursor = nir_after_block_before_jump(pre_blk);
-                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, c.off_def) : c.init_def;
-                        nir_def *acc_init = nir_imul(&b, base, c.stride_def);
-                        nir_def *acc_step = nir_imul(&b, c.step_def, c.stride_def);
+                        // The candidates read component 0 of these, which may be vectors: a phi of one component
+                        // cannot take the sum of a vector.
+                        nir_def *stride = nir_channel(&b, c.stride_def, 0);
+                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, nir_channel(&b, c.off_def, 0)) : c.init_def;
+                        nir_def *acc_init = nir_imul(&b, base, stride);
+                        nir_def *acc_step = nir_imul(&b, nir_channel(&b, c.step_def, 0), stride);
 
                         nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
                         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
@@ -6789,6 +6792,7 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
         bool changed = false;
 
         nir_foreach_function_impl (impl, nir) {
+            bool impl_changed = false;
             nir_foreach_block (block, impl) {
                 nir_foreach_instr (instr, block) {
                     if (instr->type == nir_instr_type_tex) {
@@ -6801,13 +6805,13 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
                                  s.src_type == nir_tex_src_texture_offset) &&
                                 !tex->texture_non_uniform) {
                                 tex->texture_non_uniform = true;
-                                changed = true;
+                                impl_changed = true;
                             } else if ((s.src_type == nir_tex_src_sampler_handle ||
                                         s.src_type == nir_tex_src_sampler_2_handle ||
                                         s.src_type == nir_tex_src_sampler_offset) &&
                                        !tex->sampler_non_uniform) {
                                 tex->sampler_non_uniform = true;
-                                changed = true;
+                                impl_changed = true;
                             }
                         }
                     } else if (instr->type == nir_instr_type_intrinsic) {
@@ -6846,11 +6850,15 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
                             nir_intrinsic_set_access(
                                 intr,
                                 static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_UNIFORM));
-                            changed = true;
+                            impl_changed = true;
                         }
                     }
                 }
             }
+            // What such an access returns differs between the lanes, which the analysis above did not know, and it runs
+            // again only if its result is given up. A texture that is chosen by the content of another needs this.
+            if (impl_changed) nir_progress(true, impl, nir_metadata_control_flow);
+            changed |= impl_changed;
         }
         if (!changed) break;
     }
@@ -6991,8 +6999,19 @@ bool nm_licm_feeds_inv_efu(nir_def *def, uint32_t pred_idx, uint32_t last_idx, u
 }
 
 bool nm_licm_filter_common(nir_instr *instr, nir_loop *loop, bool dominates_exit, NmLicmMode mode) {
-    // v304/v307: Restrict LICM strictly to pure ALU/EFU instructions (zero load_ubo/load_ssbo/tex
-    // hoisting across loop headers).
+    // Allow hoisting dominating static-offset UBO loads from constant descriptors (read-only,
+    // bounds-checked by hardware) so uniform trig/math ops (e.g. ANGLE-Metal u_t in raymarch loops)
+    // become loop-invariant and lift into the shader preamble. Never hoist SSBO/global/tex loads.
+    if (instr->type == nir_instr_type_intrinsic) {
+        if (!dominates_exit) return false;
+        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+        if (intr->intrinsic == nir_intrinsic_load_ubo ||
+            intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
+            uint32_t slot = 0u;
+            return extract_const_ssbo_slot(intr->src[0], slot) && nir_src_is_const(intr->src[1]);
+        }
+        return false;
+    }
     if (instr->type != nir_instr_type_alu) return false;
     nir_alu_instr *alu = nir_instr_as_alu(instr);
     if (!dominates_exit) {
@@ -11231,6 +11250,28 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_dce(nir);
         }
     }
+
+    // AIR lowering has resolved overrides and required sizes per dimension.
+    // All three dimensions are zero for a variable workgroup.
+    const auto &ls = res.meta.local_size;
+    const uint64_t cs_wg_size = static_cast<uint64_t>(ls[0]) * ls[1] * ls[2];
+
+    // Mesa 85fda3b3's ir3_get_reg_independent_max_waves calls exit(1) if a
+    // fixed workgroup cannot reach a barrier together. System values have
+    // already been lowered with the requested size. For groups that might
+    // not fit, use IR3's variable-size path before cloning any retry NIR;
+    // keep the actual dimensions in res.meta for validation and reflection.
+    if (entry.stage == AirStage::Compute && nir->info.uses_control_barrier &&
+        !nir->info.workgroup_size_variable) {
+        const auto *info = compiler->info;
+        const unsigned stack_waves = compiler->branchstack_size / compiler->max_branchstack;
+        const unsigned min_waves = std::min<unsigned>(info->max_waves, stack_waves);
+        const unsigned guaranteed = (min_waves - min_waves % info->wave_granularity) * info->threadsize_base;
+        if (cs_wg_size > guaranteed || nir->info.shared_size > info->cs_shared_mem_size) {
+            nir->info.workgroup_size_variable = true;
+            std::memset(nir->info.workgroup_size, 0, sizeof(nir->info.workgroup_size));
+        }
+    }
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     NmAirReflection ubo_div_refl{};
@@ -11581,23 +11622,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         const char *e = std::getenv("NM_AIR_SMALL_TPG_SINGLE");
         return !e || !e[0] || e[0] != '0';
     }();
-    const uint64_t tpg_total = [&]() -> uint64_t {
-        if (entry.stage != AirStage::Compute) return 0ULL;
-        if (opts.local_size_override[0] > 0u) {
-            return static_cast<uint64_t>(opts.local_size_override[0]) *
-                   static_cast<uint64_t>(std::max(1u, opts.local_size_override[1])) *
-                   static_cast<uint64_t>(std::max(1u, opts.local_size_override[2]));
-        }
-        if (res.meta.local_size[0] > 0u) {
-            return static_cast<uint64_t>(res.meta.local_size[0]) *
-                   static_cast<uint64_t>(std::max(1u, res.meta.local_size[1])) *
-                   static_cast<uint64_t>(std::max(1u, res.meta.local_size[2]));
-        }
-        return 0ULL;
-    }();
     struct ir3_shader_options sh_opts{};
     if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
-        (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
+        (s_small_tpg_single && cs_wg_size >= 1ULL && cs_wg_size <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
         // compute dispatches (doubles workgroup occupancy per SP and halves subgroup steps).
@@ -11666,7 +11693,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         s_single_on_spill &&
         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
-    const uint32_t cs_wg_size = res.meta.local_size[0] * res.meta.local_size[1] * res.meta.local_size[2];
     const bool eligible_w128_retry =
         !legacy_v34_mode() && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
@@ -12692,6 +12718,21 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // Use the final variant's hardware wave width, not Metal's SIMD width.
+    // The branch stack may allow an odd number of waves, but A7xx allocates
+    // them in pairs. Dynamic groups are checked at dispatch against this cap.
+    uint32_t max_waves = v->info.max_waves;
+    if (entry.stage == AirStage::Compute && v->has_barrier) {
+        max_waves -= max_waves % compiler->info->wave_granularity;
+        if (!max_waves || cs_wg_size > max_waves * v->info.subgroup_size ||
+            v->shared_size > compiler->info->cs_shared_mem_size) {
+            ir3_shader_destroy(shader);
+            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.error_detail = "Workgroup exceeds IR3 barrier residency";
+            return res;
+        }
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -12720,7 +12761,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.max_waves = max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
@@ -13025,6 +13066,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     for (unsigned i = 0; i < v->inputs_count; ++i) {
         NmAirIoSlot slot{};
         slot.slot = v->inputs[i].slot;
+        if (auto it = res.meta.vertex_float_input_by_slot.find(slot.slot);
+            it != res.meta.vertex_float_input_by_slot.end()) {
+            slot.float_input = it->second;
+        }
         slot.regid = v->inputs[i].regid;
         slot.inloc = v->inputs[i].inloc;
         slot.compmask = v->inputs[i].compmask;
