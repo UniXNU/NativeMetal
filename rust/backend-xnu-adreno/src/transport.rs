@@ -470,12 +470,20 @@ pub mod iokit {
                 fence(Ordering::SeqCst);
 
                 let mut done = false;
-                for _ in 0..6000 {
+                for iter in 0..6064u32 {
                     if read_volatile(base.add(2)) == seq {
                         done = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_micros(500));
+                    if iter < 32 {
+                        core::hint::spin_loop();
+                    } else if iter < 64 {
+                        std::thread::yield_now();
+                    } else if iter < 128 {
+                        std::thread::sleep(Duration::from_micros(50));
+                    } else {
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
                 }
                 if !done {
                     *poisoned = true;
