@@ -110,6 +110,7 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
                                                    uint64_t *outTexMaskLo,
                                                    uint32_t *outSmpMask);
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj);
+extern "C" id<MTLCommandBuffer> nm_v2_test_mtl4_recording(id);
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id);
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj);
 extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
@@ -12662,10 +12663,12 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [q4 waitForEvent:ev value:1];
     dispatch_semaphore_t fbSem = dispatch_semaphore_create(0);
     __block BOOL fbFired = NO;
-    __block CFTimeInterval fbEnd = 0.0;
+    auto recording = nm_v2_test_mtl4_recording(cb4);
+    __block CFTimeInterval fbStart = 0.0, fbEnd = 0.0;
     MTL4CommitOptions *copts = [[MTL4CommitOptions alloc] init];
     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         fbFired = (fb != nil && fb.error == nil);
+        fbStart = fb.GPUStartTime;
         fbEnd = fb.GPUEndTime;
         dispatch_semaphore_signal(fbSem);
     }];
@@ -12673,7 +12676,8 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [q4 commit:cbs count:1 options:copts];
     [q4 signalEvent:ev value:2];
     assert(dispatch_semaphore_wait(fbSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-    assert(fbFired && fbEnd > 0.0);
+    assert(fbFired && fbStart > 0 && fbEnd >= fbStart);
+    assert(fbStart == recording.GPUStartTime && fbEnd == recording.GPUEndTime);
 
     // 7. Compiler + Archive + Serializer
     MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];

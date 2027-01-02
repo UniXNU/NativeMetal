@@ -2643,8 +2643,13 @@ struct NMV2MTL4PendingWait {
                     fb->_error = earlier.error;
                 }
                 if (!fb->_error) fb->_error = cb.error;
-                fb->_gpuStartTime = startT;
-                fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                // Native timestamps exclude the queue's pre-submit waits and
+                // feedback delivery latency. Preserve the full accepted batch.
+                id<MTLCommandBuffer> beginCB = prior.firstObject ?: cb;
+                CFTimeInterval begin = beginCB.GPUStartTime;
+                CFTimeInterval end = cb.GPUEndTime;
+                fb->_gpuStartTime = begin > 0.0 ? begin : startT;
+                fb->_gpuEndTime = MAX(fb->_gpuStartTime, end);
                 if (fbq) {
                     dispatch_async(fbq, ^{
                         ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
@@ -3369,6 +3374,10 @@ extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj) {
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
     return nm_v2_batch_op_count(cb->_batch);
+}
+
+extern "C" id<MTLCommandBuffer> nm_v2_test_mtl4_recording(id cb4) {
+    return ((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
 }
 
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {
